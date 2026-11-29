@@ -2,7 +2,7 @@
 
 //! RIL-042：OpenWrt ipk 包结构与运维恢复脚本的**真包拆解 + 真 shell 执行**核验。
 //!
-//! 第一段：真包 ar 三成员齐备且数据 tar 可解、control 齐字段、conffiles 声明
+//! 第一段：真包 gzip-tar 三成员齐备且数据 tar 可解、control 齐字段、conffiles 声明
 //! 升级保留面、postinst 首装落配置幂等、init.d 脚本 procd 契约要素
 //! （USE_PROCD/respawn/respawn 参数/env 注入/config_get 开关/limits）、
 //! 两个二进制在场、示例配置在场、仓内脚本与包内同形。
@@ -28,7 +28,7 @@ fn read_text(rel: &str) -> String {
     std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
 }
 
-/// 解包真 ipk 到临时目录并返回目录路径；缺 `ar`/`tar` 即跳过（不冒充实测）。
+/// 解包真 ipk 到临时目录并返回目录路径；缺 `tar` 即跳过（不冒充实测）。
 struct IpkUnpack {
     dir: PathBuf,
     _members: Vec<Vec<u8>>,
@@ -36,14 +36,6 @@ struct IpkUnpack {
 
 impl IpkUnpack {
     fn unpack() -> Option<Self> {
-        if Command::new("ar")
-            .arg("t")
-            .arg("/dev/null")
-            .output()
-            .is_err()
-        {
-            return None; // 无 ar
-        }
         if Command::new("tar").arg("--version").output().is_err() {
             return None; // 无 tar
         }
@@ -60,13 +52,15 @@ impl IpkUnpack {
         if !ipk.is_file() {
             return None; // 未构建产物（CI 无 dist）——不冒充实测
         }
-        let out = Command::new("ar")
-            .arg("x")
+        // OpenWrt 24.10 opkg 要求 gzip-tar 格式（RIL-041 真机取证，ar 被拒装）；
+        // `tar -xf` 自动识别 gzip，外层即三成员。
+        let out = Command::new("tar")
+            .args(["-xf"])
             .arg(&ipk)
             .current_dir(&dir)
             .output()
-            .expect("ar 解包");
-        assert!(out.status.success(), "ar 解包失败：{out:?}");
+            .expect("tar 解包");
+        assert!(out.status.success(), "tar 解包失败：{}", String::from_utf8_lossy(&out.stderr));
         let mut members = Vec::new();
         for name in ["debian-binary", "control.tar.gz", "data.tar.gz"] {
             let p = dir.join(name);
@@ -113,7 +107,7 @@ impl Drop for IpkUnpack {
 #[test]
 fn real_ipk_structure_matches_build_contract() {
     let Some(ipk) = IpkUnpack::unpack() else {
-        eprintln!("skip: 本机无 ar/tar 或 dist/openwrt ipk 未构建——结构面未实测");
+        eprintln!("skip: 本机无 tar 或 dist/openwrt ipk 未构建——结构面未实测");
         return;
     };
 
@@ -201,7 +195,7 @@ fn real_ipk_structure_matches_build_contract() {
 #[test]
 fn repo_init_script_matches_ipk_content() {
     let Some(ipk) = IpkUnpack::unpack() else {
-        eprintln!("skip: 本机无 ar/tar 或 dist/openwrt ipk 未构建");
+        eprintln!("skip: 本机无 tar 或 dist/openwrt ipk 未构建");
         return;
     };
     let in_pkg = ipk.read("data/etc/init.d/rillane");
@@ -416,11 +410,11 @@ fn socks5_roundtrip(bind: &str, target: &str) -> Result<(), String> {
 
 // ---------- 第二段：包内运维脚本的真执行语义 ----------
 
-/// 取解包目录；缺 ar/tar 或 dist 未产返回 None（打印 skip，不冒充实测）。
+/// 取解包目录；缺 tar 或 dist 未产返回 None（打印 skip，不冒充实测）。
 fn unpack_or_skip(which: &str) -> Option<IpkUnpack> {
     let ipk = IpkUnpack::unpack();
     if ipk.is_none() {
-        eprintln!("skip: {which}——本机无 ar/tar 或 dist/openwrt ipk 未构建");
+        eprintln!("skip: {which}——本机无 tar 或 dist/openwrt ipk 未构建");
     }
     ipk
 }
