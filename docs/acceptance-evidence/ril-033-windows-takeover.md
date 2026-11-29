@@ -117,7 +117,7 @@ WireGuardTunnel$wg-meshlet-probe Stopped
   dnsservers 形状）的 argv/undo 往返在 OS-free 层单测覆盖；真机改 DNS
   会动用户网络配置，与本机并发会话冲突风险高——真机 DNS 劫持端到端
   留待独占时段补测（不影响「DNS/代理拨号不循环」验收：该项验的是
-  **旁路拨号不进环**，P3 已闭环）。
+  **旁路拨号不进环**，P3 已收口）。
 - **wireguard-nt 面**（内核加密隧道对接）不在本批交付——选型事实见 §1，
   与 RIL-032 证据「wireguard-nt 为主、Wintun 兼容为目标」的分层一致：
   接管数据面用 Wintun，隧道加密面是上游对接的独立层。

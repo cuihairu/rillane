@@ -24,7 +24,7 @@
 | http/https/socks5 | username/password | ✅ | |
 | hysteria / hysteria2 | password，`mport`（别名 ports/ports-range/port-range），obfs 字段 | ✅ | 带宽字段不解释 |
 | wireguard | private-key/public-key/ip 或 ipv6 | ✅ | 三者齐备才有效，否则按无效节点处理 |
-| snell | — | ❌ | 类型级不支持：宽松丢弃+报告 / 严格拒绝导入 |
+| snell | psk、version?、obfs? | ✅（v4） | v4 TCP 记录流可转换（`version` 缺席按 4 计——mihomo 缺省口径）；显式非 4 版本与 obfs http/tls 点名拒绝；详见 [PROTOCOLS](PROTOCOLS.md#snell) |
 
 有效性门：`server` 为空或 `port: 0` 判无效节点；无效节点点名进损失清单
 （RIL-093），不炸掉整个导入。
@@ -72,7 +72,7 @@
 
 ## 端到端接管验收（RIL-095，Linux 候选）
 
-范围：既有 Linux 转发链路上的订阅接管闭环
+范围：既有 Linux 转发链路上的订阅接管全链
 （`crates/rillane-runtime/tests/linux_takeover_acceptance.rs`）：
 
 - **订阅样例真实接管/转发**：Clash 订阅样例（trojan + ss 节点、select +

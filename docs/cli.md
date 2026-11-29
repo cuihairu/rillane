@@ -101,7 +101,7 @@ Reconciled against the routing table in `apps/rillaned/src/control_plane.rs` (20
 | `export-clash` | Rillane config -> Clash YAML reverse export (offline) | offline |
 | `subscription` | subscription management (list/add/remove/refresh) | control plane |
 | `route` | system route management (apply/clear/status) | control plane + local ip commands |
-| `config` | config transaction closure (propose/preview/approve/apply/rollback/state/receipts; RIL-079) | control plane `/config/*` |
+| `config` | config transaction face (propose/preview/approve/apply/rollback/state/receipts; RIL-079) | control plane `/config/*` |
 | `ai` | AI routing template one-shot switch — `on <target>` / `off` (RIL-153); proposal → approve → apply in one command | control plane `/routing/ai` + `/config/*` |
 | `diagnose` | one-shot diagnostics collection (creates a diagnostics directory) | control plane + local snapshot |
 | `trace` | per-connection trace queries (list / flow detail / incremental events; explicit absence = exit 2) | control plane `/trace/*` |
@@ -222,7 +222,7 @@ rillanectl config rollback --idempotency-key k2 --target-key k1 --owner cli:loca
 rillanectl config receipts                               # receipt chain (seq desc) + reconcile
 ```
 
-The closure mirrors the MCP path: the daemon fills the base generation, live digest and rollback candidate identity itself, so a client cannot bypass the version/content prechecks (`apply.base.conflict` / `apply.hash.conflict` arrive as 409 stable-code envelopes; the CLI prints them as `Control plane rejected: ... [code]`). `config rollback` performs all three authorized steps (rollback proposal → approval → execution) through the same daemon endpoints — approval stays a real daemon-signed credential. Retry discipline: `apply`/`rollback` retries must repeat the idempotency key verbatim (same key + same identity replays the receipt); a different proposal under the same key is refused (`apply.key.mismatch`).
+The transaction face mirrors the MCP path: the daemon fills the base generation, live digest and rollback candidate identity itself, so a client cannot bypass the version/content prechecks (`apply.base.conflict` / `apply.hash.conflict` arrive as 409 stable-code envelopes; the CLI prints them as `Control plane rejected: ... [code]`). `config rollback` performs all three authorized steps (rollback proposal → approval → execution) through the same daemon endpoints — approval stays a real daemon-signed credential. Retry discipline: `apply`/`rollback` retries must repeat the idempotency key verbatim (same key + same identity replays the receipt); a different proposal under the same key is refused (`apply.key.mismatch`).
 
 ### ai
 

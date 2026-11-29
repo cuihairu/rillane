@@ -27,7 +27,7 @@ diagnostics per sample are asserted in `tests/subscription_samples.rs`.
 | http/https/socks5 | username/password | ✅ | |
 | hysteria / hysteria2 | password, `mport` (aliases ports/ports-range/port-range), obfs fields | ✅ | unit: bandwidth fields not interpreted |
 | wireguard | private-key/public-key/ip or ipv6 | ✅ | all three required, otherwise invalid node |
-| snell | — | ❌ | type-level unsupported: dropped + reported (loose) / import rejected (strict) |
+| snell | psk, version?, obfs? | ✅ (v4) | v4 TCP record stream converts (absent `version` counts as 4, the mihomo default); explicit non-4 versions and obfs http/tls refused by name; details in [PROTOCOLS](PROTOCOLS.md#snell) |
 
 Validity gate: empty `server` or `port: 0` marks a node invalid; invalid nodes are
 dropped with a named report entry (RIL-093), never crash the bulk import.

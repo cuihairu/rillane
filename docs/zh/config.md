@@ -7,7 +7,7 @@
 - 路径：`RILLANE_CONFIG` 环境变量（缺省 `config/rillane.yaml`）；rillaned 无 `--config` 旗标。
 - 格式：按扩展名 hint 解析（`.yaml`/`.yml`/`.json`/`.toml`）；无 hint 依次尝试 YAML → JSON → TOML。
 - `profile:` 场景预设**仅在文件加载入口展开**（缺省填充语义，见下节）；订阅转换等程序化构造不触发。
-- 新增块（`udp:`/`network:`/`obfuscation:`/`egress_pool:`/`performance:`）均为 `deny_unknown_fields`：拼错子字段立刻报错；块缺席 = 整块关闭、行为零差异（`network.dns` 例外：块在场缺省启用）。
+- 新增块（`network:`/`obfuscation:`/`egress_pool:`/`performance:`）均为 `deny_unknown_fields`：拼错子字段立刻报错；块缺席 = 整块关闭、行为零差异。两个例外：`network.dns` 块在场即缺省启用；`udp:` 块当前**未**设 `deny_unknown_fields`——该块拼错子字段会被静默忽略（已知缺口，记于 `todo.md`）。
 
 ## 顶层块
 
@@ -63,7 +63,9 @@
 - `hysteria`（v1）`password`/`up_mbps`/`down_mbps`：口令在控制流上恒时比对（版本字节 `0x03` 握手）；QUIC 端点即监听面——`cert`/`cert_key` 为内联 PEM 装配期解析，ALPN 恒 `hysteria`、TLS 最低 1.3。`up_mbps`/`down_mbps` 为服务端速率上限（分别封客户端下行/上行向；`None` = 不设上限——官方「>0 才施加」口径；`0` 装配期具名拒绝，不设上限用 `None` 表达）。obfs/wechat/faketcp 包层传输、ACL 路由、ACME、流量统计 API 不交付不留字段。
 - `shadow_tls`（v2 载具，RIL-110）：`handshake_addr` 为伪装/握手站点（纯 TLS 中继 + 挑战应答），`target_addr` 为切换后流原样交付的内层协议入口 bind（通常 Shadowsocks 入口）。无 `udp_enabled` 字段——载具无 UDP 面。空口令与畸形地址装配期报错。
 
-## egress[]（`type` 标签，13 变体）
+## egress[]（`type` 标签；接受 27 种，下表记 13 种）
+
+解析器接受 27 个 `type` 标签（`crates/rillane-config/src/lib.rs`，`EgressConfig`）。下表记录字段面已交付的 13 种。其余 14 种如今也能解析但尚无字段文档——其中多数为拨号期点名拒绝（能力有意不交付），其余为在建载具：`reject`（路由命中即断流的硬拒绝出口）、`snell`、`shadowquic`、`mieru`、`shadowsocksr`、`trusttunnel`、`masque`、`openconnect`、`openvpn`、`ssh`、`tailscale`、`tailcat`、`cloudflared`、`tor`。
 
 | type | 字段（✓=必填） | 缺省 |
 |------|----------------|------|
@@ -73,7 +75,7 @@
 | `shadowsocks` | `server`✓ `port`✓ `method`✓ `password`✓ `plugin`? `plugin_opts`? | — |
 | `shadowsocks-shadow-tls` | `server`✓ `port`✓ `method`✓ `password`✓ `shadow_tls`✓（`host`✓ `password`✓ `version`? `skip_cert_verify`?） | `shadow_tls.version`: 2 |
 | `vmess` | `server`✓ `port`✓ `uuid`✓ `alter_id` `security` `network` `path`? `host`? `grpc_service_name`? `grpc_reuse`? `tls` `skip_cert_verify` `sni`? `alpn`? `tls_fingerprint`? | `alter_id: 0`、`security: auto`、`network: tcp`、`tls: false` |
-| `vless` | 同 vmess 基础 + `flow`? `xhttp_mode`? `packet_encoding`? | `network: tcp`、`tls: false` |
+| `vless` | 同 vmess 基础 + `flow`? `reality`?（`public_key`/`short_id`）`xhttp_mode`? `packet_encoding`? | `network: tcp`、`tls: false` |
 | `trojan` | `server`✓ `port`✓ `password`✓ `network` `path`? `host`? `grpc_service_name`? `grpc_reuse`? `tls` `skip_cert_verify` `sni`? `alpn`? `tls_fingerprint`? | `network: tcp`、**`tls: true`** |
 | `hysteria` | `server`✓ `port`✓ `password`✓ `protocol` `up_mbps`? `down_mbps`? `auth`? `auth_str`? `obfs`? `obfs_param`? `server_name`? `skip_cert_verify` `alpn`? | `protocol: udp` |
 | `hysteria2` | `server`✓ `port`✓ `password`✓ `mport`? `obfs`? `obfs_param`? `server_name`? `skip_cert_verify` `alpn`? | — |
@@ -81,13 +83,14 @@
 | `tuic` | `server`✓ `port`✓ `uuid`✓ `password`✓ `congestion_controller`? `server_name`? `skip_cert_verify` `alpn`? | `congestion_controller`：cubic |
 | `wireguard` | `endpoint`✓ `private_key`✓ `public_key`✓ `address`✓ `allowed_ips`? `preshared_key`? `persistent_keepalive`? `listen_port`? `mtu`? `dns`? | — |
 
-传输与构建期约束：
+### 传输与构建期约束
 
 - `network` 取值：vless = `tcp | ws | httpupgrade | grpc | h2 | xhttp`，vmess = `tcp | ws | httpupgrade | grpc | h2`；trojan = `tcp | ws | grpc`（**无 h2/httpupgrade 口径**，白名单外构建期报错）。`grpc` 须配 `grpc_service_name`（线上路径 `/{name}/Tun`），grpc/h2 恒叠 TLS（`tls: false` 构建期拒绝）；`ws`/`httpupgrade`/`h2` 用 `path`/`host`（host 为字符串数组；订阅侧 `httpupgrade` 读 `httpupgrade-opts` 块，与 `ws-opts` 同形）；`xhttp`（仅 vless，RIL-129）恒叠 TLS（`tls: false` 构建期拒绝），`path`/`host` 同 ws 口径，`xhttp_mode` 限 `auto | packet-up | stream-one`（缺省 auto；白名单外构建期拒绝，未交付载具拨号期点名拒绝）。
 - `grpc_reuse`（vmess/vless/trojan，RIL-130）：gRPC gun 流复用旋钮，仅 `network: grpc` 可携带——其余传输面携带构建期点名拒绝。字段 `max_connections`/`min_streams`/`max_streams`（均可选）对应订阅键 `grpc-opts.max-connections/min-streams/max-streams`；三键全缺 = 单连接全流复用（mihomo 客户端缺省）。`max_streams` 限单连接并发现役流数；多路复用连接租借随连接全生命周期持有（共享资源——不还池），对端死连接在下次获取时逐出并重拨。
 - `packet_encoding`（仅 vless，RIL-130）：UDP 包编码 `raw | xudp | packetaddr`，缺省 `raw`；白名单外构建期拒绝。订阅侧平铺 `packet-encoding` 键双向转换。VMess 接受订阅键但仅 `raw` 可交付（xudp/packetaddr 载具未交付——转换期点名拒绝）。
 - `security`（vmess）：`auto | aes-128-gcm | chacha20-poly1305`；`alter_id > 0` 与非 AEAD security 构建期拒绝。
 - `flow`（vless）：拨号期校验——精确接受 `xtls-rprx-vision`（Vision 分帧；须 `network: tcp` + `tls: true`/REALITY，UDP 拒绝），其余取值拨号期拒绝（报错含节点名）。
+- `reality`（vless）：配置解析并保留（`public_key` + 可空 `short_id`；订阅别名 `public-key`/`short-id`），但**拨号期点名拒绝**——rustls 无 ClientHello 字节级控制，REALITY 不做静默降级；该字段只为无损承载订阅数据。
 - `method`（shadowsocks）：自由字符串，非法值构建期报错（以 shadowsocks crate 1.25 AEAD 方法集为准）；`plugin` 走 SIP003 桥（TCP 面经插件进程，UDP 面 plugin 模式判负）。
 - `shadowsocks-shadow-tls`（RIL-110）：SS TCP 面架于 ShadowTLS v2 载具——SS `password` 与载具 `shadow_tls.password` 两侧独立；`shadow_tls.version` 仅接受缺席/2（v1/v3 构建期点名拒绝，不静默降级）；`skip_cert_verify` 与 vless/vmess 的 TLS 语义一致。载具无 UDP 面——组合节点在 `udp.enabled` 下被构建期能力扫描判负。订阅侧按 mihomo 插件形（`plugin: shadow-tls` + `plugin-opts`）双向转换。
 - `hysteria`（v1）：TCP 请求流与 UDP 数据报面可用（自写面，RIL-109；官方 v1.3.5 core/cs 线镜像）——`protocol: udp` 以外的载具（wechat/faketcp）与 `obfs` 包层传输拨号期点名拒绝；节点在 UDP 可达集内时 UDP 面构建期同样判负；`up_mbps`/`down_mbps` 为 `0` 拨号期点名拒绝。`hysteria2` TCP 与 UDP 数据报面可用（UDP 限无 obfs 组合，服务端未声明 UDP 支持时点名拒绝）。
@@ -130,7 +133,9 @@ routing:
     ssh: direct                    # 可选；Git over SSH 面走向目标，缺席 = 同 target
 ```
 
-- `strategy` 七种：`fixed | latency | random | bandwidth | weighted | consistent_hash | round_robin`。
+### 策略与预设语义
+
+- `strategy` 八种：`fixed | latency | random | bandwidth | weighted | consistent_hash | round_robin | fallback`。
 - `mode`（统一选路模式，RIL-140）：决定**已接管**业务流量如何选出口——与流量接管正交。`rule`（缺省）= 场景 → 规则 → 默认按声明求值；`global` / `direct` 编译为同一决策路径的模式入口，**短路**场景/规则面（暂停求值，不是静默忽略）。模式入口不触碰身份认证、资源限制、硬性安全拒绝与防环（均在路由之前），也不改变 DNS 应答。普通订阅 REJECT 规则**不是**硬性安全拒绝——切到 `global`/`direct` 会暂停它们；`mode::mode_override_preview` 显式点名被暂停的场景/规则与 REJECT 子集，`mode::mode_receipt` 回执已请求/已生效模式、代际与冲突。校验/装配门：`global` 须给 `global_node`（已声明组或出口，含 reject 出口），`direct` 须给 `direct_node` 且指向 **Direct 类型**出口节点——引用不存在或类型不符装配期点名拒绝，不留到建连期。全局/直连出口不可用按显式失败上抛（组无健康成员即报错）——**绝不静默落直连**。新流按当下代际的模式求值，既有流钉在原代际。
 - `region_preset`（区域绕过预设，RIL-141）：in-tree 版本化预设——`mainland_direct`（CN 域名/IP + LAN → `direct`，其余流量走 `default_node`，期望指向代理组）与 `mainland_proxy`（反向：CN 域名/IP → `proxy`，LAN 恒 `direct`）。展开在用户规则**之后**追加三条规则（`region-lan`/`region-cn-domain`/`region-cn-ip`）——用户优先级不被重排/覆盖；用户同名声明优先，模板退让；重复展开幂等。CN 域名/IP 规则组合数据库面（`geo_site` `cn` / `geoip` `CN`）与 in-tree 版本化样例规则集（`region-cn-domain-sample`/`region-cn-ip-sample`，外加 RFC-1918/4193 完整 LAN 集 `region-lan`）——样例种子如实标注非全量；geo 数据库缺席时对应条件恒不命中、流量落 `default_node`（不猜测归属）。`region_preset_preview` 给出求值序样例、逐规则集来源卡片（名/语义域/版本/来源/条数）与固定说明（点名当前 `default_node` 的方向提示、未知地理兜底、LAN 独立、全局/直连模式暂停预设规则——预设规则即普通规则，出现在模式覆盖暂停清单里）。`direct`/`proxy` 为空校验期拒绝；目标存在性与普通规则 target 同口径。
 - AI/LLM 分流预设（RIL-153）：**不是配置块**——in-tree 版本化模板（`AI_PRESET_VERSION = 1`），经配置事务面管理：`rillanectl ai on --proxy <组|出口>` / `ai off`，或 `POST`/`DELETE /routing/ai`。daemon 计算 `routing.rules` merge patch 并登记普通提案（批准与版本/内容前置检查不被绕过）；四条纯域名规则（`ai-openai` / `ai-anthropic` / `ai-gemini` / `ai-other`，仅 suffix/keyword/full 域名面——无 DPI、不猜内容、无 UDP 面）插入用户规则之后、**泛化区域规则之前**。规则面零差异为显式 no-op（不登记提案、不动代际）；重复 `on` 天然幂等，目标切换整体换指向。**`ai-` 规则名前缀命名空间归模板所有**——占用该前缀的用户规则随 on/off 被替换/摘除（文档明示所有权）；其余名字零触碰。生效面只在**内存现役代际**——apply 不回写配置文件；重启或按文件热加载即回到文件规则面（要持久化请把模板规则作为普通规则写进文件）。目标在提案期对已声明组/出口校验（稳定码 `ai.target.empty` / `ai.target.unknown`）。预设规则即普通规则：全局/直连模式同样暂停它们（出现在 `mode_override_preview` 清单中），且 `ai on` 不中断既有 SSE/WebSocket 流（会话钉住；仅新连接按新代际选路）。
@@ -174,6 +179,7 @@ network:
     target: edge-1               # 固定目标出口节点名（须为已声明出口）
     intercept_ports: [80, 443]   # 可选；空 = 全端口接管
     rule_table: 100              # 可选；tproxy ip rule/route 表号（缺省 100）
+    rule_backend: nft            # 可选；iptables | nft（缺省 iptables；OpenWrt fw4 世代选 nft，RIL-041）
   routing:
     include: ["10.111.0.0/16"]   # 纳入 tun 的前缀（include 语义；负向即 bypass）
   dns:                           # 见下表；字段见本节

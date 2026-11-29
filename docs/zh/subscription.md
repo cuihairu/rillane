@@ -9,7 +9,7 @@ Clash/Mihomo 为**部分兼容**。当前拉取、转换、缓存、刷新与控
 | 输入 | 当前映射 | 限制 |
 |---|---|---|
 | proxies | egress | 导入字段存在不代表对应平台/协议可运行 |
-| proxy-groups | routing.groups | fallback → Random、relay → ConsistentHash 存在语义损失 |
+| proxy-groups | routing.groups | `fallback` 忠实转换（声明序首健康成员，RIL-012）；`relay` 两种导入模式都点名拒绝（RIL-013——无同语义配置面）；`load-balance` 按 `strategy` 子键分派（`consistent-hashing`/`round-robin`；`sticky-sessions` 以具名报告条目近似） |
 | rules | routing.rules | PROCESS-NAME、RULE-SET 等关键规则可能被告警后跳过 |
 | url-test interval | 探活秒数 | 已按秒读取（RIL-092 修复）；0 与缺省都按 300 秒处理 |
 

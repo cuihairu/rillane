@@ -101,7 +101,7 @@
 | `export-clash` | Rillane 配置 → Clash YAML 回导出（离线） | 离线 |
 | `subscription` | 订阅管理（list/add/remove/refresh） | 控制面 |
 | `route` | 系统路由管理（apply/clear/status） | 控制面 + 本机 ip 命令 |
-| `config` | 配置事务闭环（propose/preview/approve/apply/rollback/state/receipts；RIL-079） | 控制面 `/config/*` |
+| `config` | 配置事务面（propose/preview/approve/apply/rollback/state/receipts；RIL-079） | 控制面 `/config/*` |
 | `ai` | AI 分流模板一键开关——`on <target>` / `off`（RIL-153）；一条龙走提案→批准→应用 | 控制面 `/routing/ai` + `/config/*` |
 | `diagnose` | 一键诊断信息收集（生成诊断目录） | 控制面 + 本机快照 |
 | `trace` | 逐连接轨迹查询（list / 单流详情 / 事件增量；显式缺席 = 退出码 2） | 控制面 `/trace/*` |
@@ -222,7 +222,7 @@ rillanectl config rollback --idempotency-key k2 --target-key k1 --owner cli:loca
 rillanectl config receipts                               # 回执链（seq 降序）+ 对账
 ```
 
-闭环与 MCP 同门：基准代际、live 摘要与回滚候选身份全部由 daemon 自填，客户端无法绕过版本/内容前置检查（`apply.base.conflict` / `apply.hash.conflict` 以 409 稳定码信封作答，CLI 打印为 `控制面拒绝: ... [稳定码]`）。`config rollback` 经同一组 daemon 端点连做授权三步（回滚提案 → 批准 → 执行）——批准仍是 daemon 授权权威签发的真实凭证。重试纪律：`apply` / `rollback` 重试须逐字同幂等键（同键 + 同身份领回执）；同键换提案即拒（`apply.key.mismatch`）。
+事务面与 MCP 同门：基准代际、live 摘要与回滚候选身份全部由 daemon 自填，客户端无法绕过版本/内容前置检查（`apply.base.conflict` / `apply.hash.conflict` 以 409 稳定码信封作答，CLI 打印为 `控制面拒绝: ... [稳定码]`）。`config rollback` 经同一组 daemon 端点连做授权三步（回滚提案 → 批准 → 执行）——批准仍是 daemon 授权权威签发的真实凭证。重试纪律：`apply` / `rollback` 重试须逐字同幂等键（同键 + 同身份领回执）；同键换提案即拒（`apply.key.mismatch`）。
 
 ### ai
 
@@ -305,7 +305,7 @@ rillanectl mtls rotate-ca  --old-ca-cert <pem> --out-dir <目录>
 rillanectl mtls revoke list   [--file <路径>]
 rillanectl mtls revoke add    --file <路径> --node-id <ID>
 rillanectl mtls revoke remove --file <路径> --node-id <ID>
-rillanectl mtls revoke status [--endpoint <base URL>]   # GET /mtls/revoked：分发—生效—校验闭环的「生效」观测
+rillanectl mtls revoke status [--endpoint <base URL>]   # GET /mtls/revoked：分发—生效—校验链的「生效」观测
 ```
 
 撤销列表文件逐行 `node_id`（忽略空行/`#` 注释/逗号分隔）；推荐路径与 `RILLANE_MESH_MTLS_REVOKED_NODES_FILE` 一致。

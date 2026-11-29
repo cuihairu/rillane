@@ -30,7 +30,7 @@ These refine C31 and compose with provenance C12, generations C14, plans C18, se
 | `/flows` | Ingress/egress traffic aggregates | No stable per-connection IDs or complete timing/path |
 | Compatibility `/connections` | Derived aggregate compatibility view | Missing domain/time fields are not real observations |
 
-There is no current MCP service. Preserve aggregates while adding separate connection contracts. Expose field availability instead of inventing timestamps or success. Diagnostic exports require field-level review, including runtime configuration.
+A minimal MCP surface is delivered: the `apps/rillane-mcp` stdio adapter (JSON-RPC over stdio, `tools/list` + `tools/call`, read-only diagnostic tools over the same control API). The contract below remains the target design — preserve aggregates while adding separate connection contracts; expose field availability instead of inventing timestamps or success. Diagnostic exports require field-level review, including runtime configuration.
 
 ## 3. Three diagnostic modes
 

@@ -46,7 +46,7 @@ SVC BODY DONE idle-until-stop
 |---|---|---|
 | F12 | **Wintun 适配器须有打开会话（connected）路由才进 `route print -4` active 视图**：无会话时适配器 disconnected——`route add` 与 `route delete` 均 exit 0（表确实在改，恢复面 delete 也成功），但 `route print` 不见该路由；开会话后立见。RIL-033 同口径（先会话后路由） | 首跑（无会话）：P3 `route_up=false` 而服务日志 `SVC APPLY-ROUTE OK` + 重启 `SVC RECOVER undone=1`（delete 成功=路由在表）；P5 `up_before=false reasserted=false` 同因。修后（P2 `start_session(0x40000)` 持至 P7）：全部 `route_up=true / up_before=true / reasserted=true` |
 | F13 | **服务 `RUNNING` 状态先于 body 置位**（SCM 常规：快报 RUNNING 再干活）——编排侧检查路由须轮询而非瞬时断言，否则抢跑 body 的 `route add` | 首跑 P3 抢跑假阴性，改为 `poll_until(15, route_present)` 后 `route_up=true` |
-| F14 | **SCM 崩溃自动重启走 ImagePath 不带 `StartServiceW` 参数**——服务据此区分两态（带参=装路由，无参=纯恢复），这正是「服务崩溃→重启→无参恢复」闭环的机制面 | 服务日志两段 `SVC START args=[...]` / `args=[]`；重启段 `SVC RECOVER undone=1` |
+| F14 | **SCM 崩溃自动重启走 ImagePath 不带 `StartServiceW` 参数**——服务据此区分两态（带参=装路由，无参=纯恢复），这正是「服务崩溃→重启→无参恢复」全链的机制面 | 服务日志两段 `SVC START args=[...]` / `args=[]`；重启段 `SVC RECOVER undone=1` |
 | F15 | **服务崩溃（`taskkill /F`）→ SCM 失败动作（SC_ACTION_RESTART, 5s）自动重启 + 状态翻新 pid**——`QueryServiceStatusEx` 的 dwProcessId 是定位面（服务进程即 probe.exe，按映像名会误杀编排者） | `svc_pid=82108 killed=true restarted=true`（restarted=状态 RUNNING 且 pid≠82108） |
 
 ## 3. 签名与依赖限制（公开记录）

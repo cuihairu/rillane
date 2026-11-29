@@ -134,7 +134,7 @@ CapturePort
 
 双栈、DNS旁路、UDP/QUIC、MTU与切网应分别报告；暂不支持的组合在启动前拒绝或按显式配置降级。Apple 的 packet/app-flow 具体 API、Windows 驱动/归因方案、最低 OS/SDK 版本属于实施前技术探针，不在缺实机数据时伪造定案。
 
-## 7. 质量闭环、资源预算与会话稳定
+## 7. 质量反馈、资源预算与会话稳定
 
 QualitySample 至少带 `metric_kind / value / source / target / sample_count / observed_at / validity`。区分代理握手、合成 RTT、应用响应、连接失败率、真正包丢失率；用远端回显/序号统计测包丢失时必须有对应对端能力。未知/过期样本不是 0；数据不足不得声称满足 SLO。
 

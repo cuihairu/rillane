@@ -9,7 +9,7 @@ Inputs include Clash YAML, share-link lists/base64 and Rillane DSL. Converter/ru
 | Input | Mapping | Limit |
 |---|---|---|
 | proxies | egress | Parsed fields do not prove platform/protocol availability |
-| proxy-groups | routing.groups | fallback → Random and relay → ConsistentHash lose semantics |
+| proxy-groups | routing.groups | `fallback` converts faithfully (first healthy member in declaration order, RIL-012); `relay` is refused by name in both import modes (RIL-013 — no same-semantics config face); `load-balance` dispatches by the `strategy` sub-key (`consistent-hashing`/`round-robin`; `sticky-sessions` approximates with a named report entry) |
 | rules | routing.rules | Process conditions convert but are reported as engine-degraded (TUN attribution); undeclared RULE-SET references are skipped with a name |
 | url-test interval | Probe seconds | Read in seconds as of the RIL-092 fix; 0 and omission both default to 300 seconds |
 
