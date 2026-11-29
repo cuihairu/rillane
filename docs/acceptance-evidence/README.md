@@ -8,6 +8,7 @@ Evidence documents backing `todo.md` acceptance items. Two honest kinds live her
 | Item | Evidence | Kind | Status |
 |---|---|---|---|
 | RIL-032 Windows technical probe | [ril-032-windows-probe](./ril-032-windows-probe) (zh) | Device | Verified on `imac` |
+| RIL-041 OpenWrt gateway wiring | [ril-041-openwrt-gateway](./ril-041-openwrt-gateway) · [zh](./ril-041-openwrt-gateway.zh) | Device | Real-machine batch on `istoreos` (24.10.8 x86_64): fw4 coexistence, redirect/tproxy e2e, DNS split, procd face green; v6 data-path and device/domain policy named gaps |
 | RIL-033 Windows takeover/bypass | [ril-033-windows-takeover](./ril-033-windows-takeover) (zh) | Device | Machine batch verified on `imac`; browser/game flows and DNS hijack end-to-end are named gaps |
 | RIL-034 Windows process owner | [ril-034-windows-owner](./ril-034-windows-owner) (zh) | Device | Verified on `imac` |
 | RIL-035 Windows service & exit recovery | [ril-035-windows-service-recovery](./ril-035-windows-service-recovery) (zh) | Device | Verified; suspend/resume is a named gap |
