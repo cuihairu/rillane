@@ -371,7 +371,20 @@ impl IngressEndpoint for TransparentIngress {
         output: Arc<dyn FlowOutput>,
     ) -> Result<()> {
         // 规则 = 系统副作用，入口属主：run 起始应用，退出撤销（幂等）。
-        self.apply_rules().context("透明接管规则应用失败")?;
+        // Apply abort must not leak the partial face: real-machine evidence
+        // (iStoreOS 24.10) — a failing rule step left half-applied tables
+        // behind after the daemon exited. Best-effort undo, then propagate
+        // the original error.
+        if let Err(e) = self.apply_rules() {
+            if let Err(undo_err) = self.undo_rules() {
+                tracing::warn!(
+                    target: "rillane::transparent",
+                    error = %undo_err,
+                    "规则应用失败后的撤销也未净尽（幂等——下次启动重入清）"
+                );
+            }
+            return Err(e.context("透明接管规则应用失败"));
+        }
         tracing::info!(
             target: "rillane::transparent",
             rules = self.rules.len(),
@@ -425,8 +438,9 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
 }
 
 /// 应用幂等口径：已存在（ip rule fwmark 重复 add → EEXIST/"File exists"；
-/// iptables -A 重复规则 → "Rule exists"；nft add table/chain 重复 →
-/// "File exists"）视为成功（与 RIL-029 同语义）。
+/// iptables -A 重复规则 → "Rule exists"）视为成功（与 RIL-029 同语义）。
+/// nft 面更宽松：`add table`/`add chain` 重复静默成功（真机实证——EEXIST
+/// 是 `create` 口径），容差面恒不触发、不碍事。
 fn is_already_applied(e: &io::Error) -> bool {
     let t = e.to_string();
     e.kind() == io::ErrorKind::AlreadyExists
@@ -865,5 +879,120 @@ rule_table: 100
                 panic!("撤销失败 [{}]: {e}", r.label);
             }
         }
+    }
+
+    /// 特权验收门（#[ignore]——需 CAP_NET_ADMIN + nft；nft 后端 RIL-041
+    /// 面真内核行使，本席 sudo 分支已跑过，路由器批次在 OpenWrt 真机复跑）：
+    ///
+    /// ① 应用 nft 全计划（inet rillane 表）→ 本机客户端连「原目标」端口 →
+    ///    OUTPUT REDIRECT 改写 → accept 恢复原目标（SO_ORIGINAL_DST 真路径）；
+    /// ② 重入幂等：同计划再应用（`add table`/`add chain` 重复静默成功——
+    ///    nft `add` 宽松语义真机实证；flush 清陈旧）→ `nft list chain`
+    ///    实数恰 1 条 redirect 规则（不叠加副本）→ 接管链路照常；
+    /// ③ 撤销（逆序）→ 首删即净（表级 delete），其余步 is_missing 同语义；
+    ///    二次撤销幂等；`nft list table inet rillane` 报错
+    ///    （整面无残留）。
+    ///
+    /// PREROUTING 面的 LAN 流量改写与 fw4 reload 共存行为需路由器形态
+    /// （两机 + ip_forward + fw4），归 OpenWrt 机批次。
+    #[ignore = "需 CAP_NET_ADMIN + nft（验收机器）；本席位无 cap_net_admin"]
+    #[tokio::test]
+    async fn privileged_nft_gate_applies_recovers_reenters_and_undoes() {
+        // 原目标/监听端口避开 iptables 门端口（39123/39124）防交叉
+        let orig_port: u16 = 39125;
+        let listen_port: u16 = 39126;
+        let rules = plan_rules(&cfg_with_backend(
+            &format!("127.0.0.1:{listen_port}"),
+            TransparentMode::Redirect,
+            TransparentRuleBackend::Nft,
+        ));
+        assert!(
+            rules
+                .iter()
+                .all(|r| r.undo == ["nft", "delete", "table", "inet", "rillane"].map(String::from)),
+            "nft 面撤销恒表级 delete（整面精确撤销锚）"
+        );
+
+        let exec = LinuxRouteTransaction::ip_step_executor();
+        let apply_plan = |rules: &[TransparentRule], pass: &str| {
+            for r in rules {
+                match (exec)(&r.apply) {
+                    Ok(()) => {}
+                    Err(e) if is_already_applied(&e) => {} // 重入：表/链已在位
+                    Err(e) => panic!("{pass} 应用失败 [{}]: {e}", r.label),
+                }
+            }
+        };
+        let connect_and_accept = async |face: &RedirectAccept, pass: &str| {
+            let client = tokio::spawn(async move {
+                tokio::net::TcpStream::connect(("127.0.0.1", orig_port))
+                    .await
+                    .expect("经 nft REDIRECT 的连接应到达接管监听")
+            });
+            let (_io, dst) = face
+                .accept()
+                .await
+                .expect("accept 应恢复原目标（SO_ORIGINAL_DST 真路径）");
+            client.await.expect("客户端任务");
+            assert_eq!(
+                dst,
+                format!("127.0.0.1:{orig_port}")
+                    .parse::<SocketAddr>()
+                    .unwrap(),
+                "恢复的原目标 = 原目标地址端口（{pass}）"
+            );
+        };
+
+        // ① 首应用 + 真内核接管链路
+        apply_plan(&rules, "首应用");
+        let face = RedirectAccept::bind(format!("127.0.0.1:{listen_port}").parse().unwrap())
+            .await
+            .expect("接管监听 bind");
+        connect_and_accept(&face, "首应用").await;
+
+        // ② 重入应用（EEXIST 容忍 + flush 清陈旧）→ 链路照常 + 不叠加副本
+        apply_plan(&rules, "重入应用");
+        connect_and_accept(&face, "重入应用").await;
+        let out = std::process::Command::new("nft")
+            .args(["list", "chain", "inet", "rillane", "output"])
+            .output()
+            .expect("nft list chain");
+        assert!(out.status.success(), "nft list chain 应成功");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.lines().filter(|l| l.contains("redirect")).count(),
+            1,
+            "重入后 output 链恰 1 条 redirect 规则：{stdout}"
+        );
+
+        // ③ 撤销：逆序首删即净（表级 delete），其余步 missing；二次撤销幂等
+        let mut undo_passes = Vec::new();
+        for pass in 0..2 {
+            let mut missing = 0usize;
+            for r in rules.iter().rev() {
+                match (exec)(&r.undo) {
+                    Ok(()) => {}
+                    Err(e) if is_missing(&e) => missing += 1,
+                    Err(e) => panic!("撤销 pass{pass} 失败 [{}]: {e}", r.label),
+                }
+            }
+            undo_passes.push(missing);
+        }
+        assert_eq!(
+            undo_passes,
+            vec![rules.len() - 1, rules.len()],
+            "首撤删净后其余步 missing，二撤全 missing（幂等）：{undo_passes:?}"
+        );
+
+        // 整面无残留：表不存在（缺表报错文本真机实证 = "No such file or
+        // directory"，含 "No such"——is_missing 同口径）
+        let out = std::process::Command::new("nft")
+            .args(["list", "table", "inet", "rillane"])
+            .output()
+            .expect("nft list table");
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("No such"),
+            "撤销后 inet rillane 表应不存在"
+        );
     }
 }

@@ -71,7 +71,10 @@ for target in "${TARGETS[@]}"; do
         (readelf -d "$bdir/rillaned" 2>/dev/null || true) | grep -E "NEEDED|Machine" || echo "(no dynamic section — static)"
     } >> "$OUT_DIR/.build-log.txt"
 
-    # ---- ipk 组装（ar 归档：debian-binary + control.tar.gz + data.tar.gz）----
+    # ---- ipk assembly (OpenWrt >= 21.02 opkg expects a gzip-tar ipk: three
+    # members ./debian-binary + ./control.tar.gz + ./data.tar.gz — NOT an ar
+    # archive; 24.10 opkg rejects ar-format with "Malformed package file",
+    # real-machine evidence 2026-11-29) ----
     stage="$(mktemp -d)"
     trap 'rm -rf "$stage"' EXIT
     mkdir -p "$stage/control" "$stage/data/etc/init.d" "$stage/data/usr/bin" "$stage/data/usr/share/rillane"
@@ -110,10 +113,15 @@ EOF
 
     ipk="$OUT_DIR/rillane_${PKG_VERSION}-${PKG_RELEASE}_${arch}.ipk"
     rm -f "$ipk"
-    (cd "$stage" && ar rc "$OLDPWD/$ipk" debian-binary control.tar.gz data.tar.gz)
+    # gzip-tar ipk (member names carry the leading ./ exactly as official
+    # OpenWrt packages do)
+    (cd "$stage" && tar czf "$OLDPWD/$ipk" ./debian-binary ./control.tar.gz ./data.tar.gz)
 
-    # 结构核验：ar 三成员序 + 双 tar 可解
-    ar t "$ipk" >> "$OUT_DIR/.build-log.txt"
+    # 结构核验：gzip magic + 三成员序 + 双 tar 可解
+    {
+        head -c2 "$ipk" | od -An -tx1 | grep -q "1f 8b" && echo "ipk: gzip magic ok"
+        tar tf "$ipk"
+    } >> "$OUT_DIR/.build-log.txt"
     echo "=== [$target] 完成：$ipk ($(du -h "$ipk" | cut -f1)) ===" | tee -a "$OUT_DIR/.build-log.txt"
     unset stage
     trap - EXIT

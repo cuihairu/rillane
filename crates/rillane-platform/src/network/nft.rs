@@ -13,17 +13,21 @@
 //!   **表级 delete 即整面精确撤销**——每步 undo 恒为表 delete（逆向
 //!   执行首删即净，后续步 missing 视为已撤销，与 RIL-029 is_missing
 //!   同语义）；ip rule/route 步逐条 undo（与 iptables 面同构）；
-//! - 重入幂等：`add table`/`add chain` 重复 = EEXIST（"File exists"，
-//!   与 is_already_applied 同语义）；规则重复在 nft 不报错——规则步前
-//!   置 `flush chain` 清陈旧面，重 apply 不叠加副本。
+//! - 重入幂等：`add table`/`add chain` 重复**静默成功**（nft `add` 语义
+//!   宽松——EEXIST "File exists" 是 `create` 的口径；真机实证 nftables
+//!   1.1.6，重复 add 无报错，宽松于 is_already_applied 容差面）；规则
+//!   重复在 nft 静默成功且**叠加副本**（真机实证）——规则步前置
+//!   `flush chain` 清陈旧面，重 apply 不叠加副本。
 //!
 //! 语义与 iptables 面逐项对齐：逐端口规则仅 tcp（iptables `-p tcp`）；
 //! 全端口 = 无协议过滤；tproxy `--on-ip` 字面镜像（`tproxy ip to
 //! <listen_ip>:<port>` / `tproxy ip6 to [<listen_ip6>]:<port>`，0.0.0.0/::
 //! = 内核"按原目标查 socket"特例）。边界：UDP 应用面不交付（RIL-139
 //! catalog 口径同族）；规则应用需 root/CAP_NET_ADMIN + nft 二进制；
-//! 真机验收归 OpenWrt 机批次。语法面经 nftables 1.1.6 `nft -c` 解析
-//! 仲裁（语法错/EPERM 可区分，全形态零解析错）。
+//! 真机验收归 OpenWrt 机批次（本机特权门已行使 apply/重入/撤销真内核
+//! 链路）。语法面经 nftables 1.1.6 `nft -c` 解析仲裁（语法错/EPERM 可
+//! 区分，全形态零解析错）；缺表报错文本 = "No such file or directory"
+//! （含 "No such"，is_missing 命中——真机实证）。
 
 use std::net::SocketAddr;
 
@@ -133,9 +137,16 @@ pub fn plan_nft_tproxy_rules(
     let mut rules = Vec::new();
     // tproxy 地址形态：--on-ip 字面镜像（iptables 面传 listen.ip() 原文）；
     // 显式 ip/ip6 关键词（仲裁验证形态——0.0.0.0/:: = 内核按原目标查
-    // socket 特例，与 iptables --on-ip 0.0.0.0 语义对齐）
+    // socket 特例，与 iptables --on-ip 0.0.0.0 语义对齐）。
+    // v6 face with a v4 listen must use the bare [::] any-form: bracketing
+    // the v4 literal ([0.0.0.0]) is a syntax error for nft (real-machine
+    // evidence, iStoreOS 24.10 / nftables 1.1.6) and aborts the whole apply.
     let to_v4 = format!("{}:{}", listen.ip(), listen.port());
-    let to_v6 = format!("[{}]:{}", listen.ip(), listen.port());
+    let to_v6 = if listen.is_ipv4() {
+        format!("[::]:{}", listen.port())
+    } else {
+        format!("[{}]:{}", listen.ip(), listen.port())
+    };
     for (family, tproxy_keyword, to_ports) in
         [("ip", "ip", to_v4.as_str()), ("ip6", "ip6", to_v6.as_str())]
     {
@@ -503,5 +514,20 @@ mod tests {
             .find(|r| r.label == "nft:tproxy-ip6-443")
             .expect("v6 rule");
         assert_eq!(r.apply.last().expect("tproxy form"), "[::1]:3129");
+    }
+
+    #[test]
+    fn tproxy_v4_listen_uses_bare_any_form_on_v6_face() {
+        // Regression (real machine, iStoreOS 24.10 / nftables 1.1.6): a v4
+        // listen must not be bracketed into the v6 tproxy address —
+        // `[0.0.0.0]:p` is a syntax error for nft and aborted the whole
+        // tproxy apply. Bare `[::]:p` = kernel looks up the socket by the
+        // original destination (same special case as v4 `0.0.0.0`).
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100);
+        let r = rules
+            .iter()
+            .find(|r| r.label == "nft:tproxy-ip6-443")
+            .expect("v6 rule");
+        assert_eq!(r.apply.last().expect("tproxy form"), "[::]:3128");
     }
 }
