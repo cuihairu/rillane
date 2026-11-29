@@ -51,25 +51,26 @@ webpki-roots.workspace = true
 # OpenConnect CSTP layer-3 bridge (userspace IP stack)
 smoltcp.workspace = true
 
-# OpenVPN（RIL-122）：corevpn-protocol 0.6.0 库承载——协议会话/双角色/TLS
-# 面/KeyMethodV2/PUSH_REPLY（载具经 [patch.crates-io] rustls fork 解析）；
-# corevpn-crypto 直挂（CipherSuite/KeyMaterial/HmacAuth/openvpn_prf/random_bytes）
+# OpenVPN (RIL-122): carried by corevpn-protocol 0.6.0 — protocol session/dual role/TLS
+# face/KeyMethodV2/PUSH_REPLY (vehicle rustls resolved via [patch.crates-io] fork);
+# corevpn-crypto wired directly (CipherSuite/KeyMaterial/HmacAuth/openvpn_prf/random_bytes)
 corevpn-protocol.workspace = true
 corevpn-crypto.workspace = true
 
-# Tailscale（RIL-123）：tailscale 0.7.1 库承载——Device/tcp_connect/netstack
-# （ts_netstack_smoltcp，AsyncRead/AsyncWrite；载具 rustls 经 [patch.crates-io]
-# fork 解析，ts_tls_util 骑 tokio-rustls 0.26）
+# Tailscale (RIL-123): carried by tailscale 0.7.1 — Device/tcp_connect/netstack
+# (ts_netstack_smoltcp, AsyncRead/AsyncWrite; vehicle rustls resolved via
+# [patch.crates-io] fork, ts_tls_util riding tokio-rustls 0.26)
 tailscale.workspace = true
-# 载具子层 feature 统一：insecure-keyfetch 使控制面 key 获取沿用用户给定的 URL
-# scheme（否则无条件改写 https，自托管明文 headscale 会 TLS 握手失败，见 RIL-123
-# 真机对端实测）。仅作 feature 开关，不直接调用。
+# Vehicle sub-layer feature alignment: insecure-keyfetch keeps control-plane key
+# fetching on the user-supplied URL scheme (otherwise it is unconditionally rewritten
+# to https, making self-hosted plaintext headscale fail TLS handshake — see RIL-123
+# real-peer testing). Feature toggle only; not called directly.
 ts_control.workspace = true
 
-# Tailcat（RIL-127）：tailcat-client 0.1.1 库承载（出口客户端面）——
-# ClientCache::connect + Client::dial_tcp -> Stream；boringtun（default_features=False）
-# + smoltcp 0.14 用户态栈 + DERP 中继；rustls 0.23/tokio-rustls 0.26 经
-# [patch.crates-io] fork 解析
+# Tailcat (RIL-127): carried by tailcat-client 0.1.1 (egress client face) —
+# ClientCache::connect + Client::dial_tcp -> Stream; boringtun (default_features=False)
+# + smoltcp 0.14 userspace stack + DERP relay; rustls 0.23/tokio-rustls 0.26
+# resolved via [patch.crates-io] fork
 tailcat-client.workspace = true
 
 # SOCKS5 client
@@ -78,19 +79,20 @@ tokio-socks.workspace = true
 # Shadowsocks
 shadowsocks.workspace = true
 
-# Hysteria2（RIL-133/138 自写面：QUIC 承载 + HTTP/3 认证 + 线格式镜像）
+# Hysteria2 (RIL-133/138 in-house face: QUIC transport + HTTP/3 auth + wire-format mirroring)
 quinn.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
 
-# AnyTLS（RIL-106）
+# AnyTLS (RIL-106)
 anytls.workspace = true
 
-# ShadowQUIC（RIL-118）：库承载出站——协议自身 Rust 实现（唯一 crates.io
-# 落点），缺省特性即探针实测面；评估与探针留证 protocol-backends.md#shadowquic
+# ShadowQUIC (RIL-118): library-carried egress — protocol's own Rust implementation
+# (sole crates.io landing point); default features are the probed face; evaluation
+# and probe evidence at protocol-backends.md#shadowquic
 shadowquic.workspace = true
 
-# REALITY 认证与传输适配（RIL-107）：见 outbound/reality.rs
+# REALITY auth and transport adaptation (RIL-107): see outbound/reality.rs
 x25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 hmac.workspace = true
@@ -98,24 +100,27 @@ hkdf.workspace = true
 subtle.workspace = true
 x509-parser.workspace = true
 
-# android 不编 wireguard（defguard_boringtun 无平台支撑，见 outbound/wireguard_stub.rs）；
-# armv7-ohos 同因剥离（boringtun epoll.rs 的 libc::timespec 字面量撞 32 位 ohos libc
-# 私有 __pad0 字段，E0451；aarch64/x86_64-ohos 上 boringtun 实测可编，不回退，见
-# platforms/ohos/README.md 踩坑实录）；target 段置尾，防吞后续公共依赖（TOML 表语义）
+# android skips wireguard (defguard_boringtun has no platform support, see
+# outbound/wireguard_stub.rs); armv7-ohos excluded for the same reason
+# (boringtun epoll.rs's libc::timespec literal collides with the 32-bit ohos libc
+# private __pad0 field, E0451; boringtun compiles on aarch64/x86_64-ohos in testing,
+# no regression, see platforms/ohos/README.md for the full story); target section
+# placed last to avoid swallowing subsequent public dependencies (TOML table semantics)
 [target.'cfg(not(any(target_os = "android", all(target_os = "linux", target_env = "ohos", target_arch = "arm"))))'.dependencies]
 defguard_wireguard_rs.workspace = true
 
 [dev-dependencies]
-# Cloudflared 验收门对端（RIL-128）：隧道客户端面参考实现=真实对端
-# （quick tunnel 由验收门自预配）；仅测试用，resolver v2 下不泄漏进生产
-# 构建（同 anytls server 特性口径）
+# Cloudflared acceptance-gate peer (RIL-128): tunnel client face reference
+# implementation = real peer (quick tunnel self-provisioned by the gate); test-only,
+# does not leak into production builds under resolver v2 (same policy as anytls
+# server feature)
 libcfd.workspace = true
-# 真机对端验收门（RIL-128）：origin 桥接 tokio duplex→futures-io
-# compat（libcfd Stream::from_io 收 futures-io trait）；仅测试用
+# Real-peer acceptance gate (RIL-128): origin bridge tokio duplex→futures-io
+# compat (libcfd Stream::from_io takes a futures-io trait); test-only
 tokio-util = { version = "0.7", features = ["compat"] }
-# §8.2 mock TLS 服务端（自签证书）
+# §8.2 mock TLS server (self-signed cert)
 rcgen.workspace = true
-# RIL-106 真实对端：库自带 AnyTLS 服务端面（Session::new_server/accept_stream）
+# RIL-106 real peer: library's built-in AnyTLS server face (Session::new_server/accept_stream)
 anytls = { workspace = true, features = ["server"] }
-# RIL-127 契约测试：构造合法形态 tc 地址（载具地址 schema 同构）
+# RIL-127 contract test: construct a well-formed tc address (same schema as vehicle address)
 ciborium = "0.2"

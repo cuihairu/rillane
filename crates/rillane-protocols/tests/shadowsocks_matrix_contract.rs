@@ -459,14 +459,14 @@ async fn unsupported_combinations_refused_by_name() {
     // NONE 解析成功但点名不放行（无加密不进数据面）
     let err = must_refuse("none", "pw");
     assert!(
-        format!("{err:#}").contains("无加密"),
+        format!("{err:#}").contains("no encryption"),
         "NONE 拒绝语义: {err:#}"
     );
 
     // rc4-md5 属 stream 面（本仓未编译）→ 解析失败点名
     let err = must_refuse("rc4-md5", "pw");
     assert!(
-        format!("{err:#}").contains("不支持的加密方法"),
+        format!("{err:#}").contains("unsupported cipher method"),
         "未编译面拒绝语义: {err:#}"
     );
 }
@@ -477,7 +477,7 @@ async fn ss2022_password_shape_validated_at_construction() {
     let short = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 4]);
     let err = must_refuse("2022-blake3-aes-128-gcm", &short);
     assert!(
-        format!("{err:#}").contains("密钥长度须为 16"),
+        format!("{err:#}").contains("key length must be 16"),
         "短密钥拒绝语义: {err:#}"
     );
 
@@ -485,7 +485,7 @@ async fn ss2022_password_shape_validated_at_construction() {
     let half = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
     let err = must_refuse("2022-blake3-aes-256-gcm", &half);
     assert!(
-        format!("{err:#}").contains("密钥长度须为 32"),
+        format!("{err:#}").contains("key length must be 32"),
         "错长密钥拒绝语义: {err:#}"
     );
 

@@ -1,43 +1,43 @@
-//! Mieru TCP 出站客户端面（RIL-116）。
+//! Mieru TCP outbound client face (RIL-116).
 //!
-//! 线格式以官方 spec（enfein/mieru `docs/protocol.md`，2026-11-18 取证
-//! docs/protocol-backends.md#mieru）为唯一实现真源；GPL 源码未读未派生，
-//! 验收对官方 v3.39.0 参考二进制（`mieru` 客户端 / `mita` 服务器）实机
-//! 回环。线上布局由官方二进制全链字节捕获 + AEAD 逐段解密钉定：
-//! - 钥表：hashedPassword = SHA-256(password ‖ 0x00 ‖ username)；
-//!   timeSalt = SHA-256(be64(unix 对齐最近 2 分钟))；key = PBKDF2-SHA256
-//!   （hashedPassword, timeSalt, 64 轮，32B）。收侧按 ±2 分钟邻域试
-//!   3 盐（spec 口径——时钟差 ≤4 分钟）。钥双向共享（捕获实证）。
-//! - nonce 24B：随机 20B + 末 4B = SHA-256(username ‖ nonce[0..16])[0..4]
-//!   （用户定位标记，捕获两端偏移 0 双双命中实证）；逐加密操作大端 +1
-//!   （payload tag 于 meta nonce +1 命中、小端失配实证）；计数取尾 8 字节
-//!   口径（捕获的计数范围区分不了全 24 位与尾 64 位，真实计数永不达
-//!   2^64，两种宽度逐字节同形）；TCP 每方向首段 nonce 于偏移 0
-//!   （padding0 = 0，官方两端实测）。
-//! - 段 = [nonce?][meta 密文 32][tag 16][padding1][payload 密文][tag 16]
-//!   [padding2]；payload 段（含 tag）仅 plen > 0 时存在（openSessionResponse
-//!   plen=0 捕获无 tag 实证）；session 段无 padding1 字段。
-//! - **隧道内 SOCKS5 回复（官方 mita 行为实证）**：openSessionResponse
-//!   之后的首个 dataS2C 载荷 = 原样 SOCKS5 回复（VER/REP/RSV/ATYP +
-//!   BND.ADDR/BND.PORT = 目标连接结果——本席回声对端回带 127.0.0.1 +
-//!   真实端口的字节被逐段解密实读）。官方客户端 daemon 消化该回复后
-//!   对其 socks5 客户端呈现——本连接器同姿态：消化（REP≠0 具名拒绝，
-//!   目标不可达浮出）且绝不漏回复字节进隧道（回复可能跨段、或与目标
-//!   数据共段——按总长精确取用）。
-//! - openSessionRequest(type 2) payload = 原样 SOCKS5 请求字节
-//!   （05 01 00 ATYP ADDR PORT——官方客户端原样转发，两条捕获向量钉定）。
-//! - 关闭握手：closeSessionRequest(4) = 半关（"我方不再发数据"），
-//!   对方回 closeSessionResponse(5)；两侧各自发 4 + 回 5，顺序容忍
-//!   （捕获 conn1 服务端先关 / conn2 客户端先关，均收口）。
-//! - 流控：seq 每方向自 0 递增（open 亦占 0）；win/unack 捕获观测
-//!   4096/0 且小流量无 ACK 段——本客户端声明 win = u16::MAX、不发 ACK，
-//!   ACK 段（type 8/9）读侧跳过；低熵扩展段（type 10/11）具名拒绝。
+//! The wire format is implemented solely from the official spec (enfein/mieru `docs/protocol.md`, evidence collected 2026-11-18 at
+//! docs/protocol-backends.md#mieru); the GPL source was not read or derived from; acceptance was performed against the official v3.39.0
+//! reference binaries (`mieru` client / `mita` server) on real machines with loopback tests. On-the-wire layout was pinned by full
+//! byte captures of the official binary plus segment-by-segment AEAD decryption:
+//! - Key schedule: hashedPassword = SHA-256(password ‖ 0x00 ‖ username);
+//!   timeSalt = SHA-256(be64(unix time rounded to the nearest 2 minutes)); key = PBKDF2-SHA256
+//!   (hashedPassword, timeSalt, 64 rounds, 32B). The receive side tries 3 salts in a ±2-minute neighborhood
+//!   (spec convention — clock skew ≤4 minutes). Keys are shared in both directions (confirmed by captures).
+//! - nonce 24B: random 20B + last 4B = SHA-256(username ‖ nonce[0..16])[0..4]
+//!   (user-location hint, confirmed by matches at offset 0 at both capture ends); big-endian +1 per encryption operation
+//!   (payload tag matched at meta nonce +1, little-endian mismatch confirmed); counter is the trailing 8 bytes
+//!   (the captured counter range cannot distinguish full 24-bit from trailing 64-bit widths; a real counter never reaches
+//!   2^64, so both widths are byte-identical); in TCP the first segment nonce in each direction is at offset 0
+//!   (padding0 = 0, measured on both official ends).
+//! - segment = [nonce?][meta ciphertext 32][tag 16][padding1][payload ciphertext][tag 16]
+//!   [padding2]; the payload segment (including tag) exists only when plen > 0 (confirmed by openSessionResponse
+//!   capture with plen=0 and no tag); session segments have no padding1 field.
+//! - **In-tunnel SOCKS5 reply (confirmed from official mita behavior)**: the first dataS2C payload after
+//!   openSessionResponse = the raw SOCKS5 reply (VER/REP/RSV/ATYP +
+//!   BND.ADDR/BND.PORT = target connection result — this seat's echo peer returned 127.0.0.1 +
+//!   the real port, read directly via segment-by-segment decryption). The official client daemon consumes this reply before
+//!   presenting it to its socks5 client — this connector does the same: consume it (REP≠0 explicitly rejected,
+//!   unreachable target surfaced) and never leak reply bytes into the tunnel (the reply may span segments or share a
+//!   segment with target data — taken exactly by total length).
+//! - openSessionRequest (type 2) payload = raw SOCKS5 request bytes
+//!   (05 01 00 ATYP ADDR PORT — forwarded verbatim by the official client, pinned by two capture vectors).
+//! - Close handshake: closeSessionRequest(4) = half-close ("we will not send more data"),
+//!   the peer replies with closeSessionResponse(5); each side sends 4 and replies 5, order tolerated
+//!   (captures: conn1 server closed first / conn2 client closed first, both converged).
+//! - Flow control: seq increments from 0 in each direction (open also uses 0); observed win/unack
+//!   4096/0 with no ACK segments at low traffic — this client declares win = u16::MAX, sends no ACKs,
+//!   skips ACK segments (type 8/9) on read; low-entropy extension segments (type 10/11) are explicitly rejected.
 //!
-//! 交付边界（评估记录具名）：仅 TCP 载具（UDP 载具与服务端面未交付，
-//! catalog udp=false）；mihomo 多路复用（multiplexing）读取容忍不落
-//! 行为——每流独立 wire 连接（与官方客户端 MULTIPLEXING_OFF 同形）；
-//! 时间戳字段服务端不严格校验（捕获 ts 与真实时钟一致、官方客户端
-//! 曾发偏差值仍被受理——本实现如实发当前分钟数）。
+//! Delivery boundary (named in the evaluation record): TCP carrier only (UDP carrier and server face not delivered,
+//! catalog udp=false); mihomo multiplexing is read-tolerated but not implemented as behavior — each stream uses an
+//! independent wire connection (same shape as the official client's MULTIPLEXING_OFF); the timestamp field is not strictly
+//! checked by the server (captured ts matched the real clock, and the official client was accepted even with skewed values —
+//! this implementation sends the current minute faithfully).
 
 use std::{
     io,
@@ -62,41 +62,41 @@ use tokio::{
     net::TcpStream,
 };
 
-/// 拨号超时（与 snell/shadowquic 同口径）。
+/// Dial timeout (same convention as snell/shadowquic).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// openSessionRequest → openSessionResponse 阶段超时。
+/// openSessionRequest → openSessionResponse phase timeout.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-/// AEAD tag 长。
+/// AEAD tag length.
 const TAG_LEN: usize = 16;
-/// 元数据长（官方 protocol.md 恒 32 字节）。
+/// Metadata length (always 32 bytes per official protocol.md).
 const META_LEN: usize = 32;
-/// nonce 长（XChaCha20-Poly1305）。
+/// Nonce length (XChaCha20-Poly1305).
 const NONCE_LEN: usize = 24;
-/// 单段负载上限（官方 TCP 切分规则；低熵模式例外不适用本段）。
+/// Per-segment payload limit (official TCP fragmentation rules; the low-entropy-mode exception does not apply here).
 const MAX_FRAGMENT: usize = 32768;
 
-/// 会话元数据 protocol type（官方 protocol.md Session Metadata）。
+/// Session metadata protocol type (official protocol.md Session Metadata).
 const PT_OPEN_SESSION_REQUEST: u8 = 2;
 const PT_OPEN_SESSION_RESPONSE: u8 = 3;
 const PT_CLOSE_SESSION_REQUEST: u8 = 4;
 const PT_CLOSE_SESSION_RESPONSE: u8 = 5;
-/// 数据元数据 protocol type（官方 protocol.md Data Metadata）。
+/// Data metadata protocol type (official protocol.md Data Metadata).
 const PT_DATA_C2S: u8 = 6;
 const PT_DATA_S2C: u8 = 7;
 const PT_ACK_C2S: u8 = 8;
 const PT_ACK_S2C: u8 = 9;
-/// 低熵扩展段（官方 protocol.md Data Metadata Low Entropy Extension）——
-/// 本段不产出不解析。
+/// Low-entropy extension segments (official protocol.md Data Metadata Low Entropy Extension) —
+/// not produced or parsed in this segment.
 const PT_LOW_ENTROPY_MIN: u8 = 10;
 const PT_LOW_ENTROPY_MAX: u8 = 11;
 
 // ---------------------------------------------------------------------------
-// 钥表（官方 protocol.md Key Generation Method）
+// Key schedule (official protocol.md Key Generation Method)
 // ---------------------------------------------------------------------------
 
-/// hashedPassword = SHA-256(password ‖ 0x00 ‖ username)。
-/// 向量（官方 `mieru describe config` 回显 hashedPassword 实测钉定）：
-/// ("ril116", "ril116-pass-2026") → 645a4a68…3286。
+/// hashedPassword = SHA-256(password ‖ 0x00 ‖ username).
+/// Vector (pinned by the official `mieru describe config` hashedPassword echo):
+/// ("ril116", "ril116-pass-2026") → 645a4a68…3286.
 fn hashed_password(username: &str, password: &str) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(password.as_bytes());
@@ -105,30 +105,32 @@ fn hashed_password(username: &str, password: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// unixTime 对齐最近 2 分钟（四舍五入，恰在中点向上取整——捕获钉定：
-/// 1795032032 → 1795032000）。
+/// unixTime rounded to the nearest 2 minutes (rounding, ties go up at the exact midpoint — pinned by capture:
+/// 1795032032 → 1795032000).
 fn round_2min(unix: u64) -> u64 {
     (unix + 60) / 120 * 120
 }
 
-/// timeSalt = SHA-256(be64(rounded unixTime))。
+/// timeSalt = SHA-256(be64(rounded unixTime)).
 fn time_salt(rounded: u64) -> [u8; 32] {
     Sha256::digest(rounded.to_be_bytes()).into()
 }
 
-/// PBKDF2-SHA256 单块（32B）手写：U1 = PRF(P, S ‖ INT(1) be32)，
-/// Ui = PRF(P, Ui-1)，key = U1 ⊕ U2 ⊕ … ⊕ U64。正确性由捕获钉定的
-/// 完整钥向量兜底（见 tests key_schedule_vectors_pinned——任何轮次/
-/// 编码偏差即向量失配）。
+/// Handwritten PBKDF2-SHA256 single block (32B): U1 = PRF(P, S ‖ INT(1) be32),
+/// Ui = PRF(P, Ui-1), key = U1 ⊕ U2 ⊕ … ⊕ U64. Correctness is backed by the capture-pinned
+/// full key vector (see tests key_schedule_vectors_pinned — any round-count/
+/// encoding deviation means vector mismatch).
 fn pbkdf2_sha256_32(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password).expect("HMAC 接受任意长度钥");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(password).expect("HMAC accepts keys of any length");
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
     let mut u = mac.finalize().into_bytes();
     let mut acc = [0u8; 32];
     acc.copy_from_slice(&u);
     for _ in 1..rounds {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password).expect("HMAC 接受任意长度钥");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(password)
+            .expect("HMAC accepts keys of any length");
         mac.update(&u);
         u = mac.finalize().into_bytes();
         for (a, b) in acc.iter_mut().zip(u.iter()) {
@@ -138,16 +140,16 @@ fn pbkdf2_sha256_32(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
     acc
 }
 
-/// key = PBKDF2-SHA256(hashedPassword, timeSalt, 64, 32)。
-/// 向量（官方捕获 AEAD 逐段验tag 钉定）：rounded=1795032720 →
-/// 1a408aa2…e1bd。
+/// key = PBKDF2-SHA256(hashedPassword, timeSalt, 64, 32).
+/// Vector (pinned by AEAD tag verification segment by segment on official captures): rounded=1795032720 →
+/// 1a408aa2…e1bd.
 fn derive_key(username: &str, password: &str, rounded: u64) -> [u8; 32] {
     let hashed = hashed_password(username, password);
     pbkdf2_sha256_32(&hashed, &time_salt(rounded), 64)
 }
 
-/// 收侧盐候选：本分钟邻域 [R-120, R, R+120]（spec：服务器最多试 3 盐；
-/// 正常钟差首选 R 命中，捕获实证）。
+/// Receive-side salt candidates: this minute's neighborhood [R-120, R, R+120] (spec: the server tries up to 3 salts;
+/// with normal clock skew R hits first, confirmed by capture).
 fn key_candidates(username: &str, password: &str, now_unix: u64) -> [[u8; 32]; 3] {
     let r = round_2min(now_unix);
     [
@@ -170,10 +172,10 @@ fn now_minutes() -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// nonce（官方 protocol.md：末 4 字节 = SHA-256(username ‖ nonce[0..16])[0..4]）
+// nonce (official protocol.md: last 4 bytes = SHA-256(username ‖ nonce[0..16])[0..4])
 // ---------------------------------------------------------------------------
 
-/// 生成客户端 nonce：随机 20B + 用户定位标记。
+/// Generate the client nonce: random 20B + user-location hint.
 fn make_nonce(username: &str) -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce[..20]);
@@ -182,7 +184,7 @@ fn make_nonce(username: &str) -> [u8; NONCE_LEN] {
     nonce
 }
 
-/// 用户定位标记 = SHA-256(username ‖ nonce[0..16])[0..4]。
+/// User-location hint = SHA-256(username ‖ nonce[0..16])[0..4].
 fn nonce_hint(username: &str, nonce: &[u8; NONCE_LEN]) -> [u8; 4] {
     let mut h = Sha256::new();
     h.update(username.as_bytes());
@@ -191,36 +193,36 @@ fn nonce_hint(username: &str, nonce: &[u8; NONCE_LEN]) -> [u8; 4] {
     [d[0], d[1], d[2], d[3]]
 }
 
-/// nonce 校验（收侧：标记不符即凭据/流失配，具名拒绝）。
+/// Nonce check (receive side: hint mismatch means credential/stream mismatch, explicitly rejected).
 fn nonce_hint_ok(username: &str, nonce: &[u8; NONCE_LEN]) -> bool {
     nonce_hint(username, nonce) == nonce[20..]
 }
 
-/// nonce 逐加密操作大端 +1（捕获钉定：payload tag 以 meta nonce 大端 +1
-/// 命中、小端失配）。计数器取尾 8 字节（前 16 随机字节不参与）——捕获的
-/// 计数范围区分不了全 24 位与尾 64 位两种宽度（真实计数永不达 2^64，
-/// 两者逐字节同形），实现取尾 8 字节口径。
+/// Nonce big-endian +1 per encryption operation (pinned by capture: payload tag matched at meta nonce
+/// big-endian +1, little-endian mismatched). The counter uses the trailing 8 bytes (the first 16 random bytes do not
+/// participate) — the captured counter range cannot distinguish the full 24-bit and trailing 64-bit widths (a real
+/// counter never reaches 2^64, so both are byte-identical); the implementation takes the trailing-8-byte convention.
 fn bump_nonce(nonce: &[u8; NONCE_LEN], add: u64) -> [u8; NONCE_LEN] {
     let mut v = [0u8; NONCE_LEN];
     v[..16].copy_from_slice(&nonce[..16]);
-    let lo = u64::from_be_bytes(nonce[16..].try_into().expect("8 字节"));
+    let lo = u64::from_be_bytes(nonce[16..].try_into().expect("8 bytes"));
     v[16..].copy_from_slice(&lo.wrapping_add(add).to_be_bytes());
     v
 }
 
 // ---------------------------------------------------------------------------
-// AEAD 面（AAD 恒空——捕获钉定）
+// AEAD face (AAD always empty — pinned by capture)
 // ---------------------------------------------------------------------------
 
 fn seal(key: &[u8; 32], nonce: &[u8; NONCE_LEN], plaintext: &mut [u8]) -> [u8; TAG_LEN] {
-    let cipher = XChaCha20Poly1305::new_from_slice(key).expect("32 字节钥");
+    let cipher = XChaCha20Poly1305::new_from_slice(key).expect("32-byte key");
     let tag = cipher
         .encrypt_in_place_detached(XNonce::from_slice(nonce), b"", plaintext)
-        .expect("加密不失败（ring 恒返回 Ok）");
+        .expect("encryption cannot fail (ring always returns Ok)");
     tag.into()
 }
 
-/// 解密验 tag：失败返回 false（不 panic——凭据/时间偏差是运行态常态）。
+/// Decrypt and verify the tag: returns false on failure (no panic — credential/time skew is a normal runtime condition).
 fn open_in_place(
     key: &[u8; 32],
     nonce: &[u8; NONCE_LEN],
@@ -230,7 +232,7 @@ fn open_in_place(
     if tag.len() != TAG_LEN {
         return false;
     }
-    let cipher = XChaCha20Poly1305::new_from_slice(key).expect("32 字节钥");
+    let cipher = XChaCha20Poly1305::new_from_slice(key).expect("32-byte key");
     cipher
         .decrypt_in_place_detached(
             XNonce::from_slice(nonce),
@@ -242,10 +244,10 @@ fn open_in_place(
 }
 
 // ---------------------------------------------------------------------------
-// 元数据编解码（官方 protocol.md，全大端）
+// Metadata codec (official protocol.md, all big-endian)
 // ---------------------------------------------------------------------------
 
-/// 会话元数据（type 2/3/4/5）。
+/// Session metadata (type 2/3/4/5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionMeta {
     pub ptype: u8,
@@ -257,7 +259,7 @@ pub(crate) struct SessionMeta {
     pub suffix_len: u8,
 }
 
-/// 数据元数据（type 6/7/8/9）。
+/// Data metadata (type 6/7/8/9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DataMeta {
     pub ptype: u8,
@@ -276,11 +278,11 @@ fn be_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// 解码 32B 元数据（捕获线向量钉定布局）。
+/// Decode 32B metadata (layout pinned by captured wire vectors).
 pub(crate) fn decode_meta(raw: &[u8; META_LEN]) -> Result<Meta> {
     let ptype = raw[0];
     if (PT_LOW_ENTROPY_MIN..=PT_LOW_ENTROPY_MAX).contains(&ptype) {
-        bail!("Mieru 低熵扩展段（type {ptype}）未交付");
+        bail!("Mieru low-entropy extension segment (type {ptype}) not delivered");
     }
     let timestamp = be_u32(&raw[2..6]);
     let session_id = be_u32(&raw[6..10]);
@@ -318,7 +320,7 @@ pub(crate) fn decode_meta(raw: &[u8; META_LEN]) -> Result<Meta> {
     }))
 }
 
-/// 元数据（编解码公共载体）。
+/// Metadata (shared codec carrier).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Meta {
     Session(SessionMeta),
@@ -340,7 +342,7 @@ impl Meta {
         }
     }
 
-    /// 序号（收侧不作强校验——容忍读；发送侧走 TxHalf.seq 记账）。
+    /// Sequence number (not strictly checked on receive — tolerant read; the send side keeps accounts via TxHalf.seq).
     #[allow(dead_code)]
     pub(crate) fn seq(&self) -> u32 {
         match self {
@@ -349,7 +351,7 @@ impl Meta {
         }
     }
 
-    /// payload 段长度（不含 tag）。
+    /// Payload segment length (excluding tag).
     pub(crate) fn payload_len(&self) -> usize {
         match self {
             Meta::Session(m) => m.payload_len as usize,
@@ -357,7 +359,7 @@ impl Meta {
         }
     }
 
-    /// padding1 长（session 段无该字段，恒 0）。
+    /// padding1 length (session segments have no such field, always 0).
     pub(crate) fn prefix_len(&self) -> usize {
         match self {
             Meta::Session(_) => 0,
@@ -365,7 +367,7 @@ impl Meta {
         }
     }
 
-    /// padding2 长。
+    /// padding2 length.
     pub(crate) fn suffix_len(&self) -> usize {
         match self {
             Meta::Session(m) => m.suffix_len as usize,
@@ -373,7 +375,7 @@ impl Meta {
         }
     }
 
-    /// 编码 32B（本客户端恒 unused = 0；session 段 suffix 承载 padding2）。
+    /// Encode 32B (this client always sets unused = 0; the session segment's suffix carries padding2).
     pub(crate) fn encode(&self) -> [u8; META_LEN] {
         let mut raw = [0u8; META_LEN];
         match self {
@@ -404,7 +406,7 @@ impl Meta {
 }
 
 // ---------------------------------------------------------------------------
-// 请求负载：原样 SOCKS5 请求字节（捕获向量钉定：官方客户端原样转发）
+// Request payload: raw SOCKS5 request bytes (pinned by capture vectors: forwarded verbatim by the official client)
 // ---------------------------------------------------------------------------
 
 pub(crate) fn build_socks5_request(host: &str, port: u16) -> Result<Vec<u8>> {
@@ -421,10 +423,10 @@ pub(crate) fn build_socks5_request(host: &str, port: u16) -> Result<Vec<u8>> {
         }
         Err(_) => {
             if host.is_empty() {
-                bail!("Mieru 目标主机为空");
+                bail!("Mieru target host is empty");
             }
             if host.len() > 255 {
-                bail!("Mieru 目标主机名超长（> 255 字节）: {host}");
+                bail!("Mieru target hostname too long (> 255 bytes): {host}");
             }
             out.push(0x03);
             out.push(host.len() as u8);
@@ -436,10 +438,10 @@ pub(crate) fn build_socks5_request(host: &str, port: u16) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// MieruStream：段流封装（AsyncRead/AsyncWrite）
+// MieruStream: segment stream wrapper (AsyncRead/AsyncWrite)
 // ---------------------------------------------------------------------------
 
-/// 发送半侧状态。
+/// Send half state.
 struct TxHalf {
     key: [u8; 32],
     nonce: [u8; NONCE_LEN],
@@ -448,45 +450,46 @@ struct TxHalf {
     session_id: u32,
     timestamp: u32,
     shutdown_sent: bool,
-    /// 待写入内层 socket 的已编码字节。
+    /// Encoded bytes awaiting write to the inner socket.
     out: BytesMut,
 }
 
-/// 接收半侧状态。
+/// Receive half state.
 struct RxHalf {
-    /// 首段验证后钉定的钥；None = 尚未收过服务端首段。
+    /// Key pinned after first-segment verification; None = no server first segment received yet.
     key: Option<[u8; 32]>,
     candidates: [[u8; 32]; 3],
     nonce: Option<[u8; NONCE_LEN]>,
     ctr: u64,
     stage: RxStage,
-    /// 已解密待交字节。
+    /// Decrypted bytes awaiting delivery.
     buf: BytesMut,
     peer_closed: bool,
     session_id: u32,
     username: String,
-    /// 会话建立后的 SOCKS5 回复消化器（首个下行载荷）；None = 已消化。
+    /// SOCKS5 reply consumer after session establishment (first downlink payload); None = already consumed.
     reply_parse: Option<Socks5ReplyAcc>,
 }
 
-/// 会话建立后首个下行载荷的 SOCKS5 回复消化器（官方 mita 实证：回复以
-/// dataS2C 载荷原样入隧道——VER/REP/RSV/ATYP + BND.ADDR + BND.PORT，
-/// BND 即目标连接结果地址）。可能跨段、或与目标数据共段——按总长精确
-/// 取用。消化即弃（不漏进隧道）；REP≠0 具名拒绝（目标不可达应浮出）。
+/// SOCKS5 reply consumer for the first downlink payload after session establishment (official mita evidence: the reply
+/// enters the tunnel verbatim as a dataS2C payload — VER/REP/RSV/ATYP + BND.ADDR + BND.PORT,
+/// BND being the target connection result address). It may span segments or share a
+/// segment with target data — taken exactly by total length. Consumed then discarded (never leaked into the
+/// tunnel); REP≠0 explicitly rejected (unreachable target should surface).
 struct Socks5ReplyAcc {
     acc: Vec<u8>,
-    /// 头解析后的回复总长（None = 未定型）。
+    /// Total reply length after header parsing (None = not yet determined).
     total: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
 enum RxStage {
-    /// 读服务端首段 nonce（24B，仅每方向首段）。
+    /// Reading the server's first-segment nonce (24B, first segment per direction only).
     Nonce,
-    /// 读元数据密文 48B（32 + tag 16）。
+    /// Reading the metadata ciphertext 48B (32 + tag 16).
     Meta,
-    /// 读 [padding1][payload][tag?][padding2]；decrypt = 该段 payload 解密
-    /// 入接收缓冲（数据段）或读掉即弃（ACK 等跳过段）。
+    /// Reading [padding1][payload][tag?][padding2]; decrypt = decrypt this segment's payload
+    /// into the receive buffer (data segments) or read and discard (skipped segments such as ACK).
     Body {
         prefix_len: usize,
         payload_len: usize,
@@ -495,8 +498,8 @@ enum RxStage {
     },
 }
 
-/// Mieru 段流：一条 wire 连接一个会话（与官方客户端 MULTIPLEXING_OFF
-/// 同形——每流独立连接）。
+/// Mieru segment stream: one session per wire connection (same shape as the official
+/// client's MULTIPLEXING_OFF — one independent connection per stream).
 pub(crate) struct MieruStream {
     inner: TcpStream,
     tx: TxHalf,
@@ -504,8 +507,8 @@ pub(crate) struct MieruStream {
 }
 
 impl MieruStream {
-    /// 构建流并发送 openSessionRequest（原样 SOCKS5 请求为 payload）。
-    /// 发送钥取构建时刻本分钟盐；收侧钥在首段验证时钉定。
+    /// Build the stream and send openSessionRequest (raw SOCKS5 request as payload).
+    /// The send key uses this minute's salt at construction time; the receive key is pinned at first-segment verification.
     pub(crate) async fn open(
         inner: TcpStream,
         username: &str,
@@ -514,7 +517,7 @@ impl MieruStream {
         socks5_request: &[u8],
     ) -> Result<Self> {
         if socks5_request.len() > u16::MAX as usize {
-            bail!("Mieru 请求负载超长");
+            bail!("Mieru request payload too long");
         }
         let now = now_unix();
         let mut stream = MieruStream {
@@ -546,8 +549,8 @@ impl MieruStream {
         Ok(stream)
     }
 
-    /// 首段：[nonce][meta 密文][tag][payload][tag][padding2]——payload 段
-    /// 仅 plen > 0 时存在（捕获实证）。
+    /// First segment: [nonce][meta ciphertext][tag][payload][tag][padding2] — the payload segment
+    /// exists only when plen > 0 (confirmed by capture).
     async fn send_open_request(&mut self, payload: &[u8]) -> Result<()> {
         let plen = payload.len();
         let mut meta = Meta::Session(SessionMeta {
@@ -586,7 +589,7 @@ impl MieruStream {
         Ok(())
     }
 
-    /// 编码并挂起一个数据段（poll_write 用）。
+    /// Encode and queue one data segment (used by poll_write).
     fn push_data_segment(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(MAX_FRAGMENT);
         let mut meta = Meta::Data(DataMeta {
@@ -626,7 +629,7 @@ impl MieruStream {
         n
     }
 
-    /// 编码并挂起一个会话段（plen 恒 0：closeSessionRequest/Response）。
+    /// Encode and queue one session segment (plen always 0: closeSessionRequest/Response).
     fn push_session_segment(&mut self, ptype: u8, status: u8) {
         let mut meta = Meta::Session(SessionMeta {
             ptype,
@@ -649,14 +652,14 @@ impl MieruStream {
         self.tx.out.extend_from_slice(&tag);
     }
 
-    /// 读服务端首段并验证 openSessionResponse：盐候选逐试钉定收侧钥、
-    /// 校验用户定位标记/会话号/状态码。payload 存在时读入并弃置
-    /// （捕获中 openSessionResponse 恒 plen=0；>0 语义 spec 未定义）。
+    /// Read the server's first segment and verify openSessionResponse: try salt candidates to pin the receive-side key,
+    /// validate the user-location hint / session ID / status code. If a payload is present, read and discard it
+    /// (in captures openSessionResponse always has plen=0; the >0 semantics are undefined by the spec).
     pub(crate) async fn await_open_response(&mut self) -> Result<()> {
         let mut nonce = [0u8; NONCE_LEN];
         self.inner.read_exact(&mut nonce).await?;
         if !nonce_hint_ok(&self.rx.username, &nonce) {
-            bail!("Mieru 服务端 nonce 用户定位标记不符（用户名或流失配）");
+            bail!("Mieru server nonce user-location hint mismatch (username or stream mismatch)");
         }
         let mut meta_wire = [0u8; META_LEN + TAG_LEN];
         self.inner.read_exact(&mut meta_wire).await?;
@@ -664,21 +667,21 @@ impl MieruStream {
         for key in &self.rx.candidates {
             let mut ct = meta_wire[..META_LEN].to_vec();
             if open_in_place(key, &nonce, &mut ct, &meta_wire[META_LEN..]) {
-                let meta = decode_meta(ct.as_slice().try_into().expect("32 字节"))?;
+                let meta = decode_meta(ct.as_slice().try_into().expect("32 bytes"))?;
                 match meta.ptype() {
                     PT_OPEN_SESSION_RESPONSE => {}
-                    other => bail!("Mieru 首段类型非法（期望 openSessionResponse=3，得 {other}）"),
+                    other => bail!("Mieru invalid first-segment type (expected openSessionResponse=3, got {other})"),
                 }
                 if meta.session_id() != self.rx.session_id {
                     bail!(
-                        "Mieru 会话号失配（期望 {:#010x}，得 {:#010x}）",
+                        "Mieru session ID mismatch (expected {:#010x}, got {:#010x})",
                         self.rx.session_id,
                         meta.session_id()
                     );
                 }
                 if let Meta::Session(s) = &meta {
                     if s.status != 0 {
-                        bail!("Mieru openSessionResponse 状态码 {}", s.status);
+                        bail!("Mieru openSessionResponse status code {}", s.status);
                     }
                 }
                 resolved = Some((*key, meta));
@@ -686,11 +689,11 @@ impl MieruStream {
             }
         }
         let (key, meta) = resolved
-            .ok_or_else(|| anyhow!("Mieru 首段解密失败（凭据不符或时钟偏差超 ±4 分钟窗口）"))?;
+            .ok_or_else(|| anyhow!("Mieru first-segment decryption failed (credential mismatch or clock skew beyond the ±4-minute window)"))?;
         self.rx.key = Some(key);
         self.rx.nonce = Some(nonce);
-        // 剩余段体：payload（若在，读入并弃置——捕获中 openSessionResponse
-        // 恒 plen=0；>0 语义 spec 未定义）+ padding2
+        // Remaining segment body: payload (if present, read and discard — in captures openSessionResponse
+        // always has plen=0; the >0 semantics are undefined by the spec) + padding2
         let plen = meta.payload_len();
         let suffix_len = meta.suffix_len();
         if plen > 0 {
@@ -703,8 +706,8 @@ impl MieruStream {
         }
         self.rx.ctr = 1 + u64::from(plen > 0);
         self.rx.stage = RxStage::Meta;
-        // 官方 mita 实证：紧随 openSessionResponse 的首个 dataS2C 载荷 =
-        // 原样 SOCKS5 回复——消化（见 poll_read 的 reply_parse 面）
+        // Official mita evidence: the first dataS2C payload immediately after openSessionResponse =
+        // raw SOCKS5 reply — consume it (see the reply_parse face in poll_read)
         self.rx.reply_parse = Some(Socks5ReplyAcc {
             acc: Vec::new(),
             total: None,
@@ -712,14 +715,14 @@ impl MieruStream {
         Ok(())
     }
 
-    /// 处理一条已解密元数据；返回处理决策。
-    /// - Data/S2C：payload 入接收缓冲（或空段跳过）
-    /// - Close/Request：回 closeSessionResponse，置对端半关 → 读侧 EOF
-    /// - Close/Response、ACK、Data/C2S（服务端不该发）：跳过
+    /// Process one decrypted metadata segment; return the processing decision.
+    /// - Data/S2C: payload into the receive buffer (or skip an empty segment)
+    /// - Close/Request: reply with closeSessionResponse, mark peer half-closed → read-side EOF
+    /// - Close/Response, ACK, Data/C2S (the server should not send these): skip
     fn on_meta(&mut self, meta: &Meta) -> Result<RxDecision> {
         if meta.session_id() != self.rx.session_id {
             bail!(
-                "Mieru 会话号失配（期望 {:#010x}，得 {:#010x}）",
+                "Mieru session ID mismatch (expected {:#010x}, got {:#010x})",
                 self.rx.session_id,
                 meta.session_id()
             );
@@ -727,8 +730,8 @@ impl MieruStream {
         match meta.ptype() {
             PT_DATA_S2C => Ok(RxDecision::WantBody),
             PT_CLOSE_SESSION_REQUEST => {
-                // 对端半关：回 closeSessionResponse（捕获顺序容忍——两侧
-                // 各自发 4 + 回 5），读侧就此 EOF
+                // Peer half-close: reply with closeSessionResponse (capture shows order tolerated — each side
+                // sends 4 and replies 5), read side ends at EOF here
                 self.push_session_segment(PT_CLOSE_SESSION_RESPONSE, 0);
                 self.rx.peer_closed = true;
                 Ok(RxDecision::EofAfterReply)
@@ -736,18 +739,18 @@ impl MieruStream {
             PT_CLOSE_SESSION_RESPONSE | PT_ACK_C2S | PT_ACK_S2C | PT_DATA_C2S => {
                 Ok(RxDecision::SkipBody)
             }
-            other => bail!("Mieru 数据面段类型非法: {other}"),
+            other => bail!("Mieru invalid data-plane segment type: {other}"),
         }
     }
 
-    /// 把挂起的发送缓冲尽量写入内层 socket；写满或挂起即返回。
+    /// Write as much of the pending send buffer to the inner socket as possible; return when full or pending.
     fn flush_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.tx.out.is_empty() {
             match Pin::new(&mut self.inner).poll_write(cx, &self.tx.out) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
-                        "Mieru wire 写零",
+                        "Mieru wire wrote zero bytes",
                     )))
                 }
                 Poll::Ready(Ok(n)) => {
@@ -760,45 +763,53 @@ impl MieruStream {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    /// 消化已缓冲字节中的 SOCKS5 回复前缀（只动 rx.buf，不阻塞）。头
-    /// 4B 定 VER/REP/ATYP，域名地址再取 1B 定长；凑满总长即消化完成
-    /// （回复字节弃置、解析器撤除）。VER/REP/ATYP 非法具名 io 错误。
+    /// Consume the SOCKS5 reply prefix from buffered bytes (only touches rx.buf, non-blocking). The
+    /// 4B header determines VER/REP/ATYP; a domain address reads 1 more byte for the length; once the total length is
+    /// filled, consumption completes (reply bytes discarded, parser removed). Invalid VER/REP/ATYP raises named io errors.
     fn feed_socks5_reply(&mut self) -> io::Result<()> {
         if self.rx.reply_parse.is_none() {
             return Ok(());
         }
-        // 头 4B：VER REP RSV ATYP
-        let p = self.rx.reply_parse.as_mut().expect("回复解析器在挂");
+        // Header 4B: VER REP RSV ATYP
+        let p = self
+            .rx
+            .reply_parse
+            .as_mut()
+            .expect("reply parser is mounted");
         if p.total.is_none() && p.acc.len() < 4 {
             let n = (4 - p.acc.len()).min(self.rx.buf.len());
             p.acc.extend_from_slice(&self.rx.buf.split_to(n));
             if p.acc.len() < 4 {
-                return Ok(()); // 等下一段
+                return Ok(()); // wait for the next segment
             }
         }
-        let p = self.rx.reply_parse.as_mut().expect("回复解析器在挂");
+        let p = self
+            .rx
+            .reply_parse
+            .as_mut()
+            .expect("reply parser is mounted");
         if p.total.is_none() {
             let (ver, rep, atyp) = (p.acc[0], p.acc[1], p.acc[3]);
             if ver != 5 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("Mieru 隧道内 SOCKS5 回复版本非法: {ver}"),
+                    format!("Mieru invalid in-tunnel SOCKS5 reply version: {ver}"),
                 ));
             }
             if rep != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
-                    format!("Mieru 目标连接失败（隧道内 SOCKS5 REP={rep}）"),
+                    format!("Mieru target connection failed (in-tunnel SOCKS5 REP={rep})"),
                 ));
             }
             match atyp {
                 1 => p.total = Some(4 + 4 + 2),
                 4 => p.total = Some(4 + 16 + 2),
-                3 => p.total = None, // 域名：再取 1B 定长
+                3 => p.total = None, // domain: read 1 more byte for the length
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("Mieru 隧道内 SOCKS5 回复地址族非法: {other}"),
+                        format!("Mieru invalid in-tunnel SOCKS5 reply address family: {other}"),
                     ))
                 }
             }
@@ -807,16 +818,20 @@ impl MieruStream {
             .rx
             .reply_parse
             .as_ref()
-            .expect("回复解析器在挂")
+            .expect("reply parser is mounted")
             .total
             .is_none()
         {
-            let p = self.rx.reply_parse.as_mut().expect("回复解析器在挂");
+            let p = self
+                .rx
+                .reply_parse
+                .as_mut()
+                .expect("reply parser is mounted");
             if p.acc.len() < 5 {
                 let n = (5 - p.acc.len()).min(self.rx.buf.len());
                 p.acc.extend_from_slice(&self.rx.buf.split_to(n));
                 if p.acc.len() < 5 {
-                    return Ok(()); // 等下一段
+                    return Ok(()); // wait for the next segment
                 }
             }
             let dlen = p.acc[4] as usize;
@@ -826,19 +841,23 @@ impl MieruStream {
             .rx
             .reply_parse
             .as_ref()
-            .expect("回复解析器在挂")
+            .expect("reply parser is mounted")
             .total
-            .expect("回复总长已定型");
-        let p = self.rx.reply_parse.as_mut().expect("回复解析器在挂");
+            .expect("reply total length already determined");
+        let p = self
+            .rx
+            .reply_parse
+            .as_mut()
+            .expect("reply parser is mounted");
         let n = (total - p.acc.len()).min(self.rx.buf.len());
         p.acc.extend_from_slice(&self.rx.buf.split_to(n));
         if p.acc.len() == total {
-            self.rx.reply_parse = None; // 消化完成——后续字节即目标数据
+            self.rx.reply_parse = None; // consumption complete — subsequent bytes are target data
         }
         Ok(())
     }
 
-    /// 内层精确读辅助（poll 语义；tokio poll_read 走 ReadBuf）。
+    /// Inner exact-read helper (poll semantics; tokio poll_read uses ReadBuf).
     fn poll_read_exact(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<()>> {
         let mut off = 0;
         while off < buf.len() {
@@ -849,7 +868,7 @@ impl MieruStream {
                     if n == 0 {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "Mieru wire 提前收束",
+                            "Mieru wire closed early",
                         )));
                     }
                     off += n;
@@ -863,11 +882,11 @@ impl MieruStream {
 }
 
 enum RxDecision {
-    /// 数据段：继续读 payload 入接收缓冲。
+    /// Data segment: keep reading the payload into the receive buffer.
     WantBody,
-    /// 关闭握手段：已回 closeResponse 并置 EOF。
+    /// Close handshake segment: replied with closeResponse and set EOF.
     EofAfterReply,
-    /// 跳过段体（ACK/复用面等）；plen > 0 时仍需按框架读掉保持对齐。
+    /// Skip the segment body (ACK/multiplex face etc.); when plen > 0 the framing bytes must still be read to stay aligned.
     SkipBody,
 }
 
@@ -879,7 +898,7 @@ impl AsyncRead for MieruStream {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            // 已解密字节优先交付（SOCKS5 回复面在交付前消化）
+            // Deliver already-decrypted bytes first (the SOCKS5 reply face is consumed before delivery)
             if !this.rx.buf.is_empty() {
                 if this.rx.reply_parse.is_some() {
                     this.feed_socks5_reply()?;
@@ -889,13 +908,13 @@ impl AsyncRead for MieruStream {
                     out.put_slice(&this.rx.buf.split_to(n));
                     return Poll::Ready(Ok(()));
                 }
-                // 回复恰好耗尽缓冲 → 继续读下一段（等待数据/关闭握手）
+                // The reply exactly drained the buffer → keep reading the next segment (awaiting data/close handshake)
                 continue;
             }
             if this.rx.peer_closed {
-                // 关闭回包先冲净再 EOF：peer_closed 置位后挂起过一次冲刷
-                // 时，直接 EOF 会丢 closeSessionResponse（对端等回执收到
-                // 的却是 FIN——镜像/官方对端关闭握手就此打断）
+                // Flush the close reply before EOF: if a flush went pending after peer_closed was set,
+                // returning EOF directly would lose the closeSessionResponse (the peer waiting for the
+                // receipt would get a FIN — the mirror/official peer close handshake would break)
                 if !this.tx.out.is_empty() {
                     match this.flush_out(cx) {
                         Poll::Ready(Ok(())) => {}
@@ -905,7 +924,7 @@ impl AsyncRead for MieruStream {
                 }
                 return Poll::Ready(Ok(())); // EOF
             }
-            // 阶段按值取（Copy）——臂内可自由改写 this.rx.stage
+            // Stage taken by value (Copy) — arms may freely rewrite this.rx.stage
             match this.rx.stage {
                 RxStage::Nonce => {
                     let mut nonce = [0u8; NONCE_LEN];
@@ -914,7 +933,7 @@ impl AsyncRead for MieruStream {
                             if !nonce_hint_ok(&this.rx.username, &nonce) {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
-                                    "Mieru 服务端 nonce 用户定位标记不符",
+                                    "Mieru server nonce user-location hint mismatch",
                                 )));
                             }
                             this.rx.nonce = Some(nonce);
@@ -930,12 +949,10 @@ impl AsyncRead for MieruStream {
                         Poll::Ready(Ok(())) => {
                             let (key, nonce) = match (this.rx.key, this.rx.nonce) {
                                 (Some(k), Some(n)) => (k, n),
-                                _ => {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        "Mieru 收侧钥未钉定（首段未验）",
-                                    )))
-                                }
+                                _ => return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "Mieru receive-side key not pinned (first segment unverified)",
+                                ))),
                             };
                             let mut ct = meta_wire[..META_LEN].to_vec();
                             if !open_in_place(
@@ -946,23 +963,23 @@ impl AsyncRead for MieruStream {
                             ) {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
-                                    "Mieru 元数据解密失败（流失配）",
+                                    "Mieru metadata decryption failed (stream mismatch)",
                                 )));
                             }
-                            let meta = match decode_meta(ct.as_slice().try_into().expect("32 字节"))
-                            {
-                                Ok(m) => m,
-                                Err(e) => {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        e.to_string(),
-                                    )))
-                                }
-                            };
+                            let meta =
+                                match decode_meta(ct.as_slice().try_into().expect("32 bytes")) {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            e.to_string(),
+                                        )))
+                                    }
+                                };
                             match this.on_meta(&meta) {
                                 Ok(RxDecision::WantBody) => {
-                                    // 计数在段体消费后统一推进（payload 解密
-                                    // 需要 meta nonce +1，尚未消耗）
+                                    // Advance the counter after the segment body is consumed (payload decryption
+                                    // needs meta nonce +1, not yet consumed)
                                     this.rx.stage = RxStage::Body {
                                         prefix_len: meta.prefix_len(),
                                         payload_len: meta.payload_len(),
@@ -971,14 +988,14 @@ impl AsyncRead for MieruStream {
                                     };
                                 }
                                 Ok(RxDecision::EofAfterReply) => {
-                                    // 回包可能未写完——先试冲；冲完（或挂起）后
-                                    // EOF 由下一轮 poll_read 在 peer_closed 下给出
+                                    // The reply may not be fully written — try flushing first; after it finishes (or goes pending),
+                                    // EOF is given by the next poll_read under peer_closed
                                     match this.flush_out(cx) {
                                         Poll::Ready(Ok(())) => {}
                                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                                         Poll::Pending => return Poll::Pending,
                                     }
-                                    return Poll::Ready(Ok(())); // 0 字节 = EOF
+                                    return Poll::Ready(Ok(())); // 0 bytes = EOF
                                 }
                                 Ok(RxDecision::SkipBody) => {
                                     let plen = meta.payload_len();
@@ -1028,12 +1045,12 @@ impl AsyncRead for MieruStream {
                                     _ => {
                                         return Poll::Ready(Err(io::Error::new(
                                             io::ErrorKind::InvalidData,
-                                            "Mieru 收侧钥未钉定（首段未验）",
+                                            "Mieru receive-side key not pinned (first segment unverified)",
                                         )))
                                     }
                                 };
-                                // [padding1][payload][tag][padding2]：解 payload
-                                // 入接收缓冲（meta nonce +1——捕获钉定大端）
+                                // [padding1][payload][tag][padding2]: decrypt the payload
+                                // into the receive buffer (meta nonce +1 — pinned big-endian by capture)
                                 let start = prefix_len;
                                 let end = start + payload_len;
                                 let tag_at = end..end + TAG_LEN;
@@ -1043,7 +1060,7 @@ impl AsyncRead for MieruStream {
                                 if !open_in_place(&key, &n, &mut ct, &tag) {
                                     return Poll::Ready(Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
-                                        "Mieru payload 解密失败（流失配）",
+                                        "Mieru payload decryption failed (stream mismatch)",
                                     )));
                                 }
                                 this.rx.buf.extend_from_slice(&ct);
@@ -1070,7 +1087,7 @@ impl AsyncWrite for MieruStream {
         if this.tx.shutdown_sent {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "Mieru 会话已关闭",
+                "Mieru session already closed",
             )));
         }
         if buf.is_empty() {
@@ -1091,11 +1108,11 @@ impl AsyncWrite for MieruStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.tx.shutdown_sent {
-            // closeSessionRequest（半关：我方不再发数据——捕获 conn2 客户端
-            // 先关路径实证）。注意不得内层 TCP shutdown：关闭握手还有回程
-            // ——对端会续发 closeSessionRequest，我方须能写回
-            // closeSessionResponse（提前 FIN = 写回 EPIPE/对端读侧收束）。
-            // wire TCP 的最终收口落在流 drop。
+            // closeSessionRequest (half-close: we will not send more data — confirmed by capture conn2 on the
+            // client-first-close path). Note: do not shut down the inner TCP here: the close handshake still has a return leg
+            // — the peer sends its own closeSessionRequest, and we must be able to write back
+            // closeSessionResponse (an early FIN = EPIPE on write-back / peer read-side close).
+            // The final wire TCP close happens at stream drop.
             this.push_session_segment(PT_CLOSE_SESSION_REQUEST, 0);
             this.tx.shutdown_sent = true;
         }
@@ -1104,10 +1121,10 @@ impl AsyncWrite for MieruStream {
 }
 
 // ---------------------------------------------------------------------------
-// 连接器
+// Connector
 // ---------------------------------------------------------------------------
 
-/// Mieru TCP 出站连接器（每流一条 wire 连接）。
+/// Mieru TCP outbound connector (one wire connection per stream).
 #[derive(Debug)]
 pub struct MieruConnector {
     server: String,
@@ -1117,16 +1134,16 @@ pub struct MieruConnector {
 }
 
 impl MieruConnector {
-    /// 构建期校验：空用户名/密码/服务器具名拒绝（配置错误在装配期暴露）。
+    /// Construction-time validation: empty username/password/server explicitly rejected (configuration errors surface at assembly time).
     pub fn new(server: String, port: u16, username: String, password: String) -> Result<Self> {
         if username.is_empty() {
-            bail!("Mieru 缺少用户名");
+            bail!("Mieru missing username");
         }
         if password.is_empty() {
-            bail!("Mieru 缺少密码");
+            bail!("Mieru missing password");
         }
         if server.is_empty() {
-            bail!("Mieru 缺少服务器地址");
+            bail!("Mieru missing server address");
         }
         Ok(Self {
             server,
@@ -1147,22 +1164,25 @@ impl EgressConnector for MieruConnector {
         let addr = format!("{}:{}", self.server, self.port);
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
-            .context("Mieru 连接超时")?
-            .with_context(|| format!("Mieru 服务器连接失败: {addr}"))?;
+            .context("Mieru connection timed out")?
+            .with_context(|| format!("Mieru failed to connect to server: {addr}"))?;
 
         let request =
             build_socks5_request(&flow.target.host, flow.target.port).with_context(|| {
-                format!("Mieru 目标非法: {}:{}", flow.target.host, flow.target.port)
+                format!(
+                    "Mieru invalid target: {}:{}",
+                    flow.target.host, flow.target.port
+                )
             })?;
         let session_id: u32 = rand::random();
         let mut stream =
             MieruStream::open(tcp, &self.username, &self.password, session_id, &request)
                 .await
-                .context("Mieru openSessionRequest 写入失败")?;
+                .context("Mieru failed to write openSessionRequest")?;
         tokio::time::timeout(OPEN_TIMEOUT, stream.await_open_response())
             .await
-            .context("Mieru openSessionResponse 超时")?
-            .context("Mieru 会话建立失败")?;
+            .context("Mieru openSessionResponse timed out")?
+            .context("Mieru session establishment failed")?;
 
         let (up, down) = tokio::io::copy_bidirectional_with_sizes(
             &mut flow.io,
@@ -1171,7 +1191,7 @@ impl EgressConnector for MieruConnector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("Mieru 双向转发失败")?;
+        .context("Mieru bidirectional relay failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -1181,8 +1201,8 @@ impl EgressConnector for MieruConnector {
 }
 
 // ---------------------------------------------------------------------------
-// 测试：向量钉定（真源 = 官方二进制捕获 + `mieru describe config` 回显）
-// + 进程内镜像服务器回环 + 官方 mita 实机对端
+// Tests: pinned vectors (source of truth = official binary captures + `mieru describe config` echo)
+// + in-process mirror server loopback + official mita real-machine peer
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1204,47 +1224,47 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 钥表向量（黑盒钉定：官方 `mieru describe config` hashedPassword 回显
-    // + 官方 v3.39.0 wire 捕获 AEAD 逐段验 tag）
+    // Key-schedule vectors (black-box pinned: official `mieru describe config` hashedPassword echo
+    // + AEAD tag verification segment by segment on official v3.39.0 wire captures)
     // -----------------------------------------------------------------------
 
-    /// hashedPassword = SHA-256(password ‖ 0x00 ‖ username)——官方客户端
-    /// `describe config` 回显实测（用户名/密码次序钉死，任何次序漂移即失配）。
+    /// hashedPassword = SHA-256(password ‖ 0x00 ‖ username) — measured from official client
+    /// `describe config` echo (username/password order pinned; any order drift means mismatch).
     #[test]
     fn key_schedule_vectors_pinned() {
         let hashed = hashed_password("ril116", "ril116-pass-2026");
         assert_eq!(
             hex(&hashed),
             "645a4a68d83e3679e6ce5a47a0d52fe58897c69959e78c8b7ed4e2e537083286",
-            "hashedPassword 向量（官方 describe config 回显）"
+            "hashedPassword vector (official describe config echo)"
         );
-        // 完整钥向量：捕获conn（2026-11-18 本席）AEAD tag 命中唯一对应
-        // rounded=1795032720——PBKDF2 轮数/盐编码/取长全链在此失配即暴露。
+        // Full key vector: the capture conn (2026-11-18, this seat) AEAD tag matched uniquely at
+        // rounded=1795032720 — any drift in PBKDF2 rounds / salt encoding / length is exposed here.
         let key = derive_key("ril116", "ril116-pass-2026", 1795032720);
         assert_eq!(
             hex(&key),
             "1a408aa242e3b535a6df7b1170230fee5d202fa534b95fc9e8a1d29a453ae1bd",
-            "PBKDF2 钥向量（官方捕获 AEAD 验 tag 钉定）"
+            "PBKDF2 key vector (pinned by AEAD tag verification on official capture)"
         );
     }
 
-    /// 时间对齐：整分不漂、恰半分向上（捕获钉定 1795032032 → 1795032000）。
+    /// Time rounding: whole minutes do not drift, exact half rounds up (pinned by capture 1795032032 → 1795032000).
     #[test]
     fn round_2min_boundaries() {
         assert_eq!(round_2min(1795032032), 1795032000);
         assert_eq!(round_2min(1795032000), 1795032000);
         assert_eq!(round_2min(1795032059), 1795032000);
-        assert_eq!(round_2min(1795032060), 1795032120, "恰半分向上取整");
+        assert_eq!(round_2min(1795032060), 1795032120, "exact half rounds up");
         assert_eq!(round_2min(0), 0);
     }
 
-    /// 元数据线向量（捕获 conn1 conn2）：解码字段 + 重编码逐字节还原。
+    /// Metadata wire vectors (captures conn1 conn2): field decoding + byte-for-byte re-encoding restoration.
     #[test]
     fn metadata_wire_vectors_roundtrip() {
-        // c2s dataC2S（conn1 seg1）：type=6 win=4096 prefix=3 payload=90 suffix=41
+        // c2s dataC2S (conn1 seg1): type=6 win=4096 prefix=3 payload=90 suffix=41
         let data_hex = "060001c8801b7150d2e1000000010000000010000003005a2900000000000000";
-        let raw: [u8; META_LEN] = unhex(data_hex).try_into().expect("32 字节");
-        let meta = decode_meta(&raw).expect("解码");
+        let raw: [u8; META_LEN] = unhex(data_hex).try_into().expect("32 bytes");
+        let meta = decode_meta(&raw).expect("decoded");
         match &meta {
             Meta::Data(d) => {
                 assert_eq!(d.ptype, PT_DATA_C2S);
@@ -1258,14 +1278,18 @@ mod tests {
                 assert_eq!(d.payload_len, 90);
                 assert_eq!(d.suffix_len, 41);
             }
-            other => panic!("期望数据元数据，得 {other:?}"),
+            other => panic!("expected data metadata, got {other:?}"),
         }
-        assert_eq!(meta.encode().to_vec(), raw.to_vec(), "重编码逐字节还原");
+        assert_eq!(
+            meta.encode().to_vec(),
+            raw.to_vec(),
+            "re-encoding restored byte for byte"
+        );
 
-        // c2s openSessionRequest（conn0 seg0）：type=2 payload=21 suffix=40
+        // c2s openSessionRequest (conn0 seg0): type=2 payload=21 suffix=40
         let sess_hex = "020001c88010ae74a3b400000000000015280000000000000000000000000000";
-        let raw: [u8; META_LEN] = unhex(sess_hex).try_into().expect("32 字节");
-        let meta = decode_meta(&raw).expect("解码");
+        let raw: [u8; META_LEN] = unhex(sess_hex).try_into().expect("32 bytes");
+        let meta = decode_meta(&raw).expect("decoded");
         match &meta {
             Meta::Session(s) => {
                 assert_eq!(s.ptype, PT_OPEN_SESSION_REQUEST);
@@ -1276,62 +1300,87 @@ mod tests {
                 assert_eq!(s.payload_len, 21);
                 assert_eq!(s.suffix_len, 40);
             }
-            other => panic!("期望会话元数据，得 {other:?}"),
+            other => panic!("expected session metadata, got {other:?}"),
         }
-        assert_eq!(meta.encode().to_vec(), raw.to_vec(), "重编码逐字节还原");
+        assert_eq!(
+            meta.encode().to_vec(),
+            raw.to_vec(),
+            "re-encoding restored byte for byte"
+        );
     }
 
-    /// 请求负载向量（捕获两条：官方客户端原样转发 SOCKS5 请求字节）。
+    /// Request payload vectors (two captures: official client forwarded SOCKS5 request bytes verbatim).
     #[test]
     fn socks5_request_builder_vectors() {
-        let got = build_socks5_request("api.github.com", 443).expect("域名");
+        let got = build_socks5_request("api.github.com", 443).expect("domain");
         assert_eq!(
             hex(&got),
             "050100030e6170692e6769746875622e636f6d01bb",
-            "域名目标（捕获 conn0）"
+            "domain target (capture conn0)"
         );
         let got = build_socks5_request("127.0.0.1", 18080).expect("IPv4");
-        assert_eq!(hex(&got), "050100017f00000146a0", "IPv4 目标（捕获 conn1）");
-        assert!(build_socks5_request("", 1).is_err(), "空主机具名拒绝");
+        assert_eq!(
+            hex(&got),
+            "050100017f00000146a0",
+            "IPv4 target (capture conn1)"
+        );
+        assert!(
+            build_socks5_request("", 1).is_err(),
+            "empty host explicitly rejected"
+        );
     }
 
-    /// nonce：用户定位标记形状 + 大端计数器（捕获钉定 payload tag 以
-    /// meta nonce 大端 +1 命中）。
+    /// nonce: user-location hint shape + big-endian counter (pinned by capture: payload tag matched at
+    /// meta nonce big-endian +1).
     #[test]
     fn nonce_hint_shape_and_counter() {
         let nonce = make_nonce("ril116");
-        assert!(nonce_hint_ok("ril116", &nonce), "标记自洽");
-        assert!(!nonce_hint_ok("other", &nonce), "他用户名标记失配");
+        assert!(nonce_hint_ok("ril116", &nonce), "hint is self-consistent");
+        assert!(
+            !nonce_hint_ok("other", &nonce),
+            "hint mismatches for another username"
+        );
 
         let mut n = [0u8; NONCE_LEN];
         n[23] = 0x2a;
-        assert_eq!(bump_nonce(&n, 1)[23], 0x2b, "大端 +1");
+        assert_eq!(bump_nonce(&n, 1)[23], 0x2b, "big-endian +1");
         let n = [0xffu8; NONCE_LEN];
         let bumped = bump_nonce(&n, 1);
-        assert_eq!(&bumped[..16], &[0xffu8; 16], "随机前 16 字节不参与计数");
-        assert_eq!(&bumped[16..], &[0u8; 8], "计数器仅尾 8 字节大端回卷");
+        assert_eq!(
+            &bumped[..16],
+            &[0xffu8; 16],
+            "random first 16 bytes do not participate in the counter"
+        );
+        assert_eq!(
+            &bumped[16..],
+            &[0u8; 8],
+            "counter wraps big-endian in the trailing 8 bytes only"
+        );
         assert!(bump_nonce(&n, 0) == n);
     }
 
     // -----------------------------------------------------------------------
-    // 构建期校验
+    // Construction-time validation
     // -----------------------------------------------------------------------
 
     #[test]
     fn constructor_validations_named_rejects() {
-        let e = MieruConnector::new("s".into(), 1, "".into(), "p".into()).expect_err("空用户名");
-        assert!(e.to_string().contains("用户名"), "{e}");
-        let e = MieruConnector::new("s".into(), 1, "u".into(), "".into()).expect_err("空密码");
-        assert!(e.to_string().contains("密码"), "{e}");
-        let e = MieruConnector::new("".into(), 1, "u".into(), "p".into()).expect_err("空服务器");
-        assert!(e.to_string().contains("服务器"), "{e}");
+        let e =
+            MieruConnector::new("s".into(), 1, "".into(), "p".into()).expect_err("empty username");
+        assert!(e.to_string().contains("username"), "{e}");
+        let e =
+            MieruConnector::new("s".into(), 1, "u".into(), "".into()).expect_err("empty password");
+        assert!(e.to_string().contains("password"), "{e}");
+        let e =
+            MieruConnector::new("".into(), 1, "u".into(), "p".into()).expect_err("empty server");
+        assert!(e.to_string().contains("server"), "{e}");
     }
 
     // -----------------------------------------------------------------------
-    // 进程内镜像服务器（与连接器共享 codec，双向编码路径都受验）
+    // In-process mirror server (shares codec with the connector; both encoding directions are verified)
     // -----------------------------------------------------------------------
 
-    /// 镜像服务器线面：顺序读帧/写帧（async 顺序面，无 poll 机器）。
+    /// Mirror server wire face: sequential read/write frames (async sequential face, no poll machine).
     struct FakePeer {
         sock: TcpStream,
         cands: [[u8; 32]; 3],
@@ -1366,13 +1415,13 @@ mod tests {
             }
         }
 
-        /// 读一段：首段含 nonce；盐候选逐试钉定收侧钥。
+        /// Read one segment: the first segment contains the nonce; salt candidates are tried to pin the receive-side key.
         async fn read_segment(&mut self, first: bool) -> Result<(Meta, Vec<u8>)> {
             if first {
                 let mut n = [0u8; NONCE_LEN];
                 self.sock.read_exact(&mut n).await?;
                 if !nonce_hint_ok(&self.username, &n) {
-                    bail!("nonce 标记不符");
+                    bail!("nonce hint mismatch");
                 }
                 self.rx_nonce = n;
             }
@@ -1389,7 +1438,7 @@ mod tests {
                             break;
                         }
                     }
-                    let k = found.ok_or_else(|| anyhow!("首段解密失败"))?;
+                    let k = found.ok_or_else(|| anyhow!("first-segment decryption failed"))?;
                     self.rx_key = Some(k);
                     k
                 }
@@ -1401,9 +1450,9 @@ mod tests {
                 &mut ct,
                 &meta_wire[META_LEN..],
             ) {
-                bail!("元数据解密失败");
+                bail!("metadata decryption failed");
             }
-            let meta = decode_meta(ct.as_slice().try_into().expect("32 字节"))?;
+            let meta = decode_meta(ct.as_slice().try_into().expect("32 bytes"))?;
             let plen = meta.payload_len();
             let prefix = meta.prefix_len();
             let suffix = meta.suffix_len();
@@ -1419,7 +1468,7 @@ mod tests {
                     &mut ct,
                     &tag,
                 ) {
-                    bail!("payload 解密失败");
+                    bail!("payload decryption failed");
                 }
                 payload = ct;
             } else if suffix > 0 {
@@ -1450,8 +1499,8 @@ mod tests {
             self.tx_ctr += 1;
             let mut wire = meta.to_vec();
             wire.extend_from_slice(&tag);
-            // 服务端首段前置自身 nonce（捕获实证：s2c 首 24B 即服务端
-            // nonce、用户定位标记命中）；此后段不再重复。
+            // The server's first segment is prefixed with its own nonce (capture evidence: the first s2c 24B is the server
+            // nonce with a matching user-location hint); later segments do not repeat it.
             if !self.tx_nonce_sent {
                 let mut with_nonce = self.tx_nonce.to_vec();
                 with_nonce.extend_from_slice(&wire);
@@ -1498,17 +1547,17 @@ mod tests {
         }
     }
 
-    /// 镜像服务器会话循环：open → 回显数据 → 双侧关闭握手。
-    /// 镜像服务器会话循环：open → 隧道内 SOCKS5 回复（官方 mita 实证
-    /// 字节形：VER/REP/RSV/ATYP + 请求地址原样回带；rep 供 REP≠0 具名
-    /// 拒绝面注入——官方对不可达目标同形）→ 回显数据 → 双侧关闭握手。
+    /// Mirror server session loop: open → echo data → bilateral close handshake.
+    /// Mirror server session loop: open → in-tunnel SOCKS5 reply (official mita byte shape confirmed:
+    /// VER/REP/RSV/ATYP + request address echoed verbatim; rep injects the REP≠0 explicit
+    /// rejection face — same shape as the official server for unreachable targets) → echo data → bilateral close handshake.
     async fn fake_mieru_echo(mut peer: FakePeer, rep: u8) -> Result<()> {
         let (meta, req) = peer.read_segment(true).await?;
-        assert_eq!(meta.ptype(), PT_OPEN_SESSION_REQUEST, "首段类型");
+        assert_eq!(meta.ptype(), PT_OPEN_SESSION_REQUEST, "first-segment type");
         peer.sid = meta.session_id();
         peer.send_session(PT_OPEN_SESSION_RESPONSE, 0).await?;
-        // SOCKS5 回复：VER REP RSV ATYP + 请求尾部地址原样回带
-        // （mita 对本席回声上游回带 BND.ADDR=127.0.0.1 + 真实端口的同形）
+        // SOCKS5 reply: VER REP RSV ATYP + request's trailing address echoed verbatim
+        // (mita's shape when returning BND.ADDR=127.0.0.1 + the real port for this seat's echo upstream)
         let mut reply = vec![5u8, rep, 0, req[3]];
         reply.extend_from_slice(&req[4..]);
         peer.send_data(&reply).await?;
@@ -1520,11 +1569,11 @@ mod tests {
                     peer.send_session(PT_CLOSE_SESSION_RESPONSE, 0).await?;
                     peer.send_session(PT_CLOSE_SESSION_REQUEST, 0).await?;
                     let (m2, _) = peer.read_segment(false).await?;
-                    assert_eq!(m2.ptype(), PT_CLOSE_SESSION_RESPONSE, "关闭回执");
+                    assert_eq!(m2.ptype(), PT_CLOSE_SESSION_RESPONSE, "close receipt");
                     break;
                 }
                 PT_CLOSE_SESSION_RESPONSE => break,
-                other => panic!("镜像服务器收面意外段类型 {other}"),
+                other => panic!("mirror server unexpected receive segment type {other}"),
             }
         }
         let _ = peer.sock.shutdown().await;
@@ -1536,8 +1585,8 @@ mod tests {
     }
 
     async fn spawn_fake_echo_server_with_rep(username: &str, password: &str, rep: u8) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("镜像绑定");
-        let port = listener.local_addr().expect("地址").port();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("mirror bind");
+        let port = listener.local_addr().expect("address").port();
         let un = username.to_string();
         let pw = password.to_string();
         tokio::spawn(async move {
@@ -1548,7 +1597,7 @@ mod tests {
                 let peer = FakePeer::new(s, &un, &pw).await;
                 tokio::spawn(async move {
                     if let Err(e) = fake_mieru_echo(peer, rep).await {
-                        eprintln!("镜像服务器会话终止: {e}");
+                        eprintln!("mirror server session terminated: {e}");
                     }
                 });
             }
@@ -1572,18 +1621,19 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 进程内回环：连接器（client 面）↔ 镜像服务器（server 面）共享 codec
+    // In-process loopback: connector (client face) ↔ mirror server (server face) share codec
     // -----------------------------------------------------------------------
 
-    /// 全链回环：openSessionRequest（原样 SOCKS5 请求负载）→ 数据两轮
-    /// （文本 + 10KB 越段界）→ 客户端半关（closeSessionRequest）→ 镜像
-    /// 回 closeSessionResponse + 自身 closeSessionRequest → 连接器回执
-    /// → 双向收口。逐字节还原 + FlowReport 计数对账。
+    /// Full-chain loopback: openSessionRequest (raw SOCKS5 request payload) → two data rounds
+    /// (text + 10KB crossing the segment boundary) → client half-close (closeSessionRequest) → mirror
+    /// replies with closeSessionResponse + its own closeSessionRequest → connector receipt
+    /// → bidirectional close. Byte-for-byte restoration + FlowReport count reconciliation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn connector_roundtrip_via_in_process_echo() {
         let port = spawn_fake_echo_server("u", "p").await;
         let connector = std::sync::Arc::new(
-            MieruConnector::new("127.0.0.1".into(), port, "u".into(), "p".into()).expect("构造"),
+            MieruConnector::new("127.0.0.1".into(), port, "u".into(), "p".into())
+                .expect("constructed"),
         );
         let (flow, mut client) = make_flow("203.0.113.9", 80);
 
@@ -1592,18 +1642,21 @@ mod tests {
         let task = tokio::spawn(async move {
             let fw = connector.forward(flow);
             tokio::pin!(fw);
-            // join 并行：读回侧在 fw 轮转下推进（串行即死锁——读阻塞在
-            // fw 连接之前）；回读毕 client 显式 drop → 上行 EOF →
-            // closeSessionRequest 半关 → 镜像双侧收口 → forward 收束
+            // join in parallel: the read-back side advances under fw's polling (serial deadlocks — the read
+            // blocks before fw connects); after read-back, client explicitly drops → upstream EOF →
+            // closeSessionRequest half-close → mirror bilateral close → forward finishes
             let (report, got) = tokio::join!(fw, async {
-                client.write_all(b"round0 ").await.expect("上行写");
-                client.write_all(b"round1 ").await.expect("上行写");
-                client.write_all(&task_payload).await.expect("上行大块写");
+                client.write_all(b"round0 ").await.expect("upstream write");
+                client.write_all(b"round1 ").await.expect("upstream write");
+                client
+                    .write_all(&task_payload)
+                    .await
+                    .expect("upstream large write");
                 let mut got = vec![0u8; 14 + task_payload.len()];
                 tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut got))
                     .await
-                    .expect("下行超时（镜像回放面）")
-                    .expect("下行读");
+                    .expect("downstream timeout (mirror replay face)")
+                    .expect("downstream read");
                 drop(client);
                 got
             });
@@ -1611,24 +1664,28 @@ mod tests {
         });
         let (report, got) = tokio::time::timeout(Duration::from_secs(20), task)
             .await
-            .expect("任务超时")
+            .expect("task timeout")
             .expect("join");
 
         let mut expected = b"round0 round1 ".to_vec();
         expected.extend_from_slice(&payload);
-        assert_eq!(got, expected, "回环逐字节还原（含 10KB 越段界大块）");
-        let report = report.expect("forward 成功");
-        assert_eq!(report.upstream as usize, expected.len(), "上行计数");
-        assert_eq!(report.downstream as usize, expected.len(), "下行计数");
+        assert_eq!(got, expected, "roundtrip restored byte for byte (including the 10KB block crossing the segment boundary)");
+        let report = report.expect("forward succeeded");
+        assert_eq!(report.upstream as usize, expected.len(), "upstream count");
+        assert_eq!(
+            report.downstream as usize,
+            expected.len(),
+            "downstream count"
+        );
     }
 
-    /// 错误凭据：镜像服务器盐候选逐试失败 → 裸收口 → 连接器会话建立
-    /// 具名失败（官方对端解密失败面同形——无 openSessionResponse 即败）。
+    /// Wrong credentials: mirror server salt candidates all fail → bare close → connector session establishment
+    /// fails by name (same shape as the official peer's decryption-failure face — no openSessionResponse means failure).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn wrong_credentials_fail_named() {
         let port = spawn_fake_echo_server("u", "other-pass").await;
-        let connector =
-            MieruConnector::new("127.0.0.1".into(), port, "u".into(), "p".into()).expect("构造");
+        let connector = MieruConnector::new("127.0.0.1".into(), port, "u".into(), "p".into())
+            .expect("constructed");
         let (flow, mut client) = make_flow("203.0.113.9", 80);
         let task = tokio::spawn(async move {
             let fw = connector.forward(flow);
@@ -1638,20 +1695,21 @@ mod tests {
         });
         let err = tokio::time::timeout(Duration::from_secs(20), task)
             .await
-            .expect("任务超时（应快速失败而非悬挂）")
+            .expect("task timeout (should fail fast, not hang)")
             .expect("join")
-            .expect_err("错误凭据必须失败");
-        assert!(err.to_string().contains("Mieru"), "具名失败: {err}");
+            .expect_err("wrong credentials must fail");
+        assert!(err.to_string().contains("Mieru"), "named failure: {err}");
     }
 
-    /// 隧道内 SOCKS5 回复 REP≠0（目标不可达）：连接器具名拒绝、不漏
-    /// 回复字节入隧道（官方 mita 对不可达目标同形——REP 码原样入
-    /// dataS2C 载荷，实机捕获字节形）。
+    /// In-tunnel SOCKS5 reply REP≠0 (target unreachable): the connector rejects by name and leaks no
+    /// reply bytes into the tunnel (same shape as official mita for unreachable targets — the REP code
+    /// enters the dataS2C payload verbatim, per real-machine captured bytes).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tunnel_socks5_rep_nonzero_fail_named() {
         let port = spawn_fake_echo_server_with_rep("u", "p", 1).await;
         let connector = std::sync::Arc::new(
-            MieruConnector::new("127.0.0.1".into(), port, "u".into(), "p".into()).expect("构造"),
+            MieruConnector::new("127.0.0.1".into(), port, "u".into(), "p".into())
+                .expect("constructed"),
         );
         let (flow, mut client) = make_flow("203.0.113.9", 80);
         let task = tokio::spawn(async move {
@@ -1662,18 +1720,18 @@ mod tests {
         });
         let err = tokio::time::timeout(Duration::from_secs(20), task)
             .await
-            .expect("任务超时（应快速失败而非悬挂）")
+            .expect("task timeout (should fail fast, not hang)")
             .expect("join")
-            .expect_err("REP≠0 必须失败");
+            .expect_err("REP≠0 must fail");
         assert!(
             format!("{err:#}").contains("REP=1"),
-            "具名失败（隧道内 SOCKS5 REP）: {err:#}"
+            "named failure (in-tunnel SOCKS5 REP): {err:#}"
         );
     }
 
     // -----------------------------------------------------------------------
-    // 官方 mita 实机对端（本席常驻 /tmp/mierupeer，v3.39.0）；缺席记名
-    // 跳过（与 snell/ssh 对端测试同口径）——验收断言以实机运行为准。
+    // Official mita real-machine peer (this seat's standing /tmp/mierupeer, v3.39.0); absent → named
+    // skip (same convention as snell/ssh peer tests) — acceptance assertions are based on real-machine runs.
     // -----------------------------------------------------------------------
 
     const MITA_PEER_ADDR: (&str, u16) = ("127.0.0.1", 23420);
@@ -1684,17 +1742,17 @@ mod tests {
             .is_ok()
     }
 
-    /// 官方 mita 回环：连接器 → mita（127.0.0.1:23420，用户 ril116，
-    /// allowLoopbackIP）→ 本席回声上游。文本 + 10KB 逐字节还原 +
-    /// FlowReport 计数对账。
+    /// Official mita loopback: connector → mita (127.0.0.1:23420, user ril116,
+    /// allowLoopbackIP) → this seat's echo upstream. Text + 10KB byte-for-byte restoration +
+    /// FlowReport count reconciliation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn real_official_mita_server_roundtrip() {
         if !mita_peer_ready().await {
-            eprintln!("跳过：官方 mita 对端缺席 (127.0.0.1:23420，/tmp/mierupeer 常驻实例)");
+            eprintln!("skipped: official mita peer absent (127.0.0.1:23420, /tmp/mierupeer standing instance)");
             return;
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("回声绑定");
-        let echo_addr: SocketAddr = listener.local_addr().expect("回声地址");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("echo bind");
+        let echo_addr: SocketAddr = listener.local_addr().expect("echo address");
         let echo = tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = listener.accept().await else {
@@ -1714,7 +1772,7 @@ mod tests {
                 "ril116".into(),
                 "ril116-pass-2026".into(),
             )
-            .expect("构造"),
+            .expect("constructed"),
         );
         let (flow, mut client) = make_flow(&echo_addr.ip().to_string(), echo_addr.port());
 
@@ -1723,16 +1781,22 @@ mod tests {
         let task = tokio::spawn(async move {
             let fw = connector.forward(flow);
             tokio::pin!(fw);
-            // join 并行（同镜像回环口径）；client drop → closeSessionRequest
-            // 半关 → mita 收口 → forward 收束
+            // join in parallel (same convention as the mirror loopback); client drop → closeSessionRequest
+            // half-close → mita converges → forward finishes
             let (report, got) = tokio::join!(fw, async {
-                client.write_all(b"official hello").await.expect("上行写");
-                client.write_all(&task_payload).await.expect("上行大块写");
+                client
+                    .write_all(b"official hello")
+                    .await
+                    .expect("upstream write");
+                client
+                    .write_all(&task_payload)
+                    .await
+                    .expect("upstream large write");
                 let mut got = vec![0u8; 14 + task_payload.len()];
                 tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut got))
                     .await
-                    .expect("下行超时（官方对端回放面）")
-                    .expect("下行读");
+                    .expect("downstream timeout (official peer replay face)")
+                    .expect("downstream read");
                 drop(client);
                 got
             });
@@ -1740,15 +1804,19 @@ mod tests {
         });
         let (report, got) = tokio::time::timeout(Duration::from_secs(20), task)
             .await
-            .expect("任务超时（官方对端应答/中继面）")
+            .expect("task timeout (official peer reply/relay face)")
             .expect("join");
         drop(echo);
 
         let mut expected = b"official hello".to_vec();
         expected.extend_from_slice(&payload);
-        assert_eq!(got, expected, "官方 mita 回环逐字节还原（含 10KB 越段界）");
-        let report = report.expect("forward 成功");
-        assert_eq!(report.upstream as usize, expected.len(), "上行计数");
-        assert_eq!(report.downstream as usize, expected.len(), "下行计数");
+        assert_eq!(got, expected, "official mita loopback restored byte for byte (including the 10KB block crossing the segment boundary)");
+        let report = report.expect("forward succeeded");
+        assert_eq!(report.upstream as usize, expected.len(), "upstream count");
+        assert_eq!(
+            report.downstream as usize,
+            expected.len(),
+            "downstream count"
+        );
     }
 }

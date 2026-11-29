@@ -1,4 +1,4 @@
-//! Shadowsocks 出口连接器实现（TCP 面 + UDP 面，udp-relay-path.md §3.3）
+//! Shadowsocks egress connector implementation (TCP side + UDP side, udp-relay-path.md §3.3)
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -21,19 +21,19 @@ use tokio::{
     process::{Child, Command},
 };
 
-/// 插件端口就绪探测时限（插件进程冷启动通常 <100ms，留慢环境余量）
+/// Plugin port readiness probe timeout (plugin cold start is usually <100ms; allow margin for slow environments)
 const PLUGIN_READY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Shadowsocks 出口连接器
+/// Shadowsocks egress connector
 pub struct ShadowsocksConnector {
     server: String,
     port: u16,
     method: String,
     context: SharedContext,
     server_config: ServerConfig,
-    /// SIP003 插件可执行名；None = shadowsocks crate 直连
+    /// SIP003 plugin executable name; None = direct connection via the shadowsocks crate
     plugin: Option<String>,
-    /// SIP003 插件参数（空格分词后作为插件 argv 追加）
+    /// SIP003 plugin options (split on whitespace and appended as plugin argv)
     plugin_opts: Option<String>,
 }
 
@@ -47,8 +47,8 @@ impl ShadowsocksConnector {
         plugin_opts: Option<String>,
     ) -> Result<Self> {
         let context = shadowsocks::context::Context::new_shared(ServerType::Local);
-        // 加密方法校验提前到构建期（udp-relay-path.md §3.1 能力扫描同口径：
-        // 配置错误在启动时暴露，而非首个连接时）
+        // Cipher method validation is hoisted to construction time (same as the udp-relay-path.md §3.1
+        // capability scan: config errors surface at startup rather than on the first connection)
         let server_config = Self::build_server_config(&server, port, &method, &password)?;
 
         Ok(Self {
@@ -70,21 +70,22 @@ impl ShadowsocksConnector {
     ) -> Result<ServerConfig> {
         let cipher = method
             .parse::<CipherKind>()
-            .map_err(|_| anyhow!("不支持的加密方法: {method}"))?;
-        // RIL-131 算法矩阵点名拒绝：无加密 NONE 不放行；SS2022 的 password
-        // 语义是 base64 密钥（长度须与算法密钥长精确一致），构建期校验
+            .map_err(|_| anyhow!("unsupported cipher method: {method}"))?;
+        // RIL-131 algorithm matrix named refusal: unencrypted NONE is not allowed;
+        // SS2022 password semantics is a base64 key (length must match the algorithm's key
+        // length exactly), validated at construction time
         if cipher == CipherKind::NONE {
-            bail!("加密方法 none（无加密）不放行: {method}");
+            bail!("encryption method none (no encryption) is not allowed: {method}");
         }
         if cipher.is_aead_2022() {
             use base64::Engine as _;
             let key = base64::engine::general_purpose::STANDARD
                 .decode(password)
-                .map_err(|_| anyhow!("SS2022 密码须为 base64 密钥: {method}"))?;
+                .map_err(|_| anyhow!("SS2022 password must be a base64 key: {method}"))?;
             let need = cipher.key_len();
             if key.len() != need {
                 bail!(
-                    "SS2022 密钥长度须为 {need} 字节，得 {} 字节: {method}",
+                    "SS2022 key length must be {need} bytes, got {} bytes: {method}",
                     key.len()
                 );
             }
@@ -113,16 +114,17 @@ impl EgressConnector for ShadowsocksConnector {
             %target,
             server = %self.server,
             method = %self.method,
-            "通过 Shadowsocks 连接"
+            "connecting via Shadowsocks"
         );
 
-        // SIP003 插件桥模式：加密/混淆由插件进程负责，rillane 只把客户端流量
-        // 原样送进插件本地端口（_bridge 持子进程句柄，函数收尾 drop 即 kill）
+        // SIP003 plugin bridge mode: encryption/obfuscation is handled by the plugin process;
+        // rillane just feeds client traffic as-is into the plugin's local port (_bridge holds
+        // the child process handle; drop at function end kills it)
         if let Some(plugin) = &self.plugin {
             let (mut outbound, _bridge) =
                 spawn_plugin(plugin, self.plugin_opts.as_deref(), &self.server, self.port)
                     .await
-                    .with_context(|| format!("节点 {} 插件桥接失败", self.server))?;
+                    .with_context(|| format!("plugin bridge failed for node {}", self.server))?;
 
             let (up, down) = tokio::io::copy_bidirectional_with_sizes(
                 &mut flow.io,
@@ -131,7 +133,7 @@ impl EgressConnector for ShadowsocksConnector {
                 rillane_core::performance::relay_buffer(),
             )
             .await
-            .context("双向转发失败")?;
+            .context("bidirectional forwarding failed")?;
 
             return Ok(FlowReport {
                 upstream: up,
@@ -139,14 +141,14 @@ impl EgressConnector for ShadowsocksConnector {
             });
         }
 
-        // 解析目标地址
+        // Resolve the target address
         let target_addr = Address::DomainNameAddress(flow.target.host.clone(), flow.target.port);
 
-        // 建立 Shadowsocks 连接
+        // Establish the Shadowsocks connection
         let mut outbound =
             ProxyClientStream::connect(self.context.clone(), self.server_config(), target_addr)
                 .await
-                .with_context(|| format!("Shadowsocks 连接失败: {}", self.server))?;
+                .with_context(|| format!("Shadowsocks connection failed: {}", self.server))?;
 
         let (up, down) = tokio::io::copy_bidirectional_with_sizes(
             &mut flow.io,
@@ -155,7 +157,7 @@ impl EgressConnector for ShadowsocksConnector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("双向转发失败")?;
+        .context("bidirectional forwarding failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -164,20 +166,22 @@ impl EgressConnector for ShadowsocksConnector {
     }
 }
 
-/// SIP003 插件桥（plugin 模式 TCP 数据面）：
-/// 插件进程按 SS_LOCAL_*/SS_REMOTE_* 环境变量约定自监听本地端口，rillane 连该
-/// 端口把明文目标流量交给插件（SS 协议加密与混淆由插件完成）；子进程随连接
-/// 生命周期收尾（kill_on_drop）。
+/// SIP003 plugin bridge (TCP data plane in plugin mode):
+/// the plugin process listens on a local port by itself per the SS_LOCAL_*/SS_REMOTE_* env var
+/// convention, and rillane connects to that port to hand plaintext target traffic to the plugin
+/// (SS protocol encryption and obfuscation are done by the plugin); the child process is torn
+/// down with the connection lifecycle (kill_on_drop).
 ///
-/// UDP 数据面不经插件（SIP003 仅定义 TCP）：plugin 模式下 UDP 能力判负，
-/// 由 `scan_udp_capability` 按既有口径构建期报错。
+/// The UDP data plane bypasses the plugin (SIP003 only defines TCP): in plugin mode UDP
+/// capability is judged negative, with `scan_udp_capability` reporting a construction-time
+/// error per the established criteria.
 struct PluginBridge {
-    #[allow(dead_code)] // 仅持句柄：drop → kill_on_drop 收尾子进程
+    #[allow(dead_code)] // handle only: drop → kill_on_drop tears down the child process
     child: Child,
 }
 
-/// 分配本地空闲端口（SIP003：插件自 bind SS_LOCAL_*；bind 后让位存在极小
-/// 竞速窗口，与 ss-local 同惯例）
+/// Allocate a free local port (SIP003: the plugin binds SS_LOCAL_* itself; releasing the port
+/// after bind leaves a tiny race window, same convention as ss-local)
 fn reserve_local_addr() -> Result<SocketAddr> {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let addr = std_listener.local_addr()?;
@@ -185,8 +189,9 @@ fn reserve_local_addr() -> Result<SocketAddr> {
     Ok(addr)
 }
 
-/// 等插件端口就绪并把就绪连接直接复用为 outbound（省一次重连，且探测连接
-/// 即数据面连接，对插件无副作用——未发数据的半开连接由插件 accept 正常处理）
+/// Wait for the plugin port to become ready and reuse the ready connection directly as outbound
+/// (saves one reconnect, and the probe connection is the data-plane connection itself, with no
+/// side effects on the plugin — an open connection with no data sent is handled normally by the plugin's accept)
 async fn wait_plugin_ready(local: SocketAddr, deadline: Duration) -> Result<TcpStream> {
     let attempt = async {
         loop {
@@ -201,7 +206,7 @@ async fn wait_plugin_ready(local: SocketAddr, deadline: Duration) -> Result<TcpS
     };
     match tokio::time::timeout(deadline, attempt).await {
         Ok(res) => res,
-        Err(_) => bail!("插件端口在限时内未就绪: {local}"),
+        Err(_) => bail!("plugin port not ready within deadline: {local}"),
     }
 }
 
@@ -211,11 +216,12 @@ async fn spawn_plugin(
     server: &str,
     server_port: u16,
 ) -> Result<(TcpStream, PluginBridge)> {
-    let local = reserve_local_addr().context("分配插件本地端口失败")?;
+    let local = reserve_local_addr().context("failed to allocate plugin local port")?;
 
     let mut cmd = Command::new(plugin);
     if let Some(opts) = plugin_opts {
-        // SIP003：opts 按空白分词后追加 argv；分号串（如 tls;host=x）保持单参数
+        // SIP003: opts are split on whitespace and appended to argv; semicolon-joined strings
+        // (e.g. tls;host=x) stay a single argument
         cmd.args(opts.split_whitespace());
     }
     cmd.env("SS_LOCAL_HOST", local.ip().to_string())
@@ -227,19 +233,20 @@ async fn spawn_plugin(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("插件进程启动失败: {plugin}（检查 PATH 与可执行位）"))?;
+    let child = cmd.spawn().with_context(|| {
+        format!("plugin process failed to start: {plugin} (check PATH and executable bit)")
+    })?;
 
     let stream = wait_plugin_ready(local, PLUGIN_READY_TIMEOUT)
         .await
-        .with_context(|| format!("插件 {plugin} 未在限时内监听 {local}"))?;
+        .with_context(|| format!("plugin {plugin} did not listen on {local} within deadline"))?;
 
     Ok((stream, PluginBridge { child }))
 }
 
-/// Shadowsocks UDP 出站连接器（udp-relay-path.md §3.3 R7）：
-/// `ProxySocket` 无连接语义，目标地址随每个数据报携带，关联时固定会话目标。
+/// Shadowsocks UDP egress connector (udp-relay-path.md §3.3 R7):
+/// `ProxySocket` is connectionless; the target address travels with each datagram, and the
+/// session target is fixed at association time.
 pub struct ShadowsocksUdpConnector {
     context: SharedContext,
     server_config: ServerConfig,
@@ -247,7 +254,7 @@ pub struct ShadowsocksUdpConnector {
 }
 
 impl ShadowsocksUdpConnector {
-    /// 从已校验的 TCP 连接器复用 server_config（保证两侧同一节点配置）
+    /// Reuse server_config from the already-validated TCP connector (guarantees both sides share the same node config)
     pub fn from_connector(conn: &ShadowsocksConnector) -> Self {
         Self {
             context: shadowsocks::context::Context::new_shared(ServerType::Local),
@@ -268,10 +275,13 @@ impl EgressUdpConnector for ShadowsocksUdpConnector {
         ctx: FlowContext,
         _decision: &RouteDecision,
     ) -> Result<Arc<dyn UdpRelay>> {
-        // 客户端出站用 connect（绑定远端 ss 服务器）；bind 是服务端入站监听
+        // Client-side egress uses connect (bound to the remote ss server); bind is server-side inbound listening
         let socket = ProxySocket::connect(self.context.clone(), &self.server_config)
             .await
-            .context(format!("shadowsocks UDP 连接失败（server={})", self.server))?;
+            .context(format!(
+                "shadowsocks UDP connection failed (server={})",
+                self.server
+            ))?;
         Ok(Arc::new(SsUdpRelay {
             socket,
             fixed_target: ctx.target,
@@ -279,10 +289,10 @@ impl EgressUdpConnector for ShadowsocksUdpConnector {
     }
 }
 
-/// 字节级 ss UDP relay：send/recv 走 shadowsocks ProxySocket（AEAD 封包由 crate 承担）
+/// Byte-level ss UDP relay: send/recv go through the shadowsocks ProxySocket (AEAD packet framing is handled by the crate)
 struct SsUdpRelay {
     socket: ProxySocket<shadowsocks::net::UdpSocket>,
-    /// §3.3 R7：关联时固定的会话目标（映射语义下一映射一目标，与参数一致）
+    /// §3.3 R7: session target fixed at association time (one mapping targets one destination in map semantics, consistent with the parameter)
     fixed_target: FlowTarget,
 }
 
@@ -311,21 +321,21 @@ fn flow_target_of(addr: &Address) -> FlowTarget {
 #[async_trait]
 impl UdpRelay for SsUdpRelay {
     async fn send_to(&self, _target: &FlowTarget, buf: &[u8]) -> Result<()> {
-        // 目标编码进 ss 协议头（R7 固定目标）；已 connect 的映射参数与此一致
+        // Target is encoded into the ss protocol header (R7 fixed target); the connected mapping parameter matches this
         self.socket
             .send(&ss_address_of(&self.fixed_target), buf)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow!("shadowsocks UDP 发送失败: {e}"))
+            .map_err(|e| anyhow!("shadowsocks UDP send failed: {e}"))
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(FlowTarget, usize)> {
-        // crate 建议缓冲 ≥65536（上游可能回更大的源地址编码）
+        // Crate recommends a buffer ≥65536 (the upstream may return a larger source address encoding)
         let (n, addr, _) = self
             .socket
             .recv(buf)
             .await
-            .map_err(|e| anyhow!("shadowsocks UDP 接收失败: {e}"))?;
+            .map_err(|e| anyhow!("shadowsocks UDP recv failed: {e}"))?;
         Ok((flow_target_of(&addr), n))
     }
 }
@@ -364,44 +374,47 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_spawn_failure_reports_binary_name() {
-        // 不存在的插件二进制：spawn 失败错误须含插件名（排障定位入口）
+        // Nonexistent plugin binary: the spawn error must contain the plugin name (troubleshooting entry point)
         let conn = connector_with_plugin(Some("rillane-no-such-plugin-bin"));
         let err = conn
             .forward(duplex_flow())
             .await
-            .expect_err("不存在的插件应失败");
+            .expect_err("nonexistent plugin should fail");
         let rendered = format!("{err:#}");
         assert!(
             rendered.contains("rillane-no-such-plugin-bin"),
-            "错误链应含插件名: {rendered}"
+            "error chain should contain the plugin name: {rendered}"
         );
     }
 
     #[tokio::test]
     async fn wait_plugin_ready_times_out_on_closed_port() {
-        // 占位拿空闲端口再让位（无监听）→ 限时内 refused 重试直至超时
+        // Grab a free port as placeholder then release it (no listener) → retry on refused within deadline until timeout
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
 
         let err = wait_plugin_ready(addr, Duration::from_millis(200))
             .await
-            .expect_err("无监听端口应超时");
-        assert!(err.to_string().contains("未就绪"), "超时语义: {err:#}");
+            .expect_err("port with no listener should time out");
+        assert!(
+            err.to_string().contains("not ready"),
+            "timeout semantics: {err:#}"
+        );
     }
 
     #[tokio::test]
     async fn wait_plugin_ready_reuses_listening_connection() {
-        // 已监听端口：探测连接直接复用为 outbound（accept 半边保活）
+        // Listening port: the probe connection is reused directly as outbound (accept half kept alive)
         let listener = TokioListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move { listener.accept().await });
 
         let stream = wait_plugin_ready(addr, Duration::from_secs(2))
             .await
-            .expect("监听中的端口应立即就绪");
+            .expect("listening port should be ready immediately");
         let (accepted, _) = accept_task.await.unwrap().unwrap();
-        // 探测流本地端 == accept 侧看到的对端（同一条连接的两半）
+        // Probe stream local end == peer seen by the accept side (two halves of the same connection)
         assert_eq!(stream.local_addr().unwrap(), accepted.peer_addr().unwrap());
     }
 }

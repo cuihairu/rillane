@@ -1,10 +1,12 @@
-//! HTTP/2 裸流传输面（vmess/vless 共用）
+//! HTTP/2 raw-stream transport (shared by vmess/vless)
 //!
-//! h2 客户端握手 + 单流隧道：POST `{path}`（:authority = host 首值，回退 SNI），
-//! 请求体与响应体即双方向**裸字节流**——无帧格式（与 gRPC 的 5 字节前缀帧
-//! 不同，xray h2 传输语义）。恒叠 TLS + ALPN h2（mihomo 口径 h2 仅 TLS），
-//! 隧道握手后 `H2Stream` 以 AsyncRead/AsyncWrite 形态暴露，协议段可直接
-//! 复用 tcp 路径的读写序列。
+//! h2 client handshake + single-stream tunnel: POST `{path}` (:authority =
+//! first host value, falls back to SNI); request and response bodies are
+//! bidirectional **raw byte streams** — no framing format (unlike gRPC's
+//! 5-byte prefix frame; matches xray h2 transport semantics). Always layered
+//! with TLS + ALPN h2 (mihomo treats h2 as TLS-only); after tunnel handshake
+//! `H2Stream` is exposed as AsyncRead/AsyncWrite, allowing protocol segments
+//! to directly reuse the tcp read/write sequence.
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -13,8 +15,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// 已建立的 HTTP/2 隧道单流（h2 连接驱动任务持有底层 IO，读写两半仅是
-/// 流句柄——`H2Stream` 组合两半以 AsyncRead/AsyncWrite 形态供协议段复用）
+/// An established HTTP/2 tunnel single stream (the h2 connection driver task owns
+/// the underlying IO; the read/write halves are just stream handles — `H2Stream`
+/// combines both halves as AsyncRead/AsyncWrite for protocol-segment reuse)
 pub(crate) struct H2Stream {
     reader: H2Reader,
     writer: H2Writer,
@@ -60,8 +63,9 @@ impl AsyncWrite for H2Stream {
     }
 }
 
-/// 读半：h2 响应体分块 → 裸字节流；每块 release_capacity 保持窗口推进，
-/// 跨 poll_read 调用的余量入 pending 续接。
+/// Read half: h2 response body chunks → raw byte stream; each chunk releases
+/// capacity to keep the window advancing; leftovers across poll_read calls are
+/// carried in `pending`.
 struct H2Reader {
     recv: RecvStream,
     pending: Option<Bytes>,
@@ -98,15 +102,16 @@ impl AsyncRead for H2Reader {
                 Some(Err(e)) => {
                     return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, e)))
                 }
-                // 响应体耗尽 = 服务端关流（对目标侧收尾）
+                // Response body exhausted = server closed the stream (EOF toward the target side)
                 None => return Poll::Ready(Ok(())),
             }
         }
     }
 }
 
-/// 写半：h2 请求体写入按授予容量分片（h2 流控口径）；shutdown 发零长 DATA +
-/// END_STREAM 传播客户端半关。
+/// Write half: h2 request body writes are chunked by granted capacity (h2 flow
+/// control); shutdown sends a zero-length DATA + END_STREAM to propagate the
+/// client half-close.
 struct H2Writer {
     send: SendStream<Bytes>,
 }
@@ -124,8 +129,9 @@ impl AsyncWrite for H2Writer {
         match std::task::ready!(self.send.poll_capacity(cx)) {
             Some(Ok(granted)) => {
                 if granted == 0 {
-                    // 已预留非零容量却未授予：挂起待窗口回授（流复位走
-                    // None/Err 分支）；不零预留 poll（grpc 教训）
+                    // Reserved nonzero capacity but none granted yet: suspend until
+                    // the window is replenished (stream reset takes the None/Err
+                    // branch); do not poll without reserving (lesson from grpc)
                     return Poll::Pending;
                 }
                 let n = granted.min(buf.len());
@@ -139,13 +145,14 @@ impl AsyncWrite for H2Writer {
             }
             None => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "h2 流已关闭",
+                "h2 stream closed",
             ))),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // send_data 即时交由连接驱动任务入链（本任务已 spawn），无需显式 flush
+        // send_data is immediately queued by the connection driver task (already spawned),
+        // so no explicit flush is needed
         Poll::Ready(Ok(()))
     }
 
@@ -157,15 +164,16 @@ impl AsyncWrite for H2Writer {
     }
 }
 
-/// 发起 HTTP/2 隧道：h2 握手 → POST {path}（:authority = host 首值）→ 校验
-/// 200。`authority` 取 SNI/Host 实际值（ws Host 同口径）；`path` 为 h2-opts
-/// 路径（缺省 `/`，连接器侧归一）。
+/// Establish an HTTP/2 tunnel: h2 handshake → POST {path} (:authority = first
+/// host value) → verify 200. `authority` uses the actual SNI/Host value (same
+/// convention as ws Host); `path` is the h2-opts path (defaults to `/`,
+/// normalized on the connector side).
 pub(crate) async fn h2_tunnel<S>(io: S, authority: &str, path: &str) -> Result<H2Stream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (client, conn) = h2::client::handshake(io).await?;
-    // 连接驱动：流全收尾/对端关闭即自然退出
+    // Connection driver: exits naturally once all streams finish or the peer closes
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -179,12 +187,15 @@ where
         .method(http::Method::POST)
         .uri(uri)
         .body(())
-        .map_err(|e| anyhow!("HTTP/2 请求构造失败: {e}"))?;
+        .map_err(|e| anyhow!("HTTP/2 request build failed: {e}"))?;
 
     let (response, send) = client.ready().await?.send_request(req, false)?;
     let resp = response.await?;
     if resp.status() != http::StatusCode::OK {
-        return Err(anyhow!("HTTP/2 隧道握手失败：HTTP {}", resp.status()));
+        return Err(anyhow!(
+            "HTTP/2 tunnel handshake failed: HTTP {}",
+            resp.status()
+        ));
     }
     Ok(H2Stream::from_parts(send, resp.into_body()))
 }
@@ -195,8 +206,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    /// mock h2 服务端：h2 握手 → 校验 POST + path → 回 200 → 裸字节流逐块
-    /// echo（按授予容量分片）至 EOS，回 EOS 收尾。
+    /// Mock h2 server: h2 handshake → verify POST + path → reply 200 → echo
+    /// raw bytes chunk by chunk (chunked by granted capacity) until EOS, then
+    /// reply with EOS.
     async fn spawn_echo_server(path_want: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -207,8 +219,9 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let mut conn = h2::server::handshake(socket).await.unwrap();
-                    // h2 连接驱动须留在 accept 循环所在任务（await body.data()
-                    // 期间须有人推进连接，否则 socket 不再被读、双向挂死）
+                    // The h2 connection driver must stay in the same task as the accept
+                    // loop (while awaiting body.data() someone must advance the connection,
+                    // otherwise the socket is never read and both sides hang)
                     while let Some(req) = conn.accept().await {
                         let (req, mut respond) = req.unwrap();
                         tokio::spawn(async move {
@@ -225,11 +238,11 @@ mod tests {
                                             let len = chunk.len();
                                             body.flow_control().release_capacity(len).unwrap();
                                             if chunk.is_empty() {
-                                                continue; // 空帧不回显
+                                                continue; // empty frames are not echoed
                                             }
                                             pending = chunk;
                                         }
-                                        Some(Err(e)) => panic!("服务端读数据失败: {e}"),
+                                        Some(Err(e)) => panic!("server failed to read data: {e}"),
                                         None => break,
                                     }
                                 }
@@ -238,7 +251,7 @@ mod tests {
                                     match std::future::poll_fn(|cx| stream.poll_capacity(cx)).await
                                     {
                                         Some(Ok(n)) => n,
-                                        _ => break, // None = 对端关流；Err = 流已坏
+                                        _ => break, // None = peer closed stream; Err = stream broken
                                     };
                                 let n = granted.min(pending.len());
                                 stream.send_data(pending.split_to(n), false).unwrap();
@@ -259,7 +272,7 @@ mod tests {
         let mut stream = h2_tunnel(tcp, "example.com", "/h2-svc/echo").await.unwrap();
         stream.write_all(b"h2-up").await.unwrap();
         stream.flush().await.unwrap();
-        // 半关（END_STREAM）→ 服务端 echo 完毕回 EOS，read_to_end 收敛
+        // Half-close (END_STREAM) → server finishes echo and replies EOS; read_to_end converges
         stream.shutdown().await.unwrap();
         let mut got = Vec::new();
         stream.read_to_end(&mut got).await.unwrap();
@@ -271,15 +284,16 @@ mod tests {
         let addr = spawn_echo_server("/h2-svc/big").await;
         let tcp = TcpStream::connect(&addr).await.unwrap();
         let stream = h2_tunnel(tcp, "example.com", "/h2-svc/big").await.unwrap();
-        // 100KiB：写侧按 h2 容量授予分帧、读侧跨帧重组；echo 场景读写两半
-        // 并发驱动（大载荷单线程先写后读会与回灌互等）
+        // 100KiB: write side frames by h2 capacity grants, read side reassembles across
+        // frames; in echo mode both halves are driven concurrently (with a large payload,
+        // single-threaded write-then-read would deadlock against the echoed data)
         let H2Stream { reader, writer } = stream;
         let payload: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
         let payload_write = payload.clone();
         let up = tokio::spawn(async move {
             let mut w = writer;
             w.write_all(&payload_write).await.unwrap();
-            w.shutdown().await.unwrap(); // END_STREAM → 服务端 echo 完毕回 EOS
+            w.shutdown().await.unwrap(); // END_STREAM → server finishes echo, replies EOS
         });
         let mut got = Vec::new();
         let mut r = reader;
@@ -300,8 +314,10 @@ mod tests {
             let response = http::Response::builder().status(503).body(()).unwrap();
             let mut stream = respond.send_response(response, false).unwrap();
             stream.send_data(Bytes::new(), true).unwrap();
-            // 连接驱动须持续推进到客户端读到响应头（直接 drop 会在帧 flush
-            // 前 RST，客户端误报 broken pipe）；单请求场景 drain 到连接结束
+            // The connection driver must keep advancing until the client reads the response
+            // headers (dropping directly would RST before frames flush, misreporting a
+            // broken pipe on the client); in this single-request case, drain until the
+            // connection ends
             while conn.accept().await.is_some() {}
         });
 

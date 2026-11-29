@@ -430,8 +430,8 @@ async fn unreachable_server_names_control_failure() {
     let err = connector.forward(flow).await.expect_err("不可达必须失败");
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("AnyTLS 控制连接失败"),
-        "错误应点名控制连接失败: {rendered}"
+        rendered.contains("AnyTLS control connection failed"),
+        "error should name the control connection failure: {rendered}"
     );
     assert!(
         rendered.contains("127.0.0.1:1"),

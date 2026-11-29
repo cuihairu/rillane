@@ -1,21 +1,24 @@
-//! VMess 入口协议实现（RIL-137）
+//! VMess ingress protocol implementation (RIL-137)
 //!
-//! 自写 server 面（评估见两语 protocol-backends.md vmess 服务端面段——
-//! vmess-rs 0.0.0 为 869 字节零依赖空壳；tobira AGPL-3.0 且 binary-only
-//! path 依赖拖整个应用内核；xray-rs/shoes/corduit/jets/meow-proxy 均沿
-//! 前判）。帧原语与仓内已验收客户端面（outbound/vmess.rs）镜像互源：
-//! 封头 `authID(16) ‖ 长度块 AEAD(18) ‖ connNonce(8) ‖ 头块 AEAD`
-//! 两段流式开面；authID = AES-128-ECB([8B unix BE][4B rand][4B CRC32])，
-//! CRC 快筛 + ±120s 时间窗 + 防重放缓存（同 authID 二次命中即收束——
-//! 客户端每次建连换 rand4，正常流量无误伤面）。明文请求头
+//! Hand-written server side (see the bilingual protocol-backends.md vmess server-face section
+//! for evaluation — vmess-rs 0.0.0 is an 869-byte zero-dependency empty shell; tobira is
+//! AGPL-3.0 with a binary-only path dependency dragging in the whole application kernel;
+//! xray-rs/shoes/corduit/jets/meow-proxy all follow prior rulings). Frame primitives mirror the
+//! crate's already-accepted client face (outbound/vmess.rs): the header
+//! `authID(16) ‖ length block AEAD(18) ‖ connNonce(8) ‖ header block AEAD` is opened in two
+//! streaming stages; authID = AES-128-ECB([8B unix BE][4B rand][4B CRC32]), with a CRC quick
+//! filter + ±120s time window + replay cache (a second hit on the same authID closes the
+//! connection — the client refreshes rand4 on every connection, so normal traffic is unaffected).
+//! The plaintext request header is
 //! `[0x01][reqIV][reqKey][V][opt][sec][rsv][cmd][port BE][ATYP addr]
-//! [padding][FNV1a32 BE]`：option 恒 0x0D（AEAD 分块面），security 仅
-//! AEAD 0x03/0x04（客户端自选，服务端照开），命令 0x01 TCP / 0x02 UDP。
-//! 裸 TCP 承载（无 TLS——VMess AEAD 封头即认证面）；TCP 经 duplex 明文桥
-//! 接 Flow（分块密面 ↔ 明文面，终止块/半关闭同 client relay 口径）；
-//! UDP 单连接单目标，双向逐数据报一块，无终止块语义。会话生命周期归
-//! `UdpSessionTable`（与 vless/socks5 同机制：粘滞决策、空闲回收；控制
-//! 流 = 裸 TCP 流本体，EOF 即吊销本关联键）。
+//! [padding][FNV1a32 BE]`: option is always 0x0D (AEAD chunking face), security only AEAD
+//! 0x03/0x04 (client's choice, server opens accordingly), command 0x01 TCP / 0x02 UDP.
+//! Bare TCP transport (no TLS — the VMess AEAD header is the auth face); TCP bridges to Flow
+//! through a plaintext duplex (chunked cipher face ↔ plaintext face, terminal chunk/half-close
+//! same as the client relay); UDP is one connection, one target, one chunk per datagram in both
+//! directions, with no terminal-chunk semantics. Session lifetime is owned by `UdpSessionTable`
+//! (same mechanism as vless/socks5: sticky decisions, idle reclaim; control stream = the bare
+//! TCP stream itself, EOF revokes this association key).
 
 use std::{
     collections::HashMap,
@@ -49,34 +52,35 @@ use crate::outbound::vmess::{
     RespHeaderKeys, VmessSecurity, AEAD_OVERHEAD, REQUEST_OPTION,
 };
 
-/// authID 时间窗（xray 口径 ±120s；防重放缓存按同窗修剪）
+/// authID time window (xray ±120s; replay cache pruned on the same window)
 const AUTH_WINDOW_SECS: i64 = 120;
 
-/// VMess UDP 关联面装配件：进程级会话表 + 出站连接器族（与 vless/socks5
-/// ASSOCIATE 同源共享，由 RuntimeBuilder 从 UdpAssociateService 抽出传入）
+/// VMess UDP association assembly: process-wide session table + egress connector family
+/// (shared with vless/socks5 ASSOCIATE, extracted from UdpAssociateService by RuntimeBuilder)
 #[derive(Clone)]
 pub struct VmessUdpParts {
     pub table: Arc<UdpSessionTable>,
     pub connector: Arc<dyn EgressUdpConnector>,
 }
 
-/// VMess 入口服务
+/// VMess ingress service
 #[derive(Clone)]
 pub struct VmessIngress {
     name: String,
     bind: String,
-    /// 认证基准：cmdKey = MD5(uuid ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21")
-    /// （与客户端 cmd_key_from_uuid 镜像互源）
+    /// Auth baseline: cmdKey = MD5(uuid ‖ "c48619fe-8f02-49e0-b9e9-edf763e17e21")
+    /// (mirrors the client cmd_key_from_uuid)
     cmd_key: [u8; 16],
-    /// UDP 关联面（None = udp 未启用——CMD 0x02 连接收束）
+    /// UDP association side (None = udp disabled — CMD 0x02 closes the connection)
     udp: Option<VmessUdpParts>,
-    /// fake-ip 池表（G1-10；None = 关闭，target 原样路由；TCP/UDP 两面共用）
+    /// fake-ip pool table (G1-10; None = disabled, target routed as-is; shared by TCP/UDP)
     fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
-    /// 防重放缓存：authID → 首见时间戳（同 authID 二次命中即收束；窗口外
-    /// 条目逐连接修剪，容量随窗口内连接速率有界）
+    /// Replay cache: authID → first-seen timestamp (a second hit on the same authID closes the
+    /// connection; out-of-window entries pruned per connection, capacity bounded by the
+    /// in-window connection rate)
     replay: Arc<StdMutex<HashMap<[u8; 16], i64>>>,
-    /// 周期回收任务随 UDP 面启用拉起（与 associate 服务各自 Once——多 UDP
-    /// 面并存时至多两路 sweep，幂等无害）
+    /// Periodic reclaimer started when the UDP side is enabled (separate Once from the associate
+    /// service — at most two sweeps when multiple UDP sides coexist, idempotent)
     reclaimer_once: Arc<Once>,
 }
 
@@ -88,10 +92,10 @@ impl VmessIngress {
         udp: Option<VmessUdpParts>,
         fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
     ) -> Result<Self> {
-        let id =
-            Uuid::parse_str(uuid.trim()).context("vmess 入口 uuid 非法（须为标准 UUID 形）")?;
+        let id = Uuid::parse_str(uuid.trim())
+            .context("vmess ingress uuid invalid (must be a standard UUID)")?;
         bind.parse::<SocketAddr>()
-            .with_context(|| format!("vmess 入口 bind 非法: {bind}"))?;
+            .with_context(|| format!("vmess ingress bind invalid: {bind}"))?;
         Ok(Self {
             name,
             bind,
@@ -103,21 +107,26 @@ impl VmessIngress {
         })
     }
 
-    /// 防重放判定：窗口外条目修剪后，同 authID 二次命中即点名拒绝
+    /// Replay check: after pruning out-of-window entries, a second hit on the same authID is
+    /// explicitly rejected
     fn check_replay(&self, auth_id: [u8; 16], ts: i64) -> Result<()> {
         let now = unix_now_secs()?;
-        let mut cache = self.replay.lock().expect("vmess 防重放缓存锁中毒");
+        let mut cache = self
+            .replay
+            .lock()
+            .expect("vmess replay cache lock poisoned");
         cache.retain(|_, t| now - *t <= AUTH_WINDOW_SECS);
         if cache.contains_key(&auth_id) {
-            bail!("vmess authID 重放（防重放缓存命中），连接收束");
+            bail!("vmess authID replay (replay cache hit), connection closed");
         }
         cache.insert(auth_id, ts);
         Ok(())
     }
 
-    /// TCP 命令（0x01）：响应头先出 → duplex 明文桥接 Flow（分块密面 ↔
-    /// 明文面）。上行空块 = 客户端半关闭 → 桥写侧 shutdown（flow 面见
-    /// EOF，上游收束传播）；下行上游 EOF = 终止块回送客户端。
+    /// TCP command (0x01): response header first → plaintext duplex bridge to Flow (chunked
+    /// cipher face ↔ plaintext face). Uplink empty chunk = client half-close → shutdown the
+    /// bridge write side (flow face sees EOF, upstream close propagates); downlink upstream
+    /// EOF = terminal chunk sent back to the client.
     async fn forward_tcp(
         ingress_node_name: &str,
         client_addr: SocketAddr,
@@ -127,15 +136,16 @@ impl VmessIngress {
         output: Arc<dyn FlowOutput>,
         fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
     ) -> Result<()> {
-        // 响应头先于中继（客户端 forward 读响应头后才双向搬运）；resp
-        // 密钥 = SHA256(reqKey/reqIV)[:16] 派生（NewClientSession 镜像）
+        // Response header precedes the relay (client forward reads the header before relaying);
+        // resp keys derived = SHA256(reqKey/reqIV)[:16] (NewClientSession mirror)
         let keys = RespHeaderKeys::derive(&req.req_key, &req.req_iv);
         let sealed_resp = seal_response_header(&keys, req.expect_v)?;
         let (mut rr, mut ww) = tokio::io::split(tcp);
         ww.write_all(&sealed_resp).await?;
         ww.flush().await?;
 
-        // 明文桥：flow 侧入 Flow.io（须明文），vmess 侧归本端两个泵
+        // Plaintext bridge: flow side goes into Flow.io (must be plaintext), vmess side feeds
+        // the two local pumps
         let (vmess_side, flow_side) = tokio::io::duplex(64 * 1024);
         let (mut vs_r, mut vs_w) = tokio::io::split(vmess_side);
 
@@ -155,7 +165,8 @@ impl VmessIngress {
             .annotations
             .insert("ingress.node".into(), ingress_node_name.to_string());
 
-        // fake-ip 回填（G1-10）：target 为池段假 IPv4 时反查原域名改写
+        // fake-ip backfill (G1-10): when target is a pool fake IPv4, reverse-resolve to the
+        // original domain
         if let Some(table) = fake_ip.as_ref() {
             if let Some(domain) = fake_ip::reverse_host(table, &host) {
                 metadata
@@ -177,26 +188,30 @@ impl VmessIngress {
         };
 
         let ctx = flow.context();
-        let decision = router.route(ctx).await.context("路由计算失败")?;
+        let decision = router
+            .route(ctx)
+            .await
+            .context("route computation failed")?;
         let out_task = tokio::spawn(async move { output.forward(decision, flow).await });
 
-        // 数据面密钥参数先行抽出（Copy 字段，两泵各持一份）
+        // Extract data-plane key params first (Copy fields; each pump keeps its own copy)
         let sec = req.security;
         let req_key = req.req_key;
         let req_iv = req.req_iv;
 
-        // 上行泵：分块密面 → 明文。退出时无条件收束桥写侧（无论正常半
-        // 关闭还是密面错误），flow 面见 EOF，下游不悬。
+        // Uplink pump: chunked cipher face → plaintext. On exit, unconditionally close the bridge
+        // write side (whether normal half-close or cipher-face error) so the flow face sees EOF
+        // and the downstream never hangs.
         let up = async move {
             let mut req_crypt = ChunkCrypt::new(sec, &req_key, &req_iv)?;
             let res: Result<()> = loop {
                 match read_chunk(&mut req_crypt, &mut rr).await {
                     Ok(plain) => {
                         if plain.is_empty() {
-                            break Ok(()); // 终止块：客户端半关闭
+                            break Ok(()); // terminal chunk: client half-close
                         }
                         if vs_w.write_all(&plain).await.is_err() {
-                            break Ok(()); // flow 侧已收束，静默退出
+                            break Ok(()); // flow side already closed, exit silently
                         }
                     }
                     Err(e) => break Err(e),
@@ -206,8 +221,9 @@ impl VmessIngress {
             res
         };
 
-        // 下行泵：明文 → 分块密面。上游 EOF → 终止块（客户端面 read_chunk
-        // 空明文即半关闭）；写侧死亡即收束（后续块无意义）。
+        // Downlink pump: plaintext → chunked cipher face. Upstream EOF → terminal chunk
+        // (client-side read_chunk treats empty plaintext as half-close); writer death closes the
+        // connection (further chunks are meaningless).
         let down = async move {
             let mut resp_crypt = ChunkCrypt::derive_response(sec, &req_key, &req_iv)?;
             let mut buf = vec![0u8; 16 * 1024];
@@ -220,7 +236,7 @@ impl VmessIngress {
                     .await
                     .is_err()
                 {
-                    break; // 客户端写侧死亡：关联收束
+                    break; // client write side dead: association closed
                 }
             }
             let _ = write_chunk(&mut resp_crypt, &mut ww, &[]).await;
@@ -230,17 +246,18 @@ impl VmessIngress {
         let (up_res, down_res) = tokio::join!(up, down);
         out_task
             .await
-            .context("出口任务中止")?
-            .context("出口转发失败")?;
+            .context("outbound task aborted")?
+            .context("outbound forward failed")?;
         up_res?;
         down_res?;
         Ok(())
     }
 
-    /// UDP 关联（CMD 0x02）：响应头（AEAD 双块）写出后进分块帧循环。单
-    /// 连接单目标——请求目标即本关联唯一目标，双向逐数据报一块（无终止
-    /// 块语义）。控制流 = 裸 TCP 流本体，EOF 即吊销本关联键（socks5 §2.5
-    /// 同语义）。
+    /// UDP association (CMD 0x02): after writing the response header (dual AEAD blocks), enter
+    /// the chunked frame loop. One connection, one target — the request target is this
+    /// association's only target, one chunk per datagram in both directions (no terminal-chunk
+    /// semantics). Control stream = the bare TCP stream itself, EOF revokes this association key
+    /// (same semantics as socks5 §2.5).
     async fn serve_association(
         &self,
         tcp: TcpStream,
@@ -248,9 +265,10 @@ impl VmessIngress {
         req: VmessReqHeader,
     ) -> Result<()> {
         let Some(parts) = self.udp.as_ref() else {
-            bail!("vmess UDP 关联面未启用（udp 门关闭），连接收束");
+            bail!("vmess UDP association face not enabled (udp gate closed), connection closed");
         };
-        // fake-ip 回填（G1-10 UDP 面）：请求目标为池段假 IPv4 时反查原域名
+        // fake-ip backfill (G1-10 UDP face): when the request target is a pool fake IPv4,
+        // reverse-resolve to the original domain
         let mut host = req.host.clone();
         if let Some(t) = self.fake_ip.as_ref() {
             if let Some(domain) = fake_ip::reverse_host(t, &host) {
@@ -263,8 +281,9 @@ impl VmessIngress {
             proto: TargetProto::Udp,
         };
 
-        // 响应头先于帧循环（客户端 associate 于 UDP 路径亦先读响应头再进
-        // 块解析）；密钥面与 TCP 同源（reqKey/reqIV 派生）
+        // Response header before the frame loop (the client associate also reads the header
+        // before entering chunk parsing on the UDP path); key face same as TCP (reqKey/reqIV
+        // derivation)
         let keys = RespHeaderKeys::derive(&req.req_key, &req.req_iv);
         let sealed_resp = seal_response_header(&keys, req.expect_v)?;
         let (mut rr, mut ww) = tokio::io::split(tcp);
@@ -276,13 +295,14 @@ impl VmessIngress {
 
         let uplink = uplink_loop(parts, &mut rr, &writer, peer, &target, &metrics, req).await;
 
-        // 控制流终止 → 吊销本关联键（关下行 → 摘映射 → 计数在表侧）
+        // Control stream ended → revoke this association key (close downlink → unbind mapping →
+        // counting happens table-side)
         let revoked = parts.table.force_revoke(&key);
         tracing::debug!(
             target: "rillane::vmess_udp",
             client = %peer,
             revoked,
-            "vmess UDP 关联收束"
+            "vmess UDP association closed"
         );
         uplink
     }
@@ -296,30 +316,36 @@ impl VmessIngress {
     ) -> Result<()> {
         let _ = tcp.set_nodelay(true);
 
-        // 封头第一段：authID(16) ‖ 长度块 AEAD(18) ‖ connNonce(8) = 42B
+        // Header first stage: authID(16) ‖ length block AEAD(18) ‖ connNonce(8) = 42B
         let mut head = [0u8; 42];
-        tcp.read_exact(&mut head).await.context("vmess 封头读取")?;
+        tcp.read_exact(&mut head)
+            .await
+            .context("vmess header read")?;
         let (pay_len, auth_id, conn_nonce) = open_vmess_header_len_block(&self.cmd_key, &head)
-            .context("vmess 封头长度块开面失败（凭据不匹配或线形非法）")?;
+            .context(
+                "vmess header length block open failed (credential mismatch or illegal wire shape)",
+            )?;
 
-        // authID 三重门：CRC 快筛（非本凭据派生即拒）→ ±120s 窗 → 防重放
-        let ts = auth_id_timestamp(&self.cmd_key, &auth_id).context("vmess authID 快筛失败")?;
+        // authID triple gate: CRC quick filter (not derived from this credential → reject) →
+        // ±120s window → replay check
+        let ts = auth_id_timestamp(&self.cmd_key, &auth_id)
+            .context("vmess authID quick filter failed")?;
         let now = unix_now_secs()?;
         if (now - ts).abs() > AUTH_WINDOW_SECS {
             bail!(
-                "vmess authID 时间戳越窗（±{}s），连接收束",
+                "vmess authID timestamp out of window (±{}s), connection closed",
                 AUTH_WINDOW_SECS
             );
         }
         self.check_replay(auth_id, ts)?;
 
-        // 封头第二段：头块 AEAD（密文 ‖ tag）
+        // Header second stage: header block AEAD (ciphertext ‖ tag)
         let mut pay_sealed = vec![0u8; pay_len + AEAD_OVERHEAD];
         tcp.read_exact(&mut pay_sealed)
             .await
-            .context("vmess 封头头块读取")?;
+            .context("vmess header pay block read")?;
         let plain = open_vmess_header_pay_block(&self.cmd_key, &auth_id, &conn_nonce, &pay_sealed)
-            .context("vmess 封头头块开面失败（凭据不匹配）")?;
+            .context("vmess header pay block open failed (credential mismatch)")?;
         let req = parse_request_header(&plain)?;
 
         match req.command {
@@ -336,67 +362,68 @@ impl VmessIngress {
                 .await
             }
             0x02 => self.serve_association(tcp, peer, req).await,
-            other => bail!("vmess 未知命令: {other}"),
+            other => bail!("vmess unknown command: {other}"),
         }
     }
 }
 
-/// 解析后的明文请求头（parse_request_header 产出；数据面密钥/IV/V 由
-/// TCP/UDP 两路共用）
+/// Parsed plaintext request header (produced by parse_request_header; data-plane key/IV/V are
+/// shared by the TCP/UDP paths)
 #[derive(Clone, Debug)]
 struct VmessReqHeader {
     req_iv: [u8; 16],
     req_key: [u8; 16],
-    /// 响应认证字节（客户端 shuffle 字节，响应头须原样回声）
+    /// Response auth byte (client shuffle byte; the response header must echo it unchanged)
     expect_v: u8,
     security: VmessSecurity,
     host: String,
     port: u16,
-    /// 已过三重门后的命令（0x01 TCP / 0x02 UDP）
+    /// Command after the triple gate (0x01 TCP / 0x02 UDP)
     command: u8,
 }
 
-/// 明文请求头解析（严格形）：40B 固定段 + ATYP 地址段 + padding + FNV1a32。
-/// 任一越界/不支持组合点名拒绝（RIL-137 验收：不支持组合明确拒绝）。
+/// Plaintext request header parsing (strict shape): 40B fixed segment + ATYP address segment +
+/// padding + FNV1a32. Any out-of-range/unsupported combination is explicitly rejected
+/// (RIL-137 acceptance: unsupported combinations are clearly refused).
 fn parse_request_header(plain: &[u8]) -> Result<VmessReqHeader> {
-    // 最小形：40B 固定头 + ATYP(1) + v4 地址(4) + FNV(4)（padding 可为 0）
+    // Minimal shape: 40B fixed header + ATYP(1) + v4 address(4) + FNV(4) (padding may be 0)
     if plain.len() < 49 {
-        bail!("vmess 请求头过短: {} 字节", plain.len());
+        bail!("vmess request header too short: {} bytes", plain.len());
     }
     if plain[0] != 0x01 {
         bail!(
-            "vmess 协议版本不支持（仅 0x01，legacy 面未交付）: {}",
+            "vmess protocol version unsupported (only 0x01, legacy face not delivered): {}",
             plain[0]
         );
     }
     let n = plain.len();
     let checksum = u32::from_be_bytes([plain[n - 4], plain[n - 3], plain[n - 2], plain[n - 1]]);
     if fnv1a32(&plain[..n - 4]) != checksum {
-        bail!("vmess 请求头 FNV1a32 校验不过");
+        bail!("vmess request header FNV1a32 check failed");
     }
     let option = plain[34];
     if option != REQUEST_OPTION {
         bail!(
-            "vmess 入站仅交付 AEAD 分块面 option=0x0D（ChunkStream|ChunkMasking|\
-             GlobalPadding），实际 0x{option:02X}"
+            "vmess ingress only delivers the AEAD chunking face option=0x0D (ChunkStream|ChunkMasking|\
+             GlobalPadding), got 0x{option:02X}"
         );
     }
-    // sec 字节：低 4bit security，高 4bit padding 长度
+    // sec byte: low 4 bits security, high 4 bits padding length
     let security = VmessSecurity::from_header_byte(plain[35] & 0x0F)?;
     let pad_len = (plain[35] >> 4) as usize;
     let command = plain[37];
     if command != 0x01 && command != 0x02 {
-        bail!("vmess 命令不支持（0x01 TCP / 0x02 UDP）: {command}");
+        bail!("vmess command unsupported (0x01 TCP / 0x02 UDP): {command}");
     }
     let port = u16::from_be_bytes([plain[38], plain[39]]);
-    let body_end = n - 4; // FNV 尾段之前
+    let body_end = n - 4; // before the FNV tail
 
     let mut off = 40;
     let host = match plain[off] {
         0x01 => {
             off += 1;
             if off + 4 > body_end {
-                bail!("vmess 请求头地址段越界");
+                bail!("vmess request header address segment out of bounds");
             }
             let host = std::net::Ipv4Addr::from([
                 plain[off],
@@ -411,10 +438,11 @@ fn parse_request_header(plain: &[u8]) -> Result<VmessReqHeader> {
         0x02 => {
             let l = *plain
                 .get(off + 1)
-                .ok_or_else(|| anyhow!("vmess 请求头地址段越界"))? as usize;
+                .ok_or_else(|| anyhow!("vmess request header address segment out of bounds"))?
+                as usize;
             off += 2;
             if off + l > body_end {
-                bail!("vmess 请求头地址段越界");
+                bail!("vmess request header address segment out of bounds");
             }
             let host = String::from_utf8_lossy(&plain[off..off + l]).into_owned();
             off += l;
@@ -423,25 +451,25 @@ fn parse_request_header(plain: &[u8]) -> Result<VmessReqHeader> {
         0x03 => {
             off += 1;
             if off + 16 > body_end {
-                bail!("vmess 请求头地址段越界");
+                bail!("vmess request header address segment out of bounds");
             }
-            let seg: [u8; 16] = plain[off..off + 16].try_into().expect("v6 段");
+            let seg: [u8; 16] = plain[off..off + 16].try_into().expect("v6 segment");
             let host = std::net::Ipv6Addr::from(seg).to_string();
             off += 16;
             host
         }
-        other => bail!("vmess 请求地址类型未知: {other}"),
+        other => bail!("vmess request address type unknown: {other}"),
     };
     if off + pad_len != body_end {
         bail!(
-            "vmess 请求头 padding 段长度不符（声明 {pad_len}，实余 {}）",
-            body_end - off
+            "vmess request header padding segment length mismatch (declared {pad_len}, {remaining} remaining)",
+            remaining = body_end - off
         );
     }
 
     Ok(VmessReqHeader {
-        req_iv: plain[1..17].try_into().expect("reqIV 段"),
-        req_key: plain[17..33].try_into().expect("reqKey 段"),
+        req_iv: plain[1..17].try_into().expect("reqIV segment"),
+        req_key: plain[17..33].try_into().expect("reqKey segment"),
         expect_v: plain[33],
         security,
         host,
@@ -454,7 +482,7 @@ fn unix_now_secs() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
 }
 
-/// anyhow 链上找 io UnexpectedEof（read_exact 的帧边界收束口径）
+/// Search the anyhow chain for an io UnexpectedEof (frame-boundary close from read_exact)
 fn is_eof(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
@@ -481,8 +509,8 @@ impl IngressEndpoint for VmessIngress {
         router: Arc<dyn FlowRouter>,
         output: Arc<dyn FlowOutput>,
     ) -> Result<()> {
-        // 会话回收任务随 UDP 面启用即拉起（纯 VMess 入口无 ASSOCIATE，
-        // 无人代拉；重复 sweep 幂等）
+        // The session reclaimer task starts as soon as the UDP face is enabled (a pure VMess
+        // ingress has no ASSOCIATE caller to pull it in on demand; repeated sweeps are idempotent)
         if let Some(parts) = self.udp.as_ref() {
             let table = Arc::clone(&parts.table);
             let once = Arc::clone(&self.reclaimer_once);
@@ -493,11 +521,11 @@ impl IngressEndpoint for VmessIngress {
 
         let listener = TcpListener::bind(&self.bind)
             .await
-            .with_context(|| format!("无法监听 {}", self.bind))?;
+            .with_context(|| format!("cannot listen on {}", self.bind))?;
         tracing::info!(
             target: "rillane::vmess",
             bind = %self.bind,
-            "VMess 入口启动"
+            "VMess ingress started"
         );
 
         loop {
@@ -514,7 +542,7 @@ impl IngressEndpoint for VmessIngress {
                         target: "rillane::vmess",
                         client = %peer,
                         error = %err,
-                        "VMess 连接处理失败"
+                        "VMess connection handling failed"
                     );
                 }
             });
@@ -523,8 +551,9 @@ impl IngressEndpoint for VmessIngress {
     }
 }
 
-/// 上行循环：逐数据报一块（分块密面 → 明文）→ 会话表快/慢路径（与 vless
-/// uplink 同构；目标恒为关联时绑定的单目标）。控制流 EOF 即帧边界收束。
+/// Uplink loop: one chunk per datagram (chunked cipher face → plaintext) → session-table
+/// fast/slow path (same shape as the vless uplink; the target is always the single target
+/// bound at association time). Control-flow EOF means frame-boundary close.
 async fn uplink_loop(
     parts: &VmessUdpParts,
     rr: &mut tokio::io::ReadHalf<TcpStream>,
@@ -539,24 +568,24 @@ async fn uplink_loop(
     loop {
         let plain = match read_chunk(&mut req_crypt, rr).await {
             Ok(p) => p,
-            Err(e) if is_eof(&e) => return Ok(()), // 干净 EOF：帧边界收束
+            Err(e) if is_eof(&e) => return Ok(()), // clean EOF: frame-boundary close
             Err(e) => return Err(e),
         };
         if plain.is_empty() {
-            continue; // UDP 面无终止块语义：空块容忍跳过
+            continue; // the UDP face has no terminating-chunk semantics: empty chunks are tolerated and skipped
         }
         bump(&metrics.uplink_packets);
         let data = Bytes::copy_from_slice(&plain);
 
-        // 快路径：命中映射直接发
+        // Fast path: mapping hit → send directly
         match parts.table.forward_up(&key, target, data.clone()).await {
             UpResult::Sent => continue,
             UpResult::Dropped {
                 reason: DropReason::ShuttingDown,
-            } => bail!("会话表收束，vmess UDP 关联终止"),
+            } => bail!("session table closing, vmess UDP association terminated"),
             _ => {}
         }
-        // 慢路径：resolve（容量/路由门）→ associate → bind → 下行任务 → 发送
+        // Slow path: resolve (capacity/routing gate) → associate → bind → downlink task → send
         if let Err(e) = slow_path(
             parts,
             writer,
@@ -575,7 +604,7 @@ async fn uplink_loop(
                 client = %peer,
                 target = %target.host,
                 error = %e,
-                "UDP 慢路径失败，数据报丢弃"
+                "UDP slow path failed, datagram dropped"
             );
         }
     }
@@ -594,22 +623,23 @@ async fn slow_path(
 ) -> Result<()> {
     let sref = parts.table.resolve(key, target).await?;
     if !sref.has_mapping(target) {
-        // 关联时机：首包路由决策产出后、映射创建处（relay-path §4.1）
+        // Association timing: after the first packet's routing decision is produced, at mapping
+        // creation (relay-path §4.1)
         let ctx = FlowContext {
             id: *sref.id(),
             target: target.clone(),
             metadata: FlowMetadata::default(),
         };
-        let decision = sref
-            .decision()
-            .ok_or_else(|| anyhow!("会话缺少路由决策（resolve 应已产出）"))?;
+        let decision = sref.decision().ok_or_else(|| {
+            anyhow!("session lacks a routing decision (resolve should have produced one)")
+        })?;
         let relay = parts
             .connector
             .associate(ctx, &decision)
             .await
-            .context("出站 UDP 关联失败")?;
+            .context("outbound UDP association failed")?;
         sref.bind_mapping(target, relay).await?;
-        // 按会话摘下行通道 → vmess 块沿裸 TCP 流回送客户端
+        // Take the session's downlink channel → vmess chunks are echoed to the client over the raw TCP stream
         if let Some(rx) = sref.take_downlink_rx().await {
             let writer = Arc::clone(writer);
             let metrics = Arc::clone(metrics);
@@ -618,15 +648,16 @@ async fn slow_path(
     }
     match sref.send_up(target, data).await {
         UpResult::Sent => Ok(()),
-        // Miss：映射刚被策略吊销——本包丢弃，下一包重新关联
+        // Miss: the mapping was just revoked by policy — drop this packet, re-associate on the next
         UpResult::Miss => Ok(()),
-        UpResult::Dropped { .. } => Ok(()), // 已在表侧计数，UDP 静默丢弃语义
+        UpResult::Dropped { .. } => Ok(()), // already counted on the table side; UDP silent-drop semantics
     }
 }
 
-/// 下行任务：会话下行通道 → 逐数据报一块（append_chunk 拼帧）沿裸 TCP 流
-/// 回送客户端（单目标关联：块不携地址段，客户端按关联时目标对齐；UDP 面
-/// 无终止块语义，通道收束即流收束）
+/// Downlink task: session downlink channel → one chunk per datagram (append_chunk framing)
+/// echoed to the client over the raw TCP stream (single-target association: chunks carry no
+/// address segment, the client aligns on the association-time target; the UDP face has no
+/// terminating-chunk semantics — channel close is stream close)
 async fn downlink_loop(
     writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<TcpStream>>>,
     mut rx: tokio::sync::mpsc::Receiver<DownlinkPacket>,
@@ -634,8 +665,8 @@ async fn downlink_loop(
     metrics: Arc<UdpIngressMetrics>,
     req: VmessReqHeader,
 ) {
-    // resp 密钥面沿连接续用（counter/SHAKE 状态逐块推进，与客户端读侧
-    // derive_response 镜像互源）
+    // The resp key face continues along the connection (counter/SHAKE state advances per chunk,
+    // mirroring the client read side's derive_response)
     let mut resp_crypt = match ChunkCrypt::derive_response(req.security, &req.req_key, &req.req_iv)
     {
         Ok(c) => c,
@@ -644,7 +675,7 @@ async fn downlink_loop(
                 target: "rillane::vmess_udp",
                 client = %client,
                 error = %e,
-                "响应密钥面构造失败，下行收束"
+                "response key face construction failed, downlink closing"
             );
             return;
         }
@@ -670,9 +701,9 @@ async fn downlink_loop(
                     target: "rillane::vmess_udp",
                     client = %client,
                     error = %e,
-                    "下行发送失败"
+                    "downlink send failed"
                 );
-                break; // 写侧死亡：关联收束，后续帧无意义
+                break; // write side died: association closes, further frames are pointless
             }
         }
     }
@@ -684,13 +715,13 @@ mod tests {
 
     use crate::outbound::vmess::build_request_header_bytes;
 
-    /// UUID/bind 装配期校验：非法形点名拒绝；合法形入基
+    /// UUID/bind assembly-time validation: illegal shapes explicitly rejected; legal shapes admitted
     #[test]
     fn uuid_and_bind_validated_at_assembly() {
         let Err(err) =
             VmessIngress::new("t".into(), "127.0.0.1:0".into(), "not-a-uuid", None, None)
         else {
-            panic!("非法 uuid 必须拒绝");
+            panic!("illegal uuid must be rejected");
         };
         assert!(err.to_string().contains("uuid"), "{err}");
 
@@ -701,7 +732,7 @@ mod tests {
             None,
             None,
         ) else {
-            panic!("非法 bind 必须拒绝");
+            panic!("illegal bind must be rejected");
         };
         assert!(err.to_string().contains("bind"), "{err}");
 
@@ -712,13 +743,14 @@ mod tests {
             None,
             None,
         )
-        .expect("合法装配");
-        // cmdKey 与客户端 cmd_key_from_uuid 镜像互源（同 uuid 同键）
-        let id = Uuid::parse_str("b831381d-6324-4d2a-b1e7-1bf75a1db7b3").expect("样本 uuid");
+        .expect("legal assembly");
+        // cmdKey mirrors the client's cmd_key_from_uuid (same uuid → same key)
+        let id = Uuid::parse_str("b831381d-6324-4d2a-b1e7-1bf75a1db7b3").expect("sample uuid");
         assert_eq!(ing.cmd_key, cmd_key_from_uuid(id.as_bytes()));
     }
 
-    /// 防重放缓存：同 authID 窗内二次命中即拒；窗口外条目修剪后放行
+    /// Anti-replay cache: a second hit on the same authID inside the window is rejected;
+    /// out-of-window entries are pruned and then admitted
     #[test]
     fn replay_cache_refuses_duplicates_and_prunes_window() {
         let ing = VmessIngress::new(
@@ -728,35 +760,40 @@ mod tests {
             None,
             None,
         )
-        .expect("装配");
-        let now = unix_now_secs().expect("时钟");
+        .expect("assembly");
+        let now = unix_now_secs().expect("clock");
         let a = [7u8; 16];
         let b = [9u8; 16];
 
-        ing.check_replay(a, now).expect("首见放行");
-        let err = ing.check_replay(a, now).expect_err("重放必须拒绝");
-        assert!(err.to_string().contains("重放"), "{err}");
+        ing.check_replay(a, now).expect("first sight admitted");
+        let err = ing
+            .check_replay(a, now)
+            .expect_err("replay must be rejected");
+        assert!(err.to_string().contains("replay"), "{err}");
 
-        // 另一 authID 同窗放行
-        ing.check_replay(b, now).expect("不同 authID 放行");
+        // A different authID is admitted within the same window
+        ing.check_replay(b, now).expect("different authID admitted");
 
-        // 窗口外条目修剪：以旧时间戳入基的 a 在下次修剪时清出，再入放行
+        // Out-of-window pruning: a, admitted under an old timestamp, is swept out on the next
+        // prune and then admitted again
         let old = now - AUTH_WINDOW_SECS - 1;
         let c = [11u8; 16];
         ing.check_replay(c, old)
-            .expect("旧戳入基（窗校验在 handle_conn 层）");
-        ing.check_replay(c, now).expect("窗外面目已修剪，放行");
+            .expect("admitted under old timestamp (window check lives in the handle_conn layer)");
+        ing.check_replay(c, now)
+            .expect("out-of-window entry pruned, admitted");
     }
 
-    /// FNV 重算（测试造变形头用：改字节后校验和须同步重算才可越过 FNV 门）
+    /// FNV recomputation (tests craft a deformed header: after mutating a byte the checksum must
+    /// be recomputed in lockstep to pass the FNV gate)
     fn fix_fnv(plain: &mut [u8]) {
         let n = plain.len();
         let c = fnv1a32(&plain[..n - 4]);
         plain[n - 4..].copy_from_slice(&c.to_be_bytes());
     }
 
-    /// 请求头解码三形态（v4/域名/v6）+ 字段回读（与客户端
-    /// build_request_header_bytes 编码镜像互源）
+    /// Request-header decoding of the three address forms (v4/domain/v6) + field read-back
+    /// (mirrors the client's build_request_header_bytes encoder)
     #[test]
     fn request_header_decode_three_addr_forms() {
         let req_iv = *b"0011223344556677";
@@ -773,8 +810,8 @@ mod tests {
             8080,
             0x01,
         )
-        .expect("编码");
-        let req = parse_request_header(&plain).expect("v4 解码");
+        .expect("encode");
+        let req = parse_request_header(&plain).expect("v4 decode");
         assert_eq!(req.host, "203.0.113.9");
         assert_eq!(req.port, 8080);
         assert_eq!(req.expect_v, 0x5A);
@@ -783,7 +820,7 @@ mod tests {
         assert_eq!(req.req_iv, req_iv);
         assert_eq!(req.req_key, req_key);
 
-        // 域名 + padding + ChaCha
+        // domain + padding + ChaCha
         let plain = build_request_header_bytes(
             &req_iv,
             &req_key,
@@ -794,8 +831,8 @@ mod tests {
             53,
             0x02,
         )
-        .expect("编码");
-        let req = parse_request_header(&plain).expect("域名解码");
+        .expect("encode");
+        let req = parse_request_header(&plain).expect("domain decode");
         assert_eq!(req.host, "echo.test");
         assert_eq!(req.port, 53);
         assert_eq!(req.expect_v, 0x11);
@@ -813,13 +850,14 @@ mod tests {
             443,
             0x01,
         )
-        .expect("编码");
-        let req = parse_request_header(&plain).expect("v6 解码");
+        .expect("encode");
+        let req = parse_request_header(&plain).expect("v6 decode");
         assert_eq!(req.host, "2001:db8::9");
         assert_eq!(req.port, 443);
     }
 
-    /// 不支持组合点名拒绝：版本/FNV/option/security/命令/ATYP/越界/padding
+    /// Unsupported combinations explicitly refused: version/FNV/option/security/command/ATYP/
+    /// out-of-bounds/padding
     #[test]
     fn request_header_named_refusals() {
         let req_iv = *b"0011223344556677";
@@ -835,67 +873,67 @@ mod tests {
                 443,
                 0x01,
             )
-            .expect("编码")
+            .expect("encode")
         };
 
-        // 过短
-        let err = parse_request_header(&[0u8; 10]).expect_err("过短必须拒绝");
-        assert!(err.to_string().contains("过短"), "{err}");
+        // too short
+        let err = parse_request_header(&[0u8; 10]).expect_err("too short must be refused");
+        assert!(err.to_string().contains("too short"), "{err}");
 
-        // 版本
+        // version
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain[0] = 0x02;
-        let err = parse_request_header(&plain).expect_err("版本必须拒绝");
-        assert!(err.to_string().contains("版本"), "{err}");
+        let err = parse_request_header(&plain).expect_err("version must be refused");
+        assert!(err.to_string().contains("protocol version"), "{err}");
 
-        // FNV（改载荷不重算校验和）
+        // FNV (mutate payload without recomputing the checksum)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         let n = plain.len();
         plain[10] ^= 0xFF;
-        let err = parse_request_header(&plain).expect_err("FNV 必须拒绝");
+        let err = parse_request_header(&plain).expect_err("FNV must be refused");
         assert!(err.to_string().contains("FNV1a32"), "{err}");
         let _ = n;
 
-        // option（非 0x0D，重算 FNV 越过 FNV 门）
+        // option (not 0x0D, recompute FNV to pass the FNV gate)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain[34] = 0x05;
         fix_fnv(&mut plain);
-        let err = parse_request_header(&plain).expect_err("option 必须拒绝");
+        let err = parse_request_header(&plain).expect_err("option must be refused");
         assert!(err.to_string().contains("0x0D"), "{err}");
 
-        // security（legacy 0x02，重算 FNV）
+        // security (legacy 0x02, recompute FNV)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain[35] = (plain[35] & 0xF0) | 0x02;
         fix_fnv(&mut plain);
-        let err = parse_request_header(&plain).expect_err("security 必须拒绝");
+        let err = parse_request_header(&plain).expect_err("security must be refused");
         assert!(err.to_string().contains("security"), "{err}");
 
-        // 命令（0x03，重算 FNV）
+        // command (0x03, recompute FNV)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain[37] = 0x03;
         fix_fnv(&mut plain);
-        let err = parse_request_header(&plain).expect_err("命令必须拒绝");
-        assert!(err.to_string().contains("命令"), "{err}");
+        let err = parse_request_header(&plain).expect_err("command must be refused");
+        assert!(err.to_string().contains("command"), "{err}");
 
-        // ATYP 未知（重算 FNV）
+        // ATYP unknown (recompute FNV)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain[40] = 0x09;
         fix_fnv(&mut plain);
-        let err = parse_request_header(&plain).expect_err("ATYP 必须拒绝");
-        assert!(err.to_string().contains("地址类型未知"), "{err}");
+        let err = parse_request_header(&plain).expect_err("ATYP must be refused");
+        assert!(err.to_string().contains("address type unknown"), "{err}");
 
-        // 地址段越界（域名长度声明越尾，重算 FNV）
+        // address segment out of bounds (domain length declared past the tail, recompute FNV)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain[41] = 0x7F;
         fix_fnv(&mut plain);
-        let err = parse_request_header(&plain).expect_err("越界必须拒绝");
-        assert!(err.to_string().contains("越界"), "{err}");
+        let err = parse_request_header(&plain).expect_err("out of bounds must be refused");
+        assert!(err.to_string().contains("out of bounds"), "{err}");
 
-        // padding 段长度不符（追加脏字节后重算 FNV）
+        // padding segment length mismatch (append a dirty byte, recompute FNV)
         let mut plain = base(VmessSecurity::Aes128Gcm);
         plain.insert(plain.len() - 4, 0xAA);
         fix_fnv(&mut plain);
-        let err = parse_request_header(&plain).expect_err("padding 必须拒绝");
+        let err = parse_request_header(&plain).expect_err("padding must be refused");
         assert!(err.to_string().contains("padding"), "{err}");
     }
 }

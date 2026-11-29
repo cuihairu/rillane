@@ -49,7 +49,10 @@ fn ss_method_rejected_at_construction() {
         Err(e) => e,
         Ok(_) => panic!("无效加密方法应构建失败"),
     };
-    assert!(format!("{err:#}").contains("不支持的加密方法"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("unsupported cipher method"),
+        "{err:#}"
+    );
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
-//! 出口协议实现
+//! Egress protocol implementations
 //!
-//! 提供各种出口协议的客户端连接器实现。
+//! Client connector implementations for various egress protocols.
 
 mod anytls;
 mod cloudflared;
@@ -35,8 +35,9 @@ mod vless_packet;
 pub(crate) mod vmess;
 mod ws;
 mod xhttp;
-// android / armv7-ohos：defguard_boringtun 无平台支撑（见 wireguard_stub.rs 头注）——
-// 实现剥离为恒 Err 桩，类型名保形使 runtime 侧零改动
+// android / armv7-ohos: defguard_boringtun has no platform support (see
+// wireguard_stub.rs header note) — the implementation is stripped to a stub
+// that always errs, with type names kept in shape so the runtime side needs no changes
 #[cfg(not(any(
     target_os = "android",
     all(target_os = "linux", target_env = "ohos", target_arch = "arm")
@@ -99,5 +100,5 @@ pub use wireguard_stub::{WireguardConnector, WireguardUdpConnector};
 
 use std::sync::Arc;
 
-/// 出口连接器的类型别名
+/// Type alias for egress connectors
 pub type DynEgressConnector = Arc<dyn rillane_core::EgressConnector>;

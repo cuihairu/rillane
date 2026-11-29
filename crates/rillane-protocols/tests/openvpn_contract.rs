@@ -686,7 +686,7 @@ async fn mirror_missing_ca_is_named() {
     };
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("CA 证书缺失") || msg.contains("ca_pem"),
+        msg.contains("CA certificate missing") || msg.contains("ca_pem"),
         "CA 缺失应具名：{msg}"
     );
 }
@@ -701,7 +701,7 @@ async fn mirror_udp_flow_is_named_refused() {
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("TCP 应用面") || msg.contains("UDP"),
+        msg.contains("TCP application plane") || msg.contains("UDP"),
         "UDP 应具名拒绝：{msg}"
     );
     assert_eq!(

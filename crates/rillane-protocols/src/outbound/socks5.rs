@@ -1,5 +1,5 @@
-//! SOCKS5 出口连接器实现（TCP 隧道经 tokio-socks；UDP ASSOCIATE 自写——
-//! tokio-socks 0.5.2 无 UDP 面，选库结论见 protocol-backends.md#socks5）
+//! SOCKS5 egress connector (TCP tunnel via tokio-socks; UDP ASSOCIATE self-written —
+//! tokio-socks 0.5.2 has no UDP face; library selection rationale in protocol-backends.md#socks5)
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_socks::tcp::Socks5Stream;
 
-/// SOCKS5 代理出口连接器
+/// SOCKS5 proxy egress connector
 pub struct Socks5Connector {
     server: String,
     port: u16,
@@ -58,20 +58,20 @@ impl EgressConnector for Socks5Connector {
             id = %flow.id.as_uuid(),
             %target,
             proxy = %proxy_addr,
-            "通过 SOCKS5 代理连接"
+            "connecting via SOCKS5 proxy"
         );
 
-        // 建立 SOCKS5 连接
+        // Establish SOCKS5 connection
         let mut outbound = if let (Some(user), Some(pass)) =
             (self.username.as_ref(), self.password.as_ref())
         {
             Socks5Stream::connect_with_password(proxy_addr.as_str(), target.as_str(), user, pass)
                 .await
-                .with_context(|| format!("SOCKS5 代理连接失败: {}", proxy_addr))?
+                .with_context(|| format!("SOCKS5 proxy connection failed: {}", proxy_addr))?
         } else {
             Socks5Stream::connect(proxy_addr.as_str(), target.as_str())
                 .await
-                .with_context(|| format!("SOCKS5 代理连接失败: {}", proxy_addr))?
+                .with_context(|| format!("SOCKS5 proxy connection failed: {}", proxy_addr))?
         };
 
         let (up, down) = tokio::io::copy_bidirectional_with_sizes(
@@ -81,7 +81,7 @@ impl EgressConnector for Socks5Connector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("双向转发失败")?;
+        .context("bidirectional forwarding failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -91,13 +91,13 @@ impl EgressConnector for Socks5Connector {
 }
 
 // ---------------------------------------------------------------------------
-// 出站 UDP ASSOCIATE（RIL-132，RFC 1928 §6/§7）
+// Outbound UDP ASSOCIATE (RIL-132, RFC 1928 §6/§7)
 // ---------------------------------------------------------------------------
 
-/// SOCKS5 UDP 出站连接器：TCP 控制信道上完成方法协商与 UDP ASSOCIATE，
-/// 数据报按 RFC 1928 §7 帧头（RSV/FRAG/ATYP/ADDR/PORT）收发。
-/// tokio-socks 只覆盖 TCP 面——UDP 面按选库结论自写（评估记录
-/// protocol-backends.md#socks5：0.5.2 源码无 udp 模块）。
+/// SOCKS5 UDP egress connector: method negotiation and UDP ASSOCIATE over the
+/// TCP control channel, datagrams framed/sent per RFC 1928 §7 (RSV/FRAG/ATYP/ADDR/PORT).
+/// tokio-socks only covers the TCP side — the UDP side is self-written per the
+/// library selection (recorded in protocol-backends.md#socks5: 0.5.2 source has no udp module).
 pub struct Socks5UdpConnector {
     server: String,
     port: u16,
@@ -106,7 +106,7 @@ pub struct Socks5UdpConnector {
 }
 
 impl Socks5UdpConnector {
-    /// 从已构建的 TCP 连接器复用同一节点配置（地址/凭据两侧一致）
+    /// Reuse the same node config from an already-built TCP connector (address/credentials consistent on both sides)
     pub fn from_connector(conn: &Socks5Connector) -> Self {
         Self {
             server: conn.server.clone(),
@@ -120,31 +120,32 @@ impl Socks5UdpConnector {
         format!("{}:{}", self.server, self.port)
     }
 
-    /// TCP 控制信道：方法协商（RFC 1928 §3）+ UDP ASSOCIATE（§6）。
-    /// 返回控制流与对端中继端点（BND.ADDR/BND.PORT；BND 不指定时取控制
-    /// 信道落地地址——RFC 1928 §7「以客户端连代理所用地址为准」，RIL-154
-    /// 同面收口：不再解析服务器地址取首址）。
+    /// TCP control channel: method negotiation (RFC 1928 §3) + UDP ASSOCIATE (§6).
+    /// Returns the control stream and peer relay endpoint (BND.ADDR/BND.PORT;
+    /// when BND is unspecified, uses the control channel's landed address —
+    /// RFC 1928 §7 "use the address the client used to connect to the proxy";
+    /// RIL-154 aligns this face: no longer resolves server address for a first address).
     async fn associate_control(&self) -> Result<(TcpStream, SocketAddr)> {
         let proxy_addr = self.proxy_addr();
-        let mut control = TcpStream::connect(&proxy_addr)
-            .await
-            .with_context(|| format!("SOCKS5 UDP 控制连接失败（server={proxy_addr}）"))?;
+        let mut control = TcpStream::connect(&proxy_addr).await.with_context(|| {
+            format!("SOCKS5 UDP control connection failed (server={proxy_addr})")
+        })?;
 
-        // 方法协商：有凭据选 0x02（RFC 1929 用户/密码），否则 0x00
+        // Method negotiation: 0x02 with credentials (RFC 1929 user/password), else 0x00
         let want_auth = self.username.is_some() && self.password.is_some();
         let method = if want_auth { 0x02u8 } else { 0x00u8 };
         control
             .write_all(&[0x05, 0x01, method])
             .await
-            .context("SOCKS5 方法协商写入失败")?;
+            .context("SOCKS5 method negotiation write failed")?;
         let mut method_reply = [0u8; 2];
         control
             .read_exact(&mut method_reply)
             .await
-            .context("SOCKS5 方法协商应答缺失")?;
+            .context("SOCKS5 method negotiation reply missing")?;
         if method_reply[1] != method {
             return Err(anyhow!(
-                "SOCKS5 代理未接受选择的方法（请求 {method:#04x}，应答 {:#04x}）",
+                "SOCKS5 proxy did not accept the selected method (request {method:#04x}, reply {:#04x})",
                 method_reply[1]
             ));
         }
@@ -159,44 +160,55 @@ impl Socks5UdpConnector {
             req.extend_from_slice(user.as_bytes());
             req.push(pass.len() as u8);
             req.extend_from_slice(pass.as_bytes());
-            control.write_all(&req).await.context("认证写入失败")?;
+            control
+                .write_all(&req)
+                .await
+                .context("authentication write failed")?;
             let mut auth_reply = [0u8; 2];
             control
                 .read_exact(&mut auth_reply)
                 .await
-                .context("认证应答缺失")?;
+                .context("authentication reply missing")?;
             if auth_reply[1] != 0x00 {
-                return Err(anyhow!("SOCKS5 认证被拒（status {:#04x}）", auth_reply[1]));
+                return Err(anyhow!(
+                    "SOCKS5 authentication refused (status {:#04x})",
+                    auth_reply[1]
+                ));
             }
         }
 
-        // UDP ASSOCIATE：CMD=3，DST.ADDR=0.0.0.0:0（客户端后续以数据报出现）
+        // UDP ASSOCIATE: CMD=3, DST.ADDR=0.0.0.0:0 (client subsequently appears via datagrams)
         control
             .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await
-            .context("UDP ASSOCIATE 请求写入失败")?;
+            .context("UDP ASSOCIATE request write failed")?;
         let mut head = [0u8; 4];
         control
             .read_exact(&mut head)
             .await
-            .context("UDP ASSOCIATE 应答缺失")?;
+            .context("UDP ASSOCIATE reply missing")?;
         if head[0] != 0x05 {
-            return Err(anyhow!("SOCKS5 应答版本异常（{:#04x}）", head[0]));
+            return Err(anyhow!(
+                "unexpected SOCKS5 reply version ({:#04x})",
+                head[0]
+            ));
         }
         if head[1] != 0x00 {
             return Err(anyhow!(
-                "UDP ASSOCIATE 被拒（REP {:#04x}，节点 {}）",
+                "UDP ASSOCIATE refused (REP {:#04x}, node {})",
                 head[1],
                 proxy_addr
             ));
         }
         let (bnd, bnd_port) = read_reply_endpoint(&mut control, head[3]).await?;
-        // RFC 1928 §7 中继地址（RIL-154 同面收口，不再解析取首址）：
-        // BND 未指定（0.0.0.0/::）→ 以控制信道实际落地地址为准——该地址族
-        // 在本机→代理路径上已被 TCP 建连证实可达；BND 为域名 → 解析全部
-        // 地址并按控制信道地址族优先选取（无同族落回首址），解析失败显式
-        // 报错带主机名。
-        let control_peer = control.peer_addr().context("控制信道对端地址缺失")?;
+        // RFC 1928 §7 relay address (RIL-154 aligns this face, no longer resolves for first address):
+        // BND unspecified (0.0.0.0/::) → use the control channel's landed address — that address family
+        // is proven reachable by the TCP connect on the local→proxy path; BND a domain → resolve all
+        // addresses and prefer the control-channel address family (falling back to the first address only
+        // when no same-family match exists), reporting failures explicitly with the hostname.
+        let control_peer = control
+            .peer_addr()
+            .context("control channel peer address missing")?;
         let relay_ip = match bnd {
             EndpointAddr::Ip(ip) if ip.is_unspecified() => control_peer.ip(),
             EndpointAddr::Ip(ip) => ip,
@@ -206,13 +218,13 @@ impl Socks5UdpConnector {
     }
 }
 
-/// 应答/帧头中的地址形态
+/// Address forms in replies/frame headers
 enum EndpointAddr {
     Ip(std::net::IpAddr),
     Domain(String),
 }
 
-/// 读 ASSOCIATE 应答的 BND.ADDR/BND.PORT（ATYP 已随应答头读入，1/3/4）
+/// Read BND.ADDR/BND.PORT from the ASSOCIATE reply (ATYP already read with the reply header, 1/3/4)
 async fn read_reply_endpoint(control: &mut TcpStream, atyp: u8) -> Result<(EndpointAddr, u16)> {
     let addr = match atyp {
         0x01 => {
@@ -220,17 +232,20 @@ async fn read_reply_endpoint(control: &mut TcpStream, atyp: u8) -> Result<(Endpo
             control
                 .read_exact(&mut b)
                 .await
-                .context("BND.ADDR(IPv4) 缺失")?;
+                .context("BND.ADDR(IPv4) missing")?;
             EndpointAddr::Ip(std::net::IpAddr::V4(b.into()))
         }
         0x03 => {
             let mut len = [0u8; 1];
-            control.read_exact(&mut len).await.context("BND.LEN 缺失")?;
+            control
+                .read_exact(&mut len)
+                .await
+                .context("BND.LEN missing")?;
             let mut b = vec![0u8; len[0] as usize];
             control
                 .read_exact(&mut b)
                 .await
-                .context("BND.ADDR(域名) 缺失")?;
+                .context("BND.ADDR(domain) missing")?;
             EndpointAddr::Domain(String::from_utf8_lossy(&b).into_owned())
         }
         0x04 => {
@@ -238,22 +253,27 @@ async fn read_reply_endpoint(control: &mut TcpStream, atyp: u8) -> Result<(Endpo
             control
                 .read_exact(&mut b)
                 .await
-                .context("BND.ADDR(IPv6) 缺失")?;
+                .context("BND.ADDR(IPv6) missing")?;
             EndpointAddr::Ip(std::net::IpAddr::V6(b.into()))
         }
-        other => return Err(anyhow!("SOCKS5 应答地址类型不支持（{other:#04x}）")),
+        other => {
+            return Err(anyhow!(
+                "unsupported SOCKS5 reply address type ({other:#04x})"
+            ))
+        }
     };
     let mut port = [0u8; 2];
     control
         .read_exact(&mut port)
         .await
-        .context("BND.PORT 缺失")?;
+        .context("BND.PORT missing")?;
     Ok((addr, u16::from_be_bytes(port)))
 }
 
-/// 解析域名型 BND.ADDR 为中继 IP（RIL-154 同面收口）：解析结果按序扫描，
-/// 优先取与控制信道落地地址同族的地址（该族可达性已被 TCP 建连证实），
-/// 无同族落回首址；字面 IP 直接透传。解析失败显式报错带主机名。
+/// Resolve a domain-form BND.ADDR to a relay IP (RIL-154 aligns this face): scan results in order,
+/// prefer an address in the same family as the control-channel landed address (that family's
+/// reachability is proven by the TCP connect), falling back to the first address when no same-family
+/// match exists; literal IPs pass through. Failures are explicit with the hostname.
 async fn resolve_relay_ip(host: &str, prefer: std::net::IpAddr) -> Result<std::net::IpAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(ip);
@@ -262,7 +282,7 @@ async fn resolve_relay_ip(host: &str, prefer: std::net::IpAddr) -> Result<std::n
     let mut same_family = None;
     for addr in tokio::net::lookup_host((host, 0u16))
         .await
-        .with_context(|| format!("代理中继地址解析失败（{host}）"))?
+        .with_context(|| format!("proxy relay address resolution failed ({host})"))?
     {
         let ip = addr.ip();
         if first.is_none() {
@@ -270,17 +290,17 @@ async fn resolve_relay_ip(host: &str, prefer: std::net::IpAddr) -> Result<std::n
         }
         if same_family.is_none() && ip.is_ipv4() == prefer.is_ipv4() {
             same_family = Some(ip);
-            break; // 同族命中即取——族优先语义不要求扫全部
+            break; // Take the first same-family match — family preference need not scan all
         }
     }
     same_family
         .or(first)
-        .ok_or_else(|| anyhow!("代理中继地址解析为空（{host}）"))
+        .ok_or_else(|| anyhow!("proxy relay address resolution returned no addresses ({host})"))
 }
 
-/// RFC 1928 §7 数据报帧头（RSV2 FRAG1 ATYP1 ADDR.. PORT2）
+/// RFC 1928 §7 datagram header (RSV2 FRAG1 ATYP1 ADDR.. PORT2)
 fn datagram_header(target: &FlowTarget) -> Result<Vec<u8>> {
-    let mut head = vec![0x00, 0x00, 0x00]; // RSV、FRAG=0（不重组分片）
+    let mut head = vec![0x00, 0x00, 0x00]; // RSV, FRAG=0 (no fragment reassembly)
     match target.host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => {
             head.push(0x01);
@@ -293,7 +313,7 @@ fn datagram_header(target: &FlowTarget) -> Result<Vec<u8>> {
         Err(_) => {
             let bytes = target.host.as_bytes();
             if bytes.len() > u8::MAX as usize {
-                return Err(anyhow!("目标域名超长（{} 字节）", bytes.len()));
+                return Err(anyhow!("target hostname too long ({} bytes)", bytes.len()));
             }
             head.push(0x03);
             head.push(bytes.len() as u8);
@@ -304,16 +324,16 @@ fn datagram_header(target: &FlowTarget) -> Result<Vec<u8>> {
     Ok(head)
 }
 
-/// 逐条解析帧头，返回 (目标, 载荷起点)
+/// Parse datagram headers one by one, returning (target, payload start)
 fn parse_datagram(buf: &[u8]) -> Result<(FlowTarget, usize)> {
     if buf.len() < 4 {
-        return Err(anyhow!("SOCKS5 数据报过短（{} 字节）", buf.len()));
+        return Err(anyhow!("SOCKS5 datagram too short ({} bytes)", buf.len()));
     }
     let mut pos = 3usize;
     let host = match buf[pos] {
         0x01 => {
             if buf.len() < pos + 5 {
-                return Err(anyhow!("IPv4 目标不完整"));
+                return Err(anyhow!("incomplete IPv4 target"));
             }
             let host = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
                 buf[pos + 1],
@@ -327,7 +347,7 @@ fn parse_datagram(buf: &[u8]) -> Result<(FlowTarget, usize)> {
         0x03 => {
             let len = buf[pos + 1] as usize;
             if buf.len() < pos + 2 + len {
-                return Err(anyhow!("域名目标不完整"));
+                return Err(anyhow!("incomplete domain target"));
             }
             let host = String::from_utf8_lossy(&buf[pos + 2..pos + 2 + len]).into_owned();
             pos += 2 + len;
@@ -335,16 +355,20 @@ fn parse_datagram(buf: &[u8]) -> Result<(FlowTarget, usize)> {
         }
         0x04 => {
             if buf.len() < pos + 17 {
-                return Err(anyhow!("IPv6 目标不完整"));
+                return Err(anyhow!("incomplete IPv6 target"));
             }
-            let octets: [u8; 16] = buf[pos + 1..pos + 17].try_into().expect("16 字节切片");
+            let octets: [u8; 16] = buf[pos + 1..pos + 17].try_into().expect("16-byte slice");
             pos += 17;
             std::net::IpAddr::V6(octets.into()).to_string()
         }
-        other => return Err(anyhow!("SOCKS5 数据报地址类型不支持（{other:#04x}）")),
+        other => {
+            return Err(anyhow!(
+                "unsupported SOCKS5 datagram address type ({other:#04x})"
+            ))
+        }
     };
     if buf.len() < pos + 2 {
-        return Err(anyhow!("数据报端口缺失"));
+        return Err(anyhow!("datagram port missing"));
     }
     let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
     pos += 2;
@@ -370,10 +394,10 @@ impl EgressUdpConnector for Socks5UdpConnector {
         _decision: &RouteDecision,
     ) -> Result<Arc<dyn UdpRelay>> {
         let (control, relay_addr) = self.associate_control().await?;
-        // 本地数据报 socket：出站 UDP 的源端（对端按来源校验中继端点）
+        // Local datagram socket: source endpoint for outbound UDP (peer validates relay endpoint by source)
         let udp = UdpSocket::bind("0.0.0.0:0")
             .await
-            .context("SOCKS5 UDP 本地 socket 绑定失败")?;
+            .context("SOCKS5 UDP local socket bind failed")?;
         Ok(Arc::new(Socks5UdpRelay {
             control,
             udp,
@@ -385,29 +409,29 @@ impl EgressUdpConnector for Socks5UdpConnector {
     }
 }
 
-/// 字节级 SOCKS5 UDP relay：持有 ASSOCIATE 控制流（生命周期绑定）+
-/// 数据报 socket；上行按 RFC 1928 §7 组帧发往中继端点，下行逐条解析。
+/// Byte-level SOCKS5 UDP relay: holds the ASSOCIATE control stream (lifecycle-bound) +
+/// datagram socket; uplink frames per RFC 1928 §7 toward the relay endpoint, downlink parses one by one.
 struct Socks5UdpRelay {
-    /// ASSOCIATE 控制流——TCP 连接关闭即中继失效（RFC 1928 §7），随 relay
-    /// 生命周期持有，drop 即释放
-    #[allow(dead_code)] // 仅持句柄：连接保持本身即是中继有效性
+    /// ASSOCIATE control stream — relay is dead once the TCP connection closes (RFC 1928 §7),
+    /// held for the relay's lifetime; dropping releases it
+    #[allow(dead_code)] // handle held only: keeping the connection is the relay's validity
     control: TcpStream,
     udp: UdpSocket,
-    /// 对端中继端点（BND.ADDR/BND.PORT）——来源校验基准
+    /// Peer relay endpoint (BND.ADDR/BND.PORT) — source-validation baseline
     relay_addr: SocketAddr,
-    /// §3.3 R7 同口径：关联时固定的会话目标
+    /// §3.3 R7 same posture: session target fixed at association time
     fixed_target: FlowTarget,
-    /// 来源校验丢弃计数（非中继端点来源的数据报不下传）
+    /// Source-validation drop counter (datagrams not from the relay endpoint are not forwarded)
     foreign_dropped: AtomicU64,
-    /// 分片丢弃计数（FRAG≠0 不支持重组，不下传）
+    /// Fragment drop counter (FRAG≠0 reassembly unsupported, not forwarded)
     frag_dropped: AtomicU64,
 }
 
 #[async_trait]
 impl UdpRelay for Socks5UdpRelay {
     async fn send_to(&self, target: &FlowTarget, buf: &[u8]) -> Result<()> {
-        // 上行目标以会话固定目标为准（与 SS relay 同口径——粘滞语义下
-        // 目标编码进帧头，中继转发到该目标）
+        // Uplink target uses the session-fixed target (same posture as SS relay — sticky semantics
+        // encode the target into the frame header, and the relay forwards to it)
         let dest = if target.host == self.fixed_target.host && target.port == self.fixed_target.port
         {
             target
@@ -420,7 +444,7 @@ impl UdpRelay for Socks5UdpRelay {
             .send_to(&frame, self.relay_addr)
             .await
             .map(|_| ())
-            .map_err(|e| anyhow!("SOCKS5 UDP 发送失败: {e}"))
+            .map_err(|e| anyhow!("SOCKS5 UDP send failed: {e}"))
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(FlowTarget, usize)> {
@@ -429,10 +453,10 @@ impl UdpRelay for Socks5UdpRelay {
                 .udp
                 .recv_from(buf)
                 .await
-                .map_err(|e| anyhow!("SOCKS5 UDP 接收失败: {e}"))?;
-            // 来源验证（RIL-132）：只接受中继端点的数据报，其余丢弃并计数
-            // ——不把陌生来源当作上游载荷（与入口 strict_udp_source 同口径，
-            // 这是出站侧的对应面）
+                .map_err(|e| anyhow!("SOCKS5 UDP receive failed: {e}"))?;
+            // Source validation (RIL-132): only accept datagrams from the relay endpoint; drop and
+            // count the rest — never treat unknown sources as upstream payloads (same posture as
+            // ingress strict_udp_source; this is the outbound-side counterpart)
             if source != self.relay_addr {
                 let dropped = self.foreign_dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::debug!(
@@ -440,25 +464,25 @@ impl UdpRelay for Socks5UdpRelay {
                     dropped,
                     %source,
                     relay = %self.relay_addr,
-                    "丢弃非中继端点来源的数据报"
+                    "dropping datagram from non-relay-endpoint source"
                 );
                 continue;
             }
-            // 分片先于解析丢弃（FRAG≠0 不重组；分片头不必完整，先查 FRAG
-            // 再解析，避免把分片当畸形报文误报会话错误）
+            // Drop fragments before parsing (no reassembly for FRAG≠0; the fragment header may be
+            // incomplete — check FRAG first, then parse, to avoid misreporting a fragment as malformed)
             if buf[2] != 0x00 {
                 let dropped = self.frag_dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(
                     target: "rillane::socks5_out_udp",
                     dropped,
                     frag = buf[2],
-                    "丢弃分片数据报（FRAG≠0 不支持重组）"
+                    "dropping fragmented datagram (FRAG≠0, no reassembly)"
                 );
                 continue;
             }
             let (target, payload_at) = parse_datagram(&buf[..n])?;
             let payload_len = n - payload_at;
-            // 载荷已在 buf 内但前移到缓冲头部（调用方契约：返回 (目标, 载荷长)）
+            // Payload is already in buf but moved to the head (caller contract: return (target, payload length))
             buf.copy_within(payload_at..n, 0);
             return Ok((target, payload_len));
         }

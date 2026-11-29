@@ -1,4 +1,4 @@
-//! HTTP CONNECT 出口连接器实现
+//! HTTP CONNECT egress connector implementation
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::fingerprint::TlsFingerprint;
 use crate::pool::{TransportKey, TransportPool};
 use crate::tls::{create_tls_connector_with_profile, TlsConnectorFactory};
 
-/// HTTP CONNECT 代理出口连接器
+/// HTTP CONNECT proxy egress connector
 pub struct HttpConnector {
     server: String,
     port: u16,
@@ -21,12 +21,13 @@ pub struct HttpConnector {
     tls: bool,
     skip_cert_verify: bool,
     sni: Option<String>,
-    /// 客户端 TLS 指纹形态（P2-5；None = rustls 缺省形态；仅 tls=true 时生效）
+    /// Client TLS fingerprint shape (P2-5; None = rustls default shape; only effective when tls=true)
     fingerprint: TlsFingerprint,
-    /// 出站连接池（P1-5 §4.2；None = 旧行为内联路径，D-9）
+    /// Outbound connection pool (P1-5 §4.2; None = legacy inline path, D-9)
     pool: Option<Arc<TransportPool>>,
-    /// 共享 ClientConfig 工厂：pool=None 且 tls=true 时使 TLS 会话恢复独立于
-    /// 池生效（§3.1「块存在即生效」；None = 既有每流 ClientConfig）
+    /// Shared ClientConfig factory: when pool=None and tls=true, makes TLS session resumption
+    /// effective independently of the pool (§3.1 "block present means effective";
+    /// None = existing per-flow ClientConfig)
     factory: Option<Arc<TlsConnectorFactory>>,
 }
 
@@ -62,7 +63,7 @@ impl HttpConnector {
         format!("{}:{}", self.server, self.port)
     }
 
-    /// 传输键（§4.2）：TLS 走五元组键，平文走 plain 键
+    /// Transport key (§4.2): TLS uses the 5-tuple key, plaintext uses the plain key
     fn transport_key(&self) -> TransportKey {
         if self.tls {
             TransportKey::tls(
@@ -81,7 +82,7 @@ impl HttpConnector {
     fn build_connect_request(&self, target: &str) -> String {
         let mut request = format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n", target, target);
 
-        // 添加代理认证
+        // Add proxy authentication
         if let (Some(user), Some(pass)) = (self.username.as_ref(), self.password.as_ref()) {
             let credentials = format!("{}:{}", user, pass);
             let encoded = BASE64.encode(credentials.as_bytes());
@@ -108,18 +109,19 @@ impl EgressConnector for HttpConnector {
 }
 
 impl HttpConnector {
-    /// 池借出路径（§4.2）：acquire（TLS/平文键分形）→ CONNECT 握手（bind，
-    /// 首写首读失败 → stale 一次性重拨 D-11）→ 双向转发。
+    /// Pool checkout path (§4.2): acquire (TLS/plaintext key split) → CONNECT handshake (bind;
+    /// first write/read failure → one-time stale redial D-11) → bidirectional forwarding.
     async fn forward_pooled(
         &self,
         mut flow: Flow,
         pool: &Arc<TransportPool>,
     ) -> Result<FlowReport> {
         let target = format!("{}:{}", flow.target.host, flow.target.port);
-        // P1 安全（出口层最后防线）：host 内插进 CONNECT 请求行与 Host 头，
-        // 含 CR/LF/控制字符即请求走私/头注入——拒绝而非注入上游。
+        // P1 security (last line of defense at the egress layer): host is interpolated into the
+        // CONNECT request line and Host header; CR/LF/control characters mean request smuggling/
+        // header injection — reject instead of injecting upstream.
         if crate::host_has_injection_chars(&flow.target.host) {
-            bail!("HTTP CONNECT 目标主机含非法控制字符（拒绝头注入）");
+            bail!("HTTP CONNECT target host contains illegal control characters (header injection refused)");
         }
         let proxy_addr = self.proxy_addr();
         tracing::debug!(
@@ -129,7 +131,7 @@ impl HttpConnector {
             proxy = %proxy_addr,
             tls = %self.tls,
             pooled = true,
-            "通过 HTTP 代理连接"
+            "connecting via HTTP proxy"
         );
 
         let key = self.transport_key();
@@ -140,7 +142,7 @@ impl HttpConnector {
                 Box::pin(async move { perform_connect(io, &request).await })
             })
             .await
-            .with_context(|| format!("连接 HTTP 代理失败: {proxy_addr}"))?;
+            .with_context(|| format!("failed to connect to HTTP proxy: {proxy_addr}"))?;
 
         let (up, down) = tokio::io::copy_bidirectional_with_sizes(
             &mut flow.io,
@@ -149,7 +151,7 @@ impl HttpConnector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("双向转发失败")?;
+        .context("bidirectional forwarding failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -157,13 +159,14 @@ impl HttpConnector {
         })
     }
 
-    /// 内联路径（pool=None）：与既有实现逐 IO 序列同构（D-9）；factory=Some
-    /// 且 tls 时 TLS 连接器改取共享 ClientConfig（tls_resumption 独立于池生效）。
+    /// Inline path (pool=None): isomorphic to the legacy implementation IO-sequence by IO-sequence (D-9);
+    /// when factory=Some and tls, the TLS connector takes the shared ClientConfig instead
+    /// (tls_resumption effective independently of the pool).
     async fn forward_inline(&self, mut flow: Flow) -> Result<FlowReport> {
         let target = format!("{}:{}", flow.target.host, flow.target.port);
-        // P1 安全（出口层最后防线）：见 forward_pooled 同型守卫。
+        // P1 security (last line of defense at the egress layer): same guard shape as forward_pooled.
         if crate::host_has_injection_chars(&flow.target.host) {
-            bail!("HTTP CONNECT 目标主机含非法控制字符（拒绝头注入）");
+            bail!("HTTP CONNECT target host contains illegal control characters (header injection refused)");
         }
         let proxy_addr = self.proxy_addr();
 
@@ -173,16 +176,16 @@ impl HttpConnector {
             %target,
             proxy = %proxy_addr,
             tls = %self.tls,
-            "通过 HTTP 代理连接"
+            "connecting via HTTP proxy"
         );
 
-        // 建立 TCP 连接（net_mark 统一拨号：SO_MARK 逃逸面，networking.md §2）
+        // Establish the TCP connection (net_mark unified dialing: SO_MARK escape surface, networking.md §2)
         let tcp_stream = rillane_core::net_mark::connect_tcp(proxy_addr.clone())
             .await
-            .with_context(|| format!("连接 HTTP 代理失败: {}", proxy_addr))?;
+            .with_context(|| format!("failed to connect to HTTP proxy: {}", proxy_addr))?;
 
         if self.tls {
-            // TLS 包装
+            // TLS wrapping
             let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
             let connector = match &self.factory {
                 Some(factory) => factory.connector(self.skip_cert_verify, &[], self.fingerprint)?,
@@ -192,10 +195,11 @@ impl HttpConnector {
                     self.fingerprint,
                 )?,
             };
-            let server_name = rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+            let server_name =
+                rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
             let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
 
-            // 发送 CONNECT 请求
+            // Send the CONNECT request
             perform_connect(&mut tls_stream, &self.build_connect_request(&target)).await?;
 
             let (up, down) = tokio::io::copy_bidirectional_with_sizes(
@@ -205,7 +209,7 @@ impl HttpConnector {
                 rillane_core::performance::relay_buffer(),
             )
             .await
-            .context("双向转发失败")?;
+            .context("bidirectional forwarding failed")?;
 
             Ok(FlowReport {
                 upstream: up,
@@ -213,7 +217,7 @@ impl HttpConnector {
             })
         } else {
             let mut outbound = tcp_stream;
-            // 发送 CONNECT 请求
+            // Send the CONNECT request
             perform_connect(&mut outbound, &self.build_connect_request(&target)).await?;
 
             let (up, down) = tokio::io::copy_bidirectional_with_sizes(
@@ -223,7 +227,7 @@ impl HttpConnector {
                 rillane_core::performance::relay_buffer(),
             )
             .await
-            .context("双向转发失败")?;
+            .context("bidirectional forwarding failed")?;
 
             Ok(FlowReport {
                 upstream: up,
@@ -233,19 +237,19 @@ impl HttpConnector {
     }
 }
 
-/// 执行 HTTP CONNECT 握手（`&mut` 形：池借出对象与内联流共用同一逻辑）
+/// Perform the HTTP CONNECT handshake (`&mut` shape: pooled checkout object and inline stream share the same logic)
 async fn perform_connect<S>(stream: &mut S, request: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    // 发送 CONNECT 请求
+    // Send the CONNECT request
     stream.write_all(request.as_bytes()).await?;
 
-    // 读取响应
+    // Read the response
     let mut response = String::new();
     let mut buf = [0u8; 1];
 
-    // 简单读取直到 \r\n\r\n
+    // Simple read until \r\n\r\n
     loop {
         stream.read_exact(&mut buf).await?;
         response.push(buf[0] as char);
@@ -255,15 +259,15 @@ where
         }
 
         if response.len() > 8192 {
-            bail!("HTTP 代理响应过大");
+            bail!("HTTP proxy response too large");
         }
     }
 
-    // 检查状态码
+    // Check the status code
     if !response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200") {
         bail!(
-            "HTTP 代理连接失败: {}",
-            response.lines().next().unwrap_or("未知错误")
+            "HTTP proxy connection failed: {}",
+            response.lines().next().unwrap_or("unknown error")
         );
     }
 
@@ -303,17 +307,18 @@ mod tests {
         )
     }
 
-    /// 出口层最后防线：host 含空格/authority 元字符（`@`/`/`/`?`/`#`）须在
-    /// 打开任何上游连接前被拒绝（曾仅拦 CR/LF/控制字符，空格致畸形 CONNECT
-    /// 请求行、`@` 可被上游按 userinfo@host 解析致目标混淆）。
+    /// Last line of defense at the egress layer: hosts containing spaces/authority
+    /// metacharacters (`@`/`/`/`?`/`#`) must be rejected before opening any upstream connection
+    /// (previously only CR/LF/control characters were blocked; a space yields a malformed CONNECT
+    /// request line, and `@` can be parsed by upstream as userinfo@host, confusing the target).
     #[tokio::test]
     async fn forward_inline_rejects_authority_metachar_hosts() {
         let connector = connector(None);
         for host in ["example.com x", "user@example.com", "example.com/path"] {
             let err = connector.forward(malicious_flow(host)).await.unwrap_err();
             assert!(
-                format!("{err:#}").contains("非法"),
-                "host={host:?} 应被出口守卫拒绝: {err:#}"
+                format!("{err:#}").contains("illegal"),
+                "host={host:?} should be rejected by the egress guard: {err:#}"
             );
         }
     }
@@ -338,8 +343,8 @@ mod tests {
         for host in ["example.com?x", "example.com#x"] {
             let err = connector.forward(malicious_flow(host)).await.unwrap_err();
             assert!(
-                format!("{err:#}").contains("非法"),
-                "host={host:?} 应被出口守卫拒绝: {err:#}"
+                format!("{err:#}").contains("illegal"),
+                "host={host:?} should be rejected by the egress guard: {err:#}"
             );
         }
     }

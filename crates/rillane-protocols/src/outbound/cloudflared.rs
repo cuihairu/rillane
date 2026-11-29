@@ -1,26 +1,31 @@
-//! Cloudflared 出口连接器实现（RIL-128）。
+//! Cloudflared egress connector implementation (RIL-128).
 //!
-//! mesh 客户端面（出口）——经 Cloudflare Tunnel 公共主机名拨远程 TCP 服务
-//! （CF Access 服务令牌可配）。本仓侧为 WS-over-TLS 客户端（RFC 6455）：
-//! TLS（webpki-roots，ALPN http/1.1）→ `GET {path}` upgrade（可选
-//! CF-Access-Client-Id/Secret 头）→ 101 校验 → 裸字节经 WS 帧双向泵
-//! （掩码写/非掩码读，16KiB 内部分片，16MiB 读上限）。对端（真实 peer）
-//! = Cloudflare 生产 edge（trycloudflare.com 或命名隧道公共主机名），
-//! edge 终结 WS 帧并转 QUIC/H2 隧道至隧道客户端（载具 libcfd）；origin
-//! 侧收到的是帧终结后的裸字节——与 `cloudflared access tcp` 的客户端
-//! 语义同构（CF 将 tcp:// 路由以承载裸字节的 WS 连接暴露）。
+//! Mesh client face (egress) — dials remote TCP services via Cloudflare Tunnel
+//! public hostnames (CF Access service tokens optional). This repo's side is a
+//! WS-over-TLS client (RFC 6455): TLS (webpki-roots, ALPN http/1.1) →
+//! `GET {path}` upgrade (optional CF-Access-Client-Id/Secret headers) → 101
+//! validation → raw bytes pumped bidirectionally over WS frames (masked writes/
+//! unmasked reads, 16KiB internal fragmentation, 16MiB read cap). The peer (real
+//! peer) = Cloudflare production edge (trycloudflare.com or a named tunnel
+//! public hostname); the edge terminates WS frames and relays over QUIC/H2 to
+//! the tunnel client (carrier libcfd); the origin side receives raw bytes after
+//! frame termination — isomorphic to `cloudflared access tcp` client semantics
+//! (CF exposes tcp:// routes as WS connections carrying raw bytes).
 //!
-//! 目标寻址口径：`hostname` 即端点身份（公共主机名 → 单 ingress 服务），
-//! flow 目标不参预路由——与 tailscale/tailcat 的「地址即端点」同口径，
-//! 具名于此。
+//! Target addressing posture: `hostname` is the endpoint identity (public
+//! hostname → single ingress service); the flow target takes no part in
+//! routing — same posture as tailscale/tailcat "address is the endpoint",
+//! named here.
 //!
-//! 安全姿态与具名边界（见 protocol-backends.md#cloudflared）：载具 libcfd
-//! 0.2.0（Apache-2.0，crates.io 发布；libcfd-rpc capnp 缺编译器回退
-//! committed pregenerated=零安装面）。本仓仅交付客户端面（Cloudflare
-//! Tunnel 隧道客户端/守护面不交付——本仓不做隧道服务端）；无 UDP/QUIC
-//! 应用面（catalog udp=false）；命名隧道须 Access 服务令牌（admin 预配，
-//! 本验收以 quick tunnel 自预配为对端）；edge 恒 443（hostname 不得带
-//! 端口，具名拒绝）。
+//! Security posture and named boundaries (see protocol-backends.md#cloudflared):
+//! carrier libcfd 0.2.0 (Apache-2.0, published on crates.io; libcfd-rpc capnp
+//! falls back to committed pregenerated when the compiler is absent = zero
+//! install footprint). This repo only delivers the client face (Cloudflare
+//! Tunnel client/daemon face not delivered — this repo is not a tunnel server);
+//! no UDP/QUIC application face (catalog udp=false); named tunnels require
+//! Access service tokens (admin pre-provisioned; this acceptance uses a quick
+//! tunnel as self-provisioned peer); edge is always 443 (hostname must not
+//! carry a port; named refusal).
 
 use std::time::Duration;
 
@@ -34,29 +39,29 @@ use super::ws::{ws_client_handshake_extra, WsClient};
 use crate::fingerprint::TlsFingerprint;
 use crate::tls::create_tls_connector_with_profile;
 
-/// Cloudflare edge HTTPS/WS 端口（恒 443；hostname 不得带端口）
+/// Cloudflare edge HTTPS/WS port (always 443; hostname must not carry a port)
 const EDGE_PORT: u16 = 443;
-/// 拨号/握手超时（载具 connect_timeout 同量级；具名于模块注释）
+/// Dial/handshake timeout (same magnitude as carrier connect_timeout; named in module comments)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 有界 PONG 转发队列（同 vless 口径：满则丢弃，控制帧可丢）
+/// Bounded PONG forwarding queue (same posture as vless: full → drop; control frames droppable)
 const PONG_QUEUE: usize = 64;
 
-/// Cloudflared 出口配置（IR `EgressConfig::Cloudflared` 展开后的私有形态）
+/// Cloudflared egress config (private form after expanding IR `EgressConfig::Cloudflared`)
 #[derive(Debug, Clone)]
 struct CloudflaredConfig {
-    /// 公共隧道主机名（trycloudflare.com quick 或命名隧道；即端点）
+    /// Public tunnel hostname (trycloudflare.com quick or named tunnel; the endpoint)
     hostname: String,
-    /// WS upgrade 路径（缺省 `/`）
+    /// WS upgrade path (default `/`)
     path: String,
-    /// CF Access 服务令牌 Client-ID（与 Secret 成对；None = 匿名）
+    /// CF Access service token Client-ID (paired with Secret; None = anonymous)
     access_client_id: Option<String>,
-    /// CF Access 服务令牌 Client-Secret（与 ID 成对；None = 匿名）
+    /// CF Access service token Client-Secret (paired with ID; None = anonymous)
     access_client_secret: Option<String>,
 }
 
-/// Cloudflared 连接器：一个公共主机名一个连接器；逐流独立 TLS+WS 拨号
-/// （隧道无共享会话——CF edge 按连接处理，与 tailscale 共享 Device 不同
-/// 口径，具名于模块注释）。
+/// Cloudflared connector: one public hostname, one connector; per-flow independent TLS+WS dialing
+/// (no shared tunnel sessions — CF edge processes per connection, a different posture from
+/// tailscale's shared Device; named in module comments).
 pub struct CloudflaredConnector {
     cfg: CloudflaredConfig,
 }
@@ -71,17 +76,17 @@ impl CloudflaredConnector {
         let hostname = hostname.trim().to_string();
         if hostname.is_empty() {
             return Err(anyhow!(
-                "cloudflared hostname 为空（公共隧道主机名即端点，必填）"
+                "cloudflared hostname is empty (public tunnel hostname is the endpoint, required)"
             ));
         }
         if hostname.contains("://") {
             return Err(anyhow!(
-                "cloudflared hostname 须为裸主机名（含 scheme 拒绝：{hostname}）"
+                "cloudflared hostname must be a bare hostname (scheme rejected: {hostname})"
             ));
         }
         if hostname.contains(':') {
             return Err(anyhow!(
-                "cloudflared hostname 不得带端口（edge 恒 {EDGE_PORT}）：{hostname}"
+                "cloudflared hostname must not carry a port (edge is always {EDGE_PORT}): {hostname}"
             ));
         }
         let path = {
@@ -89,17 +94,17 @@ impl CloudflaredConnector {
             if p.is_empty() {
                 "/".to_string()
             } else if !p.starts_with('/') {
-                return Err(anyhow!("cloudflared path 须以 / 起首：{p}"));
+                return Err(anyhow!("cloudflared path must start with /: {p}"));
             } else {
                 p.to_string()
             }
         };
-        // CF Access 服务令牌成对校验（id 无 secret / secret 无 id 均拒绝，
-        // 不静默降级为匿名——连接必失败且无报错）
+        // CF Access service token pair validation (id without secret / secret without id both rejected;
+        // no silent fallback to anonymous — the connection must fail with no error message)
         match (&access_client_id, &access_client_secret) {
             (Some(_), None) | (None, Some(_)) => {
                 return Err(anyhow!(
-                    "cloudflared CF Access 服务令牌须成对（access_client_id/access_client_secret）"
+                    "cloudflared CF Access service token must be paired (access_client_id/access_client_secret)"
                 ));
             }
             _ => {}
@@ -114,7 +119,7 @@ impl CloudflaredConnector {
         })
     }
 
-    /// CF Access 服务令牌头（成对时返回两行；匿名时空表）
+    /// CF Access service token headers (two rows when paired; empty when anonymous)
     fn access_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = Vec::new();
         if let (Some(id), Some(secret)) = (
@@ -161,8 +166,9 @@ impl CloudflaredConnector {
                     }
                 }
             }
-            // 客户端半关 → 向 edge 传播 ws Close（edge 对 origin 侧收尾后
-            // 回 Close/关 TLS，下行侧经 read_data None 语义同步收敛）
+            // Client half-close → propagate ws Close to the edge (after the edge wraps up
+            // on the origin side it returns Close/closes TLS; downlink converges via
+            // read_data None semantics)
             let _ = ws_w.write_close().await;
             Result::<u64>::Ok(up)
         });
@@ -180,8 +186,8 @@ impl CloudflaredConnector {
             Result::<u64>::Ok(down)
         });
 
-        let (up, down) =
-            tokio::try_join!(up_task, down_task).context("cloudflared WS 双向转发任务失败")?;
+        let (up, down) = tokio::try_join!(up_task, down_task)
+            .context("cloudflared WS bidirectional forwarding task failed")?;
         let up = up?;
         let down = down?;
 
@@ -192,8 +198,8 @@ impl CloudflaredConnector {
     }
 }
 
-/// edge 主机名解析：系统解析器优先，失败回退 Cloudflare DoH（字面 IP
-/// 1.1.1.1:443 TLS + dns-json——IP 字面即无解析无递归）。取首个地址。
+/// Edge hostname resolution: system resolver first, falling back to Cloudflare DoH (literal IP
+/// 1.1.1.1:443 TLS + dns-json — a literal IP means no resolution, no recursion). Takes the first address.
 async fn resolve_edge_ip(hostname: &str) -> Result<std::net::IpAddr> {
     if let Ok(addrs) = tokio::net::lookup_host((hostname, EDGE_PORT)).await {
         if let Some(addr) = addrs.into_iter().next() {
@@ -203,11 +209,11 @@ async fn resolve_edge_ip(hostname: &str) -> Result<std::net::IpAddr> {
     doh_lookup(hostname).await
 }
 
-/// Cloudflare DoH 查询（A 优先，AAAA 兜底）：GET /dns-query?name=..&type=A
-/// + Accept: application/dns-json（RFC 8484 的 JSON 面），Answer[].data 解析。
+/// Cloudflare DoH query (A first, AAAA fallback): GET /dns-query?name=..&type=A
+/// + Accept: application/dns-json (RFC 8484's JSON face), parse Answer[].data.
 async fn doh_lookup(hostname: &str) -> Result<std::net::IpAddr> {
     let server_name = ServerName::try_from("1.1.1.1".to_string())
-        .map_err(|e| anyhow!("DoH 服务器名非法：{e}"))?;
+        .map_err(|e| anyhow!("invalid DoH server name: {e}"))?;
     let mut store = rustls::RootCertStore::empty();
     store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let configuration =
@@ -218,11 +224,11 @@ async fn doh_lookup(hostname: &str) -> Result<std::net::IpAddr> {
     let connector = TlsConnector::from(std::sync::Arc::new(configuration));
     let tcp = TcpStream::connect((std::net::IpAddr::from([1u8, 1, 1, 1]), 443))
         .await
-        .context("DoH TCP 连接失败（1.1.1.1:443）")?;
+        .context("DoH TCP connection failed (1.1.1.1:443)")?;
     let mut stream = connector
         .connect(server_name, tcp)
         .await
-        .context("DoH TLS 失败")?;
+        .context("DoH TLS failed")?;
     let request = format!(
         "GET /dns-query?name={hostname}&type=A HTTP/1.1\r\nHost: 1.1.1.1\r\n\
          Accept: application/dns-json\r\nConnection: close\r\n\r\n"
@@ -230,29 +236,29 @@ async fn doh_lookup(hostname: &str) -> Result<std::net::IpAddr> {
     stream
         .write_all(request.as_bytes())
         .await
-        .context("DoH 请求写失败")?;
+        .context("DoH request write failed")?;
     let mut body = Vec::new();
     stream
         .read_to_end(&mut body)
         .await
-        .context("DoH 应答读失败")?;
+        .context("DoH response read failed")?;
     let header_end = body
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
-        .ok_or_else(|| anyhow!("DoH 应答无头部结束符"))?;
+        .ok_or_else(|| anyhow!("DoH response has no header terminator"))?;
     let head = String::from_utf8_lossy(&body[..header_end]);
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
-        .ok_or_else(|| anyhow!("DoH 应答缺状态行"))?;
+        .ok_or_else(|| anyhow!("DoH response missing status line"))?;
     if status != "200" {
-        return Err(anyhow!("DoH 应答非 200：{status}"));
+        return Err(anyhow!("DoH response not 200: {status}"));
     }
     let payload: serde_json::Value =
-        serde_json::from_slice(&body[header_end..]).context("DoH JSON 解析失败")?;
-    // A(1) 优先；无 A 取 AAAA(28)
+        serde_json::from_slice(&body[header_end..]).context("DoH JSON parse failed")?;
+    // A(1) first; AAAA(28) when no A
     for want_type in [1u64, 28] {
         if let Some(answers) = payload.get("Answer").and_then(|a| a.as_array()) {
             for answer in answers {
@@ -268,7 +274,9 @@ async fn doh_lookup(hostname: &str) -> Result<std::net::IpAddr> {
             }
         }
     }
-    Err(anyhow!("DoH 应答无可用地址记录：{payload}"))
+    Err(anyhow!(
+        "DoH response has no usable address records: {payload}"
+    ))
 }
 
 #[async_trait::async_trait]
@@ -280,40 +288,40 @@ impl rillane_core::EgressConnector for CloudflaredConnector {
     async fn forward(&self, flow: rillane_core::Flow) -> Result<rillane_core::FlowReport> {
         if !matches!(flow.target.proto, rillane_core::TargetProto::Tcp) {
             return Err(anyhow!(
-                "Cloudflared 仅交付 TCP 应用面（UDP/QUIC 应用面不交付）"
+                "Cloudflared only delivers the TCP application face (no UDP/QUIC application face)"
             ));
         }
-        // TLS 拨号：webpki-roots + ALPN http/1.1（WS upgrade 在 HTTP/1.1 面；
-        // 指纹 None = 走 rustls 缺省构造，不伪装）
+        // TLS dialing: webpki-roots + ALPN http/1.1 (WS upgrade is on the HTTP/1.1 face;
+        // fingerprint None = default rustls construction, no spoofing)
         let connector: TlsConnector = create_tls_connector_with_profile(
             false,
             Some(&["http/1.1".to_string()]),
             TlsFingerprint::None,
         )?;
         let server_name = ServerName::try_from(self.cfg.hostname.clone())
-            .map_err(|e| anyhow!("cloudflared hostname 非合法主机名：{e}"))?;
-        // DNS：系统解析器优先；失败回退 Cloudflare DoH（1.1.1.1 字面 IP
-        // TLS，dns-json，无递归）——隧道主机名被本地解析器过滤/解析失败
-        // 是真实故障面（载具 live 测试同口径回退，见
-        // protocol-backends.md#cloudflared）
+            .map_err(|e| anyhow!("cloudflared hostname is not a valid hostname: {e}"))?;
+        // DNS: system resolver first; failing that, Cloudflare DoH (1.1.1.1 literal IP
+        // TLS, dns-json, no recursion) — tunnel hostnames filtered/failing to resolve on
+        // the local resolver are a real fault face (same fallback posture as carrier
+        // live tests, see protocol-backends.md#cloudflared)
         let edge_ip = resolve_edge_ip(&self.cfg.hostname)
             .await
-            .context("cloudflared hostname 解析失败（系统解析 + Cloudflare DoH 均未果）")?;
+            .context("cloudflared hostname resolution failed (both system resolver and Cloudflare DoH failed)")?;
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((edge_ip, EDGE_PORT)))
             .await
-            .context("cloudflared 拨号超时（edge 不可达）")?
-            .context("cloudflared 拨号失败")?;
+            .context("cloudflared dial timeout (edge unreachable)")?
+            .context("cloudflared dial failed")?;
         let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
             .await
-            .context("cloudflared TLS 握手超时")?
-            .context("cloudflared TLS 握手失败")?;
+            .context("cloudflared TLS handshake timeout")?
+            .context("cloudflared TLS handshake failed")?;
 
         let headers = self.access_headers();
         let headers_ref: Vec<(&str, &str)> =
             headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let ws = ws_client_handshake_extra(tls, &self.cfg.hostname, &self.cfg.path, &headers_ref)
             .await
-            .context("cloudflared WS upgrade 失败（hostname 无该路径/非隧道或 Access 被拒）")?;
+            .context("cloudflared WS upgrade failed (hostname lacks the path / not a tunnel / Access refused)")?;
         self.relay(flow, ws).await
     }
 }
@@ -328,7 +336,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("hostname"), "具名拒绝：{err}");
+        assert!(err.contains("hostname"), "named refusal: {err}");
     }
 
     #[test]
@@ -337,7 +345,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("scheme"), "具名拒绝：{err}");
+        assert!(err.contains("scheme"), "named refusal: {err}");
     }
 
     #[test]
@@ -346,7 +354,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("端口"), "具名拒绝：{err}");
+        assert!(err.contains("port"), "named refusal: {err}");
     }
 
     #[test]
@@ -355,7 +363,7 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("path"), "具名拒绝：{err}");
+        assert!(err.contains("path"), "named refusal: {err}");
     }
 
     #[test]
@@ -365,13 +373,13 @@ mod tests {
                 .err()
                 .unwrap()
                 .to_string();
-        assert!(err.contains("成对"), "具名拒绝：{err}");
+        assert!(err.contains("paired"), "named refusal: {err}");
         let err =
             CloudflaredConnector::new("x.example".into(), "/".into(), None, Some("secret".into()))
                 .err()
                 .unwrap()
                 .to_string();
-        assert!(err.contains("成对"), "具名拒绝：{err}");
+        assert!(err.contains("paired"), "named refusal: {err}");
     }
 
     #[test]
@@ -385,7 +393,7 @@ mod tests {
             Some("secret".into()),
         )
         .is_ok());
-        // 空 path → 缺省 /
+        // Empty path → default /
         assert!(CloudflaredConnector::new("x.example".into(), "  ".into(), None, None).is_ok());
     }
 }

@@ -710,7 +710,7 @@ async fn mirror_bad_password_is_named() {
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("未认证") || msg.contains("webvpn"),
+        msg.contains("not authenticated") || msg.contains("webvpn"),
         "认证失败应具名（未认证通过/webvpn cookie）：{msg}"
     );
 }
@@ -734,7 +734,7 @@ async fn mirror_udp_flow_is_named_refused() {
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("TCP 应用面") || msg.contains("UDP"),
+        msg.contains("TCP application plane") || msg.contains("UDP"),
         "UDP 应具名拒绝：{msg}"
     );
     assert_eq!(
@@ -809,7 +809,8 @@ async fn real_peer_openconnect_reaches_tunnel() {
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("目标连接建立失败") && !msg.contains("未认证"),
+        msg.contains("failed to establish the target connection")
+            && !msg.contains("not authenticated"),
         "真机对端应越过认证（失败点为连接建立而非认证）：{msg}"
     );
 }

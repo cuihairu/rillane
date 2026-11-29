@@ -560,7 +560,7 @@ async fn auth_failure_refused_by_name() {
     };
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("认证被拒绝"),
+        rendered.contains("authentication rejected"),
         "认证失败须点名状态码语义: {rendered}"
     );
     assert_eq!(
@@ -589,7 +589,7 @@ async fn udp_unsupported_refused_by_name() {
     };
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("未声明 UDP 支持"),
+        rendered.contains("did not declare UDP support"),
         "不支持组合须点名拒绝: {rendered}"
     );
 }

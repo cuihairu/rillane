@@ -510,5 +510,8 @@ async fn unreachable_proxy_fails_with_context() {
         panic!("不可达代理须失败");
     };
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("控制连接失败"), "失败面点名: {rendered}");
+    assert!(
+        rendered.contains("control connection failed"),
+        "失败面点名: {rendered}"
+    );
 }

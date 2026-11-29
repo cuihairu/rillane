@@ -1,4 +1,4 @@
-//! Mixed 入口协议实现（同端口同时支持 SOCKS5 与 HTTP CONNECT）
+//! Mixed ingress protocol implementation (SOCKS5 and HTTP CONNECT on one port)
 
 use std::sync::Arc;
 
@@ -11,18 +11,19 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::{http::handle_http_connect_stream, socks5::handle_socks5_stream};
 
-/// Mixed 入口服务
+/// Mixed ingress service
 pub struct MixedIngress {
     name: String,
     bind: String,
-    /// 入站凭据表（socks5 分支 RFC 1929、http 分支 Proxy-Authorization Basic；
-    /// 空表 = 两分支均匿名放行，语义同 Socks5/Http）
+    /// Inbound credentials (socks5 branch uses RFC 1929, http branch uses
+    /// Proxy-Authorization Basic; empty table = anonymous allowed in both
+    /// branches, same semantics as Socks5/Http)
     credentials: Vec<Credential>,
-    /// Bearer 令牌表（仅 http 分支，语义同 Http；空表 = 不启用）
+    /// Bearer token table (http branch only, same semantics as Http; empty = disabled)
     bearer_tokens: Vec<String>,
-    /// UDP ASSOCIATE 服务（socks5 分支共享；None = 未启用）
+    /// UDP ASSOCIATE service (shared with socks5 branch; None = disabled)
     udp: Option<Arc<UdpAssociateService>>,
-    /// fake-ip 池（G1-10；None = 关闭，target 原样路由）
+    /// fake-ip pool (G1-10; None = disabled, target routed as-is)
     fake_ip: Option<Arc<rillane_core::fake_ip::FakeIpTable>>,
 }
 
@@ -54,7 +55,7 @@ impl MixedIngress {
         let mut first = [0u8; 1];
         let n = stream.peek(&mut first).await?;
         if n == 0 {
-            bail!("连接意外关闭");
+            bail!("connection closed unexpectedly");
         }
 
         if first[0] == 0x05 {
@@ -96,12 +97,12 @@ impl IngressEndpoint for MixedIngress {
     ) -> Result<()> {
         let listener = TcpListener::bind(&self.bind)
             .await
-            .with_context(|| format!("无法监听 {}", self.bind))?;
+            .with_context(|| format!("failed to bind {}", self.bind))?;
 
         tracing::info!(
             target: "rillane::mixed",
             bind = %self.bind,
-            "Mixed 入口启动"
+            "Mixed ingress started"
         );
 
         loop {
@@ -116,7 +117,7 @@ impl IngressEndpoint for MixedIngress {
                         target: "rillane::mixed",
                         client = %addr,
                         error = %err,
-                        "Mixed 连接处理失败"
+                        "Mixed connection handling failed"
                     );
                 }
             });
@@ -139,7 +140,8 @@ mod tests {
         }
     }
 
-    /// 空出口：握手通过后的 forward 只登记即收（本组测试只看分支握手应答）
+    /// Null egress: forward after a successful handshake just records and returns
+    /// (these tests only check branch handshake replies)
     struct NullOutput;
 
     #[async_trait]
@@ -159,11 +161,12 @@ mod tests {
         }]
     }
 
-    /// 起 Mixed 入口（绑定后归还端口），返回地址 + 服务任务
+    /// Start a Mixed ingress (binds, then releases the port); returns address + server task
     async fn spawn_ingress(
         credentials: Vec<Credential>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Result<()>>) {
-        // 先占 :0 拿空闲端口再让位（探测窗口极小，冲突时 bind 会立刻报错）
+        // Claim :0 to get a free port, then release it (tiny probe window;
+        // a collision makes bind fail immediately)
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
@@ -184,7 +187,8 @@ mod tests {
         (addr, handle)
     }
 
-    /// run() 内部异步 bind，connect 需重试至监听就绪（免 spawn→connect 竞速）
+    /// run() binds asynchronously, so connect must retry until the listener is ready
+    /// (avoids the spawn→connect race)
     async fn connect_with_retry(addr: std::net::SocketAddr) -> TcpStream {
         for _ in 0..100 {
             if let Ok(s) = TcpStream::connect(addr).await {
@@ -192,10 +196,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        panic!("Mixed 入口未在限时内就绪: {addr}");
+        panic!("Mixed ingress not ready within timeout: {addr}");
     }
 
-    /// 起 Mixed 入口（http 分支启用 Bearer，无 Basic 凭据）
+    /// Start a Mixed ingress (Bearer enabled on the http branch, no Basic credentials)
     async fn spawn_ingress_bearer(
         bearer: Vec<String>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Result<()>>) {
@@ -229,7 +233,7 @@ mod tests {
         let mut chunk = [0u8; 256];
         loop {
             let n = client.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "对端提前关闭");
+            assert!(n > 0, "peer closed early");
             buf.extend_from_slice(&chunk[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -238,7 +242,7 @@ mod tests {
         let resp = String::from_utf8_lossy(&buf);
         assert!(
             resp.starts_with("HTTP/1.1 200"),
-            "http 分支正确 Bearer 应放行: {resp}"
+            "http branch should accept correct Bearer: {resp}"
         );
         server.abort();
     }
@@ -254,7 +258,7 @@ mod tests {
         let mut chunk = [0u8; 256];
         loop {
             let n = client.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "对端提前关闭");
+            assert!(n > 0, "peer closed early");
             buf.extend_from_slice(&chunk[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -263,7 +267,7 @@ mod tests {
         let resp = String::from_utf8_lossy(&buf);
         assert!(
             resp.starts_with("HTTP/1.1 407"),
-            "http 分支错 Bearer 应 407: {resp}"
+            "http branch should return 407 for wrong Bearer: {resp}"
         );
         server.abort();
     }
@@ -280,7 +284,7 @@ mod tests {
         let mut chunk = [0u8; 256];
         loop {
             let n = client.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "对端提前关闭");
+            assert!(n > 0, "peer closed early");
             buf.extend_from_slice(&chunk[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -289,7 +293,7 @@ mod tests {
         let resp = String::from_utf8_lossy(&buf);
         assert!(
             resp.starts_with("HTTP/1.1 407"),
-            "http 分支缺头应 407: {resp}"
+            "http branch should return 407 when header is missing: {resp}"
         );
         server.abort();
     }
@@ -298,11 +302,15 @@ mod tests {
     async fn mixed_socks5_branch_rejects_anonymous_when_auth_configured() {
         let (addr, server) = spawn_ingress(creds()).await;
         let mut client = connect_with_retry(addr).await;
-        // 仅提供 0x00（无认证）法 → 凭据表非空时应回 0xFF（无可用方法）
+        // Offering only 0x00 (no auth) → with non-empty credentials, expect 0xFF (no acceptable method)
         client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
         client.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply, [0x05, 0xFF], "配置凭据后 socks5 分支应强制 RFC 1929");
+        assert_eq!(
+            reply,
+            [0x05, 0xFF],
+            "socks5 branch should enforce RFC 1929 when credentials are configured"
+        );
         server.abort();
     }
 
@@ -310,12 +318,12 @@ mod tests {
     async fn mixed_socks5_branch_accepts_correct_credentials() {
         let (addr, server) = spawn_ingress(creds()).await;
         let mut client = connect_with_retry(addr).await;
-        // 方法协商：客户端提供 0x02
+        // Method negotiation: client offers 0x02
         client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         let mut method = [0u8; 2];
         client.read_exact(&mut method).await.unwrap();
         assert_eq!(method, [0x05, 0x02]);
-        // RFC 1929 子协商：alice / wonderland
+        // RFC 1929 sub-negotiation: alice / wonderland
         let mut sub = vec![0x01u8, 0x05];
         sub.extend_from_slice(b"alice");
         sub.push(0x0a);
@@ -323,15 +331,15 @@ mod tests {
         client.write_all(&sub).await.unwrap();
         let mut auth = [0u8; 2];
         client.read_exact(&mut auth).await.unwrap();
-        assert_eq!(auth, [0x01, 0x00], "正确凭据应通过");
-        // CONNECT（域名）→ 成功应答
+        assert_eq!(auth, [0x01, 0x00], "correct credentials should pass");
+        // CONNECT (domain) → success reply
         let mut req = vec![0x05u8, 0x01, 0x00, 0x03, 0x05];
         req.extend_from_slice(b"e.com");
         req.extend_from_slice(&443u16.to_be_bytes());
         client.write_all(&req).await.unwrap();
         let mut rep = [0u8; 10];
         client.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x00, "认证通过后 CONNECT 应成功");
+        assert_eq!(rep[1], 0x00, "CONNECT should succeed after auth");
         server.abort();
     }
 
@@ -342,11 +350,15 @@ mod tests {
         client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
         client.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply, [0x05, 0x00], "空凭据表应匿名放行");
+        assert_eq!(
+            reply,
+            [0x05, 0x00],
+            "empty credentials table should allow anonymous"
+        );
         server.abort();
     }
 
-    /// 捕获路由上下文的桩路由（fake-ip 回填断言面）
+    /// Stub router that captures route context (for fake-ip backfill assertions)
     struct CapturingRouter {
         seen: Arc<std::sync::Mutex<Vec<(String, u16)>>>,
     }
@@ -362,9 +374,10 @@ mod tests {
         }
     }
 
-    /// G1-10 fake-ip 回填：socks5 CONNECT 池段假地址 → 路由面见到原域名。
-    /// 入口持有与 DNS 面同一张池表，CONNECT 的假 IPv4 反查回原域名后再进
-    /// 路由；非池段地址/域名原样（其它用例覆盖）。
+    /// G1-10 fake-ip backfill: socks5 CONNECT to a pool fake address → route context
+    /// sees the original domain. The ingress holds the same pool table as the DNS
+    /// side; the fake IPv4 in CONNECT is reverse-resolved to the domain before
+    /// routing; non-pool addresses/domains pass through (covered by other cases).
     #[tokio::test]
     async fn fake_ip_connect_backfills_domain_in_route_context() {
         let table =
@@ -388,7 +401,7 @@ mod tests {
             tokio::spawn(async move { ingress.run(Arc::new(router), Arc::new(NullOutput)).await });
 
         let mut client = connect_with_retry(addr).await;
-        // 匿名 socks5：0x00 放行 → CONNECT（IPv4 假地址）
+        // Anonymous socks5: 0x00 accepted → CONNECT (fake IPv4)
         client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut reply = [0u8; 2];
         client.read_exact(&mut reply).await.unwrap();
@@ -400,13 +413,13 @@ mod tests {
         client.write_all(&req).await.unwrap();
         let mut rep = [0u8; 10];
         client.read_exact(&mut rep).await.unwrap();
-        assert_eq!(rep[1], 0x00, "CONNECT 假地址应成功");
+        assert_eq!(rep[1], 0x00, "CONNECT to fake address should succeed");
 
         let captured = seen.lock().expect("seen lock").clone();
         assert_eq!(
             captured,
             vec![("backfill.example".to_string(), 443)],
-            "路由面应见原域名（fake-ip 回填）"
+            "route context should see the original domain (fake-ip backfill)"
         );
         server.abort();
     }

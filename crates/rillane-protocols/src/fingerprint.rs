@@ -1,8 +1,10 @@
-//! 客户端 TLS 指纹形态（P2-5，tls-fingerprint.md）
+//! Client TLS fingerprint shapes (P2-5, tls-fingerprint.md)
 //!
-//! uTLS 类能力的 rustls 约束内实现：预设 = 版本/套件/群/签名方案四维
-//! 参数表（D-1），单漏斗挂载在 `tls.rs::build_client_config`（D-2）。
-//! 定位为「指纹可变且预设间可区分」，非等值浏览器伪装（§9-1）。
+//! uTLS-like capability implemented within rustls constraints: presets = four-dimensional
+//! parameter tables of versions/cipher suites/groups/signature schemes (D-1), mounted through
+//! a single funnel in `tls.rs::build_client_config` (D-2).
+//! Positioned as "variable fingerprints, distinguishable across presets", not exact
+//! browser impersonation (§9-1).
 
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use rustls::ClientConfig;
 
 use crate::tls::ShapedVerifier;
 
-/// 指纹形态预设（D-5）：`None` = rustls 缺省形（存量零差异，E2）。
+/// Fingerprint shape presets (D-5): `None` = rustls default shape (zero legacy difference, E2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum TlsFingerprint {
     #[default]
@@ -24,7 +26,7 @@ pub enum TlsFingerprint {
 }
 
 impl TlsFingerprint {
-    /// 配置字符串 → 预设（M1 转换层用；E1 未知值带原值报错）
+    /// Config string → preset (used by the M1 conversion layer; E1 reports unknown values with the original value)
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_lowercase().as_str() {
             "none" | "" => Ok(Self::None),
@@ -32,7 +34,7 @@ impl TlsFingerprint {
             "ios" => Ok(Self::Ios),
             "safari" => Ok(Self::Safari),
             other => Err(anyhow!(
-                "未知的 TLS 指纹形态: {other}（合法值 none|chrome|ios|safari）"
+                "unknown TLS fingerprint shape: {other} (valid values: none|chrome|ios|safari)"
             )),
         }
     }
@@ -46,15 +48,16 @@ impl TlsFingerprint {
         }
     }
 
-    /// 预设参数表（D-1）：从 ring 支持集内取子集重排（§5-E5——广告面
-    /// 收缩不引入验证盲区）；`None` = 无表（走 rustls 缺省构造）。
+    /// Preset parameter table (D-1): subsets reordered from the ring-supported set
+    /// (§5-E5 — advertised-surface shrinkage must not introduce verification blind spots);
+    /// `None` = no table (rustls default construction path).
     fn spec(&self) -> Option<ShapeSpec> {
         use rustls::CipherSuite as Cs;
         use rustls::NamedGroup as Ng;
         use rustls::SignatureScheme as Ss;
         match self {
             Self::None => None,
-            // 双版本 + AES 优先长链（形态取向：桌面 Chrome 主流面）
+            // Dual version + AES-preferred long chain (shape orientation: mainstream desktop Chrome)
             Self::Chrome => Some(ShapeSpec {
                 versions: Versions::V13AndV12,
                 cipher_suites: &[
@@ -77,7 +80,7 @@ impl TlsFingerprint {
                     Ss::RSA_PSS_SHA384,
                 ],
             }),
-            // 单 1.3 + P256 优先（形态取向：移动端精简面）
+            // TLS 1.3 only + P256 preferred (shape orientation: lean mobile surface)
             Self::Ios => Some(ShapeSpec {
                 versions: Versions::V13Only,
                 cipher_suites: &[
@@ -92,7 +95,7 @@ impl TlsFingerprint {
                     Ss::RSA_PKCS1_SHA256,
                 ],
             }),
-            // 单 1.3 + ChaCha 优先 + P384（形态取向：又一可区分形）
+            // TLS 1.3 only + ChaCha preferred + P384 (shape orientation: another distinguishable shape)
             Self::Safari => Some(ShapeSpec {
                 versions: Versions::V13Only,
                 cipher_suites: &[
@@ -110,9 +113,9 @@ impl TlsFingerprint {
         }
     }
 
-    /// 形态串（D-6）：版本/套件/群/方案四维纯函数导出——刻意非 JA3
-    /// （extensions 维度运行期由 rustls 决定，§9-1）。预设间两两互异
-    /// 是 §7-3 的构造保证。
+    /// Shape string (D-6): pure-function export of four dimensions (versions/suites/groups/schemes)
+    /// — deliberately not JA3 (the extensions dimension is decided by rustls at runtime, §9-1).
+    /// Pairwise distinctness across presets is guaranteed by construction (§7-3).
     pub fn shape_material(&self) -> String {
         let Some(spec) = self.spec() else {
             return "default".to_string();
@@ -133,8 +136,8 @@ impl TlsFingerprint {
     }
 }
 
-/// 预设参数表：套件/群/方案均为 ring 缺省集的子集排序引用（构造期
-/// 对表重排，不引入 ring 外成员——§7-1）。
+/// Preset parameter tables: suites/groups/schemes are all sorted subset references to the
+/// ring default set (tables are reordered at construction; no members outside ring — §7-1).
 struct ShapeSpec {
     versions: Versions,
     cipher_suites: &'static [rustls::CipherSuite],
@@ -147,9 +150,9 @@ enum Versions {
     V13AndV12,
 }
 
-/// 按预设变形 provider（D-1）：从 ring 缺省 provider 按表重排（子集内
-/// 重排 = 表中缺名项静默丢弃，升级漂移面 §9-3），保持
-/// signature_verification_algorithms/secure_random 原样。
+/// Shape the provider per preset (D-1): reorder the ring default provider by table
+/// (reordering within a subset = silently dropping names absent from the table, upgrade drift
+/// surface §9-3); keep signature_verification_algorithms/secure_random untouched.
 fn shaped_provider(spec: &ShapeSpec) -> CryptoProvider {
     let mut provider = crate::tls::tls_crypto_provider().as_ref().clone();
     provider.cipher_suites = spec
@@ -177,17 +180,18 @@ fn shaped_provider(spec: &ShapeSpec) -> CryptoProvider {
     provider
 }
 
-/// 按预设构造 ClientConfig（单漏斗变形路径，D-2）：套件/群经变形
-/// provider，签名方案经验证器包装（D-3——广告面收缩，委托校验语义
-/// 零变化）。仅 `None` 之外形态调用（None 走 tls.rs 缺省路径零差异）。
+/// Build a ClientConfig per preset (single-funnel shaping path, D-2): suites/groups go through
+/// the shaped provider; signature schemes go through the verifier wrapper (D-3 — advertised
+/// surface shrinks, delegated verification semantics unchanged).
+/// Only called for shapes other than `None` (None goes through the tls.rs default path, zero difference).
 pub fn build_shaped_client_config(
     skip_cert_verify: bool,
     alpn_protos: Vec<Vec<u8>>,
     profile: TlsFingerprint,
 ) -> Result<ClientConfig> {
-    let spec = profile
-        .spec()
-        .ok_or_else(|| anyhow!("none 形态走缺省构造路径，不经变形漏斗"))?;
+    let spec = profile.spec().ok_or_else(|| {
+        anyhow!("none shape uses the default construction path, not the shaping funnel")
+    })?;
     let provider = shaped_provider(&spec);
     let versions: &[&'static rustls::SupportedProtocolVersion] = match spec.versions {
         Versions::V13Only => &[&rustls::version::TLS13],
@@ -203,7 +207,7 @@ pub fn build_shaped_client_config(
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store))
             .build()
-            .map_err(|e| anyhow!("webpki 验证器构造失败: {e}"))?
+            .map_err(|e| anyhow!("webpki verifier construction failed: {e}"))?
     };
 
     let mut config = builder
@@ -222,9 +226,9 @@ mod tests {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
-    /// §7-1 预设表纯函数：套件/群均 ⊆ ring 缺省支持集且非空（构造期
-    /// retain 不引入 ring 外成员）；chrome = 全量九套件重排（§9-3 漂移
-    /// 面的当前形状钉住）。
+    /// §7-1 preset tables as pure functions: suites/groups are all ⊆ the ring default
+    /// supported set and non-empty (construction-time retain introduces no non-ring members);
+    /// chrome = full nine-suite reordering (current shape pinned for the §9-3 drift surface).
     #[test]
     fn preset_tables_are_subsets_of_ring_support() {
         let default = rustls::crypto::ring::default_provider();
@@ -238,16 +242,16 @@ mod tests {
             TlsFingerprint::Ios,
             TlsFingerprint::Safari,
         ] {
-            let spec = profile.spec().expect("非 none 形态应有表");
+            let spec = profile.spec().expect("non-none shapes should have a table");
             assert!(
                 !spec.cipher_suites.is_empty() && !spec.kx_groups.is_empty(),
-                "{:?} 表非空",
+                "{:?} table is non-empty",
                 profile
             );
             for s in spec.cipher_suites {
                 assert!(
                     default_suites.contains(s),
-                    "{:?} 套件 {:?} 不在 ring 支持集",
+                    "{:?} suite {:?} not in ring supported set",
                     profile,
                     s
                 );
@@ -255,18 +259,18 @@ mod tests {
             for g in spec.kx_groups {
                 assert!(
                     default_groups.contains(g),
-                    "{:?} 群 {:?} 不在 ring 支持集",
+                    "{:?} group {:?} not in ring supported set",
                     profile,
                     g
                 );
             }
-            // 变形 provider 保真：重排后仍非空且逐项 ∈ 支持集
+            // Shaped provider fidelity: still non-empty after reordering and each item ∈ supported set
             let shaped = shaped_provider(&spec);
             assert!(!shaped.cipher_suites.is_empty());
             assert!(!shaped.kx_groups.is_empty());
         }
 
-        // chrome 形状钉住：九套件全量在（重排 ≠ 缺失）
+        // chrome shape pin: all nine suites present (reordered ≠ missing)
         let chrome = shaped_provider(&TlsFingerprint::Chrome.spec().unwrap());
         assert_eq!(chrome.cipher_suites.len(), default.cipher_suites.len());
         assert_ne!(
@@ -276,9 +280,9 @@ mod tests {
                 .map(|s| s.suite())
                 .collect::<Vec<_>>(),
             default_suites,
-            "chrome 重排与缺省序不同（可区分性的构造面）"
+            "chrome reordering differs from default order (construction side of distinguishability)"
         );
-        // 单 1.3 形态：变形 provider 只剩 TLS1.3 套件（version() 面）
+        // TLS 1.3-only shape: shaped provider retains only TLS 1.3 suites (version() surface)
         let ios = shaped_provider(&TlsFingerprint::Ios.spec().unwrap());
         assert!(ios
             .cipher_suites
@@ -286,7 +290,7 @@ mod tests {
             .all(|s| s.version().version == rustls::ProtocolVersion::TLSv1_3));
     }
 
-    /// 签名方案子集 ⊆ 全量清单（§5-E5：广告面收缩不引入清单外方案）。
+    /// Signature scheme subsets ⊆ the full list (§5-E5: advertised-surface shrinkage introduces no off-list schemes).
     #[test]
     fn sig_scheme_subsets_within_full_list() {
         for profile in [
@@ -299,7 +303,7 @@ mod tests {
             for s in spec.sig_schemes {
                 assert!(
                     crate::tls::FULL_VERIFY_SCHEMES.contains(s),
-                    "{:?} 方案 {:?} 不在全量清单",
+                    "{:?} scheme {:?} not in full list",
                     profile,
                     s
                 );
@@ -308,16 +312,16 @@ mod tests {
         assert_eq!(TlsFingerprint::None.shape_material(), "default");
     }
 
-    // §7-2 hello 捕获：本地 TCP 服务端读首记录直解 ClientHello 五元组。
+    // §7-2 hello capture: local TCP server reads the first record and directly decodes the ClientHello 5-tuple.
 
     type HelloTuple = (u16, Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>); // (client_version, suites, extensions, groups, sig_algs)
 
     fn parse_client_hello(buf: &[u8]) -> HelloTuple {
-        assert_eq!(buf[0], 0x16, "握手记录");
+        assert_eq!(buf[0], 0x16, "handshake record");
         let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
         let hs = &buf[5..5 + rec_len];
         assert_eq!(hs[0], 0x01, "ClientHello");
-        let mut i = 4; // 跳过 type(1) + length(3)
+        let mut i = 4; // skip type(1) + length(3)
         let client_version = u16::from_be_bytes([hs[i], hs[i + 1]]);
         i += 2 + 32; // version + random
         let sid_len = hs[i] as usize;
@@ -344,13 +348,13 @@ mod tests {
             extensions.push(et);
             match et {
                 0x000a => {
-                    // supported_groups：list_len(2) + 群列表
+                    // supported_groups: list_len(2) + group list
                     for c in data[2..].as_chunks::<2>().0 {
                         groups.push(u16::from_be_bytes(*c));
                     }
                 }
                 0x000d => {
-                    // signature_algorithms：list_len(2) + 方案列表
+                    // signature_algorithms: list_len(2) + scheme list
                     for c in data[2..].as_chunks::<2>().0 {
                         sig_algs.push(u16::from_be_bytes(*c));
                     }
@@ -384,8 +388,8 @@ mod tests {
             buf
         });
 
-        // 客户端拨号即发 ClientHello；服务端读满首记录后即断（握手中断
-        // 报错忽略——被捕获的 hello 已完整）
+        // Client dials and immediately sends ClientHello; server disconnects after reading the
+        // first full record (handshake-abort error ignored — the captured hello is complete)
         let connector = crate::tls::create_tls_connector_with_profile(true, None, profile).unwrap();
         let server_name = rustls::pki_types::ServerName::try_from("capture.test".to_string())
             .expect("server name");
@@ -397,7 +401,7 @@ mod tests {
         parse_client_hello(&buf)
     }
 
-    /// §7-2/§7-3：四形态 hello 两两互异（≥2 维），预设签名方案 = 表序。
+    /// §7-2/§7-3: all four shapes' hellos are pairwise distinct (≥2 dimensions), preset signature schemes = table order.
     #[tokio::test]
     async fn hello_tuples_pairwise_distinct() {
         let none = capture_hello(TlsFingerprint::None).await;
@@ -411,9 +415,9 @@ mod tests {
             (TlsFingerprint::Ios, &ios),
             (TlsFingerprint::Safari, &safari),
         ];
-        // extensions 维按集合比（rustls 0.23.4x 起 hello 扩展序每握手
-        // 随机化——hs.rs extension_order_seed；可区分性判据不受影响：
-        // 差异承载在套件/群/方案三个稳定维）
+        // Compare the extensions dimension as a set (since rustls 0.23.4x, hello extension order
+        // is randomized per handshake — hs.rs extension_order_seed; distinguishability criteria
+        // are unaffected: differences are carried in the three stable dimensions of suites/groups/schemes)
         let ext_set = |h: &HelloTuple| {
             let mut e = h.2.clone();
             e.sort_unstable();
@@ -430,14 +434,14 @@ mod tests {
                 ];
                 assert!(
                     dims.iter().filter(|d| **d).count() >= 2,
-                    "{:?} vs {:?} 五元组应 ≥2 维互异：{a:?} vs {b:?}",
+                    "{:?} vs {:?} 5-tuples should differ in ≥2 dimensions: {a:?} vs {b:?}",
                     pa.as_str(),
                     pb.as_str()
                 );
             }
         }
 
-        // 预设签名方案广告 = 表序（D-3 包装生效面）
+        // Preset signature scheme advertisement = table order (D-3 wrapper effective surface)
         for (profile, hello) in [
             (TlsFingerprint::Ios, &ios),
             (TlsFingerprint::Safari, &safari),
@@ -449,15 +453,22 @@ mod tests {
                 .iter()
                 .map(|s| u16::from(*s))
                 .collect();
-            assert_eq!(hello.4, want, "{:?} 签名方案广告面 = 预设表序", profile);
+            assert_eq!(
+                hello.4, want,
+                "{:?} signature scheme advertisement = preset table order",
+                profile
+            );
         }
-        // 单 1.3 形态的 hello：TLS1.3 套件独占 + key_share/psk 扩展在场
-        assert!(ios.1.len() == 3, "ios hello 套件 = 预设三件");
+        // TLS 1.3-only shape hello: TLS 1.3 suites exclusively + key_share/psk extensions present
+        assert!(
+            ios.1.len() == 3,
+            "ios hello suites = the three preset entries"
+        );
         assert!(
             ios.2.contains(&0x002b) && ios.2.contains(&0x0033),
-            "supported_versions + psk_key_exchange_modes 在场"
+            "supported_versions + psk_key_exchange_modes present"
         );
-        // 形态串两两互异（构造面即时可查，D-6）
+        // Shape strings pairwise distinct (construction side, instantly checkable, D-6)
         let mats = [
             TlsFingerprint::None.shape_material(),
             TlsFingerprint::Chrome.shape_material(),
@@ -470,8 +481,8 @@ mod tests {
         );
     }
 
-    /// §7-5 存量零差异：none 形态经新漏斗 = 既有 none 形态直连路径
-    /// 路径（hello 逐字节同形——五元组全等）。
+    /// §7-5 legacy zero difference: the none shape via the new funnel = the existing
+    /// none direct path (hello byte-identical — 5-tuples equal).
     #[tokio::test]
     async fn none_profile_matches_legacy_path() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -509,21 +520,27 @@ mod tests {
 
         let legacy = parse_client_hello(&buf);
         let via_none = capture_hello(TlsFingerprint::None).await;
-        // 扩展序每握手随机化（上游行为）——零差异按集合判；套件序稳定，
-        // 逐项全等含序。
-        assert_eq!(legacy.0, via_none.0, "none 形态 = 既有路径（§7-5 版本）");
-        assert_eq!(legacy.1, via_none.1, "套件序含序全等");
+        // Extension order is randomized per handshake (upstream behavior) — zero difference is
+        // judged by set; suite order is stable, item-by-item equality includes order.
+        assert_eq!(
+            legacy.0, via_none.0,
+            "none shape = legacy path (§7-5 version)"
+        );
+        assert_eq!(
+            legacy.1, via_none.1,
+            "suite order fully equal including order"
+        );
         let set = |v: &[u16]| {
             let mut s = v.to_vec();
             s.sort_unstable();
             s
         };
-        assert_eq!(set(&legacy.2), set(&via_none.2), "扩展集全等");
-        assert_eq!(set(&legacy.3), set(&via_none.3), "群集全等");
-        assert_eq!(legacy.4, via_none.4, "签名方案序全等");
+        assert_eq!(set(&legacy.2), set(&via_none.2), "extension sets equal");
+        assert_eq!(set(&legacy.3), set(&via_none.3), "group sets equal");
+        assert_eq!(legacy.4, via_none.4, "signature scheme order fully equal");
     }
 
-    /// E1：parse 合法/非法两态。
+    /// E1: parse valid/invalid states.
     #[test]
     fn parse_roundtrip_and_reject() {
         assert_eq!(

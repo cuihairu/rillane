@@ -1,16 +1,19 @@
-//! Trojan 入口协议实现（RIL-135）
+//! Trojan ingress protocol implementation (RIL-135)
 //!
-//! 自写 server 面（评估见两语 protocol-backends.md trojan 服务端面段——
-//! crates.io 全谱系 GPL-3.0-only 与本仓 Apache-2.0 不兼容，且 trojan-server
-//! 为整装 run 循环不可组合进 IngressEndpoint）。帧原语与仓内客户端面
-//! （outbound/trojan.rs）镜像互源：请求 `[56-hex][CRLF][CMD][ATYP addr
-//! port][CRLF]`（CMD 0x01 CONNECT / 0x03 UDP ASSOCIATE），口令 = SHA224
-//! hex 恒时比对（core `constant_time_eq`）。UDP 关联无应答（镜像参考实现
-//! 直进 UDP_FORWARD 循环），数据报走同一条 TLS 流，帧形
-//! `[ATYP addr port][len][CRLF][payload]`；会话生命周期归 `UdpSessionTable`
-//! （与 socks5 ASSOCIATE 同机制：粘滞决策、空闲回收；控制流 = TLS 流
-//! 本体，EOF 即吊销本关联键——socks5 §2.5 同语义）。
-//! TLS 材料随 IR 内联（PEM），装配期解析（`TrojanIngress::new` 即装配）。
+//! Self-written server face (evaluation in the bilingual protocol-backends.md Trojan
+//! server-side section — the entire crates.io lineage is GPL-3.0-only, incompatible
+//! with this repo's Apache-2.0, and trojan-server is a monolithic run loop not
+//! composable into IngressEndpoint). Frame primitives are mirrored with the in-repo
+//! client face (outbound/trojan.rs): request `[56-hex][CRLF][CMD][ATYP addr
+//! port][CRLF]` (CMD 0x01 CONNECT / 0x03 UDP ASSOCIATE), password = SHA224 hex
+//! constant-time comparison (core `constant_time_eq`). UDP association has no reply
+//! (mirroring the reference implementation straight into the UDP_FORWARD loop),
+//! datagrams travel over the same TLS stream, frame shape
+//! `[ATYP addr port][len][CRLF][payload]`; session lifetime belongs to `UdpSessionTable`
+//! (same mechanism as socks5 ASSOCIATE: sticky decisions, idle reclamation; control
+//! stream = the TLS stream itself, EOF revokes this association key — same semantics
+//! as socks5 §2.5). TLS materials are inlined with the IR (PEM), parsed at assembly
+//! time (`TrojanIngress::new` performs assembly).
 
 use std::{
     net::SocketAddr,
@@ -40,29 +43,29 @@ use rillane_core::{
 
 use crate::tls::tls_crypto_provider;
 
-/// Trojan UDP 关联面装配件：进程级会话表 + 出站连接器族（与 socks5
-/// ASSOCIATE / TUN 同源共享，由 RuntimeBuilder 从 UdpAssociateService 抽出传入）
+/// Trojan UDP association-face parts: process-level session table + egress connector family
+/// (shared with socks5 ASSOCIATE / TUN, extracted by RuntimeBuilder from UdpAssociateService)
 #[derive(Clone)]
 pub struct TrojanUdpParts {
     pub table: Arc<UdpSessionTable>,
     pub connector: Arc<dyn EgressUdpConnector>,
 }
 
-/// Trojan 入口服务
+/// Trojan ingress service
 #[derive(Clone)]
 pub struct TrojanIngress {
     name: String,
     bind: String,
-    /// SHA224(password) 小写 hex（56 字符）——请求头比对基准
+    /// SHA224(password) lowercase hex (56 chars) — request-header comparison baseline
     password_hash: String,
-    /// TLS server 面（PEM 材料已随构造装配；TlsAcceptor = Arc 共享）
+    /// TLS server face (PEM materials assembled at construction; TlsAcceptor = Arc shared)
     acceptor: TlsAcceptor,
-    /// UDP 关联面（None = udp 未启用——CMD 0x03 连接收束）
+    /// UDP association face (None = udp disabled — CMD 0x03 closes the connection)
     udp: Option<TrojanUdpParts>,
-    /// fake-ip 池表（G1-10；None = 关闭，target 原样路由；TCP/UDP 两面共用）
+    /// fake-ip pool table (G1-10; None = off, target routed as-is; shared by TCP/UDP faces)
     fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
-    /// 周期回收任务随 UDP 面启用拉起（与 associate 服务各自 Once——多 UDP
-    /// 面并存时至多两路 sweep，幂等无害）
+    /// Periodic reclaimer task launched when the UDP face is enabled (separate Once from the
+    /// associate service — at most two sweeps when multiple UDP faces coexist; idempotent, harmless)
     reclaimer_once: Arc<Once>,
 }
 
@@ -77,22 +80,22 @@ impl TrojanIngress {
         fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
     ) -> Result<Self> {
         if password.is_empty() {
-            bail!("trojan 入口密码不得为空");
+            bail!("trojan ingress password must not be empty");
         }
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
             rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                 .collect::<Result<_, _>>()
-                .context("trojan 入口证书 PEM 解析失败")?;
+                .context("trojan ingress certificate PEM parse failed")?;
         let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-            .context("trojan 入口私钥 PEM 解析失败")?;
+            .context("trojan ingress private key PEM parse failed")?;
         let config = rustls::ServerConfig::builder_with_provider(tls_crypto_provider())
             .with_safe_default_protocol_versions()
-            .context("trojan 入口 TLS 协议版本装配失败")?
+            .context("trojan ingress TLS protocol version assembly failed")?
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .context("trojan 入口 TLS 证书装配失败")?;
+            .context("trojan ingress TLS certificate assembly failed")?;
         bind.parse::<SocketAddr>()
-            .with_context(|| format!("trojan 入口 bind 非法: {bind}"))?;
+            .with_context(|| format!("invalid trojan ingress bind: {bind}"))?;
         Ok(Self {
             name,
             bind,
@@ -104,8 +107,8 @@ impl TrojanIngress {
         })
     }
 
-    /// CONNECT 既有路径（socks5 forward_tcp 同构）：请求解出目标 →
-    /// fake-ip 回填 → Flow 流式转发。
+    /// CONNECT existing path (isomorphic to socks5 forward_tcp): parse target from request →
+    /// fake-ip rewrite-back → Flow streaming forward.
     async fn forward_tcp(
         ingress_node_name: &str,
         client_addr: SocketAddr,
@@ -131,7 +134,7 @@ impl TrojanIngress {
             .annotations
             .insert("ingress.node".into(), ingress_node_name.to_string());
 
-        // fake-ip 回填（G1-10）：target 为池段假 IPv4 时反查原域名改写
+        // fake-ip rewrite-back (G1-10): when target is a pool-segment fake IPv4, reverse-lookup the original domain
         if let Some(table) = fake_ip.as_ref() {
             if let Some(domain) = fake_ip::reverse_host(table, &host) {
                 metadata
@@ -153,25 +156,29 @@ impl TrojanIngress {
         };
 
         let ctx = flow.context();
-        let decision = router.route(ctx).await.context("路由计算失败")?;
+        let decision = router
+            .route(ctx)
+            .await
+            .context("route computation failed")?;
         output
             .forward(decision, flow)
             .await
-            .context("出口转发失败")?;
+            .context("egress forwarding failed")?;
 
         Ok(())
     }
 
-    /// UDP ASSOCIATE（CMD 0x03）：无应答（镜像参考实现直进 UDP_FORWARD
-    /// 循环），数据报帧沿 TLS 流增量解析 → 会话表快/慢路径；控制流 = TLS
-    /// 流本体，EOF 即吊销本关联键（socks5 §2.5 同语义）。
+    /// UDP ASSOCIATE (CMD 0x03): no reply (mirroring the reference implementation straight
+    /// into the UDP_FORWARD loop), datagram frames parsed incrementally along the TLS stream →
+    /// session table fast/slow paths; control stream = the TLS stream itself, EOF revokes this
+    /// association key (same semantics as socks5 §2.5).
     async fn serve_association(
         &self,
         stream: TlsStream<TcpStream>,
         peer: SocketAddr,
     ) -> Result<()> {
         let Some(parts) = self.udp.as_ref() else {
-            bail!("trojan UDP 关联面未启用（udp 门关闭），连接收束");
+            bail!("trojan UDP association face not enabled (udp gate closed), closing connection");
         };
         let (mut rr, ww) = tokio::io::split(stream);
         let writer = Arc::new(tokio::sync::Mutex::new(ww));
@@ -181,13 +188,13 @@ impl TrojanIngress {
         let uplink =
             uplink_loop(parts, &mut rr, writer, peer, self.fake_ip.clone(), &metrics).await;
 
-        // 控制流终止 → 吊销本关联键（关下行 → 摘映射 → 计数在表侧）
+        // Control stream termination → revoke this association key (close downlink → unhook mapping → counters on the table side)
         let revoked = parts.table.force_revoke(&key);
         tracing::debug!(
             target: "rillane::trojan_udp",
             client = %peer,
             revoked,
-            "trojan UDP 关联收束"
+            "trojan UDP association ended"
         );
         uplink
     }
@@ -200,27 +207,31 @@ impl TrojanIngress {
         output: Arc<dyn FlowOutput>,
     ) -> Result<()> {
         let _ = tcp.set_nodelay(true);
-        let mut tls = self.acceptor.accept(tcp).await.context("TLS 握手失败")?;
+        let mut tls = self
+            .acceptor
+            .accept(tcp)
+            .await
+            .context("TLS handshake failed")?;
 
-        // 请求头：hash(56) CRLF CMD(1)
+        // Request header: hash(56) CRLF CMD(1)
         let mut head = [0u8; 59];
         tls.read_exact(&mut head)
             .await
-            .context("trojan 请求头读取")?;
+            .context("trojan request header read")?;
         if !constant_time_eq(&head[..56], self.password_hash.as_bytes()) {
-            bail!("trojan 密码哈希不匹配（恒时比对），连接收束");
+            bail!("trojan password hash mismatch (constant-time comparison), closing connection");
         }
         if &head[56..58] != b"\r\n" {
-            bail!("trojan 请求头 CRLF 不匹配");
+            bail!("trojan request header CRLF mismatch");
         }
         let cmd = head[58];
         let (host, port) = read_socks_addr(&mut tls).await?;
         let mut crlf = [0u8; 2];
         tls.read_exact(&mut crlf)
             .await
-            .context("trojan 请求尾读取")?;
+            .context("trojan request trailer read")?;
         if crlf != [0x0d, 0x0a] {
-            bail!("trojan 请求尾 CRLF 不匹配");
+            bail!("trojan request trailer CRLF mismatch");
         }
 
         match cmd {
@@ -242,7 +253,7 @@ impl TrojanIngress {
                 .await
             }
             0x03 => self.serve_association(tls, peer).await,
-            other => bail!("trojan 未知命令: {other}"),
+            other => bail!("trojan unknown command: {other}"),
         }
     }
 }
@@ -258,8 +269,8 @@ impl IngressEndpoint for TrojanIngress {
         router: Arc<dyn FlowRouter>,
         output: Arc<dyn FlowOutput>,
     ) -> Result<()> {
-        // 会话回收任务随 UDP 面启用即拉起（纯 Trojan 入口无 ASSOCIATE，
-        // 无人代拉；重复 sweep 幂等）
+        // Reclaimer task launched when the UDP face is enabled (pure Trojan ingress has no
+        // ASSOCIATE, no one else to launch it; repeated sweeps are idempotent)
         if let Some(parts) = self.udp.as_ref() {
             let table = Arc::clone(&parts.table);
             let once = Arc::clone(&self.reclaimer_once);
@@ -270,11 +281,11 @@ impl IngressEndpoint for TrojanIngress {
 
         let listener = TcpListener::bind(&self.bind)
             .await
-            .with_context(|| format!("无法监听 {}", self.bind))?;
+            .with_context(|| format!("failed to listen on {}", self.bind))?;
         tracing::info!(
             target: "rillane::trojan",
             bind = %self.bind,
-            "Trojan 入口启动"
+            "Trojan ingress started"
         );
 
         loop {
@@ -291,7 +302,7 @@ impl IngressEndpoint for TrojanIngress {
                         target: "rillane::trojan",
                         client = %peer,
                         error = %err,
-                        "Trojan 连接处理失败"
+                        "Trojan connection handling failed"
                     );
                 }
             });
@@ -304,9 +315,9 @@ fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
-/// 上行循环：逐帧 `[ATYP addr port][len][CRLF][payload]` 增量解析 →
-/// fake-ip 回填 → 会话表快/慢路径（与 socks5 ASSOCIATE uplink 同构）。
-/// ATYP 处干净 EOF 为正常帧边界收束，返回 Ok。
+/// Uplink loop: incrementally parse per-frame `[ATYP addr port][len][CRLF][payload]` →
+/// fake-ip rewrite-back → session table fast/slow paths (isomorphic to socks5 ASSOCIATE uplink).
+/// Clean EOF at ATYP is a normal frame-boundary termination, returning Ok.
 async fn uplink_loop(
     parts: &TrojanUdpParts,
     rr: &mut (impl AsyncRead + Unpin),
@@ -318,7 +329,7 @@ async fn uplink_loop(
     let key = UdpSessionKey::new(peer);
     let mut payload = vec![0u8; 65535];
     loop {
-        // 帧头：ATYP + 地址 + 端口 + 长度 + CRLF
+        // Frame header: ATYP + address + port + length + CRLF
         let Some((mut host, port)) = read_frame_addr(rr).await? else {
             return Ok(()); // EOF
         };
@@ -328,13 +339,14 @@ async fn uplink_loop(
         let mut crlf = [0u8; 2];
         rr.read_exact(&mut crlf).await?;
         if crlf != [0x0d, 0x0a] {
-            bail!("trojan UDP 帧 CRLF 校验失败");
+            bail!("trojan UDP frame CRLF check failed");
         }
         rr.read_exact(&mut payload[..len]).await?;
         bump(&metrics.uplink_packets);
 
-        // fake-ip 回填（G1-10 UDP 面）：帧目标为池段假 IPv4 时反查原域名
-        // 改写（会话按改写后 target 绑定，同域名后续帧复用会话）
+        // fake-ip rewrite-back (G1-10 UDP face): when the frame target is a pool-segment fake IPv4,
+        // reverse-lookup and rewrite the original domain (session binds to the rewritten target;
+        // later frames of the same domain reuse the session)
         if let Some(t) = fake_ip.as_ref() {
             if let Some(domain) = fake_ip::reverse_host(t, &host) {
                 host = domain;
@@ -347,15 +359,15 @@ async fn uplink_loop(
         };
         let data = Bytes::copy_from_slice(&payload[..len]);
 
-        // 快路径：命中映射直接发
+        // Fast path: on mapping hit, send directly
         match parts.table.forward_up(&key, &target, data.clone()).await {
             UpResult::Sent => continue,
             UpResult::Dropped {
                 reason: DropReason::ShuttingDown,
-            } => bail!("会话表收束，trojan UDP 关联终止"),
+            } => bail!("session table shutting down, trojan UDP association terminated"),
             _ => {}
         }
-        // 慢路径：resolve（容量/路由门）→ associate → bind → 下行任务 → 发送
+        // Slow path: resolve (capacity/route gate) → associate → bind → downlink task → send
         if let Err(e) = slow_path(parts, &writer, metrics, &key, &target, peer, data).await {
             bump(&metrics.associate_errors);
             tracing::debug!(
@@ -363,7 +375,7 @@ async fn uplink_loop(
                 client = %peer,
                 target = %target.host,
                 error = %e,
-                "UDP 慢路径失败，数据报丢弃"
+                "UDP slow path failed, datagram dropped"
             );
         }
     }
@@ -380,22 +392,22 @@ async fn slow_path(
 ) -> Result<()> {
     let sref = parts.table.resolve(key, target).await?;
     if !sref.has_mapping(target) {
-        // 关联时机：首包路由决策产出后、映射创建处（relay-path §4.1）
+        // Association timing: after the first packet's route decision is produced, at mapping creation (relay-path §4.1)
         let ctx = FlowContext {
             id: *sref.id(),
             target: target.clone(),
             metadata: FlowMetadata::default(),
         };
-        let decision = sref
-            .decision()
-            .ok_or_else(|| anyhow::anyhow!("会话缺少路由决策（resolve 应已产出）"))?;
+        let decision = sref.decision().ok_or_else(|| {
+            anyhow::anyhow!("session missing route decision (resolve should have produced one)")
+        })?;
         let relay = parts
             .connector
             .associate(ctx, &decision)
             .await
-            .context("出站 UDP 关联失败")?;
+            .context("egress UDP association failed")?;
         sref.bind_mapping(target, relay).await?;
-        // 按会话摘下行通道 → trojan 帧沿 TLS 流回送客户端
+        // Per-session downlink channel → trojan frames back to the client over the TLS stream
         if let Some(rx) = sref.take_downlink_rx().await {
             let writer = Arc::clone(writer);
             let metrics = Arc::clone(metrics);
@@ -404,14 +416,15 @@ async fn slow_path(
     }
     match sref.send_up(target, data).await {
         UpResult::Sent => Ok(()),
-        // Miss：映射刚被策略吊销——本包丢弃，下一包重新关联
+        // Miss: mapping just revoked by policy — drop this packet, re-associate on next packet
         UpResult::Miss => Ok(()),
-        UpResult::Dropped { .. } => Ok(()), // 已在表侧计数，UDP 静默丢弃语义
+        UpResult::Dropped { .. } => Ok(()), // counted on the table side; UDP silent-drop semantics
     }
 }
 
-/// 下行任务：会话下行通道 → `[ATYP addr port][len][CRLF][payload]` 帧沿
-/// TLS 流回送客户端（源地址段 = 原目标，客户端按回包地址段区分来源）
+/// Downlink task: session downlink channel → `[ATYP addr port][len][CRLF][payload]` frames back to
+/// the client over the TLS stream (source address segment = original target; client distinguishes
+/// source by the return-address segment)
 async fn downlink_loop(
     writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<TlsStream<TcpStream>>>>,
     mut rx: tokio::sync::mpsc::Receiver<DownlinkPacket>,
@@ -424,7 +437,7 @@ async fn downlink_loop(
             tracing::warn!(
                 target: "rillane::trojan_udp",
                 host = %pkt.target.host,
-                "下行封帧失败（目标主机名非法），丢弃"
+                "downlink framing failed (invalid target hostname), dropping"
             );
             continue;
         }
@@ -446,22 +459,22 @@ async fn downlink_loop(
                     target: "rillane::trojan_udp",
                     client = %client,
                     error = %e,
-                    "下行发送失败"
+                    "downlink send failed"
                 );
-                break; // 写侧死亡：关联收束，后续帧无意义
+                break; // write side dead: association ends, further frames pointless
             }
         }
     }
 }
 
-/// 读帧地址段（`[ATYP][ADDR][PORT]`）；ATYP 处干净 EOF（0 字节）回 None
-/// ——流边界即帧边界收束。
+/// Read frame address segment (`[ATYP][ADDR][PORT]`); clean EOF at ATYP (0 bytes) returns None
+/// — stream boundary is the frame-boundary termination.
 async fn read_frame_addr(rr: &mut (impl AsyncRead + Unpin)) -> Result<Option<(String, u16)>> {
     let mut atyp = [0u8; 1];
     match rr.read_exact(&mut atyp).await {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            // read_exact 对 0 字节 EOF 报 UnexpectedEof——干净的帧边界收束
+            // read_exact reports UnexpectedEof on 0-byte EOF — clean frame-boundary termination
             return Ok(None);
         }
         Err(e) => return Err(e.into()),
@@ -484,26 +497,26 @@ async fn read_frame_addr(rr: &mut (impl AsyncRead + Unpin)) -> Result<Option<(St
             rr.read_exact(&mut h).await?;
             String::from_utf8_lossy(&h).into_owned()
         }
-        other => bail!("trojan UDP 未知地址类型: {other}"),
+        other => bail!("trojan UDP unknown address type: {other}"),
     };
     let mut port_b = [0u8; 2];
     rr.read_exact(&mut port_b).await?;
     Ok(Some((host, u16::from_be_bytes(port_b))))
 }
 
-/// 请求地址段读取（与帧地址段同形；请求侧 EOF 即错误）
+/// Request address segment read (same shape as the frame address segment; EOF on the request side is an error)
 async fn read_socks_addr(rr: &mut (impl AsyncRead + Unpin)) -> Result<(String, u16)> {
     match read_frame_addr(rr).await? {
         Some(x) => Ok(x),
-        None => bail!("trojan 请求地址段截断"),
+        None => bail!("trojan request address segment truncated"),
     }
 }
 
-/// SOCKS5 风格地址段编码（与 outbound/trojan.rs write_socks_addr 同口径：
-/// 域名 >255 字节点名拒绝，拒发比发畸形帧安全）
+/// SOCKS5-style address segment encoding (same posture as outbound/trojan.rs write_socks_addr:
+/// hostnames >255 bytes are named-refused; refusing is safer than sending a malformed frame)
 fn write_socks_addr(out: &mut Vec<u8>, target: &FlowTarget) -> Result<()> {
     if target.host.len() > u8::MAX as usize {
-        bail!("trojan: 目标主机名超长（>255 字节）");
+        bail!("trojan: target hostname too long (>255 bytes)");
     }
     if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
         match ip {
@@ -539,17 +552,17 @@ fn to_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// 密码哈希口径与客户端面一致（SHA224 小写 hex 56 字符）；空密码点名拒绝
+    /// Password-hash posture matches the client face (SHA224 lowercase hex, 56 chars); empty password is named-refused
     #[test]
     fn password_hash_matches_client_posture_and_empty_refused() {
         let h = to_hex(&Sha224::digest(b"test-trojan-password"));
-        assert_eq!(h.len(), 56, "SHA224 hex 长 56");
+        assert_eq!(h.len(), 56, "SHA224 hex length 56");
         assert!(
             h.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "小写 hex"
+            "lowercase hex"
         );
-        // 与 outbound/trojan.rs 客户端 password_hash 同值（镜像互源）
+        // Same value as the outbound/trojan.rs client password_hash (mutual mirror)
         let mut hasher = Sha224::new();
         hasher.update(b"test-trojan-password");
         assert_eq!(h, to_hex(&hasher.finalize()));
@@ -563,12 +576,15 @@ mod tests {
             None,
             None,
         ) else {
-            panic!("空密码必须拒绝");
+            panic!("empty password must be refused");
         };
-        assert!(err.to_string().contains("密码不得为空"), "{err}");
+        assert!(
+            err.to_string().contains("password must not be empty"),
+            "{err}"
+        );
     }
 
-    /// TLS 材料装配期校验：坏证书/坏私钥 PEM 点名拒绝（错误启动时暴露）
+    /// TLS material assembly-time validation: bad cert / bad private-key PEM named-refused (errors surface at startup)
     #[test]
     fn tls_material_refused_at_assembly() {
         let Err(err) = TrojanIngress::new(
@@ -580,13 +596,13 @@ mod tests {
             None,
             None,
         ) else {
-            panic!("坏材料必须拒绝");
+            panic!("bad material must be refused");
         };
-        // 垃圾输入：cert 无 PEM 块得空链，key 解析先点名（两段均 PEM 面）
+        // Garbage input: cert without PEM blocks yields an empty chain, key parse names first (both are PEM faces)
         assert!(err.to_string().contains("PEM"), "{err}");
     }
 
-    /// 地址段编码三形态：v4/v6/域名（与客户端 write_socks_addr 同口径）
+    /// Address segment encoding three forms: v4/v6/domain (same posture as the client write_socks_addr)
     #[test]
     fn socks_addr_encode_ip_and_domain() {
         let v4 = FlowTarget {
@@ -595,7 +611,7 @@ mod tests {
             proto: TargetProto::Udp,
         };
         let mut out = Vec::new();
-        write_socks_addr(&mut out, &v4).expect("v4 编码");
+        write_socks_addr(&mut out, &v4).expect("v4 encoding");
         assert_eq!(out, [0x01, 203, 0, 113, 9, 0x1F, 0x90]);
 
         let v6 = FlowTarget {
@@ -604,7 +620,7 @@ mod tests {
             proto: TargetProto::Udp,
         };
         let mut out = Vec::new();
-        write_socks_addr(&mut out, &v6).expect("v6 编码");
+        write_socks_addr(&mut out, &v6).expect("v6 encoding");
         assert_eq!(out[0], 0x04);
         assert_eq!(out.len(), 1 + 16 + 2);
 
@@ -614,18 +630,18 @@ mod tests {
             proto: TargetProto::Udp,
         };
         let mut out = Vec::new();
-        write_socks_addr(&mut out, &domain).expect("域名编码");
+        write_socks_addr(&mut out, &domain).expect("domain encoding");
         assert_eq!(out[0], 0x03);
         assert_eq!(out[1] as usize, "echo.example.com".len());
 
-        // 超长域名点名拒绝
+        // Overlong hostname named-refused
         let long = FlowTarget {
             host: "a".repeat(256),
             port: 1,
             proto: TargetProto::Udp,
         };
         let mut out = Vec::new();
-        let err = write_socks_addr(&mut out, &long).expect_err("超长域名必须拒绝");
-        assert!(err.to_string().contains("超长"), "{err}");
+        let err = write_socks_addr(&mut out, &long).expect_err("overlong hostname must be refused");
+        assert!(err.to_string().contains("too long"), "{err}");
     }
 }

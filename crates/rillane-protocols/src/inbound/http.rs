@@ -1,4 +1,4 @@
-//! HTTP CONNECT 代理入口实现
+//! HTTP CONNECT proxy ingress implementation
 
 use std::sync::Arc;
 
@@ -16,7 +16,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-/// 407 响应体（认证强制时缺头/错凭据统一应答；按已配置 scheme 通告挑战）
+/// 407 response body (uniform reply for missing header/wrong credentials when auth is enforced;
+/// advertises a challenge per configured scheme)
 fn proxy_auth_required(basic: bool, bearer: bool) -> String {
     let mut challenge = String::from("HTTP/1.1 407 Proxy Authentication Required\r\n");
     if basic {
@@ -40,33 +41,35 @@ pub(crate) async fn handle_http_connect_stream(
 ) -> Result<()> {
     let client_addr = stream.peer_addr().ok();
 
-    // 读取 HTTP 请求
+    // Read the HTTP request
     let mut buf = BytesMut::with_capacity(4096);
     let mut temp = [0u8; 1024];
 
     loop {
         let n = stream.read(&mut temp).await?;
         if n == 0 {
-            bail!("连接意外关闭");
+            bail!("connection closed unexpectedly");
         }
         buf.extend_from_slice(&temp[..n]);
 
-        // 检查是否收到完整的 HTTP 头
+        // Check whether the complete HTTP header has been received
         if buf.len() > 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
             break;
         }
 
         if buf.len() > 8192 {
-            bail!("HTTP 请求头过大");
+            bail!("HTTP request header too large");
         }
     }
 
-    // 解析 HTTP 请求
+    // Parse the HTTP request
     let request = String::from_utf8_lossy(&buf);
     let (method, target, proxy_auth) = parse_http_request(&request)?;
 
-    // 入站认证：Basic 凭据表 / Bearer 令牌表任一非空即强制（对齐 Socks5Ingress
-    // 强制协商口径）；两 scheme 并列，任一通过即放行，407 挑战同时通告已配置者
+    // Inbound auth: forced if either the Basic credential table or the Bearer token table
+    // is non-empty (aligned with Socks5Ingress's forced-negotiation semantics); both schemes
+    // stand side by side, any one passing lets the request through, and the 407 challenge
+    // advertises the configured schemes at once
     let basic_forced = !credentials.is_empty();
     let bearer_forced = !bearer_tokens.is_empty();
     if basic_forced || bearer_forced {
@@ -75,25 +78,25 @@ pub(crate) async fn handle_http_connect_stream(
         if !basic_ok && !bearer_ok {
             let challenge = proxy_auth_required(basic_forced, bearer_forced);
             stream.write_all(challenge.as_bytes()).await?;
-            bail!("HTTP 代理认证失败");
+            bail!("HTTP proxy auth failed");
         }
     }
 
     if method != "CONNECT" {
-        // 非 CONNECT 请求，返回 405
+        // Non-CONNECT request: return 405
         let response = "HTTP/1.1 405 Method Not Allowed\r\n\r\n";
         stream.write_all(response.as_bytes()).await?;
-        bail!("不支持的 HTTP 方法: {}", method);
+        bail!("unsupported HTTP method: {}", method);
     }
 
-    // 解析目标地址
+    // Parse the target address
     let (host, port) = parse_connect_target(&target)?;
 
-    // 发送 200 Connection Established
+    // Send 200 Connection Established
     let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
     stream.write_all(response.as_bytes()).await?;
 
-    // 构建 Flow
+    // Build the Flow
     let mut metadata = FlowMetadata {
         tags: vec!["ingress:http".into(), format!("node:{}", ingress_node_name)],
         ..Default::default()
@@ -107,8 +110,9 @@ pub(crate) async fn handle_http_connect_stream(
         .annotations
         .insert("ingress.node".into(), ingress_node_name.to_string());
 
-    // fake-ip 回填（G1-10）：target 为池段 IPv4 时反查原域名改写（DNS 面
-    // 分配的假地址），路由按域名规则命中；原域名记 `dns.fakeip` 注解可观测
+    // fake-ip backfill (G1-10): when target is a pool-range IPv4, reverse-look-up the original
+    // domain and rewrite (the fake address allocated on the DNS side); routing matches domain
+    // rules; the original domain is recorded in the `dns.fakeip` annotation for observability
     let host = match fake_ip
         .as_ref()
         .and_then(|t| rillane_core::fake_ip::reverse_host(t, &host))
@@ -133,26 +137,29 @@ pub(crate) async fn handle_http_connect_stream(
         metadata,
     };
 
-    // 路由并转发
+    // Route and forward
     let ctx = flow.context();
-    let decision = router.route(ctx).await.context("路由计算失败")?;
+    let decision = router
+        .route(ctx)
+        .await
+        .context("route computation failed")?;
     output
         .forward(decision, flow)
         .await
-        .context("出口转发失败")?;
+        .context("egress forwarding failed")?;
 
     Ok(())
 }
 
-/// HTTP CONNECT 代理入口服务
+/// HTTP CONNECT proxy ingress service
 pub struct HttpIngress {
     name: String,
     bind: String,
-    /// 入站凭据表（None/空表 = 匿名放行；非空强制 Proxy-Authorization: Basic）
+    /// Inbound credential table (None/empty = anonymous pass-through; non-empty forces Proxy-Authorization: Basic)
     credentials: Vec<Credential>,
-    /// Bearer 令牌表（None/空表 = 不启用；非空强制 Proxy-Authorization: Bearer）
+    /// Bearer token table (None/empty = disabled; non-empty forces Proxy-Authorization: Bearer)
     bearer_tokens: Vec<String>,
-    /// fake-ip 池（G1-10；None = 关闭，target 原样路由）
+    /// fake-ip pool (G1-10; None = off, target routed as-is)
     fake_ip: Option<Arc<rillane_core::fake_ip::FakeIpTable>>,
 }
 
@@ -205,12 +212,12 @@ impl IngressEndpoint for HttpIngress {
     ) -> Result<()> {
         let listener = TcpListener::bind(&self.bind)
             .await
-            .with_context(|| format!("无法监听 {}", self.bind))?;
+            .with_context(|| format!("failed to listen on {}", self.bind))?;
 
         tracing::info!(
             target: "rillane::http",
             bind = %self.bind,
-            "HTTP 代理入口启动"
+            "HTTP proxy ingress started"
         );
 
         loop {
@@ -225,7 +232,7 @@ impl IngressEndpoint for HttpIngress {
                         target: "rillane::http",
                         client = %addr,
                         error = %err,
-                        "HTTP 代理连接处理失败"
+                        "HTTP proxy connection handling failed"
                     );
                 }
             });
@@ -233,15 +240,15 @@ impl IngressEndpoint for HttpIngress {
     }
 }
 
-/// 解析 HTTP 请求行与 Proxy-Authorization 头
+/// Parse the HTTP request line and the Proxy-Authorization header
 fn parse_http_request(request: &str) -> Result<(String, String, Option<String>)> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
 
     match req.parse(request.as_bytes()) {
         Ok(httparse::Status::Complete(_)) => {
-            let method = req.method.context("缺少 HTTP 方法")?.to_string();
-            let path = req.path.context("缺少请求路径")?.to_string();
+            let method = req.method.context("missing HTTP method")?.to_string();
+            let path = req.path.context("missing request path")?.to_string();
             let proxy_auth = req
                 .headers
                 .iter()
@@ -250,15 +257,15 @@ fn parse_http_request(request: &str) -> Result<(String, String, Option<String>)>
             Ok((method, path, proxy_auth))
         }
         Ok(httparse::Status::Partial) => {
-            bail!("HTTP 请求不完整");
+            bail!("HTTP request incomplete");
         }
         Err(e) => {
-            bail!("HTTP 解析失败: {}", e);
+            bail!("HTTP parse failed: {}", e);
         }
     }
 }
 
-/// 校验 Proxy-Authorization: Basic（对齐 socks5 perform_auth 的明文比对口径）
+/// Verify Proxy-Authorization: Basic (plaintext comparison, aligned with socks5 perform_auth)
 fn verify_basic_auth(credentials: &[Credential], header: Option<&str>) -> bool {
     let Some(value) = header else {
         return false;
@@ -284,7 +291,7 @@ fn verify_basic_auth(credentials: &[Credential], header: Option<&str>) -> bool {
     })
 }
 
-/// 校验 Proxy-Authorization: Bearer（RFC 6750 token 语义，明文比对）
+/// Verify Proxy-Authorization: Bearer (RFC 6750 token semantics, plaintext comparison)
 fn verify_bearer_auth(tokens: &[String], header: Option<&str>) -> bool {
     let Some(value) = header else {
         return false;
@@ -300,17 +307,17 @@ fn verify_bearer_auth(tokens: &[String], header: Option<&str>) -> bool {
         .any(|t| rillane_core::constant_time_eq(t.as_bytes(), token.trim().as_bytes()))
 }
 
-/// 解析 CONNECT 目标地址
+/// Parse the CONNECT target address
 fn parse_connect_target(target: &str) -> Result<(String, u16)> {
     // CONNECT host:port HTTP/1.1
-    // 目标格式: host:port
+    // Target format: host:port
     if let Some((host, port_str)) = target.rsplit_once(':') {
         let port: u16 = port_str
             .parse()
-            .with_context(|| format!("无效的端口号: {}", port_str))?;
+            .with_context(|| format!("invalid port: {}", port_str))?;
         Ok((host.to_string(), port))
     } else {
-        // 默认 443 端口
+        // Default to port 443
         Ok((target.to_string(), 443))
     }
 }
@@ -329,7 +336,7 @@ mod tests {
         }
     }
 
-    /// 空出口：认证通过后的 forward 只登记即收（本组测试只看握手应答）
+    /// Null egress: after auth passes, forward only logs and returns (these tests only check handshake replies)
     struct NullOutput;
 
     #[async_trait]
@@ -349,7 +356,7 @@ mod tests {
         }]
     }
 
-    /// 一对一回环连接：accepted 半边交给 handler，返回客户端半边 + handler join
+    /// One-to-one loopback connection: hand the accepted half to the handler, return the client half + handler join
     async fn spawn_handler(
         credentials: &[Credential],
         bearer_tokens: &[String],
@@ -375,13 +382,13 @@ mod tests {
         (client, handle)
     }
 
-    /// 读到完整应答头（以 \r\n\r\n 结束）为止
+    /// Read until the full response header is received (ends with \r\n\r\n)
     async fn read_response(client: &mut TcpStream) -> String {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
             let n = client.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "对端提前关闭");
+            assert!(n > 0, "peer closed early");
             buf.extend_from_slice(&chunk[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -398,7 +405,10 @@ mod tests {
             .await
             .unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 200"), "无认证配置应放行: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "no auth config should pass through: {resp}"
+        );
         handle.await.unwrap().unwrap();
     }
 
@@ -410,13 +420,19 @@ mod tests {
             .await
             .unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 407"), "缺头应 407: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 407"),
+            "missing header should 407: {resp}"
+        );
         assert!(
             resp.to_ascii_lowercase()
                 .contains("proxy-authenticate: basic"),
-            "应带 Proxy-Authenticate 挑战: {resp}"
+            "should carry a Proxy-Authenticate challenge: {resp}"
         );
-        assert!(handle.await.unwrap().is_err(), "认证失败 handler 应 Err");
+        assert!(
+            handle.await.unwrap().is_err(),
+            "handler should Err on auth failure"
+        );
     }
 
     #[tokio::test]
@@ -429,7 +445,10 @@ mod tests {
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 407"), "错凭据应 407: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 407"),
+            "wrong credentials should 407: {resp}"
+        );
         assert!(handle.await.unwrap().is_err());
     }
 
@@ -443,14 +462,17 @@ mod tests {
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 200"), "正确凭据应放行: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "correct credentials should pass through: {resp}"
+        );
         handle.await.unwrap().unwrap();
     }
 
     #[test]
     fn verify_basic_auth_rejects_malformed_values() {
         let creds = creds();
-        // 缺头 / 非 Basic scheme / 非法 base64 / 无冒号分隔 / 大小写 scheme 容忍
+        // Missing header / non-Basic scheme / invalid base64 / no colon separator / case-tolerant scheme
         assert!(!verify_basic_auth(&creds, None));
         assert!(!verify_basic_auth(&creds, Some("Bearer abc")));
         assert!(!verify_basic_auth(&creds, Some("Basic !!!not-base64!!!")));
@@ -475,7 +497,7 @@ mod tests {
         let resp = read_response(&mut client).await;
         assert!(
             resp.starts_with("HTTP/1.1 200"),
-            "正确 Bearer 应放行: {resp}"
+            "correct Bearer should pass through: {resp}"
         );
         handle.await.unwrap().unwrap();
     }
@@ -487,11 +509,14 @@ mod tests {
                     Proxy-Authorization: Bearer wrong-token\r\n\r\n";
         client.write_all(req.as_bytes()).await.unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 407"), "错令牌应 407: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 407"),
+            "wrong token should 407: {resp}"
+        );
         assert!(
             resp.to_ascii_lowercase()
                 .contains("proxy-authenticate: bearer"),
-            "应带 Bearer 挑战: {resp}"
+            "should carry a Bearer challenge: {resp}"
         );
         assert!(handle.await.unwrap().is_err());
     }
@@ -508,20 +533,20 @@ mod tests {
         assert!(
             resp.to_ascii_lowercase()
                 .contains("proxy-authenticate: bearer"),
-            "应带 Bearer 挑战: {resp}"
+            "should carry a Bearer challenge: {resp}"
         );
         assert!(
             !resp
                 .to_ascii_lowercase()
                 .contains("proxy-authenticate: basic"),
-            "未配置 Basic 不应通告: {resp}"
+            "Basic not configured should not be advertised: {resp}"
         );
         assert!(handle.await.unwrap().is_err());
     }
 
     #[tokio::test]
     async fn http_basic_and_bearer_both_configured_either_passes() {
-        // Basic 通过
+        // Basic passes
         let (mut client, handle) = spawn_handler(&creds(), &bearer()).await;
         let encoded = BASE64.encode("alice:wonderland");
         let req = format!(
@@ -530,19 +555,25 @@ mod tests {
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 200"), "Basic 应放行: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "Basic should pass through: {resp}"
+        );
         handle.await.unwrap().unwrap();
 
-        // Bearer 通过
+        // Bearer passes
         let (mut client, handle) = spawn_handler(&creds(), &bearer()).await;
         let req = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\
                     Proxy-Authorization: Bearer secret-token-123\r\n\r\n";
         client.write_all(req.as_bytes()).await.unwrap();
         let resp = read_response(&mut client).await;
-        assert!(resp.starts_with("HTTP/1.1 200"), "Bearer 应放行: {resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "Bearer should pass through: {resp}"
+        );
         handle.await.unwrap().unwrap();
 
-        // 407 同时通告两 scheme
+        // 407 advertises both schemes at once
         let (mut client, handle) = spawn_handler(&creds(), &bearer()).await;
         client
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
@@ -553,11 +584,11 @@ mod tests {
         let lower = resp.to_ascii_lowercase();
         assert!(
             lower.contains("proxy-authenticate: basic"),
-            "应通告 Basic: {resp}"
+            "should advertise Basic: {resp}"
         );
         assert!(
             lower.contains("proxy-authenticate: bearer"),
-            "应通告 Bearer: {resp}"
+            "should advertise Bearer: {resp}"
         );
         assert!(handle.await.unwrap().is_err());
     }

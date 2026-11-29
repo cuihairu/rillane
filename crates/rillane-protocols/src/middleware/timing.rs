@@ -1,8 +1,10 @@
-//! timing 策略引擎与中间件（obfuscation-timing-shaping.md §2-D1/D3/D4）
+//! Timing policy engine and middleware (obfuscation-timing-shaping.md §2-D1/D3/D4)
 //!
-//! 与 padding 同管线形态：策略侧写 `rillane.obfs.timing` 注解；执行侧 =
-//! 本 middleware `handle` 内一次性 sleep（延迟签名一目了然，零 io 包装）。
-//! 决策确定性同源：`decide_timing` = 纯函数，uniform 掷点 = hash(flow_id,0)。
+//! Same pipeline shape as padding: the policy side writes the `rillane.obfs.timing`
+//! annotation; the execution side is a one-shot sleep inside this middleware's
+//! `handle` (the delay signature is obvious, with zero IO wrapping).
+//! Determinism comes from the same source: `decide_timing` is a pure function,
+//! uniform roll = hash(flow_id,0).
 
 use std::time::Duration;
 
@@ -12,13 +14,13 @@ use rillane_core::{Flow, FlowId, FlowMiddleware, TimingMode, TimingSpec};
 
 use super::{ANN_ROUTE_EGRESS, ANN_ROUTE_KIND};
 
-/// 注解键：`rillane.obfs.timing` = 本次注入的启动抖动毫秒值（观测面）。
+/// Annotation key: `rillane.obfs.timing` = the injected startup jitter in milliseconds (observability).
 pub const ANN_OBFS_TIMING: &str = "rillane.obfs.timing";
 
-/// timing 策略选择器（同 PadSelector 形态：`rillane.route.kind`/`egress`）。
+/// Timing policy selector (same shape as PadSelector: `rillane.route.kind`/`egress`).
 pub type TimingSelector = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
 
-/// timing 策略中间件（handle 内直接 sleep，不包装 io）。
+/// Timing policy middleware (direct sleep inside handle, no IO wrapping).
 pub struct TimingMiddleware {
     spec: TimingSpec,
     selector: TimingSelector,
@@ -30,8 +32,9 @@ impl TimingMiddleware {
     }
 }
 
-/// 决策纯函数：fixed → fixed_ms；uniform → min + hash(flow_id,0) % (max-min+1)；
-/// 两者统一截断到 max_delay_ms 闸门（§2-D4：增档不 Err，截断即降级）。
+/// Pure decision function: fixed → fixed_ms; uniform → min + hash(flow_id,0) % (max-min+1);
+/// both are capped at the max_delay_ms gate (§2-D4: increasing a tier is not an error,
+/// capping is the graceful degradation).
 pub fn decide_timing(spec: &TimingSpec, flow_id: &FlowId) -> u64 {
     let raw = match spec.mode {
         TimingMode::Fixed => spec.fixed_ms,
@@ -43,7 +46,7 @@ pub fn decide_timing(spec: &TimingSpec, flow_id: &FlowId) -> u64 {
     raw.min(spec.max_delay_ms)
 }
 
-/// 确定性随机源（同 padding §2.2 同族：FNV-1a 64 + splitmix64 finalizer）。
+/// Deterministic randomness source (same family as padding §2.2: FNV-1a 64 + splitmix64 finalizer).
 fn range_hash(flow_id: &FlowId, frame_seq: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in flow_id.as_uuid().as_bytes() {
@@ -114,7 +117,7 @@ mod tests {
         }
     }
 
-    /// §7-3：fixed 直出；uniform 值域 + 同 flow_id 确定；闸门截断。
+    /// §7-3: fixed passes through; uniform range + deterministic per flow_id; gate capping.
     #[test]
     fn decide_timing_range_deterministic_and_capped() {
         let id = FlowId::new();
@@ -127,16 +130,16 @@ mod tests {
         });
         let d1 = decide_timing(&uniform, &id);
         let d2 = decide_timing(&uniform, &id);
-        assert_eq!(d1, d2, "同 flow_id 恒同值");
-        assert!((5..=20).contains(&d1), "值域 [min, max]：{d1}");
+        assert_eq!(d1, d2, "same flow_id always yields the same value");
+        assert!((5..=20).contains(&d1), "range [min, max]: {d1}");
 
-        // 闸门：值域整体越过 max_delay_ms → 截断（D-4）
+        // Gate: the whole range exceeds max_delay_ms → cap (D-4)
         let capped = spec(TimingMode::Uniform, |s| {
             s.min_ms = 90;
             s.max_ms = 100;
             s.max_delay_ms = 50;
         });
-        assert!(decide_timing(&capped, &id) <= 50, "闸门截断");
+        assert!(decide_timing(&capped, &id) <= 50, "gate caps the value");
         let fixed_capped = spec(TimingMode::Fixed, |s| {
             s.fixed_ms = 80;
             s.max_delay_ms = 30;
@@ -144,8 +147,9 @@ mod tests {
         assert_eq!(decide_timing(&fixed_capped, &id), 30);
     }
 
-    /// §7-3：middleware handle 写注解 + 真 sleep（小值可感知）+ 未命中
-    /// 选择器时既不注解也不 sleep。
+    /// §7-3: middleware handle writes the annotation + real sleep (small value
+    /// still observable); when the selector does not match, neither annotation
+    /// nor sleep occurs.
     #[tokio::test]
     async fn middleware_annotates_and_sleeps() {
         let mw = TimingMiddleware::new(
@@ -157,7 +161,7 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed >= Duration::from_millis(25),
-            "应真 sleep：{elapsed:?}"
+            "should actually sleep: {elapsed:?}"
         );
         assert_eq!(
             f.metadata
@@ -173,7 +177,10 @@ mod tests {
         );
         let t0 = std::time::Instant::now();
         let f2 = mw_off.handle(flow()).await.unwrap();
-        assert!(t0.elapsed() < Duration::from_millis(10), "未命中不 sleep");
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "no sleep on selector miss"
+        );
         assert!(!f2.metadata.annotations.contains_key(ANN_OBFS_TIMING));
     }
 }

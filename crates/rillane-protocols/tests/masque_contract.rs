@@ -715,7 +715,7 @@ async fn udp_proxy_rejection_is_named() {
     };
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("被代理拒绝") && rendered.contains("403"),
+        rendered.contains("rejected by proxy") && rendered.contains("403"),
         "拒绝须点名状态码: {rendered}"
     );
 }
@@ -769,7 +769,7 @@ async fn udp_peer_without_datagrams_is_named() {
     };
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("不支持 QUIC 数据报"),
+        rendered.contains("does not support QUIC datagrams"),
         "不支持组合须点名拒绝: {rendered}"
     );
 }
@@ -800,7 +800,7 @@ async fn udp_mismatched_target_and_oversized_are_named() {
         .await
         .expect_err("异目标必须拒绝");
     assert!(
-        format!("{err:#}").contains("目标不匹配"),
+        format!("{err:#}").contains("target mismatch"),
         "异目标须点名拒绝: {err:#}"
     );
 
@@ -811,7 +811,7 @@ async fn udp_mismatched_target_and_oversized_are_named() {
         .await
         .expect_err("超限载荷必须拒绝");
     assert!(
-        format!("{err:#}").contains("超限"),
+        format!("{err:#}").contains("exceeds limit"),
         "超限载荷须点名拒绝: {err:#}"
     );
 }
@@ -949,7 +949,7 @@ async fn tcp_proxy_rejection_is_named() {
     };
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("被代理拒绝") && rendered.contains("407"),
+        rendered.contains("rejected by proxy") && rendered.contains("407"),
         "拒绝须点名状态码: {rendered}"
     );
 }

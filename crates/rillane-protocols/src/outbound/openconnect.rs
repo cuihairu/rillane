@@ -1,28 +1,29 @@
-//! OpenConnect / Cisco AnyConnect (CSTP) 出口连接器实现（RIL-121）。
+//! OpenConnect / Cisco AnyConnect (CSTP) egress connector (RIL-121).
 //!
-//! 三层 VPN 客户端面（WireGuard 族，非面向地址的代理）。载具 rustls TLS
-//! + HTTP/1.1 控制通道（表单认证 POST /auth → CONNECT /CSCOSSLC/tunnel），
-//!   数据面 = CSTP 帧流（每帧一个原始 IP 包）。评估与验收对端留证
-//!   protocol-backends.md#openconnect（真实对端 = apt ocserv 1.3.0，本地
-//!   /home/cui/ocpeer 服务，127.0.0.1:4433；线格式对照 OpenConnect 源码
-//!   cstp.c/auth.c/openconnect-internal.h 核读）。
+//! Layer-3 VPN client face (WireGuard family, not an address-oriented proxy). Carrier: rustls TLS
+//! + HTTP/1.1 control channel (form auth POST /auth → CONNECT /CSCOSSLC/tunnel);
+//!   data plane = a stream of CSTP frames (each frame carries one raw IP packet). Peer evidence
+//!   for evaluation and acceptance is in protocol-backends.md#openconnect (real peer = apt
+//!   ocserv 1.3.0, local /home/cui/ocpeer service, 127.0.0.1:4433; wire format cross-checked
+//!   against the OpenConnect sources cstp.c/auth.c/openconnect-internal.h).
 //!
-//! 线格式钉定（OpenConnect 源码为真源）：
-//! - CSTP 帧头：8 字节 `S T F 0x01` + `payload_len`（大端 u16）+
-//!   `packet_type`（u8）+ `0x00`。接收侧拒绝任何不匹配魔术/版本的头及
-//!   任何非零第 7 字节。包类型：`DATA=0`（未压缩 IP 包）、`DPD_OUT=3`、
-//!   `DPD_RESP=4`、`DISCONN=5`、`KEEPALIVE=7`、`COMPRESSED=8`（本面不收）、
-//!   `TERM_SERVER=9`（服务器关隧道）。
-//! - 控制通道：`POST /auth`（表单，`Connection: close`——每个认证 POST 用
-//!   独立连接，keep-alive POST 会得到空响应）→ 用户名字步获
-//!   `Set-Cookie: webvpncontext=<token>`；密码步携 `Cookie: webvpncontext`
-//!   → `type="complete"` + `Set-Cookie: webvpn=<token>`；随后
-//!   `CONNECT /CSCOSSLC/tunnel` + `Cookie: webvpn=<token>` + X-CSTP-* 头
-//!   → `200 CONNECTED` + X-CSTP-Address/Netmask/DNS/MTU。GET / 会先返回
-//!   空过期 webvpncontext cookie 破坏认证——绝不先 GET。
-//! - 数据面：TLS 连接上持续 CSTP 帧流；本模块是会话建立 + 帧编解码，
-//!   三层桥（用户态 smoltcp）与驱动循环在 openconnect_stack 段（同文件
-//!   后续增量，见 OpenConnectConnector）。
+//! Wire format pinned (OpenConnect sources are the source of truth):
+//! - CSTP frame header: 8 bytes `S T F 0x01` + `payload_len` (big-endian u16) +
+//!   `packet_type` (u8) + `0x00`. The receive side rejects any header whose magic/version does
+//!   not match and any non-zero 7th byte. Packet types: `DATA=0` (uncompressed IP packet),
+//!   `DPD_OUT=3`, `DPD_RESP=4`, `DISCONN=5`, `KEEPALIVE=7`, `COMPRESSED=8` (not accepted here),
+//!   `TERM_SERVER=9` (server closes the tunnel).
+//! - Control channel: `POST /auth` (form, `Connection: close` — each auth POST uses a separate
+//!   connection; a keep-alive POST yields an empty response) → username step gets
+//!   `Set-Cookie: webvpncontext=<token>`; password step carries `Cookie: webvpncontext`
+//!   → `type="complete"` + `Set-Cookie: webvpn=<token>`; then
+//!   `CONNECT /CSCOSSLC/tunnel` + `Cookie: webvpn=<token>` + X-CSTP-* headers
+//!   → `200 CONNECTED` + X-CSTP-Address/Netmask/DNS/MTU. A GET / first returns an empty
+//!   expired webvpncontext cookie and breaks authentication — never GET first.
+//! - Data plane: a continuous CSTP frame stream on the TLS connection; this module handles
+//!   session establishment + frame encode/decode. The layer-3 bridge (userspace smoltcp) and
+//!   driver loop are in the openconnect_stack section (added later in the same file,
+//!   see OpenConnectConnector).
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::io;
@@ -33,15 +34,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::fingerprint::TlsFingerprint;
 use crate::tls::create_tls_connector_with_profile;
 
-/// 会话建立（TLS 握手 + webvpn 认证 + CONNECT）超时上限
+/// Upper bound for session establishment (TLS handshake + webvpn auth + CONNECT)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// CSTP 帧头长度（魔术 4 + 长度 2 + 类型 1 + 保留 1）
+/// CSTP frame header length (magic 4 + length 2 + type 1 + reserved 1)
 const CSTP_HEADER_LEN: usize = 8;
-/// 单帧载荷上限（IP 包；MTU 由对端 X-CSTP-MTU 给出，缺省 1400）
+/// Per-frame payload cap (IP packets; the MTU comes from the peer's X-CSTP-MTU, default 1400)
 const CSTP_MAX_PAYLOAD: usize = 65535 - CSTP_HEADER_LEN;
 
-/// 包类型（openconnect-internal.h `AC_PKT_*`）
+/// Packet types (openconnect-internal.h `AC_PKT_*`)
 pub(crate) const PKT_DATA: u8 = 0;
 pub(crate) const PKT_DPD_OUT: u8 = 3;
 pub(crate) const PKT_DPD_RESP: u8 = 4;
@@ -49,18 +50,18 @@ pub(crate) const PKT_DISCONN: u8 = 5;
 pub(crate) const PKT_KEEPALIVE: u8 = 7;
 pub(crate) const PKT_TERM_SERVER: u8 = 9;
 
-/// 单帧（类型 + 载荷）。数据面载荷 = 原始 IP 包。
+/// A single frame (type + payload). Data-plane payload = one raw IP packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CstpFrame {
     pub(crate) pkt_type: u8,
     pub(crate) payload: Vec<u8>,
 }
 
-/// 编一帧为线字节（头 + 载荷）。
+/// Encode a frame into wire bytes (header + payload).
 pub(crate) fn encode_frame(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > CSTP_MAX_PAYLOAD {
         bail!(
-            "CSTP 帧载荷超限：{} 字节 > {CSTP_MAX_PAYLOAD}",
+            "CSTP frame payload exceeds limit: {} bytes > {CSTP_MAX_PAYLOAD}",
             payload.len()
         );
     }
@@ -73,23 +74,26 @@ pub(crate) fn encode_frame(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 解一帧（校验魔术/版本/保留字节/长度），返回 (类型, 载荷)。
+/// Decode one frame (validate magic/version/reserved byte/length), returning (type, payload).
 ///
-/// 错误具名：任何不匹配 `STF\x01` 的头、任何非零第 7 字节、载荷越界均
-/// 点名（对端串协议面）。
+/// Errors are named: any header not matching `STF\x01`, any non-zero 7th byte, and any
+/// out-of-range payload are all called out by name (a peer speaking a garbled protocol).
 pub(crate) fn decode_frame(header: &[u8], body: &[u8]) -> Result<CstpFrame> {
     if header.len() != CSTP_HEADER_LEN {
-        bail!("CSTP 帧头长度异常：{} 字节", header.len());
+        bail!("CSTP frame header length abnormal: {} bytes", header.len());
     }
     if &header[0..4] != b"STF\x01" {
-        bail!("CSTP 帧魔术/版本不匹配：{:02x?}", &header[0..4]);
+        bail!("CSTP frame magic/version mismatch: {:02x?}", &header[0..4]);
     }
     if header[7] != 0x00 {
-        bail!("CSTP 帧保留字节非零：0x{:02x}", header[7]);
+        bail!("CSTP frame reserved byte non-zero: 0x{:02x}", header[7]);
     }
     let len = u16::from_be_bytes([header[4], header[5]]) as usize;
     if len != body.len() {
-        bail!("CSTP 帧载荷长度不一致：头 {len} vs 体 {}", body.len());
+        bail!(
+            "CSTP frame payload length mismatch: header {len} vs body {}",
+            body.len()
+        );
     }
     Ok(CstpFrame {
         pkt_type: header[6],
@@ -97,30 +101,30 @@ pub(crate) fn decode_frame(header: &[u8], body: &[u8]) -> Result<CstpFrame> {
     })
 }
 
-/// 隧道信息（CONNECT 200 应答 X-CSTP-* 头）。
+/// Tunnel info (X-CSTP-* headers from the CONNECT 200 response).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TunnelInfo {
-    /// 客户端隧道地址（X-CSTP-Address）
+    /// Client tunnel address (X-CSTP-Address)
     pub(crate) address: Ipv4Addr,
-    /// 前缀长度（由 X-CSTP-Netmask 换算）
+    /// Prefix length (derived from X-CSTP-Netmask)
     pub(crate) prefix: u8,
-    /// 隧道 DNS 服务器（X-CSTP-DNS，可空）
+    /// Tunnel DNS servers (X-CSTP-DNS, optional)
     pub(crate) dns: Vec<Ipv4Addr>,
-    /// 隧道 MTU（X-CSTP-MTU，缺省 1400）
+    /// Tunnel MTU (X-CSTP-MTU, default 1400)
     pub(crate) mtu: u16,
 }
 
-/// 从 X-CSTP-Netmask（点分十进制）换算前缀长度。
+/// Derive the prefix length from an X-CSTP-Netmask (dotted decimal).
 pub(crate) fn netmask_to_prefix(netmask: Ipv4Addr) -> u8 {
     let bits = u32::from(netmask);
-    // 连续 1 计数（网络掩码必须连续；非连续按 0 前缀保守处理）
+    // count contiguous 1 bits (a netmask must be contiguous; a non-contiguous one conservatively yields prefix 0)
     let mut prefix = 0u8;
     let mut seen_zero = false;
     for i in (0..32).rev() {
         let bit = (bits >> i) & 1;
         if bit == 1 {
             if seen_zero {
-                return 0; // 非连续掩码：保守 0（视同 /0 无掩码路由）
+                return 0; // non-contiguous mask: conservative 0 (treated as /0, no mask routing)
             }
             prefix += 1;
         } else {
@@ -130,7 +134,7 @@ pub(crate) fn netmask_to_prefix(netmask: Ipv4Addr) -> u8 {
     prefix
 }
 
-/// 表单编码（application/x-www-form-urlencoded；本面仅键值恒等转义）。
+/// Form encoding (application/x-www-form-urlencoded; this face only escapes keys and values).
 fn form_encode(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
@@ -152,7 +156,7 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-/// HTTP/1.1 响应（状态行 + 头 + 体）。
+/// An HTTP/1.1 response (status line + headers + body).
 #[derive(Debug, Clone)]
 struct HttpResponse {
     status: u16,
@@ -174,23 +178,23 @@ impl HttpResponse {
     }
 }
 
-/// 读取一个 HTTP/1.1 响应（状态行 + 头 + Content-Length 体）。
+/// Read one HTTP/1.1 response (status line + headers + Content-Length body).
 async fn read_response<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> Result<HttpResponse> {
-    // 状态行
+    // status line
     let status_line = read_line_until(reader, buf).await?;
     let mut parts = status_line.split_whitespace();
-    let _http = parts.next().ok_or_else(|| anyhow!("空状态行"))?;
+    let _http = parts.next().ok_or_else(|| anyhow!("empty status line"))?;
     let status: u16 = parts
         .next()
-        .ok_or_else(|| anyhow!("状态行缺状态码：{status_line}"))?
+        .ok_or_else(|| anyhow!("status line missing status code: {status_line}"))?
         .parse()
-        .with_context(|| format!("状态码非法：{status_line}"))?;
+        .with_context(|| format!("invalid status code: {status_line}"))?;
     let reason = parts.collect::<Vec<_>>().join(" ");
 
-    // 头（至空行）
+    // headers (up to the empty line)
     let mut headers = Vec::new();
     loop {
         let line = read_line_until(reader, buf).await?;
@@ -202,17 +206,19 @@ async fn read_response<R: AsyncRead + Unpin>(
         }
     }
 
-    // 体（Content-Length；chunked 不在认证/CONNECT 面出现，缺省空）
+    // body (Content-Length; chunked never appears on the auth/CONNECT face, defaults to empty)
     let body_len: usize = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
     let mut body = vec![0u8; body_len];
-    reader
-        .read_exact(&mut body)
-        .await
-        .with_context(|| format!("读 HTTP 响应体（{body_len} 字节）失败：{} {reason}", status))?;
+    reader.read_exact(&mut body).await.with_context(|| {
+        format!(
+            "failed to read HTTP response body ({body_len} bytes): {} {reason}",
+            status
+        )
+    })?;
 
     Ok(HttpResponse {
         status,
@@ -222,7 +228,7 @@ async fn read_response<R: AsyncRead + Unpin>(
     })
 }
 
-/// 读一行（CRLF 结尾；不含结尾）。
+/// Read one line (CRLF-terminated; terminator excluded).
 async fn read_line_until<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -232,7 +238,7 @@ async fn read_line_until<R: AsyncRead + Unpin>(
     loop {
         let n = reader.read(&mut byte).await?;
         if n == 0 {
-            bail!("对端提前关连接（HTTP 头未读完）");
+            bail!("peer closed the connection early (HTTP headers not fully read)");
         }
         if byte[0] == b'\n' {
             break;
@@ -241,13 +247,13 @@ async fn read_line_until<R: AsyncRead + Unpin>(
             buf.push(byte[0]);
         }
         if buf.len() > 65536 {
-            bail!("HTTP 行超限（>64KiB）");
+            bail!("HTTP line too long (>64KiB)");
         }
     }
-    String::from_utf8(buf.clone()).map_err(|_| anyhow!("HTTP 头非 UTF-8"))
+    String::from_utf8(buf.clone()).map_err(|_| anyhow!("HTTP headers are not UTF-8"))
 }
 
-/// 发起一个 HTTP/1.1 请求（首行 + 头 + 体），返回原始首行文本（供读状态）。
+/// Send one HTTP/1.1 request (first line + headers + body).
 async fn write_request<W: AsyncWrite + Unpin>(
     writer: &mut W,
     method: &str,
@@ -269,7 +275,7 @@ async fn write_request<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// OpenConnect 客户端配置（会话建立参数）。
+/// OpenConnect client configuration (session establishment parameters).
 #[derive(Debug, Clone)]
 pub(crate) struct OpenConnectConfig {
     pub(crate) server: String,
@@ -286,31 +292,32 @@ impl OpenConnectConfig {
     }
 }
 
-/// 建立一次 TLS 连接到服务器（拨号 + 握手；ALPN 不设——ocserv 期望
-/// HTTP/1.1 CONNECT，无 ALPN 协商）。
+/// Establish one TLS connection to the server (dial + handshake; no ALPN — ocserv expects
+/// HTTP/1.1 CONNECT and there is no ALPN negotiation).
 async fn tls_connect(
     cfg: &OpenConnectConfig,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     let addr = format!("{}:{}", cfg.server, cfg.port);
     let tcp = tokio::net::TcpStream::connect(&addr)
         .await
-        .with_context(|| format!("TCP 拨号 {addr} 失败"))?;
+        .with_context(|| format!("TCP dial to {addr} failed"))?;
     tcp.set_nodelay(true).ok();
     let connector =
         create_tls_connector_with_profile(cfg.skip_cert_verify, None, TlsFingerprint::None)?;
     let server_name = cfg.sni_or_server();
     let dns_name = tokio_rustls::rustls::pki_types::ServerName::try_from(server_name.clone())
-        .map_err(|_| anyhow!("SNI 非法：{server_name}"))?;
+        .map_err(|_| anyhow!("invalid SNI: {server_name}"))?;
     connector
         .connect(dns_name, tcp)
         .await
-        .with_context(|| format!("TLS 握手 {} 失败", cfg.sni_or_server()))
+        .with_context(|| format!("TLS handshake with {} failed", cfg.sni_or_server()))
 }
 
-/// 认证两阶段 + CONNECT，返回 (数据 TLS 流, 隧道信息)。
+/// Two-phase auth + CONNECT, returning (data TLS stream, tunnel info).
 ///
-/// 每阶段独立连接（`Connection: close`——keep-alive POST 会得到空响应）。
-/// 返回的流即 CONNECT 隧道数据流（后续 CSTP 帧读写在它之上）。
+/// Each phase uses a separate connection (`Connection: close` — a keep-alive POST gets an
+/// empty response). The returned stream is the CONNECT tunnel data stream (subsequent CSTP
+/// frame reads/writes happen over it).
 pub(crate) async fn establish_session(
     cfg: &OpenConnectConfig,
 ) -> Result<(
@@ -321,7 +328,7 @@ pub(crate) async fn establish_session(
     let password_body = form_encode(&[("password", &cfg.password)]);
     let host = cfg.sni_or_server();
 
-    // ① 用户名步：POST /auth → Set-Cookie: webvpncontext
+    // ① Username step: POST /auth → Set-Cookie: webvpncontext
     let webvpncontext = {
         let mut stream = tls_connect(cfg).await?;
         write_request(
@@ -338,17 +345,17 @@ pub(crate) async fn establish_session(
         .await?;
         let resp = read_response(&mut stream, &mut Vec::new()).await?;
         if resp.status != 200 {
-            bail!("用户名步 HTTP {}：{}", resp.status, resp.reason);
+            bail!("username step HTTP {}: {}", resp.status, resp.reason);
         }
         cookie_value(resp.set_cookie()).ok_or_else(|| {
             anyhow!(
-                "用户名步未获 webvpncontext cookie：{}",
+                "username step did not receive a webvpncontext cookie: {}",
                 String::from_utf8_lossy(&resp.body)
             )
         })?
     };
 
-    // ② 密码步：POST /auth + Cookie: webvpncontext → type="complete" +
+    // ② Password step: POST /auth + Cookie: webvpncontext → type="complete" +
     //    Set-Cookie: webvpn
     let webvpn = {
         let mut stream = tls_connect(cfg).await?;
@@ -367,24 +374,24 @@ pub(crate) async fn establish_session(
         .await?;
         let resp = read_response(&mut stream, &mut Vec::new()).await?;
         if resp.status != 200 {
-            bail!("密码步 HTTP {}：{}", resp.status, resp.reason);
+            bail!("password step HTTP {}: {}", resp.status, resp.reason);
         }
         if !resp.body.windows(8).any(|w| w == b"complete") {
             bail!(
-                "密码步未认证通过（type 非 complete）：{}",
+                "password step not authenticated (type is not complete): {}",
                 String::from_utf8_lossy(&resp.body)
             );
         }
         cookie_value(resp.set_cookie()).ok_or_else(|| {
             anyhow!(
-                "密码步未获 webvpn cookie：{}",
+                "password step did not receive a webvpn cookie: {}",
                 String::from_utf8_lossy(&resp.body)
             )
         })?
     };
 
-    // ③ CONNECT /CSCOSSLC/tunnel（webvpn 会话 cookie）→ 200 CONNECTED +
-    //    X-CSTP-* 头；此连接即数据隧道。
+    // ③ CONNECT /CSCOSSLC/tunnel (webvpn session cookie) → 200 CONNECTED +
+    //    X-CSTP-* headers; this connection is the data tunnel.
     let mut stream = tls_connect(cfg).await?;
     write_request(
         &mut stream,
@@ -406,13 +413,13 @@ pub(crate) async fn establish_session(
     .await?;
     let resp = read_response(&mut stream, &mut Vec::new()).await?;
     if resp.status != 200 {
-        bail!("CONNECT HTTP {}：{}", resp.status, resp.reason);
+        bail!("CONNECT HTTP {}: {}", resp.status, resp.reason);
     }
     let info = parse_tunnel_info(&resp)?;
     Ok((stream, info))
 }
 
-/// 从 set-cookie 头取值（`name=value` 前缀，取到首个 `;`）。
+/// Extract the value from a set-cookie header (`name=value` prefix, up to the first `;`).
 fn cookie_value(set_cookie: Option<&str>) -> Option<String> {
     let sc = set_cookie?;
     let v = sc.split(';').next()?.trim();
@@ -420,20 +427,20 @@ fn cookie_value(set_cookie: Option<&str>) -> Option<String> {
     Some(val.trim().to_string())
 }
 
-/// 解析 CONNECT 应答 X-CSTP-* 头为隧道信息。
+/// Parse the CONNECT response's X-CSTP-* headers into tunnel info.
 fn parse_tunnel_info(resp: &HttpResponse) -> Result<TunnelInfo> {
     let addr: Ipv4Addr = resp
         .header("x-cstp-address")
-        .ok_or_else(|| anyhow!("CONNECT 应答缺 X-CSTP-Address"))?
+        .ok_or_else(|| anyhow!("CONNECT response missing X-CSTP-Address"))?
         .trim()
         .parse()
-        .context("X-CSTP-Address 非法")?;
+        .context("invalid X-CSTP-Address")?;
     let netmask: Ipv4Addr = resp
         .header("x-cstp-netmask")
-        .ok_or_else(|| anyhow!("CONNECT 应答缺 X-CSTP-Netmask"))?
+        .ok_or_else(|| anyhow!("CONNECT response missing X-CSTP-Netmask"))?
         .trim()
         .parse()
-        .context("X-CSTP-Netmask 非法")?;
+        .context("invalid X-CSTP-Netmask")?;
     let prefix = netmask_to_prefix(netmask);
     let dns = resp
         .header("x-cstp-dns")
@@ -456,13 +463,15 @@ fn parse_tunnel_info(resp: &HttpResponse) -> Result<TunnelInfo> {
     })
 }
 
-// ===================== 三层桥（用户态 smoltcp egress） =====================
+// ===================== Layer-3 bridge (userspace smoltcp egress) =====================
 //
-// CSTP 数据载荷 = 原始 IP 包（三层隧道，非字节流）——目标连接由用户态
-// smoltcp 栈拨出：栈的 phy 即 CSTP 隧道（rx = 隧道 DATA 帧载荷入栈、
-// tx = 栈出包编 DATA 帧回隧道）。驱动循环（会话级单例）独占隧道读写与
-// 栈 poll；应用流经 `EgressTcpStream`（AsyncRead/AsyncWrite 适配）骑栈
-// 上的 TCP socket。tun_tcp.rs（runtime 入面）同构先例，此处为出面向。
+// CSTP data payloads = raw IP packets (a layer-3 tunnel, not a byte stream) — target connections
+// are dialed out through a userspace smoltcp stack: the stack's phy is the CSTP tunnel
+// (rx = tunnel DATA frame payloads fed into the stack, tx = stack outbound packets encoded as
+// DATA frames back onto the tunnel). The driver loop (one singleton per session) exclusively
+// owns tunnel reads/writes and stack polls; application flows ride the stack's TCP socket via
+// `EgressTcpStream` (AsyncRead/AsyncWrite adapter). tun_tcp.rs (the runtime ingress face) is
+// the isomorphic precedent; here it is the egress face.
 
 use smoltcp::iface::{Config, Interface, SocketHandle as SmolHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -478,7 +487,8 @@ use tokio::sync::Notify;
 
 type TlsStreamT = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
-/// 隧道端 phy：rx = 隧道 DATA 帧入栈队列，tx = 栈出包待编帧队列。
+/// Tunnel-side phy: rx = queue of tunnel DATA frames fed into the stack, tx = queue of stack
+/// outbound packets awaiting framing.
 pub(crate) struct EgressPhy {
     pub(crate) rx: VecDeque<Vec<u8>>,
     pub(crate) tx: VecDeque<Vec<u8>>,
@@ -544,19 +554,19 @@ impl TxToken for PhyTxToken<'_> {
     }
 }
 
-/// 每 socket 收发缓冲（同 tun_tcp 口径：MTU−60，下限保底）
+/// Per-socket send/receive buffer (same sizing as tun_tcp: MTU−60, with a floor)
 const MIN_SOCKET_BUF: usize = 512;
-/// 本地源端口分配起点（临时端口段）
+/// Starting point for local source port allocation (ephemeral port range)
 const EPHEMERAL_BASE: u16 = 32768;
 
 pub(crate) struct StackInner {
     pub(crate) iface: Interface,
     pub(crate) device: EgressPhy,
     pub(crate) sockets: SocketSet<'static>,
-    /// 活跃应用流（存在 = 活；流经 EgressTcpStream Drop 收敛）
+    /// Active application flows (presence = alive; flows converge via EgressTcpStream Drop)
     flows: HashMap<SmolHandle, ()>,
     retiring: Vec<SmolHandle>,
-    /// DNS 套接字（惰性建，隧道 X-CSTP-DNS 服务器）
+    /// DNS socket (created lazily; tunnel X-CSTP-DNS servers)
     dns: Option<SmolHandle>,
     dns_servers: Vec<IpAddress>,
     buf_size: usize,
@@ -566,7 +576,7 @@ pub(crate) struct StackInner {
 }
 
 impl StackInner {
-    /// 临时源端口分配（回绕；碰撞重试，上界防御）
+    /// Ephemeral source port allocation (wraps around; retries on collision, with a defensive bound)
     fn next_local_port(&mut self) -> u16 {
         for _ in 0..(u16::MAX as u32) {
             let p = self.next_port;
@@ -580,25 +590,26 @@ impl StackInner {
                 return p;
             }
         }
-        EPHEMERAL_BASE // 满表兜底（理论不可达：flows 上界远小于端口段）
+        EPHEMERAL_BASE // table-full fallback (theoretically unreachable: the flows bound is far smaller than the port range)
     }
 
     fn release_port(&mut self, port: u16) {
         self.used_ports.remove(&port);
     }
 
-    /// 单 poll 驱动点：入栈包与定时器一次推进 → 退役收敛 → 发信面出队。
+    /// Single poll drive point: advance inbound packets and timers once → converge retirements →
+    /// dequeue outbound packets.
     pub(crate) fn drive(&mut self) -> Vec<Vec<u8>> {
         self.iface
             .poll(SmolInstant::now(), &mut self.device, &mut self.sockets);
 
-        // 退役句柄收敛（!is_open 含 Closed/TimeWait——唯一移除出口）
+        // converge retiring handles (!is_open includes Closed/TimeWait — the sole removal path)
         let mut keep = Vec::with_capacity(self.retiring.len());
         for h in std::mem::take(&mut self.retiring) {
             if self.sockets.get::<tcp::Socket>(h).is_open() {
                 keep.push(h);
             } else {
-                // 归还源端口
+                // return the source port
                 let port = self
                     .sockets
                     .get::<tcp::Socket>(h)
@@ -620,9 +631,10 @@ impl StackInner {
     }
 }
 
-/// 用户态 egress 栈（驱动循环与 [`EgressTcpStream`] 共享的句柄持有者）。
-/// 隧道无关：入栈 = 隧道下行 IP 包，出栈 = 待隧道的上行 IP 包。OpenVPN
-/// 连接器（RIL-122）与 OpenConnect 连接器共用此栈（三层桥同构）。
+/// Userspace egress stack (handle holder shared by the driver loop and [`EgressTcpStream`]).
+/// Tunnel-agnostic: into the stack = tunnel downlink IP packets, out of the stack = uplink IP
+/// packets awaiting the tunnel. Shared by the OpenVPN connector (RIL-122) and the OpenConnect
+/// connector (isomorphic layer-3 bridges).
 pub(crate) struct EgressStack {
     pub(crate) inner: StdMutex<StackInner>,
     pub(crate) kick: Notify,
@@ -647,8 +659,9 @@ impl EgressStack {
                 info.prefix.min(32),
             ));
         });
-        // 网关 = 网络基址 | 1（ocserv 约定：服务器取网段首地址）；Medium::Ip
-        // 无邻居解析（点对点），via 仅用于路由选择
+        // gateway = network base | 1 (ocserv convention: the server takes the first address in
+        // the subnet); Medium::Ip has no neighbor resolution (point-to-point), via is used only
+        // for route selection
         let net = u32::from(info.address) & netmask_of(info.prefix);
         let gw = net | 1;
         let gateway = Ipv4Address::new(
@@ -684,17 +697,17 @@ impl EgressStack {
         &self.kick
     }
 
-    /// 隧道 DATA 帧载荷入栈（驱动循环调用）。
+    /// Feed a tunnel DATA frame payload into the stack (called by the driver loop).
     pub(crate) fn ingest(&self, pkt: Vec<u8>) {
         self.inner.lock().unwrap().device.rx.push_back(pkt);
     }
 
-    /// poll + 退役收敛 + 出包（驱动循环调用）。
+    /// poll + retirement convergence + dequeue outbound packets (called by the driver loop).
     pub(crate) fn drive(&self) -> Vec<Vec<u8>> {
         self.inner.lock().unwrap().drive()
     }
 
-    /// 拨一条 TCP 连接（源端口显式分配——smoltcp connect 拒绝端口 0）。
+    /// Dial a TCP connection (source port allocated explicitly — smoltcp connect rejects port 0).
     pub(crate) fn open_tcp(&self, remote: IpEndpoint) -> Result<SmolHandle> {
         let mut inner = self.inner.lock().unwrap();
         let port = inner.next_local_port();
@@ -714,7 +727,7 @@ impl EgressStack {
         if let Err(e) = conn {
             inner.sockets.remove(h);
             inner.release_port(port);
-            return Err(anyhow!("TCP 拨号 {remote} 失败：{e:?}"));
+            return Err(anyhow!("TCP dial to {remote} failed: {e:?}"));
         }
         inner.flows.insert(h, ());
         drop(inner);
@@ -722,7 +735,7 @@ impl EgressStack {
         Ok(h)
     }
 
-    /// 等待连接 Established（驱动循环持续推进栈）。
+    /// Wait for the connection to become Established (the driver loop keeps advancing the stack).
     pub(crate) async fn wait_established(
         &self,
         handle: SmolHandle,
@@ -733,29 +746,29 @@ impl EgressStack {
             {
                 let inner = self.inner.lock().unwrap();
                 if !inner.flows.contains_key(&handle) {
-                    bail!("TCP 连接已拆除（流收口）");
+                    bail!("TCP connection already torn down (flow closed)");
                 }
                 match inner.sockets.get::<tcp::Socket>(handle).state() {
                     TcpState::Established => return Ok(()),
                     TcpState::Closed | TcpState::TimeWait => {
-                        bail!("TCP 握手失败：连接被对端关闭")
+                        bail!("TCP handshake failed: connection closed by the peer")
                     }
                     _ => {}
                 }
             }
             if std::time::Instant::now() >= deadline {
-                bail!("TCP 握手超时");
+                bail!("TCP handshake timed out");
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    /// 隧道 DNS 解析（经栈内 dns 套接字；驱动循环持续推进）。
+    /// Tunnel DNS resolution (via the stack's dns socket; driven forward by the driver loop).
     pub(crate) async fn dns_query(&self, host: &str) -> Result<Vec<std::net::Ipv4Addr>> {
         let query = {
             let mut inner = self.inner.lock().unwrap();
             if inner.dns_servers.is_empty() {
-                bail!("隧道未下发 DNS 服务器（X-CSTP-DNS 空），无法解析 {host}");
+                bail!("tunnel delivered no DNS servers (X-CSTP-DNS empty); cannot resolve {host}");
             }
             if inner.dns.is_none() {
                 let servers: Vec<IpAddress> = inner.dns_servers.clone();
@@ -769,7 +782,7 @@ impl EgressStack {
             let s = sockets.get_mut::<DnsSocket>(dh);
             match s.start_query(cx, host, DnsType::A) {
                 Ok(q) => q,
-                Err(e) => return Err(anyhow!("DNS 查询启动失败（{host}）：{e:?}")),
+                Err(e) => return Err(anyhow!("failed to start DNS query ({host}): {e:?}")),
             }
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -790,22 +803,22 @@ impl EgressStack {
                         })
                         .collect();
                     if v4.is_empty() {
-                        bail!("DNS 无 IPv4 结果：{host}");
+                        bail!("DNS returned no IPv4 results: {host}");
                     }
                     return Ok(v4);
                 }
                 Err(dns::GetQueryResultError::Pending) => {}
-                Err(dns::GetQueryResultError::Failed) => bail!("DNS 解析失败：{host}"),
+                Err(dns::GetQueryResultError::Failed) => bail!("DNS resolution failed: {host}"),
             }
             if std::time::Instant::now() >= deadline {
-                bail!("DNS 解析超时：{host}");
+                bail!("DNS resolution timed out: {host}");
             }
             self.kick.notify_one();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    /// 隧道断链收敛：abort 全部活跃 socket（流读侧 EOF / 写侧破裂）。
+    /// Tunnel link-break convergence: abort all active sockets (flow read side sees EOF / write side breaks).
     pub(crate) fn shutdown_all(&self) {
         let mut inner = self.inner.lock().unwrap();
         let handles: Vec<SmolHandle> = inner.flows.keys().copied().collect();
@@ -822,7 +835,7 @@ impl EgressStack {
     }
 }
 
-/// 由前缀长算网络掩码。
+/// Compute the netmask from a prefix length.
 pub(crate) fn netmask_of(prefix: u8) -> u32 {
     if prefix == 0 {
         0
@@ -831,8 +844,8 @@ pub(crate) fn netmask_of(prefix: u8) -> u32 {
     }
 }
 
-/// 应用流面：栈上 TCP socket 的 AsyncRead/AsyncWrite 适配（同构
-/// tun_tcp.rs `SmolTcpStream`；Drop → close 进退役列，驱动循环收敛）。
+/// Application flow face: AsyncRead/AsyncWrite adapter for a stack TCP socket (isomorphic to
+/// tun_tcp.rs `SmolTcpStream`; Drop → close and enqueue for retirement, converged by the driver loop).
 pub(crate) struct EgressTcpStream {
     stack: std::sync::Arc<EgressStack>,
     handle: SmolHandle,
@@ -843,7 +856,7 @@ impl EgressTcpStream {
         Self { stack, handle }
     }
 
-    /// 条目已撤（shutdown_all/收敛）= 该流已拆除——读侧 EOF、写侧破裂
+    /// Entry already withdrawn (shutdown_all/convergence) = the flow is torn down — read side EOF, write side breaks
     fn flow_live(&self, inner: &StackInner) -> bool {
         inner.flows.contains_key(&self.handle)
     }
@@ -858,7 +871,7 @@ impl tokio::io::AsyncRead for EgressTcpStream {
         let this = self.get_mut();
         let mut inner = this.stack.inner.lock().unwrap();
         if !this.flow_live(&inner) {
-            return std::task::Poll::Ready(Ok(())); // 拆除 → EOF
+            return std::task::Poll::Ready(Ok(())); // torn down → EOF
         }
         let s = inner.sockets.get_mut::<tcp::Socket>(this.handle);
         let n = {
@@ -912,7 +925,7 @@ impl tokio::io::AsyncWrite for EgressTcpStream {
         self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        // 数据已入栈发送缓冲（poll_write 内已 kick 出段）
+        // data already sits in the stack's send buffer (poll_write kicked the stack)
         std::task::Poll::Ready(Ok(()))
     }
 
@@ -949,7 +962,8 @@ impl Drop for EgressTcpStream {
     }
 }
 
-/// 从字节流提取完整 CSTP 帧（跨读边界缓冲；畸形帧清空缓冲 = 会话终止面）。
+/// Extract complete CSTP frames from a byte stream (buffered across read boundaries; a malformed
+/// frame clears the buffer = session termination).
 fn extract_frames(pending: &mut Vec<u8>) -> Result<Vec<CstpFrame>> {
     let mut out = Vec::new();
     while pending.len() >= CSTP_HEADER_LEN {
@@ -965,9 +979,10 @@ fn extract_frames(pending: &mut Vec<u8>) -> Result<Vec<CstpFrame>> {
     Ok(out)
 }
 
-/// 驱动循环：独占隧道读写与栈 poll。DATA 帧入栈；DPD_OUT 应 KEEPALIVE
-/// （载荷原样回）；DISCONN/TERM_SERVER/隧道断链/畸形帧 → 会话终止面
-/// （dead 置位 + abort 全部活跃流）。
+/// Driver loop: exclusively owns tunnel reads/writes and stack polls. DATA frames go into the
+/// stack; DPD_OUT is answered with KEEPALIVE (payload echoed verbatim);
+/// DISCONN/TERM_SERVER/tunnel link-break/malformed frame → session termination (dead set +
+/// abort of all active flows).
 async fn drive_session(
     stack: std::sync::Arc<EgressStack>,
     dead: std::sync::Arc<AtomicBool>,
@@ -1024,7 +1039,7 @@ async fn drive_session(
     stack.kick_notify().notify_one();
 }
 
-/// 已建立的会话（栈 + 驱动循环句柄）。
+/// An established session (stack + driver loop handle).
 struct OpenConnectSession {
     stack: std::sync::Arc<EgressStack>,
     dead: std::sync::Arc<AtomicBool>,
@@ -1043,11 +1058,12 @@ impl Drop for OpenConnectSession {
     }
 }
 
-/// OpenConnect 出口连接器（RIL-121）。
+/// OpenConnect egress connector (RIL-121).
 ///
-/// 每节点一条 CSTP 隧道（惰性建立，断链后下一条流重建）；应用流骑用户态
-/// smoltcp 栈（三层桥）。仅交付 TCP 应用面（UDP/QUIC 应用面不交付——
-/// catalog udp=false 同口径，构建期由 scan_udp_capability 拒绝）。
+/// One CSTP tunnel per node (established lazily; rebuilt by the next flow after a link break);
+/// application flows ride a userspace smoltcp stack (layer-3 bridge). Only the TCP application
+/// plane is delivered (the UDP/QUIC application plane is not delivered — same stance as catalog
+/// udp=false, rejected at construction time by scan_udp_capability).
 pub struct OpenConnectConnector {
     cfg: OpenConnectConfig,
     session: tokio::sync::Mutex<Option<std::sync::Arc<OpenConnectSession>>>,
@@ -1063,10 +1079,12 @@ impl OpenConnectConnector {
         skip_cert_verify: bool,
     ) -> Result<Self> {
         if server.trim().is_empty() {
-            return Err(anyhow!("openconnect 服务器地址为空"));
+            return Err(anyhow!("openconnect server address is empty"));
         }
         if username.trim().is_empty() || password.trim().is_empty() {
-            return Err(anyhow!("openconnect 凭证缺失（username/password 均必填）"));
+            return Err(anyhow!(
+                "openconnect credentials missing (both username and password are required)"
+            ));
         }
         Ok(Self {
             cfg: OpenConnectConfig {
@@ -1081,7 +1099,8 @@ impl OpenConnectConnector {
         })
     }
 
-    /// 取共享会话（死会话丢弃重建；Mutex 串行化建立——避免并发流重复建隧道）。
+    /// Get the shared session (a dead session is discarded and rebuilt; the Mutex serializes
+    /// establishment — concurrent flows must not build duplicate tunnels).
     async fn session(&self) -> Result<std::sync::Arc<OpenConnectSession>> {
         let mut slot = self.session.lock().await;
         if let Some(s) = slot.as_ref() {
@@ -1091,8 +1110,10 @@ impl OpenConnectConnector {
         }
         let (stream, info) = tokio::time::timeout(CONNECT_TIMEOUT, establish_session(&self.cfg))
             .await
-            .map_err(|_| anyhow!("OpenConnect 会话建立超时（{CONNECT_TIMEOUT:?}）"))?
-            .context("OpenConnect 会话建立失败")?;
+            .map_err(|_| {
+                anyhow!("OpenConnect session establishment timeout ({CONNECT_TIMEOUT:?})")
+            })?
+            .context("OpenConnect session establishment failed")?;
         let stack = std::sync::Arc::new(EgressStack::new(&info));
         let dead = std::sync::Arc::new(AtomicBool::new(false));
         let (reader, writer) = tokio::io::split(stream);
@@ -1117,7 +1138,7 @@ impl rillane_core::EgressConnector for OpenConnectConnector {
         use rillane_core::{FlowReport, TargetProto};
         if !matches!(flow.target.proto, TargetProto::Tcp) {
             return Err(anyhow!(
-                "OpenConnect 仅交付 TCP 应用面（UDP/QUIC 应用面不交付）"
+                "OpenConnect delivers only the TCP application plane (UDP/QUIC application plane not delivered)"
             ));
         }
         let session = self.session().await?;
@@ -1126,7 +1147,7 @@ impl rillane_core::EgressConnector for OpenConnectConnector {
             Err(_) => {
                 if flow.target.host.parse::<std::net::Ipv6Addr>().is_ok() {
                     return Err(anyhow!(
-                        "OpenConnect 隧道仅 IPv4（ipv4-network 面），IPv6 目标不支持：{}",
+                        "OpenConnect tunnel is IPv4-only (ipv4-network plane); IPv6 targets are unsupported: {}",
                         flow.target.host
                     ));
                 }
@@ -1134,7 +1155,7 @@ impl rillane_core::EgressConnector for OpenConnectConnector {
                 let ip = addrs
                     .first()
                     .copied()
-                    .ok_or_else(|| anyhow!("DNS 无结果：{}", flow.target.host))?;
+                    .ok_or_else(|| anyhow!("DNS returned no results: {}", flow.target.host))?;
                 IpEndpoint::new(IpAddress::from(std::net::IpAddr::V4(ip)), flow.target.port)
             }
         };
@@ -1143,11 +1164,11 @@ impl rillane_core::EgressConnector for OpenConnectConnector {
             .stack
             .wait_established(handle, Duration::from_secs(15))
             .await
-            .context("目标连接建立失败")?;
+            .context("failed to establish the target connection")?;
         let mut stream = EgressTcpStream::new(session.stack.clone(), handle);
         let (up, down) = tokio::io::copy_bidirectional(&mut flow.io, &mut stream)
             .await
-            .map_err(|e| anyhow!("relay 失败：{e}"))?;
+            .map_err(|e| anyhow!("relay failed: {e}"))?;
         Ok(FlowReport {
             upstream: up,
             downstream: down,
@@ -1180,31 +1201,31 @@ mod tests {
         h[4] = 0;
         h[5] = 0;
         h[6] = PKT_DATA;
-        // 魔术错误
+        // wrong magic
         assert!(decode_frame(&h, &[])
             .unwrap_err()
             .to_string()
-            .contains("魔术"));
-        // 版本错误
+            .contains("magic"));
+        // wrong version
         h[0..4].copy_from_slice(b"STF\x02");
         assert!(decode_frame(&h, &[])
             .unwrap_err()
             .to_string()
-            .contains("版本"));
-        // 保留字节非零
+            .contains("version"));
+        // reserved byte non-zero
         h[0..4].copy_from_slice(b"STF\x01");
         h[7] = 1;
         assert!(decode_frame(&h, &[])
             .unwrap_err()
             .to_string()
-            .contains("保留"));
-        // 长度不一致
+            .contains("reserved"));
+        // length mismatch
         h[7] = 0;
         h[5] = 4;
         assert!(decode_frame(&h, &[1, 2, 3])
             .unwrap_err()
             .to_string()
-            .contains("长度"));
+            .contains("length"));
     }
 
     #[test]

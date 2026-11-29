@@ -1,11 +1,11 @@
-//! 延迟探测中间件
+//! Latency probe middleware
 
 use anyhow::Result;
 use async_trait::async_trait;
 use rillane_core::{Flow, FlowMiddleware};
 use tokio::time::{sleep, Duration};
 
-/// 延迟探测中间件
+/// Latency probe middleware
 pub struct LatencyProbe;
 
 impl LatencyProbe {
@@ -27,7 +27,7 @@ impl FlowMiddleware for LatencyProbe {
     }
 
     async fn handle(&self, flow: Flow) -> Result<Flow> {
-        // 微小延迟用于探测
+        // Tiny delay used for probing
         sleep(Duration::from_millis(1)).await;
         Ok(flow)
     }

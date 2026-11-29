@@ -1,8 +1,9 @@
-//! shaping 策略引擎与中间件（obfuscation-timing-shaping.md §2-D2/D3/D4）
+//! Shaping policy engine and middleware (obfuscation-timing-shaping.md §2-D2/D3/D4)
 //!
-//! `ShapingMiddleware` 写 `rillane.obfs.shaping` 注解后把 `flow.io` 包装成
-//! `PacedIo`——每次 `AsyncWrite` 之前 sleep 至「起点 + k×interval +
-//! jitter(k)」网格点，burst 流形状被归一拉平。读方向不包装（D2 读侧不归一）。
+//! `ShapingMiddleware` writes the `rillane.obfs.shaping` annotation, then wraps
+//! `flow.io` in a `PacedIo` — before every `AsyncWrite` it sleeps until the
+//! grid point "start + k×interval + jitter(k)", flattening burst traffic shapes.
+//! The read direction is not wrapped (D2: read side is not normalized).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -16,13 +17,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{ANN_ROUTE_EGRESS, ANN_ROUTE_KIND};
 
-/// 注解键：`rillane.obfs.shaping` = interval_ms 网格间隔（观测面）。
+/// Annotation key: `rillane.obfs.shaping` = interval_ms grid interval (observability).
 pub const ANN_OBFS_SHAPING: &str = "rillane.obfs.shaping";
 
-/// shaping 策略选择器（同 PadSelector/TimingSelector 形态）。
+/// Shaping policy selector (same shape as PadSelector/TimingSelector).
 pub type ShapingSelector = Box<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
 
-/// shaping 策略中间件。
+/// Shaping policy middleware.
 pub struct ShapingMiddleware {
     spec: ShapingSpec,
     selector: ShapingSelector,
@@ -34,27 +35,28 @@ impl ShapingMiddleware {
     }
 }
 
-/// 网格点决策（§7-4 纯函数）：第 k 次 write 的目标 offset =
-/// k×interval_ms + jitter(k)（jitter ∈ [0, jitter_ms]，确定性 hash 掷点，
-/// 上限截断 max_delay_ms 兜底每跳最大等待——注意：本函数返回**目标 offset**，
-/// 调用侧 PacedIo 换算为 sleep 时长后再截断）。
+/// Grid-point decision (§7-4 pure function): the target offset of the k-th
+/// write = k×interval_ms + jitter(k) (jitter ∈ [0, jitter_ms], deterministic
+/// hash roll; capping with max_delay_ms bounds the maximum per-hop wait —
+/// note: this function returns the **target offset**; the caller-side PacedIo
+/// converts it into a sleep duration and caps again).
 pub fn decide_shaping_offset(spec: &ShapingSpec, flow_id: &FlowId, k: u64) -> u64 {
     let jitter = if spec.jitter_ms == 0 {
         0
     } else {
-        // jitter_ms=u64::MAX 时 +1 裹 0 → % 0 panic（validate 允许
-        // jitter_ms=interval_ms=u64::MAX）；checked_add 满值截断为
-        // % u64::MAX，域 [0, u64::MAX-1]，语义不变且无 panic。
+        // When jitter_ms=u64::MAX, +1 wraps to 0 → % 0 panics (validate allows
+        // jitter_ms=interval_ms=u64::MAX); checked_add saturates at full value to
+        // % u64::MAX, range [0, u64::MAX-1], semantics unchanged and no panic.
         range_hash(flow_id, k) % spec.jitter_ms.saturating_add(1)
     };
-    // k×interval + jitter 可能溢（interval/jitter 允许 u64::MAX）；饱和加再
-    // 截断，域有界且不 panic。
+    // k×interval + jitter can overflow (interval/jitter allow u64::MAX); saturating
+    // add then cap: bounded range, no panic.
     (k.saturating_mul(spec.interval_ms))
         .saturating_add(jitter)
         .min(u64::MAX / 2)
 }
 
-/// 确定性随机源（同 padding §2.2 同族 FNV-1a + splitmix64）。
+/// Deterministic randomness source (same family as padding §2.2: FNV-1a + splitmix64).
 fn range_hash(flow_id: &FlowId, seq: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in flow_id.as_uuid().as_bytes() {
@@ -68,9 +70,10 @@ fn range_hash(flow_id: &FlowId, seq: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// 写侧网格归一包装：基座 Instant + seq 计数；每次 poll_write 前 sleep。
-/// 实现要点——sleep 期间通过 `pending: Option<JoinHandle<()>>` 挂起
-/// （返回 Poll::Pending，cx waker 由 tokio sleep 唤醒），不阻塞运行时线程。
+/// Write-side grid-normalizing wrapper: base Instant + seq counter; sleeps before
+/// each poll_write. Implementation detail — during sleep it suspends via
+/// `pending: Option<JoinHandle<()>>` (returns Poll::Pending, woken by the tokio
+/// sleep waker), never blocking a runtime thread.
 pub struct PacedIo<T> {
     inner: T,
     spec: ShapingSpec,
@@ -109,12 +112,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PacedIo<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        // 首次进入（或上次 sleep 完成后）：按网格决定本次是否 sleep
+        // First entry (or after the previous sleep completed): decide per grid whether to sleep
         if self.sleep.is_none() {
             let target = decide_shaping_offset(&self.spec, &self.flow_id, self.seq);
             let elapsed = self.start.elapsed().as_millis() as u64;
             if target > elapsed {
-                // 单次等待截断硬闸门（D4）：单写最多阻塞 max_delay_ms
+                // Single-wait cap hard gate (D4): one write blocks at most max_delay_ms
                 let wait = (target - elapsed).min(self.spec.max_delay_ms);
                 if wait > 0 {
                     self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(wait))));
@@ -162,7 +165,7 @@ impl FlowMiddleware for ShapingMiddleware {
                 ANN_OBFS_SHAPING.to_string(),
                 self.spec.interval_ms.to_string(),
             );
-            // wrap io：Blanket IoStream 覆盖——PacedIo 满足 AsyncRead+Write+Unpin+Send+Sync
+            // wrap io: covers the blanket IoStream — PacedIo satisfies AsyncRead+Write+Unpin+Send+Sync
             let inner = std::mem::replace(&mut flow.io, Box::new(tokio::io::duplex(1).0));
             flow.io = Box::new(PacedIo::new(inner, self.spec.clone(), flow.id));
         }
@@ -199,7 +202,7 @@ mod tests {
         }
     }
 
-    /// 构造 PacedIo + 后台 reader（防缓冲阻塞）。
+    /// Construct a PacedIo plus a background reader (prevents buffer backpressure).
     fn paced_pair(
         spec: ShapingSpec,
     ) -> (
@@ -219,8 +222,8 @@ mod tests {
         (PacedIo::new(a, spec, FlowId::new()), _reader)
     }
 
-    /// §7-4：grid 决策 = k×interval（jitter=0 时）+ jitter ∈ [0, jitter_ms]；
-    /// 同 flow_id 确定。
+    /// §7-4: grid decision = k×interval (when jitter=0) + jitter ∈ [0, jitter_ms];
+    /// deterministic for the same flow_id.
     #[test]
     fn shaping_offset_grid_and_deterministic() {
         let id = FlowId::new();
@@ -235,15 +238,16 @@ mod tests {
         for k in 0..8 {
             let a = decide_shaping_offset(&with_jitter, &id, k);
             let b = decide_shaping_offset(&with_jitter, &id, k);
-            assert_eq!(a, b, "同 flow_id 同 k 恒同值");
-            assert!(a >= k * 20, "offset ≥ k×interval：k={k} a={a}");
-            assert!(a <= k * 20 + 5, "offset ≤ k×interval+jitter：k={k} a={a}");
+            assert_eq!(a, b, "same flow_id and k always yield the same value");
+            assert!(a >= k * 20, "offset ≥ k×interval: k={k} a={a}");
+            assert!(a <= k * 20 + 5, "offset ≤ k×interval+jitter: k={k} a={a}");
         }
     }
 
-    /// jitter_ms=interval_ms=u64::MAX 时旧代码 `jitter_ms + 1` 裹 0 →
-    /// `% 0` panic（config validate 允许该组合，无上界校验）；修复后
-    /// `checked_add(1).unwrap_or(u64::MAX)` 域 [0, u64::MAX-1] 无 panic。
+    /// With jitter_ms=interval_ms=u64::MAX the old code's `jitter_ms + 1` wrapped
+    /// to 0 → `% 0` panic (config validate allows the combination, no upper-bound
+    /// check); after the fix `checked_add(1).unwrap_or(u64::MAX)` yields range
+    /// [0, u64::MAX-1] with no panic.
     #[test]
     fn shaping_offset_max_jitter_does_not_panic() {
         let id = FlowId::new();
@@ -255,13 +259,16 @@ mod tests {
         };
         for k in [0u64, 1, 1000, u64::MAX / 2] {
             let off = decide_shaping_offset(&s, &id, k);
-            // k*interval 可能裹（saturating_mul），但不得 panic；域有界。
-            assert!(off <= u64::MAX / 2, "offset 应截断，k={k} got {off}");
+            // k*interval can wrap (saturating_mul) but must not panic; range bounded.
+            assert!(
+                off <= u64::MAX / 2,
+                "offset should be capped: k={k} got {off}"
+            );
         }
     }
 
-    /// §7-4：PacedIo 真度量——burst 3 片 write，网格间隔拉开总耗时，
-    /// 截断闸门给出上界。
+    /// §7-4: real PacedIo timing — 3 burst writes, grid spacing stretches total
+    /// elapsed time, cap gate provides the upper bound.
     #[tokio::test]
     async fn paced_io_spaces_writes_to_grid() {
         let (mut paced, _reader) = paced_pair(spec());
@@ -272,19 +279,20 @@ mod tests {
         let elapsed = t0.elapsed();
         assert!(
             elapsed >= Duration::from_millis(15),
-            "两次网格间隔（第 2/3 片各等 ~interval）应拉开耗时：{elapsed:?}"
+            "two grid intervals (writes 2/3 each wait ~interval) should stretch elapsed: {elapsed:?}"
         );
         assert!(
             elapsed <= Duration::from_millis(500),
-            "闸门内收尾：{elapsed:?}"
+            "finishes within cap: {elapsed:?}"
         );
     }
 
-    /// §7-4：middleware handle 写注解 + io 被 PacedIo 包装（后续 write 延迟）。
+    /// §7-4: middleware handle writes the annotation and io is wrapped in PacedIo
+    /// (subsequent writes are delayed).
     #[tokio::test]
     async fn middleware_wraps_io_and_annotates() {
         let mw = ShapingMiddleware::new(spec(), Box::new(|_, _| true));
-        // 包装前是裸 duplex 端；handle 后 flow.io 应为 PacedIo
+        // Before wrapping: raw duplex end; after handle: flow.io should be PacedIo
         let (a, mut b) = tokio::io::duplex(1024);
         let _reader = tokio::spawn(async move {
             let mut buf = [0u8; 64];
@@ -312,7 +320,7 @@ mod tests {
         let el = t0.elapsed();
         assert!(
             el >= Duration::from_millis(15),
-            "第二片应被网格延后：{el:?}"
+            "second write should be delayed by the grid: {el:?}"
         );
     }
 }

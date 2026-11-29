@@ -64,7 +64,10 @@ async fn udp_target_is_named_refused() {
     let c = CloudflaredConnector::new("x.example".into(), "/".into(), None, None).expect("连接器");
     let flow = udp_flow("x.example", 443);
     let err = c.forward(flow).await.unwrap_err().to_string();
-    assert!(err.contains("仅交付 TCP 应用面"), "UDP 应具名拒绝：{err}");
+    assert!(
+        err.contains("only delivers the TCP application face"),
+        "UDP 应具名拒绝：{err}"
+    );
 }
 
 /// hostname 建期具名拒绝：空/scheme/带端口均在构造期失败（触网前判负）。
@@ -106,7 +109,7 @@ async fn half_token_pair_is_named_at_construction() {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("成对"), "建期具名拒绝：{err}");
+        assert!(err.contains("paired"), "建期具名拒绝：{err}");
     }
 }
 

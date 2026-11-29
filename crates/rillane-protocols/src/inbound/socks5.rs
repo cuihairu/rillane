@@ -1,4 +1,4 @@
-//! SOCKS5 入口协议实现
+//! SOCKS5 ingress protocol implementation
 
 use std::{net::Ipv6Addr, sync::Arc};
 
@@ -27,17 +27,17 @@ pub(crate) async fn handle_socks5_stream(
     let client_addr = stream.peer_addr().ok();
     let auth_required = !credentials.is_empty();
 
-    // 协商认证方法
+    // Negotiate the authentication method
     negotiate_method(&mut stream, auth_required).await?;
 
-    // 执行认证（用户名用于 UDP 粘滞键 user 维度，udp-session-table.md §3.1）
+    // Perform authentication (the username is used as the UDP sticky-key user dimension, udp-session-table.md §3.1)
     let username = if auth_required {
         Some(perform_auth(&mut stream, credentials).await?)
     } else {
         None
     };
 
-    // 解析请求（命令分派：0x01 CONNECT / 0x03 UDP ASSOCIATE，其余 0x07）
+    // Parse the request (command dispatch: 0x01 CONNECT / 0x03 UDP ASSOCIATE, others 0x07)
     let (cmd, target_host, target_port) = parse_request_cmd(&mut stream).await?;
     match cmd {
         0x01 => {
@@ -55,23 +55,24 @@ pub(crate) async fn handle_socks5_stream(
             .await
         }
         0x03 => match udp {
-            // udp_enabled=false → 0x07（udp-relay-path.md §2.1）
+            // udp_enabled=false → 0x07 (udp-relay-path.md §2.1)
             None => {
                 send_error(&mut stream, 0x07).await?;
-                bail!("UDP ASSOCIATE 未启用（udp.enabled=false）");
+                bail!("UDP ASSOCIATE not enabled (udp.enabled=false)");
             }
             Some(svc) => svc.serve(&mut stream, username).await,
         },
         _ => {
             send_error(&mut stream, 0x07).await?;
-            bail!("不支持的 SOCKS5 命令: {cmd}");
+            bail!("unsupported SOCKS5 command: {cmd}");
         }
     }
 }
 
-/// CONNECT 既有路径：构建 Flow 流式转发（行为不变）。
-/// fake-ip 回填（G1-10）：target 为池段 IPv4 时反查原域名改写（DNS 面分配
-/// 的假地址），路由按域名规则命中；原域名记 `dns.fakeip` 注解可观测。
+/// CONNECT legacy path: build a Flow for streaming forwarding (behavior unchanged).
+/// fake-ip backfill (G1-10): when target is a pool-range IPv4, reverse-look-up the original
+/// domain and rewrite (the fake address allocated on the DNS side); routing matches domain
+/// rules; the original domain is recorded in the `dns.fakeip` annotation for observability.
 #[allow(clippy::too_many_arguments)]
 async fn forward_tcp(
     ingress_node_name: &str,
@@ -124,23 +125,26 @@ async fn forward_tcp(
     };
 
     let ctx = flow.context();
-    let decision = router.route(ctx).await.context("路由计算失败")?;
+    let decision = router
+        .route(ctx)
+        .await
+        .context("route computation failed")?;
     output
         .forward(decision, flow)
         .await
-        .context("出口转发失败")?;
+        .context("egress forwarding failed")?;
 
     Ok(())
 }
 
-/// SOCKS5 入口服务
+/// SOCKS5 ingress service
 pub struct Socks5Ingress {
     name: String,
     bind: String,
     credentials: Vec<Credential>,
-    /// UDP ASSOCIATE 服务（None = udp.enabled=false → 0x03 应 0x07）
+    /// UDP ASSOCIATE service (None = udp.enabled=false → 0x03 should reply 0x07)
     udp: Option<Arc<UdpAssociateService>>,
-    /// fake-ip 池（G1-10；None = 关闭，target 原样路由）
+    /// fake-ip pool (G1-10; None = off, target routed as-is)
     fake_ip: Option<Arc<rillane_core::fake_ip::FakeIpTable>>,
 }
 
@@ -193,12 +197,12 @@ impl IngressEndpoint for Socks5Ingress {
     ) -> Result<()> {
         let listener = TcpListener::bind(&self.bind)
             .await
-            .with_context(|| format!("无法监听 {}", self.bind))?;
+            .with_context(|| format!("failed to listen on {}", self.bind))?;
 
         tracing::info!(
             target: "rillane::socks5",
             bind = %self.bind,
-            "SOCKS5 入口启动"
+            "SOCKS5 ingress started"
         );
 
         loop {
@@ -213,7 +217,7 @@ impl IngressEndpoint for Socks5Ingress {
                         target: "rillane::socks5",
                         client = %addr,
                         error = %err,
-                        "SOCKS5 连接处理失败"
+                        "SOCKS5 connection handling failed"
                     );
                 }
             });
@@ -221,7 +225,7 @@ impl IngressEndpoint for Socks5Ingress {
     }
 }
 
-/// 协商认证方法
+/// Negotiate the authentication method
 async fn negotiate_method<S>(stream: &mut S, auth_required: bool) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -230,7 +234,7 @@ where
     stream.read_exact(&mut header).await?;
 
     if header[0] != 0x05 {
-        bail!("SOCKS5 版本错误");
+        bail!("SOCKS5 version error");
     }
 
     let nmethods = header[1] as usize;
@@ -240,14 +244,14 @@ where
     let desired = if auth_required { 0x02 } else { 0x00 };
     if !methods.contains(&desired) {
         stream.write_all(&[0x05, 0xFF]).await?;
-        bail!("客户端不支持所需认证方式");
+        bail!("client does not support the required auth method");
     }
 
     stream.write_all(&[0x05, desired]).await?;
     Ok(())
 }
 
-/// 执行用户名密码认证，成功返回用户名（UDP 粘滞键 user 维度）
+/// Perform username/password auth; returns the username on success (UDP sticky-key user dimension)
 async fn perform_auth<S>(stream: &mut S, users: &[Credential]) -> Result<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -256,15 +260,15 @@ where
     stream.read_exact(&mut ver).await?;
 
     if ver[0] != 0x01 {
-        bail!("SOCKS5 认证版本错误");
+        bail!("SOCKS5 auth version error");
     }
 
-    // 读取用户名
+    // Read the username
     let username_len = read_u8(stream).await? as usize;
     let mut username = vec![0u8; username_len];
     stream.read_exact(&mut username).await?;
 
-    // 读取密码
+    // Read the password
     let password_len = read_u8(stream).await? as usize;
     let mut password = vec![0u8; password_len];
     stream.read_exact(&mut password).await?;
@@ -282,12 +286,12 @@ where
         Ok(username)
     } else {
         stream.write_all(&[0x01, 0x01]).await?;
-        bail!("认证失败")
+        bail!("authentication failed")
     }
 }
 
-/// 解析 SOCKS5 请求头，返回 (命令, 目标地址, 端口)。命令分派由调用方处理
-/// （0x01 CONNECT / 0x03 UDP ASSOCIATE；其余由调用方应 0x07）
+/// Parse the SOCKS5 request header, returning (command, target address, port). Command dispatch is
+/// handled by the caller (0x01 CONNECT / 0x03 UDP ASSOCIATE; others should get 0x07 from the caller)
 async fn parse_request_cmd<S>(stream: &mut S) -> Result<(u8, String, u16)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -296,11 +300,11 @@ where
     stream.read_exact(&mut header).await?;
 
     if header[0] != 0x05 {
-        bail!("SOCKS5 请求版本错误");
+        bail!("SOCKS5 request version error");
     }
     let cmd = header[1];
 
-    // 解析地址
+    // Parse the address
     let host = match header[3] {
         // IPv4
         0x01 => {
@@ -308,18 +312,19 @@ where
             stream.read_exact(&mut addr).await?;
             std::net::Ipv4Addr::from(addr).to_string()
         }
-        // 域名
+        // Domain
         0x03 => {
             let len = read_u8(stream).await? as usize;
             let mut buf = vec![0u8; len];
             stream.read_exact(&mut buf).await?;
             let host = String::from_utf8(buf)?;
-            // P1 安全：域名字符串不得含空/CR/LF/控制字符——HTTP CONNECT
-            // 出口把 host 内插进请求行与 Host 头，未校验即请求走私/头注入
-            // （SOCKS5 客户端可向上游代理注入任意头）。
+            // P1 security: the domain string must not contain spaces/CR/LF/control characters —
+            // the HTTP CONNECT egress interpolates host into the request line and Host header;
+            // without validation this enables request smuggling/header injection
+            // (a SOCKS5 client can inject arbitrary headers into the upstream proxy).
             if crate::host_has_injection_chars(&host) {
-                send_error(stream, 0x08).await?; // 地址类型不支持（拒绝语义）
-                bail!("SOCKS5 域名含非法控制字符或为空");
+                send_error(stream, 0x08).await?; // address type not supported (rejection semantics)
+                bail!("SOCKS5 domain contains illegal control characters or is empty");
             }
             host
         }
@@ -331,7 +336,7 @@ where
         }
         atyp => {
             send_error(stream, 0x08).await?; // Address type not supported
-            bail!("不支持的地址类型: {atyp}");
+            bail!("unsupported address type: {atyp}");
         }
     };
 
@@ -339,7 +344,7 @@ where
     Ok((cmd, host, port))
 }
 
-/// 发送成功响应
+/// Send the success response
 async fn send_success<S>(stream: &mut S) -> Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -350,7 +355,7 @@ where
     Ok(())
 }
 
-/// 发送错误响应
+/// Send the error response
 async fn send_error<S>(stream: &mut S, rep: u8) -> Result<()>
 where
     S: AsyncWrite + Unpin,
@@ -383,26 +388,30 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
-    /// P1 回归：SOCKS5 域名字符串含 CR/LF/控制字符 → parse_request_cmd 拒绝。
-    /// 此前未校验，HTTP CONNECT 出口把 host 内插进请求行与 Host 头，
-    /// 客户端可经此向上游代理注入任意头（请求走私/头伪造）。
+    /// P1 regression: SOCKS5 domain string containing CR/LF/control characters → parse_request_cmd rejects it.
+    /// Previously unvalidated, the HTTP CONNECT egress interpolates host into the request line and
+    /// Host header, letting the client inject arbitrary headers into the upstream proxy
+    /// (request smuggling/header forgery).
     #[tokio::test]
     async fn rejects_crlf_in_domain() {
-        // VER=5 CMD=CONNECT RSV=0 ATYP=0x03(域名) LEN=11 "evil.com\r\n"
+        // VER=5 CMD=CONNECT RSV=0 ATYP=0x03(domain) LEN=11 "evil.com\r\n"
         let mut payload = vec![0x05, 0x01, 0x00, 0x03, 0x0B];
         payload.extend_from_slice(b"evil.com\r\nX-Injected: 1");
         let (mut client, mut server) = tokio::io::duplex(256);
         client.write_all(&payload).await.unwrap();
         let res = parse_request_cmd(&mut server).await;
-        assert!(res.is_err(), "含 CRLF 的域名字符串应被拒绝（头注入防御）");
+        assert!(
+            res.is_err(),
+            "domain string containing CRLF should be rejected (header injection defense)"
+        );
     }
 
-    /// 合法域名（纯 ASCII 字母数字点横）应正常解析。
+    /// A valid domain (plain ASCII alphanumeric, dot, hyphen) should parse normally.
     #[tokio::test]
     async fn accepts_plain_domain() {
         let mut payload = vec![0x05, 0x01, 0x00, 0x03, 0x0B];
         payload.extend_from_slice(b"example.com");
-        payload.extend_from_slice(&[0x00, 0x50]); // 端口 80
+        payload.extend_from_slice(&[0x00, 0x50]); // port 80
         let (mut client, mut server) = tokio::io::duplex(256);
         client.write_all(&payload).await.unwrap();
         let (cmd, host, port) = parse_request_cmd(&mut server).await.unwrap();
@@ -411,10 +420,10 @@ mod tests {
         assert_eq!(port, 80);
     }
 
-    /// P1 安全回归：SOCKS5 域名字符串含空格/authority 元字符（`@`/`/`/`?`/`#`）
-    /// 亦应被拒绝——host 内插进 CONNECT 请求行与 `Host` 头时这些字符可被上游
-    /// 按 `userinfo@host`/`host/path`/`host?query`/`host#fragment` 解析致目标混淆
-    /// （请求走私/SSRF 变体）。
+    /// P1 security regression: SOCKS5 domain strings containing spaces/authority metacharacters
+    /// (`@`/`/`/`?`/`#`) should also be rejected — when host is interpolated into the CONNECT
+    /// request line and `Host` header, upstream may parse these as `userinfo@host`/`host/path`/
+    /// `host?query`/`host#fragment`, confusing the target (request smuggling/SSRF variant).
     #[tokio::test]
     async fn rejects_authority_metachars_and_space_in_domain() {
         for bad in [
@@ -429,7 +438,10 @@ mod tests {
             let (mut client, mut server) = tokio::io::duplex(256);
             client.write_all(&payload).await.unwrap();
             let res = parse_request_cmd(&mut server).await;
-            assert!(res.is_err(), "含 {bad:?} 的域名字符串应被拒绝");
+            assert!(
+                res.is_err(),
+                "domain string containing {bad:?} should be rejected"
+            );
         }
     }
 }

@@ -583,8 +583,8 @@ fn ss_ingress_node(method: &str, password: &str, udp_enabled: Option<bool>) -> I
 #[test]
 fn shadowsocks_ingress_refused_at_assembly_for_bad_method() {
     let cases = [
-        ("none", "whatever", "none（无加密）不放行"),
-        ("rc4-md5", "whatever", "不支持的加密方法"),
+        ("none", "whatever", "no encryption"),
+        ("rc4-md5", "whatever", "unsupported encryption method"),
         ("2022-blake3-aes-128-gcm", "不是base64!!", "base64"),
     ];
     for (method, password, expect) in cases {
@@ -618,7 +618,7 @@ fn shadowsocks_ingress_refused_at_assembly_for_ss2022_key_length() {
         panic!("SS2022 错长度必须装配期拒绝");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("16 字节"), "应含密钥长点名：{msg}");
+    assert!(msg.contains("key length must be 16"), "应含密钥长点名：{msg}");
 }
 
 /// 正面控制：合法 method/password 装配成功——含 udp_enabled: Some(true)
@@ -689,7 +689,10 @@ fn trojan_ingress_refused_at_assembly_for_bad_material() {
         panic!("空密码必须装配期拒绝");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("密码不得为空"), "应含空密码点名：{msg}");
+    assert!(
+        msg.contains("password must not be empty"),
+        "应含空密码点名：{msg}"
+    );
 
     let cfg = ss_ingress_shell(
         vec![trojan_ingress_node(
@@ -1024,7 +1027,7 @@ fn hysteria_ingress_refused_at_assembly_for_bad_material() {
         };
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("不设上限用 None 表达"),
+            msg.contains("use None to express no cap"),
             "{up:?}/{down:?}: {msg}"
         );
     }

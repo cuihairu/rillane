@@ -1,6 +1,6 @@
-//! 入口协议实现
+//! Ingress protocol implementations
 //!
-//! 提供各种入口协议的服务端实现。
+//! Server-side implementations for various ingress protocols.
 
 mod http;
 mod hysteria;

@@ -1,13 +1,14 @@
-//! Shadowsocks 入口协议实现（RIL-134）
+//! Shadowsocks ingress protocol implementation (RIL-134)
 //!
-//! 复用 shadowsocks crate server 面（两语 protocol-backends.md shadowsocks
-//! 服务端面评估——自写无增益）：TCP 面 `ProxyListener`（accept → handshake
-//! 解出目标，解密流即 Flow io）+ UDP 面 `ProxySocket`（`UdpSocketType::
-//! Server` 数据报解包/封包），会话生命周期归 `UdpSessionTable`（与 socks5
-//! ASSOCIATE 同机制：粘滞路由、空闲回收、链路失败吊销）。
-//! method/password 校验与 egress 同口径（none/未编译面点名拒绝、SS2022
-//! base64 密钥形状），拒绝落在装配期（`ShadowsocksIngress::new` 即校验）。
-//! SIP003 插件服务端面未交付（IR 不留字段）。
+//! Reuse the shadowsocks crate server face (evaluation in the bilingual protocol-backends.md
+//! shadowsocks server-side section — no gain from self-writing): TCP face `ProxyListener`
+//! (accept → handshake resolves target, the decrypted stream is the Flow io) + UDP face
+//! `ProxySocket` (`UdpSocketType::Server` datagram unpack/pack), session lifetime belongs to
+//! `UdpSessionTable` (same mechanism as socks5 ASSOCIATE: sticky routing, idle reclamation,
+//! link-failure revocation). method/password validation matches egress posture (none /
+//! uncompiled faces are named-refused, SS2022 base64 key shape), with the refusal landing at
+//! assembly time (`ShadowsocksIngress::new` validates). SIP003 plugin server face not delivered
+//! (the IR leaves no field).
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -39,26 +40,27 @@ use shadowsocks::{
 };
 use tokio::net::{TcpStream, UdpSocket};
 
-/// SS UDP 面装配件：进程级会话表 + 出站连接器族（与 socks5 ASSOCIATE /
-/// TUN 同源共享，由 RuntimeBuilder 从 UdpAssociateService 抽出传入）
+/// SS UDP face parts: process-level session table + egress connector family (shared with
+/// socks5 ASSOCIATE / TUN, extracted by RuntimeBuilder from UdpAssociateService)
 #[derive(Clone)]
 pub struct ShadowsocksUdpParts {
     pub table: Arc<UdpSessionTable>,
     pub connector: Arc<dyn EgressUdpConnector>,
 }
 
-/// Shadowsocks 入口服务
+/// Shadowsocks ingress service
 pub struct ShadowsocksIngress {
     name: String,
     bind: String,
-    /// server 面配置（cipher/password 校验已随构造完成）
+    /// Server-face config (cipher/password validation completed at construction)
     svr_cfg: ServerConfig,
-    /// UDP 数据报面（None = udp 未启用——数据报面不绑定）
+    /// UDP datagram face (None = udp disabled — datagram face not bound)
     udp: Option<ShadowsocksUdpParts>,
-    /// fake-ip 池（G1-10；None = 关闭，target 原样路由；TCP/UDP 两面共用）
+    /// fake-ip pool (G1-10; None = off, target routed as-is; shared by TCP/UDP faces)
     fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
-    /// 周期回收任务随 UDP 面启动拉起（build 阶段无 tokio 上下文；与
-    /// associate 服务各自 Once——双 UDP 面并存时至多两路 sweep，幂等无害）
+    /// Periodic reclaimer task launched with the UDP face startup (no tokio context at build
+    /// stage; separate Once from the associate service — at most two sweeps when dual UDP
+    /// faces coexist; idempotent, harmless)
     reclaimer_once: Arc<Once>,
 }
 
@@ -71,11 +73,11 @@ impl ShadowsocksIngress {
         udp: Option<ShadowsocksUdpParts>,
         fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
     ) -> Result<Self> {
-        // 构建期校验（egress 同口径；配置错误启动时暴露，而非首个连接时）
+        // Build-time validation (same posture as egress; config errors surface at startup, not on first connection)
         let cipher = validate_method_password(&method, &password)?;
         let addr: std::net::SocketAddr = bind
             .parse()
-            .with_context(|| format!("shadowsocks 入口 bind 非法: {bind}"))?;
+            .with_context(|| format!("invalid shadowsocks ingress bind: {bind}"))?;
         let svr_cfg = ServerConfig::new(addr, password, cipher)?;
         Ok(Self {
             name,
@@ -87,8 +89,8 @@ impl ShadowsocksIngress {
         })
     }
 
-    /// CONNECT 既有路径（socks5 forward_tcp 同构）：协议头解出目标 →
-    /// fake-ip 回填 → Flow 流式转发。
+    /// CONNECT existing path (isomorphic to socks5 forward_tcp): resolve target from protocol header →
+    /// fake-ip rewrite-back → Flow streaming forward.
     async fn forward_tcp(
         ingress_node_name: &str,
         client_addr: SocketAddr,
@@ -97,7 +99,10 @@ impl ShadowsocksIngress {
         output: Arc<dyn FlowOutput>,
         fake_ip: Option<Arc<fake_ip::FakeIpTable>>,
     ) -> Result<()> {
-        let target_addr = stream.handshake().await.context("shadowsocks 握手失败")?;
+        let target_addr = stream
+            .handshake()
+            .await
+            .context("shadowsocks handshake failed")?;
         let (mut host, port) = match target_addr {
             Address::SocketAddress(sa) => (sa.ip().to_string(), sa.port()),
             Address::DomainNameAddress(d, p) => (d, p),
@@ -117,7 +122,7 @@ impl ShadowsocksIngress {
             .annotations
             .insert("ingress.node".into(), ingress_node_name.to_string());
 
-        // fake-ip 回填（G1-10）：target 为池段假 IPv4 时反查原域名改写
+        // fake-ip rewrite-back (G1-10): when target is a pool-segment fake IPv4, reverse-lookup and rewrite the original domain
         if let Some(table) = fake_ip.as_ref() {
             if let Some(domain) = fake_ip::reverse_host(table, &host) {
                 metadata
@@ -139,11 +144,14 @@ impl ShadowsocksIngress {
         };
 
         let ctx = flow.context();
-        let decision = router.route(ctx).await.context("路由计算失败")?;
+        let decision = router
+            .route(ctx)
+            .await
+            .context("route computation failed")?;
         output
             .forward(decision, flow)
             .await
-            .context("出口转发失败")?;
+            .context("egress forwarding failed")?;
 
         Ok(())
     }
@@ -178,7 +186,7 @@ impl IngressEndpoint for ShadowsocksIngress {
         router: Arc<dyn FlowRouter>,
         output: Arc<dyn FlowOutput>,
     ) -> Result<()> {
-        // UDP 数据报面（同端口绑定；None = udp 未启用不绑）
+        // UDP datagram face (bound on the same port; None = udp disabled, not bound)
         if let Some(parts) = self.udp.clone() {
             let bind = self.bind.clone();
             let svr_cfg = self.svr_cfg.clone();
@@ -190,7 +198,7 @@ impl IngressEndpoint for ShadowsocksIngress {
                         target: "rillane::shadowsocks_udp",
                         bind = %bind,
                         error = %err,
-                        "shadowsocks UDP 面收束"
+                        "shadowsocks UDP face ended"
                     );
                 }
             });
@@ -200,11 +208,11 @@ impl IngressEndpoint for ShadowsocksIngress {
             &self
                 .bind
                 .parse::<std::net::SocketAddr>()
-                .with_context(|| format!("shadowsocks 入口 bind 非法: {}", self.bind))?,
+                .with_context(|| format!("invalid shadowsocks ingress bind: {}", self.bind))?,
             AcceptOpts::default(),
         )
         .await
-        .with_context(|| format!("无法监听 {}", self.bind))?;
+        .with_context(|| format!("failed to listen on {}", self.bind))?;
         let svr_cfg = self.svr_cfg.clone();
         let listener = ProxyListener::from_listener(
             SsContext::new_shared(ServerType::Server),
@@ -215,7 +223,7 @@ impl IngressEndpoint for ShadowsocksIngress {
         tracing::info!(
             target: "rillane::shadowsocks",
             bind = %self.bind,
-            "Shadowsocks 入口启动"
+            "Shadowsocks ingress started"
         );
 
         loop {
@@ -232,7 +240,7 @@ impl IngressEndpoint for ShadowsocksIngress {
                         target: "rillane::shadowsocks",
                         client = %peer,
                         error = %err,
-                        "Shadowsocks 连接处理失败"
+                        "Shadowsocks connection handling failed"
                     );
                 }
             });
@@ -245,9 +253,9 @@ fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
-/// SS UDP 数据报面主循环：解包（crate server 面处理加密与 SS 头）→
-/// fake-ip 回填 → 会话表快/慢路径（与 socks5 ASSOCIATE uplink 同构）→
-/// 下行任务按会话摘通道回封回送。
+/// SS UDP datagram-face main loop: unpack (crate server face handles crypto and SS header) →
+/// fake-ip rewrite-back → session table fast/slow paths (isomorphic to socks5 ASSOCIATE uplink) →
+/// downlink task takes the per-session channel and packs/sends back.
 async fn serve_udp(
     bind: &str,
     svr_cfg: &ServerConfig,
@@ -257,10 +265,10 @@ async fn serve_udp(
 ) -> Result<()> {
     let addr: std::net::SocketAddr = bind
         .parse()
-        .with_context(|| format!("shadowsocks 入口 bind 非法: {bind}"))?;
+        .with_context(|| format!("invalid shadowsocks ingress bind: {bind}"))?;
     let socket = UdpSocket::bind(addr)
         .await
-        .with_context(|| format!("无法绑定 UDP {addr}"))?;
+        .with_context(|| format!("failed to bind UDP {addr}"))?;
     let ctx = SsContext::new_shared(ServerType::Server);
     let socket = Arc::new(ProxySocket::from_socket(
         UdpSocketType::Server,
@@ -269,8 +277,8 @@ async fn serve_udp(
         ShadowUdpSocket::from(socket),
     ));
 
-    // 会话回收任务随 UDP 面启用即拉起（纯 SS 入口无 ASSOCIATE，无人
-    // 代拉；重复 sweep 幂等）
+    // Reclaimer task launched as soon as the UDP face is enabled (pure SS ingress has no
+    // ASSOCIATE, no one else to launch it; repeated sweeps idempotent)
     reclaimer_once.call_once(|| {
         parts.table.spawn_reclaimer();
     });
@@ -279,12 +287,12 @@ async fn serve_udp(
     tracing::info!(
         target: "rillane::shadowsocks_udp",
         bind = %addr,
-        "Shadowsocks UDP 数据报面启动"
+        "Shadowsocks UDP datagram face started"
     );
 
     let mut buf = vec![0u8; 65535];
     loop {
-        // crate server 面：解密 + SS 头解析一步完成（n=载荷长，off=载荷偏移）
+        // Crate server face: decryption + SS header parsing done in one step (n = payload length, off = payload offset)
         let (n, peer, target, _off) = match socket.recv_from(&mut buf).await {
             Ok(x) => x,
             Err(_) => break,
@@ -294,9 +302,10 @@ async fn serve_udp(
             bump(&metrics.malformed_dropped);
             continue;
         };
-        // fake-ip 回填（G1-10 UDP 面）：数据报 target 为池段假 IPv4 时
-        // 反查原域名改写（域名/池外 IP 不命中即原样）。改写先于粘滞键
-        // 建立——会话按改写后 target 绑定，同域名后续数据报复用会话。
+        // fake-ip rewrite-back (G1-10 UDP face): when the datagram target is a pool-segment fake IPv4,
+        // reverse-lookup and rewrite the original domain (domains/IPs outside the pool miss and stay as-is).
+        // Rewriting precedes sticky-key establishment — the session binds to the rewritten target;
+        // later datagrams of the same domain reuse the session.
         if let Some(table) = fake_ip.as_ref() {
             if let Some(domain) = fake_ip::reverse_host(table, &host) {
                 host = domain;
@@ -310,7 +319,7 @@ async fn serve_udp(
         let data = Bytes::copy_from_slice(&buf[..n]);
         let key = UdpSessionKey::new(peer);
 
-        // 快路径：命中映射直接发
+        // Fast path: on mapping hit, send directly
         match parts.table.forward_up(&key, &target, data.clone()).await {
             UpResult::Sent => continue,
             UpResult::Dropped {
@@ -318,7 +327,7 @@ async fn serve_udp(
             } => break,
             _ => {}
         }
-        // 慢路径：resolve（容量/路由门）→ associate → bind → 下行任务 → 发送
+        // Slow path: resolve (capacity/route gate) → associate → bind → downlink task → send
         if let Err(e) = slow_path(&parts, &socket, &metrics, &key, &target, peer, data).await {
             bump(&metrics.associate_errors);
             tracing::debug!(
@@ -326,7 +335,7 @@ async fn serve_udp(
                 client = %peer,
                 target = %target.host,
                 error = %e,
-                "UDP 慢路径失败，数据报丢弃"
+                "UDP slow path failed, datagram dropped"
             );
         }
     }
@@ -344,22 +353,22 @@ async fn slow_path(
 ) -> Result<()> {
     let sref = parts.table.resolve(key, target).await?;
     if !sref.has_mapping(target) {
-        // 关联时机：首包路由决策产出后、映射创建处（relay-path §4.1）
+        // Association timing: after the first packet's route decision is produced, at mapping creation (relay-path §4.1)
         let ctx = FlowContext {
             id: *sref.id(),
             target: target.clone(),
             metadata: FlowMetadata::default(),
         };
-        let decision = sref
-            .decision()
-            .ok_or_else(|| anyhow::anyhow!("会话缺少路由决策（resolve 应已产出）"))?;
+        let decision = sref.decision().ok_or_else(|| {
+            anyhow::anyhow!("session missing route decision (resolve should have produced one)")
+        })?;
         let relay = parts
             .connector
             .associate(ctx, &decision)
             .await
-            .context("出站 UDP 关联失败")?;
+            .context("egress UDP association failed")?;
         sref.bind_mapping(target, relay).await?;
-        // 按会话摘下行通道 → SS 封包回送客户端（crate server 面）
+        // Per-session downlink channel → SS pack and send back to the client (crate server face)
         if let Some(rx) = sref.take_downlink_rx().await {
             let socket = Arc::clone(socket);
             let metrics = Arc::clone(metrics);
@@ -368,14 +377,14 @@ async fn slow_path(
     }
     match sref.send_up(target, data).await {
         UpResult::Sent => Ok(()),
-        // Miss：映射刚被吊销——本包丢弃，下一包重新关联
+        // Miss: mapping just revoked — drop this packet, re-associate on next packet
         UpResult::Miss => Ok(()),
-        UpResult::Dropped { .. } => Ok(()), // 已在表侧计数，UDP 静默丢弃语义
+        UpResult::Dropped { .. } => Ok(()), // counted on the table side; UDP silent-drop semantics
     }
 }
 
-/// 下行任务：会话下行通道 → SS 回包封包（源地址段 = 原目标，客户端按
-/// 回包地址段区分来源）回送客户端
+/// Downlink task: session downlink channel → SS reply packing (source address segment = original
+/// target; client distinguishes source by the return-address segment) and send back to the client
 async fn downlink_loop(
     socket: Arc<ProxySocket<ShadowUdpSocket>>,
     mut rx: tokio::sync::mpsc::Receiver<DownlinkPacket>,
@@ -391,14 +400,14 @@ async fn downlink_loop(
                     target: "rillane::shadowsocks_udp",
                     client = %client,
                     error = %e,
-                    "下行发送失败"
+                    "downlink send failed"
                 );
             }
         }
     }
 }
 
-/// FlowTarget → SS 地址段（回包用；方括号剥除同 encode_udp_header 口径）
+/// FlowTarget → SS address segment (for replies; bracket stripping same posture as encode_udp_header)
 fn to_ss_address(target: &FlowTarget) -> Address {
     let host = target.host.trim_matches(|c| c == '[' || c == ']');
     match host.parse::<IpAddr>() {
@@ -407,7 +416,7 @@ fn to_ss_address(target: &FlowTarget) -> Address {
     }
 }
 
-/// SS 地址段 → (host, port)（解包用）
+/// SS address segment → (host, port) (for unpacking)
 fn address_parts(addr: &Address) -> Option<(String, u16)> {
     match addr {
         Address::SocketAddress(sa) => Some((sa.ip().to_string(), sa.port())),
@@ -415,24 +424,24 @@ fn address_parts(addr: &Address) -> Option<(String, u16)> {
     }
 }
 
-/// 构建期校验（egress shadowsocks 同口径）：方法须在编译面且非 none；
-/// SS2022 password = base64 密钥且长度与算法密钥长精确一致
+/// Build-time validation (same posture as egress shadowsocks): the method must be a compiled face
+/// and not none; SS2022 password = base64 key whose length exactly matches the algorithm key length
 fn validate_method_password(method: &str, password: &str) -> Result<CipherKind> {
     let cipher = method
         .parse::<CipherKind>()
-        .map_err(|_| anyhow::anyhow!("不支持的加密方法: {method}"))?;
+        .map_err(|_| anyhow::anyhow!("unsupported encryption method: {method}"))?;
     if cipher == CipherKind::NONE {
-        bail!("加密方法 none（无加密）不放行: {method}");
+        bail!("encryption method none (no encryption) is not allowed: {method}");
     }
     if cipher.is_aead_2022() {
         use base64::Engine as _;
         let key = base64::engine::general_purpose::STANDARD
             .decode(password)
-            .map_err(|_| anyhow::anyhow!("SS2022 密码须为 base64 密钥: {method}"))?;
+            .map_err(|_| anyhow::anyhow!("SS2022 password must be a base64 key: {method}"))?;
         let need = cipher.key_len();
         if key.len() != need {
             bail!(
-                "SS2022 密钥长度须为 {need} 字节，得 {} 字节: {method}",
+                "SS2022 key length must be {need} bytes, got {} bytes: {method}",
                 key.len()
             );
         }
@@ -444,39 +453,43 @@ fn validate_method_password(method: &str, password: &str) -> Result<CipherKind> 
 mod tests {
     use super::*;
 
-    /// 构建期点名拒绝：none（无加密不进数据面）与 stream 时代方法名
-    /// （特性未编译）
+    /// Build-time named-refusal: none (no-encryption not entering data plane) and stream-era method names
+    /// (features not compiled)
     #[test]
     fn validation_refuses_none_and_uncompiled_methods() {
-        let err = validate_method_password("none", "whatever").expect_err("none 必须拒绝");
-        assert!(err.to_string().contains("none（无加密）不放行"), "{err}");
+        let err = validate_method_password("none", "whatever").expect_err("none must be refused");
+        assert!(err.to_string().contains("no encryption"), "{err}");
         for name in ["rc4-md5", "aes-cfb128", "chacha20-ietf"] {
-            let err = validate_method_password(name, "whatever").expect_err("未编译面必须拒绝");
-            assert!(err.to_string().contains("不支持的加密方法"), "{err}");
+            let err = validate_method_password(name, "whatever")
+                .expect_err("uncompiled face must be refused");
+            assert!(
+                err.to_string().contains("unsupported encryption method"),
+                "{err}"
+            );
         }
     }
 
-    /// SS2022 password 形状：base64 且长度与算法密钥长精确一致
+    /// SS2022 password shape: base64 and length exactly matches the algorithm key length
     #[test]
     fn validation_enforces_ss2022_password_shape() {
         use base64::Engine as _;
-        // 非 base64
-        let err = validate_method_password("2022-blake3-aes-128-gcm", "不是base64!!")
-            .expect_err("非 base64 必须拒绝");
+        // Not base64
+        let err = validate_method_password("2022-blake3-aes-128-gcm", "not-base64!!")
+            .expect_err("non-base64 must be refused");
         assert!(err.to_string().contains("base64"), "{err}");
-        // 错长度（aes-128 需 16B，给 32B）
+        // Wrong length (aes-128 needs 16B, given 32B)
         let long = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-        let err =
-            validate_method_password("2022-blake3-aes-128-gcm", &long).expect_err("错长度必须拒绝");
-        assert!(err.to_string().contains("16 字节"), "{err}");
-        // 正确形状放行
+        let err = validate_method_password("2022-blake3-aes-128-gcm", &long)
+            .expect_err("wrong length must be refused");
+        assert!(err.to_string().contains("16 bytes"), "{err}");
+        // Correct shape passes
         let ok = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
         assert!(validate_method_password("2022-blake3-aes-128-gcm", &ok).is_ok());
-        // v1 AEAD 任意串放行
+        // v1 AEAD accepts any string
         assert!(validate_method_password("aes-128-gcm", "arbitrary-password").is_ok());
     }
 
-    /// FlowTarget ↔ SS 地址段互转：v4/v6/域名三形态
+    /// FlowTarget ↔ SS address segment conversion: v4/v6/domain three forms
     #[test]
     fn ss_address_roundtrip_ip_and_domain() {
         let v4 = FlowTarget {
@@ -492,7 +505,7 @@ mod tests {
                     Some(("203.0.113.9".into(), 8080))
                 );
             }
-            other => panic!("v4 字面量须为 SocketAddress: {other:?}"),
+            other => panic!("v4 literal must be a SocketAddress: {other:?}"),
         }
         let v6 = FlowTarget {
             host: "2001:db8::9".into(),

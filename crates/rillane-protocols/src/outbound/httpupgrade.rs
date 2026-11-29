@@ -1,11 +1,12 @@
-//! HTTPUpgrade 客户端传输面（vless/vmess 共用；G2-15/G3-16）
+//! HTTPUpgrade client transport (shared by vless/vmess; G2-15/G3-16)
 //!
-//! 握手形同 WebSocket upgrade（GET path、Host、Upgrade/Connection、
-//! Sec-WebSocket-Key/Version），服务端 101 后通道即移交协议层：**裸字节流
-//! 直读直写，无 WS 帧收发**——与 ws 传输的本质差异（ws 是帧协议，
-//! httpupgrade 只借 upgrade 语义穿 intermediates）。Sec-WebSocket-Accept
-//! 带则校验、缺则放行（httpupgrade 生态存在省略该头的非真 WS 服务端，
-//! xray 口径只认 101 状态行）。
+//! The handshake mimics a WebSocket upgrade (GET path, Host, Upgrade/Connection,
+//! Sec-WebSocket-Key/Version); after the server replies 101, the channel is handed
+//! to the protocol layer: **raw byte streams read and written directly, no WS
+//! frames** — the essential difference from the ws transport (ws is framed;
+//! httpupgrade only borrows upgrade semantics to pass through intermediates).
+//! Sec-WebSocket-Accept is verified when present and tolerated when absent
+//! (some non-WS httpupgrade servers omit it; xray only checks the 101 status line).
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -18,7 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::ws::WS_MAGIC;
 
-/// 101 后的裸字节流：握手读多的响应残余先回放（`prefix`），此后透传底层流。
+/// Raw byte stream after 101: any response bytes over-read during the handshake
+/// are replayed first (`prefix`), after which the underlying stream passes through.
 pub(crate) struct HttpUpgradeStream<S> {
     inner: S,
     prefix: BytesMut,
@@ -58,8 +60,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HttpUpgradeStream<S> {
     }
 }
 
-/// HTTPUpgrade 握手：发送 upgrade 请求（与 ws 同头语义）、校验 101 状态行、
-/// accept 带则校验；返回裸流（含响应头多读残余的回放）。
+/// HTTPUpgrade handshake: send the upgrade request (same header semantics as ws),
+/// verify the 101 status line, validate accept if present; returns the raw stream
+/// (including replay of any over-read response header bytes).
 pub(crate) async fn httpupgrade_client_handshake<S>(
     mut stream: S,
     host: &str,
@@ -95,14 +98,16 @@ where
     loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Err(anyhow!("HTTPUpgrade 握手连接意外关闭"));
+            return Err(anyhow!(
+                "HTTPUpgrade handshake connection closed unexpectedly"
+            ));
         }
         resp.extend_from_slice(&tmp[..n]);
         if resp.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if resp.len() > 16 * 1024 {
-            return Err(anyhow!("HTTPUpgrade 握手响应过大"));
+            return Err(anyhow!("HTTPUpgrade handshake response too large"));
         }
     }
 
@@ -110,20 +115,22 @@ where
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
-        .ok_or_else(|| anyhow!("HTTPUpgrade 握手响应解析失败（无头部结束符）"))?;
+        .ok_or_else(|| {
+            anyhow!("HTTPUpgrade handshake response parse failed (no header terminator)")
+        })?;
     let leftover = resp.split_off(header_end);
 
     let header_block = String::from_utf8_lossy(&resp);
     let status = header_block
         .lines()
         .next()
-        .ok_or_else(|| anyhow!("HTTPUpgrade 握手响应缺少状态行"))?;
+        .ok_or_else(|| anyhow!("HTTPUpgrade handshake response missing status line"))?;
     if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
-        return Err(anyhow!("HTTPUpgrade 握手失败：{}", status));
+        return Err(anyhow!("HTTPUpgrade handshake failed: {}", status));
     }
 
-    // accept 带则校验（RFC 6455 口径），缺则放行（httpupgrade 非真 WS，
-    // xray 服务端面只认 101）
+    // Validate accept when present (per RFC 6455); tolerate absence
+    // (httpupgrade is not real WS; xray server only checks 101)
     let mut accept: Option<String> = None;
     for line in header_block.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
@@ -138,7 +145,9 @@ where
         hasher.update(WS_MAGIC.as_bytes());
         let expected = BASE64.encode(hasher.finalize());
         if accept != expected {
-            return Err(anyhow!("HTTPUpgrade 握手响应 Sec-WebSocket-Accept 不匹配"));
+            return Err(anyhow!(
+                "HTTPUpgrade handshake response Sec-WebSocket-Accept mismatch"
+            ));
         }
     }
 
@@ -154,8 +163,9 @@ mod tests {
     use tokio::io::duplex;
     use tokio::net::{TcpListener, TcpStream};
 
-    /// 服务端读全请求头，断言 upgrade 头语义，回 101（accept 按请求 key
-    /// 现算；`with_accept=false` 时省略该头——xray 兼容形）。
+    /// Server reads the full request headers, asserts upgrade header semantics,
+    /// replies 101 (accept computed from request key; omitted when
+    /// `with_accept=false` — xray compatibility mode).
     async fn serve_handshake<S>(mut stream: S, with_accept: bool) -> Result<S>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -165,7 +175,7 @@ mod tests {
         loop {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                anyhow::bail!("握手中连接关闭");
+                anyhow::bail!("connection closed during handshake");
             }
             buf.extend_from_slice(&tmp[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -173,8 +183,11 @@ mod tests {
             }
         }
         let text = String::from_utf8_lossy(&buf);
-        assert!(text.starts_with("GET /hp HTTP/1.1"), "请求行不符: {text}");
-        assert!(text.contains("Host: h.test"), "缺 Host 头: {text}");
+        assert!(
+            text.starts_with("GET /hp HTTP/1.1"),
+            "bad request line: {text}"
+        );
+        assert!(text.contains("Host: h.test"), "missing Host header: {text}");
         for expect in [
             "upgrade: websocket",
             "connection: upgrade",
@@ -182,7 +195,7 @@ mod tests {
         ] {
             assert!(
                 text.to_ascii_lowercase().contains(expect),
-                "缺头 {expect}: {text}"
+                "missing header {expect}: {text}"
             );
         }
         let key = text
@@ -193,7 +206,7 @@ mod tests {
                     .eq_ignore_ascii_case("sec-websocket-key")
                     .then(|| v.trim().to_string())
             })
-            .ok_or_else(|| anyhow!("缺 Sec-WebSocket-Key"))?;
+            .ok_or_else(|| anyhow!("missing Sec-WebSocket-Key"))?;
         let mut resp = String::from(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
         );
@@ -210,7 +223,8 @@ mod tests {
         Ok(stream)
     }
 
-    /// 驱动端：写读两轮（小 + >16KiB）后收尾；裸流直读直写语义。
+    /// Driver side: two write/read rounds (small + >16KiB) then finish;
+    /// verifies direct raw-stream read/write semantics.
     async fn drive_raw_echo<S>(mut stream: S)
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -234,7 +248,7 @@ mod tests {
             let (st, _) = listener.accept().await.unwrap();
             let res = async {
                 let mut st = serve_handshake(st, with_accept).await?;
-                // 101 后裸字节流原样 echo（服务端语义）
+                // Echo raw bytes verbatim after 101 (server-side semantics)
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     let n = st.read(&mut buf).await?;
@@ -247,14 +261,14 @@ mod tests {
                 Ok::<(), anyhow::Error>(())
             };
             if let Err(e) = res.await {
-                eprintln!("测试服务端错误: {e:#}");
+                eprintln!("test server error: {e:#}");
             }
         });
 
         let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let stream = httpupgrade_client_handshake(tcp, "h.test", "/hp")
             .await
-            .expect("握手失败");
+            .expect("handshake failed");
         drive_raw_echo(stream).await;
     }
 
@@ -284,8 +298,11 @@ mod tests {
         let err = httpupgrade_client_handshake(tcp, "h.test", "/hp")
             .await
             .err()
-            .expect("非 101 应拒绝");
-        assert!(err.to_string().contains("404"), "错误应含状态: {err}");
+            .expect("non-101 should be rejected");
+        assert!(
+            err.to_string().contains("404"),
+            "error should contain status: {err}"
+        );
     }
 
     #[tokio::test]
@@ -306,15 +323,16 @@ mod tests {
         let err = httpupgrade_client_handshake(tcp, "h.test", "/hp")
             .await
             .err()
-            .expect("accept 不匹配应拒绝");
+            .expect("mismatched accept should be rejected");
         assert!(
-            err.to_string().contains("不匹配"),
-            "错误应指 accept 不匹配: {err}"
+            err.to_string().contains("mismatch"),
+            "error should indicate accept mismatch: {err}"
         );
     }
 
-    /// 响应头与首批业务字节同包到达（`leftover` 回放面）：握手后的首次读
-    /// 应先吐头部残余，再接底层流——顺序与边界保真。
+    /// Response headers and first payload bytes arriving in one packet
+    /// (`leftover` replay): the first read after the handshake must return the
+    /// header remainder before the underlying stream — order and boundaries preserved.
     #[tokio::test]
     async fn stream_replays_leftover_before_inner() {
         let (client, mut server) = duplex(64 * 1024);
@@ -327,14 +345,20 @@ mod tests {
 
         let mut stream = httpupgrade_client_handshake(client, "h.test", "/hp")
             .await
-            .expect("握手失败");
+            .expect("handshake failed");
         let mut first = [0u8; 13];
         stream.read_exact(&mut first).await.unwrap();
-        assert_eq!(&first, b"EXTRA-PAYLOAD", "握手残余应先回放");
+        assert_eq!(
+            &first, b"EXTRA-PAYLOAD",
+            "handshake leftovers should be replayed first"
+        );
 
         server.write_all(b"TAIL").await.unwrap();
         let mut tail = [0u8; 4];
         stream.read_exact(&mut tail).await.unwrap();
-        assert_eq!(&tail, b"TAIL", "残余耗尽后接底层流");
+        assert_eq!(
+            &tail, b"TAIL",
+            "underlying stream should follow after leftovers drain"
+        );
     }
 }
