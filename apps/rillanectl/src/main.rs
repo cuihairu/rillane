@@ -1958,13 +1958,9 @@ fn main() -> Result<()> {
                 &out_dir.join("chains_stats.json"),
                 &mut log,
             );
-            fetch_json_snapshot(
-                &client,
-                token.as_deref(),
-                &format!("{base}/subscriptions"),
-                &out_dir.join("subscriptions.json"),
-                &mut log,
-            );
+            // 订阅列表快照按范围采集（RIL-058）：safe 不采集（下方 match
+            // 的 Safe 臂为空）；full 剥 URL 秘密；raw 原样。无条件抓取会
+            // 让 safe 包里明文落盘且 manifest 不列（audit C-01，已修）。
             fetch_text_snapshot(
                 &client,
                 token.as_deref(),

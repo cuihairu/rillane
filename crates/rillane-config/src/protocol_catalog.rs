@@ -209,10 +209,11 @@ pub const CATALOG: &[CatalogEntry] = &[
             evidence: "protocol-backends.md#hysteria2",
         },
         udp: true, // RIL-133：官方 UDPMessage 数据报协议自写面（crate 无数据报 API，obfs 判负）
-        backend: Backend::Library {
-            crate_name: "hysteria2",
-            version_req: "0.1.6",
-            license: "MulanPSL-2.0",
+        // RIL-138：hysteria2 crate 已出依赖——TCP 面亦自写。其 connect()
+        // 不回持 Endpoint（句柄随返回 Drop，连接收束连带全部会话），留证
+        // protocol-backends.md#hysteria2
+        backend: Backend::InTree {
+            path: "crates/rillane-protocols/src/outbound/hysteria2.rs",
         },
     },
     CatalogEntry {
