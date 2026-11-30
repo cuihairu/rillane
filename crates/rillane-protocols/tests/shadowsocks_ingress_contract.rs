@@ -1,14 +1,14 @@
-//! RIL-134 Shadowsocks 入口契约（真实对端，shadowsocks 1.25 双面回环）。
+//! RIL-134 Shadowsocks ingress contract (real peer, shadowsocks 1.25 two-sided loopback).
 //!
-//! 驱动真实 `IngressEndpoint::run`（crate ProxyListener/ProxySocket server 面），
-//! 客户端用 crate client 面（ProxyClientStream / ProxySocket::connect），
-//! 上游为真 TCP/UDP 回声服务。验收面：
-//! 成功——TCP 4KB 二进制经入口往返 + 元数据（tags/annotations）+ 统计；
-//!       UDP 数据报经入口会话表往返（表与 ASSOCIATE/TUN 同源语义）；
-//! 失败——错密码对端解不开，客户端收不到任何回声字节；
-//! 取消/资源释放——会话空闲回收（sweep_once 驱动）后会话出表；
-//! UDP 未启用面——udp: None 时 TCP 通路正常且 UDP 端口不绑；
-//! 平台旁路——fake-ip 池段目标回填原域名（TCP 元数据 + UDP 端到端）。
+//! Drives the real `IngressEndpoint::run` (crate ProxyListener/ProxySocket server face),
+//! with the crate client face (ProxyClientStream / ProxySocket::connect) on the client side,
+//! and real TCP/UDP echo services upstream. Acceptance faces:
+//! success — TCP 4KB binary roundtrip through the ingress + metadata (tags/annotations) + stats;
+//!          UDP datagrams roundtrip through the ingress session table (same-table semantics as ASSOCIATE/TUN);
+//! failure — wrong password: peer cannot decrypt, client receives no echo bytes;
+//! cancellation/resource release — idle session reclaim (driven by sweep_once) removes the session from the table;
+//! UDP disabled face — with udp: None the TCP path works and no UDP port is bound;
+//! platform bypass — fake-ip pool-range targets are reversed to the original domain (TCP metadata + UDP end to end).
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -43,12 +43,12 @@ use tokio::{
 };
 
 const INGRESS_NAME: &str = "ss-in";
-/// 会话空闲上限（测试档：sweep_once 驱动免真钟等待）
+/// Session idle limit (test profile: driven by sweep_once, no real-clock wait)
 const SESSION_IDLE: Duration = Duration::from_secs(2);
 
-/// 双面共用口令样本：v1 AEAD 任意串；SS2022 base64 密钥（16B 档）
+/// Shared password sample for both faces: v1 AEAD arbitrary string; SS2022 base64 key (16B profile)
 fn credentials_for(method: &str) -> String {
-    let cipher: CipherKind = method.parse().expect("样本方法须可解析");
+    let cipher: CipherKind = method.parse().expect("sample method must parse");
     if cipher.is_aead_2022() {
         let key = vec![7u8; cipher.key_len()];
         base64::engine::general_purpose::STANDARD.encode(key)
@@ -59,12 +59,12 @@ fn credentials_for(method: &str) -> String {
 
 fn client_svr_cfg(addr: SocketAddr, method: &str) -> ServerConfig {
     ServerConfig::new(addr, credentials_for(method), method.parse().unwrap())
-        .expect("客户端侧 svr_cfg 装配")
+        .expect("build client-side svr_cfg")
 }
 
-// ---------- 测试台架 ----------
+// ---------- Test bench ----------
 
-/// 记录型路由器：捕获 route 上下文（元数据断言），决策恒直连
+/// Recording router: captures the route context (metadata assertions), always decides direct
 #[derive(Default)]
 struct RecordingRouter {
     flows: Mutex<Vec<FlowContext>>,
@@ -90,8 +90,8 @@ impl FlowRouter for RecordingRouter {
     }
 }
 
-/// 计量型回声出口：连真回声服务双向搬运（与真实出口连接器同形），
-/// 记录在途连接数与搬运字节
+/// Metering echo output: shuttles bytes to/from a real echo service (same shape as a real output connector),
+/// recording in-flight connection count and shuttled bytes
 struct EchoOutput {
     addr: SocketAddr,
     active: AtomicUsize,
@@ -139,7 +139,7 @@ impl FlowOutput for EchoOutput {
 async fn spawn_tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("回声 TCP 绑定");
+        .expect("bind echo TCP");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -156,7 +156,7 @@ async fn spawn_tcp_echo() -> SocketAddr {
 }
 
 async fn spawn_udp_echo() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").await.expect("回声 UDP 绑定");
+    let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo UDP");
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 65535];
@@ -170,9 +170,9 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
-/// 占位 127.0.0.1:0 摘一个空闲端口（入口内部持有 listener，测试侧无法反查）
+/// Grab a free port via placeholder 127.0.0.1:0 (the ingress holds the listener internally, so the test side cannot query it back)
 fn reserve_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("占位绑定");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("placeholder bind");
     let port = l.local_addr().unwrap().port();
     drop(l);
     port
@@ -185,7 +185,7 @@ struct Harness {
     router: Arc<RecordingRouter>,
 }
 
-/// 起 SS 入口（TCP 面 + 可选 UDP 面；fake_ip 默认关）并返回访问句柄
+/// Start the SS ingress (TCP face + optional UDP face; fake_ip off by default) and return access handles
 async fn make_ingress(
     method: &str,
     udp: bool,
@@ -201,7 +201,7 @@ async fn make_ingress(
         ..Default::default()
     };
     let table = UdpSessionTable::new(config, router.clone(), clock.clone() as Arc<dyn Clock>)
-        .expect("会话表装配");
+        .expect("build session table");
     let udp_parts = udp.then(|| ShadowsocksUdpParts {
         table: table.clone(),
         connector: Arc::new(DirectUdpConnector),
@@ -214,10 +214,10 @@ async fn make_ingress(
         udp_parts,
         fake_ip,
     )
-    .expect("入口装配");
+    .expect("build ingress");
     let output = EchoOutput::new(echo);
     tokio::spawn(Arc::new(ingress).run(router.clone() as Arc<dyn FlowRouter>, output));
-    // TCP 监听就绪窗口（占位端口已被本进程释放即复用，无跨进程竞态面）
+    // TCP listen readiness window (the placeholder port was released by this process and is reused; no cross-process race face)
     sleep(Duration::from_millis(100)).await;
     Harness {
         addr,
@@ -235,27 +235,27 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) {
         }
         sleep(Duration::from_millis(20)).await;
     }
-    panic!("条件在 {limit:?} 内未达成");
+    panic!("condition not met within {limit:?}");
 }
 
-/// 真 TCP 4KB 二进制往返
+/// Real TCP 4KB binary roundtrip
 async fn tcp_roundtrip(svr_cfg: &ServerConfig, target: Address) -> Vec<u8> {
     let ctx = Context::new_shared(ServerType::Local);
     let mut stream = ProxyClientStream::connect(ctx, svr_cfg, target)
         .await
-        .expect("客户端连入口");
+        .expect("client connects to ingress");
     let mut payload = vec![0u8; 4096];
     rand::thread_rng().fill_bytes(&mut payload);
-    stream.write_all(&payload).await.expect("上行写入");
+    stream.write_all(&payload).await.expect("write uplink");
     let mut got = vec![0u8; payload.len()];
     timeout(Duration::from_secs(5), stream.read_exact(&mut got))
         .await
-        .expect("回声超时")
-        .expect("回声读取");
+        .expect("echo timeout")
+        .expect("read echo");
     got
 }
 
-// ---------- 成功面：TCP 往返 + 元数据 + 统计 ----------
+// ---------- Success face: TCP roundtrip + metadata + stats ----------
 
 #[tokio::test]
 async fn tcp_roundtrip_carries_metadata_and_stats() {
@@ -264,28 +264,28 @@ async fn tcp_roundtrip_carries_metadata_and_stats() {
         let h = make_ingress(method, false, echo, None).await;
         let target = Address::from((echo.ip().to_string(), echo.port()));
         let got = tcp_roundtrip(&client_svr_cfg(h.addr, method), target).await;
-        assert_eq!(got.len(), 4096, "回声长度（method={method}）");
+        assert_eq!(got.len(), 4096, "echo length (method={method})");
 
-        // 元数据：入口标签 + 节点名 + 客户端地址 + 直连目标
+        // Metadata: ingress tag + node name + client address + direct target
         let flows = h.router.recorded();
-        assert_eq!(flows.len(), 1, "method={method} 恰一路 TCP flow");
+        assert_eq!(flows.len(), 1, "method={method} exactly one TCP flow");
         let ctx = &flows[0];
         assert_eq!(ctx.target.host, echo.ip().to_string());
         assert_eq!(ctx.target.port, echo.port());
         assert_eq!(ctx.target.proto, TargetProto::Tcp);
         assert!(
             ctx.metadata.tags.iter().any(|i| i == "ingress:shadowsocks"),
-            "入口标签缺失：{:?}",
+            "ingress tag missing: {:?}",
             ctx.metadata.tags
         );
         assert!(
             ctx.metadata.tags.contains(&format!("node:{INGRESS_NAME}")),
-            "节点标签缺失：{:?}",
+            "node tag missing: {:?}",
             ctx.metadata.tags
         );
         assert!(
             ctx.metadata.annotations.contains_key("client.addr"),
-            "客户端地址注记缺失"
+            "client address annotation missing"
         );
         assert_eq!(
             ctx.metadata
@@ -297,7 +297,7 @@ async fn tcp_roundtrip_carries_metadata_and_stats() {
     }
 }
 
-// ---------- 成功面：UDP 数据报经会话表往返 ----------
+// ---------- Success face: UDP datagrams roundtrip via session table ----------
 
 #[tokio::test]
 async fn udp_datagram_roundtrip_via_session_table() {
@@ -307,7 +307,7 @@ async fn udp_datagram_roundtrip_via_session_table() {
     let ctx = Context::new_shared(ServerType::Local);
     let client = ProxySocket::connect(ctx, &client_svr_cfg(h.addr, method))
         .await
-        .expect("UDP 客户端");
+        .expect("UDP client");
     let payload = b"ingress-udp-ping".to_vec();
     client
         .send_to(
@@ -316,27 +316,34 @@ async fn udp_datagram_roundtrip_via_session_table() {
             &payload,
         )
         .await
-        .expect("上行数据报");
+        .expect("uplink datagram");
     let mut rbuf = vec![0u8; 65535];
     let (n, _peer, from, _off) = timeout(Duration::from_secs(5), client.recv_from(&mut rbuf))
         .await
-        .expect("回程超时")
-        .expect("回程读取");
-    assert_eq!(&rbuf[..n], &payload[..], "数据报回声字节");
-    // 源地址段 = 原目标（客户端按回包地址段区分来源）
+        .expect("return trip timeout")
+        .expect("read return trip");
+    assert_eq!(&rbuf[..n], &payload[..], "datagram echo bytes");
+    // Source address field = original target (the client distinguishes sources by the reply address field)
     match from {
         Address::SocketAddress(sa) => {
             assert_eq!(sa.port(), echo.port());
             assert_eq!(sa.ip(), echo.ip());
         }
-        other => panic!("回包地址段须为 SocketAddress: {other:?}"),
+        other => panic!("reply address field must be SocketAddress: {other:?}"),
     }
-    // 会话入表（与 ASSOCIATE/TUN 同表语义）
-    assert_eq!(h.table.snapshot().sessions_active, 1, "UDP 会话粘滞在表");
-    assert!(h.table.snapshot().bytes_up > 0, "表级上行字节入账");
+    // Session entered the table (same-table semantics as ASSOCIATE/TUN)
+    assert_eq!(
+        h.table.snapshot().sessions_active,
+        1,
+        "UDP session sticky in table"
+    );
+    assert!(
+        h.table.snapshot().bytes_up > 0,
+        "table-level uplink bytes accounted"
+    );
 }
 
-// ---------- 取消/资源释放面：空闲回收出表 ----------
+// ---------- Cancellation/resource release face: idle reclaim removes session ----------
 
 #[tokio::test]
 async fn idle_session_is_reclaimed_releasing_resources() {
@@ -346,7 +353,7 @@ async fn idle_session_is_reclaimed_releasing_resources() {
     let ctx = Context::new_shared(ServerType::Local);
     let client = ProxySocket::connect(ctx, &client_svr_cfg(h.addr, method))
         .await
-        .expect("UDP 客户端");
+        .expect("UDP client");
     client
         .send_to(
             h.addr,
@@ -354,17 +361,20 @@ async fn idle_session_is_reclaimed_releasing_resources() {
             b"ping",
         )
         .await
-        .expect("上行数据报");
+        .expect("uplink datagram");
     wait_for(
         || h.table.snapshot().sessions_active == 1,
         Duration::from_secs(5),
     )
     .await;
 
-    // 客户端静默 → 拨钟过空闲上限 → sweep 回收（资源释放 = 会话出表）
+    // Client silent → advance clock past idle limit → sweep reclaim (resource release = session removed from table)
     h.clock.advance(SESSION_IDLE.as_secs() + 1);
     let stats = sweep_once(&h.table);
-    assert_eq!(stats.sessions_expired, 1, "空闲会话应被回收");
+    assert_eq!(
+        stats.sessions_expired, 1,
+        "idle session should be reclaimed"
+    );
     wait_for(
         || h.table.snapshot().sessions_active == 0,
         Duration::from_secs(5),
@@ -372,16 +382,16 @@ async fn idle_session_is_reclaimed_releasing_resources() {
     .await;
 }
 
-// ---------- 失败面：错密码无回声字节 ----------
+// ---------- Failure face: wrong password delivers no echo bytes ----------
 
 #[tokio::test]
 async fn wrong_password_delivers_no_echo_bytes() {
     let echo = spawn_tcp_echo().await;
     let method = "aes-256-gcm";
     let h = make_ingress(method, false, echo, None).await;
-    // 客户端用错口令（服务端解不开请求头，连接收束）
+    // Client uses the wrong password (server cannot decrypt the request header, connection torn down)
     let bad_cfg = ServerConfig::new(h.addr, "definitely-wrong-password", method.parse().unwrap())
-        .expect("客户端侧 svr_cfg 装配");
+        .expect("build client-side svr_cfg");
     let ctx = Context::new_shared(ServerType::Local);
     let mut stream = ProxyClientStream::connect(
         ctx,
@@ -389,27 +399,31 @@ async fn wrong_password_delivers_no_echo_bytes() {
         Address::from((echo.ip().to_string(), echo.port())),
     )
     .await
-    .expect("SS 连接阶段无服务端往返，本就成功");
-    stream.write_all(b"secret-request").await.expect("写入");
-    // 收口：EOF 或错误均可，但任何读到的字节都不得是回声
+    .expect("SS connect phase has no server roundtrip, succeeds by design");
+    stream.write_all(b"secret-request").await.expect("write");
+    // Teardown: EOF or error are both fine, but any bytes read must not be an echo
     let mut buf = Vec::new();
     let outcome = timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
     match outcome {
         Ok(Ok(_)) => {}
         Ok(Err(_)) => {}
-        Err(_) => panic!("错口令连接须收束（EOF/错误），不得悬挂"),
+        Err(_) => panic!("wrong-password connection must tear down (EOF/error), not hang"),
     }
-    assert!(buf.is_empty(), "错口令不得收到任何回声字节：{}", buf.len());
+    assert!(
+        buf.is_empty(),
+        "wrong password must deliver no echo bytes: {}",
+        buf.len()
+    );
 }
 
-// ---------- UDP 未启用面 ----------
+// ---------- UDP disabled face ----------
 
 #[tokio::test]
 async fn udp_disabled_face_keeps_udp_port_unbound() {
     let echo = spawn_tcp_echo().await;
     let method = "aes-128-gcm";
     let h = make_ingress(method, false, echo, None).await;
-    // TCP 通路不受 UDP 关闭影响
+    // TCP path is unaffected by UDP being disabled
     let got = tcp_roundtrip(
         &client_svr_cfg(h.addr, method),
         Address::from((echo.ip().to_string(), echo.port())),
@@ -417,38 +431,49 @@ async fn udp_disabled_face_keeps_udp_port_unbound() {
     .await;
     assert_eq!(got.len(), 4096);
 
-    // UDP 同端口未被入口占用（数据报面未绑）
+    // The same UDP port is not occupied by the ingress (datagram face unbound)
     let probe = UdpSocket::bind(h.addr).await;
     assert!(
         probe.is_ok(),
-        "udp 关闭时入口不得占用 UDP 端口：{:?}",
+        "with udp disabled the ingress must not occupy the UDP port: {:?}",
         probe.err()
     );
 }
 
-// ---------- 平台旁路面：fake-ip 池段回填原域名 ----------
+// ---------- Platform bypass face: fake-ip pool-range targets reversed to original domains ----------
 
 #[tokio::test]
 async fn fakeip_targets_reversed_to_original_domains() {
     let tcp_echo = spawn_tcp_echo().await;
     let udp_echo = spawn_udp_echo().await;
-    let table = Arc::new(fake_ip::FakeIpTable::from_cidr("198.18.0.0/15").expect("fake-ip 池装配"));
+    let table =
+        Arc::new(fake_ip::FakeIpTable::from_cidr("198.18.0.0/15").expect("build fake-ip pool"));
     let domain = "fakeip-reverse.example.test";
     let fake: Ipv4Addr = table.alloc(domain);
-    assert!(table.reverse(&fake).is_some(), "池内地址须可反查");
+    assert!(
+        table.reverse(&fake).is_some(),
+        "in-pool address must be reversible"
+    );
 
     let method = "aes-128-gcm";
-    // TCP：目标为池段假 IP → 路由面看到原域名 + dns.fakeip 注记
+    // TCP: target is a pool-range fake IP → route face sees the original domain + dns.fakeip annotation
     let h = make_ingress(method, false, tcp_echo, Some(table.clone())).await;
     let got = tcp_roundtrip(
         &client_svr_cfg(h.addr, method),
         Address::from((fake.to_string(), tcp_echo.port())),
     )
     .await;
-    assert_eq!(got.len(), 4096, "回声经回填域名照常往返");
+    assert_eq!(
+        got.len(),
+        4096,
+        "echo roundtrips normally via reversed domain"
+    );
     let flows = h.router.recorded();
     assert_eq!(flows.len(), 1);
-    assert_eq!(flows[0].target.host, domain, "假 IP 须回填原域名");
+    assert_eq!(
+        flows[0].target.host, domain,
+        "fake IP must be reversed to original domain"
+    );
     assert_eq!(
         flows[0]
             .metadata
@@ -458,14 +483,14 @@ async fn fakeip_targets_reversed_to_original_domains() {
         Some(domain)
     );
 
-    // UDP：数据报目标为池段假 IP → 回填域名可解析（localhost 级）→ 端到端往返
+    // UDP: datagram target is a pool-range fake IP → reversed domain resolvable (localhost class) → end-to-end roundtrip
     let resolvable = "localhost";
     let fake_udp: Ipv4Addr = table.alloc(resolvable);
     let h2 = make_ingress(method, true, udp_echo, Some(table.clone())).await;
     let ctx = Context::new_shared(ServerType::Local);
     let client = ProxySocket::connect(ctx, &client_svr_cfg(h2.addr, method))
         .await
-        .expect("UDP 客户端");
+        .expect("UDP client");
     client
         .send_to(
             h2.addr,
@@ -473,23 +498,23 @@ async fn fakeip_targets_reversed_to_original_domains() {
             b"fakeip-udp",
         )
         .await
-        .expect("上行数据报");
+        .expect("uplink datagram");
     let mut rbuf = vec![0u8; 65535];
     let (n, _peer, _from, _off) = timeout(Duration::from_secs(5), client.recv_from(&mut rbuf))
         .await
-        .expect("回程超时")
-        .expect("回程读取");
+        .expect("return trip timeout")
+        .expect("read return trip");
     assert_eq!(
         &rbuf[..n],
         b"fakeip-udp",
-        "假 IP 数据报经回填域名端到端往返"
+        "fake IP datagram roundtrips end to end via reversed domain"
     );
     let flows = h2.router.recorded();
     assert!(
         flows
             .iter()
             .any(|f| f.target.proto == TargetProto::Udp && f.target.host == resolvable),
-        "UDP 路由面须看到回填域名：{:?}",
+        "UDP route face must see the reversed domain: {:?}",
         flows.iter().map(|f| &f.target).collect::<Vec<_>>()
     );
 }

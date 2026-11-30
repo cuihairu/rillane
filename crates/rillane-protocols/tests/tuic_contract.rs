@@ -1,16 +1,19 @@
-//! RIL-105 TUIC v5 验收（官方 wire 规格镜像对端，QUIC 回环）。
+//! RIL-105 TUIC v5 acceptance (official wire-spec mirror peer, QUIC loopback).
 //!
-//! 自写面按官方 v5 规格（EAimTY SPEC.md × MetaCubeX marshal.rs 交叉核对）；
-//! 镜像对端为独立实现：TLS exporter 自验 Authenticate（label = UUID、
-//! context = 密码）、Connect 命令真实 TCP 中继、Packet 命令数据报中继到
-//! 纯 UDP 回声端、Dissociate 注销、VER≠0x05 点名拒绝。
+//! Our side follows the official v5 spec (EAimTY SPEC.md x MetaCubeX marshal.rs cross-check);
+//! the mirror peer is an independent implementation: TLS exporter self-verifies Authenticate
+//! (label = UUID, context = password), the Connect command does a real TCP relay, the Packet
+//! command relays datagrams to a pure UDP echo endpoint, Dissociate deregisters, and VER!=0x05
+//! is refused by name.
 //!
-//! 验收面（protocol-backends.md#tuic 承诺清单）：认证成功 / 错误 token 具名
-//! 拒绝 / v4 具名拒绝 / TCP 往返（含会话复用与字节统计）/ 拨号失败收束 /
-//! UDP 往返（协议头源地址逐字段）/ 分片（超数据报载荷双向分片重组逐字节
-//! 一致）/ Dissociate 资源释放 / 统计 / 取消（relay + 连接器 drop → 对端
-//! 连接收束计数）。v5 无认证响应面：拒绝由 QUIC 收束帧承载，字面理由经
-//! 收束帧 reason 可观测（v4 面逐字断言）。
+//! Acceptance faces (protocol-backends.md#tuic promise list): successful auth / named refusal
+//! of a wrong token / named v4 refusal / TCP roundtrip (with session reuse and byte stats) /
+//! dial-failure teardown / UDP roundtrip (per-field protocol-header source address) /
+//! fragmentation (bidirectional fragmented reassembly of oversized datagram payloads is
+//! byte-exact) / Dissociate resource release / stats / cancellation (relay + connector drop ->
+//! peer connection teardown counted). v5 has no auth response face: refusal rides a QUIC
+//! teardown frame, with the literal reason observable via the frame's reason (asserted
+//! verbatim on the v4 face).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -38,7 +41,7 @@ use uuid::Uuid;
 
 const CLIENT_UUID: &str = "2dd35bfe-7d81-4a7e-9325-97e5ae1f8e8e";
 
-/// 会话收束轮询（20ms 步进）
+/// Poll for connection teardown (20ms steps)
 async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < deadline {
@@ -50,8 +53,9 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     cond()
 }
 
-/// 带真实 TCP socket 驱动半边的 TCP Flow（客户端写入/读回/EOF 在测试内
-/// 完成；回环 listener 对接 Flow.io 与驱动半边——EOF 经真实 FIN 传播）
+/// TCP Flow with a real TCP socket as the driving half (client write/readback/EOF happen in
+/// the test; a loopback listener pairs Flow.io with the driving half -- EOF propagates via
+/// a real FIN)
 async fn make_tcp_flow(host: &str, port: u16) -> (Flow, tokio::net::TcpStream) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -105,7 +109,7 @@ fn decision() -> RouteDecision {
 }
 
 fn connector_at(server: SocketAddr, password: &str) -> TuicConnector {
-    // 测试对端自签证书 → skip_cert_verify；ALPN/拥塞控制取缺省（cubic）
+    // test peer self-signed cert -> skip_cert_verify; ALPN/congestion control left at defaults (cubic)
     TuicConnector::new(
         server.ip().to_string(),
         server.port(),
@@ -127,7 +131,7 @@ fn deterministic(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 11 + 5) as u8).collect()
 }
 
-/// 纯 TCP 回声端（镜像服务端按 Connect 地址真实拨到此）
+/// Pure TCP echo endpoint (the mirror server really dials this per the Connect address)
 async fn spawn_tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = listener.local_addr().unwrap();
@@ -157,7 +161,7 @@ async fn spawn_tcp_echo() -> SocketAddr {
     addr
 }
 
-/// 纯 UDP 回声端（镜像服务端按 Packet 协议头地址真实转发到此）
+/// Pure UDP echo endpoint (the mirror server really forwards here per the Packet header address)
 async fn spawn_udp_echo() -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = socket.local_addr().unwrap();
@@ -175,24 +179,24 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
-// ---------- 镜像服务端（官方 v5 规格独立实现） ----------
+// ---------- Mirror server (independent implementation of the official v5 spec) ----------
 
 #[derive(Default)]
 struct MirrorStats {
     connections: AtomicU64,
-    /// 连接收束（QUIC 连接关闭 → 数据报读环退出）
+    /// Connection teardown (QUIC connection closed -> datagram read loop exits)
     closed: AtomicU64,
     auth_ok: AtomicU64,
     auth_failed: AtomicU64,
-    /// VER≠0x05 点名拒绝（v4/其余版本字节）
+    /// VER!=0x05 named refusal (v4/other version bytes)
     version_refused: AtomicU64,
-    /// Dissociate 注销计数（资源释放面）
+    /// Dissociate deregistration count (resource-release face)
     dissociated: AtomicU64,
-    /// 客户端 → 服务端有效 Packet 数据报（含分片）
+    /// Valid client -> server Packet datagrams (including fragments)
     datagrams_relayed: AtomicU64,
-    /// frag_total > 1 的上行数据报（分片验收面）
+    /// Uplink datagrams with frag_total > 1 (fragmentation acceptance face)
     fragmented_uplink: AtomicU64,
-    /// Connect 目标拨号失败（流收束承载）
+    /// Connect target dial failures (carried by stream teardown)
     dial_failures: AtomicU64,
 }
 
@@ -201,7 +205,8 @@ struct Mirror {
     stats: Arc<MirrorStats>,
 }
 
-/// TUIC 地址字段（镜像侧独立编解码；None 仅单字节 0xff 无端口）
+/// TUIC address field (independently encoded/decoded on the mirror side; None is a single
+/// 0xff byte with no port)
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MAddr {
     None,
@@ -253,7 +258,7 @@ impl MAddr {
     }
 }
 
-/// Packet 命令帧（[05][02][assoc u16][pkt u16][total u8][fid u8][size u16][addr][payload]）
+/// Packet command frame ([05][02][assoc u16][pkt u16][total u8][fid u8][size u16][addr][payload])
 fn encode_packet(
     assoc: u16,
     pkt: u16,
@@ -279,7 +284,7 @@ type ParsedPacket<'a> = (u16, u16, u8, u8, u16, MAddr, &'a [u8]);
 
 fn parse_packet(buf: &[u8]) -> Option<ParsedPacket<'_>> {
     if buf.len() < 10 || buf[0] != 0x05 || buf[1] != 0x02 {
-        // Heartbeat [05][04] 等非 Packet 帧在此静默忽略（合法帧）
+        // Non-Packet frames such as Heartbeat [05][04] are silently ignored here (legal frames)
         return None;
     }
     let assoc = u16::from_be_bytes([buf[2], buf[3]]);
@@ -332,7 +337,7 @@ fn decode_maddr(buf: &[u8]) -> Option<(MAddr, usize)> {
     }
 }
 
-/// 从流上按帧读取地址字段（Connect 命令 / 分片重组前置）
+/// Read the address field frame-by-frame from the stream (Connect command / reassembly preamble)
 async fn read_maddr(recv: &mut quinn::RecvStream) -> Option<MAddr> {
     let mut ty = [0u8; 1];
     recv.read_exact(&mut ty).await.ok()?;
@@ -369,13 +374,16 @@ async fn read_maddr(recv: &mut quinn::RecvStream) -> Option<MAddr> {
     }
 }
 
-/// 镜像服务端：exporter 自验 Authenticate（label = UUID、context = 密码，
-/// 与客户端同规格独立实现）；Connect 真实 TCP 中继（拨号失败流收束）；
-/// Packet 数据报真实转发到 UDP 回声端（分片重组 + 回源方向按服务端语义
-/// 分片回包）；Dissociate 注销；VER≠0x05 具名拒绝。
-/// inject_foreign：首个上行数据报后注入一条外来 assoc 数据报（会话过滤面）。
+/// Mirror server: the exporter self-verifies Authenticate (label = UUID, context = password,
+/// implemented independently to the same spec as the client); Connect relays real TCP (dial
+/// failure tears the stream down); Packet datagrams are really forwarded to the UDP echo
+/// endpoint (fragment reassembly + the return direction fragmented per server semantics);
+/// Dissociate deregisters; VER!=0x05 refused by name.
+/// inject_foreign: after the first uplink datagram, inject one foreign-assoc datagram
+/// (session filter face).
 async fn spawn_mirror(server_password: &str, inject_foreign: bool) -> Mirror {
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("自签证书");
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("self-signed cert");
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
     );
@@ -383,11 +391,11 @@ async fn spawn_mirror(server_password: &str, inject_foreign: bool) -> Mirror {
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("协议版本")
+    .expect("protocol versions")
     .with_no_client_auth()
     .with_single_cert(vec![certified.cert.der().clone()], key_der)
-    .expect("证书装配");
-    // 客户端缺省不发 ALPN（协议不强制）——镜像同样留空
+    .expect("cert assembly");
+    // the client sends no ALPN by default (not mandated by the protocol) -- the mirror leaves it empty too
     let quinn_server = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(server_crypto))
             .expect("QUIC TLS"),
@@ -414,7 +422,8 @@ async fn spawn_mirror(server_password: &str, inject_foreign: bool) -> Mirror {
     Mirror { addr, stats }
 }
 
-/// 单向流等待认证完成（认证流与 Connect 流跨流不保证有序——watch 同步）
+/// Wait for auth completion on the uni stream (no cross-stream ordering guarantee between the
+/// auth and Connect streams -- a watch keeps them in sync)
 async fn wait_authed(mut rx: watch::Receiver<bool>) -> bool {
     if *rx.borrow_and_update() {
         return true;
@@ -435,7 +444,7 @@ async fn handle_mirror_connection(
     let assoc_table: Arc<std::sync::Mutex<HashMap<u16, Arc<UdpSocket>>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
 
-    // ---- 单向流：Authenticate（exporter 自验）/ Dissociate 注销 ----
+    // ---- Uni streams: Authenticate (exporter self-verify) / Dissociate deregister ----
     let uni_loop = {
         let conn = conn.clone();
         let stats = stats.clone();
@@ -449,15 +458,15 @@ async fn handle_mirror_connection(
                     continue;
                 }
                 if buf[0] != 0x05 {
-                    // v4/其余版本字节：具名拒绝（不静默互换）
+                    // v4/other version bytes: named refusal (never silently swapped)
                     stats.version_refused.fetch_add(1, Ordering::SeqCst);
                     conn.close(0x03u32.into(), &b"tuic: unsupported version (v5 only)"[..]);
                     return;
                 }
                 match buf[1] {
                     0x00 => {
-                        // Authenticate：UUID 16 + TOKEN 32（v4 形状仅 32 字节
-                        // digest，长度不符即拒绝——UUID/TOKEN 边界不存在）
+                        // Authenticate: UUID 16 + TOKEN 32 (the v4 shape is only a 32-byte
+                        // digest; a wrong length is refused -- no UUID/TOKEN boundary exists)
                         if buf.len() != 50 {
                             stats.auth_failed.fetch_add(1, Ordering::SeqCst);
                             conn.close(0x01u32.into(), &b"tuic: authenticate body length"[..]);
@@ -488,7 +497,7 @@ async fn handle_mirror_connection(
                         }
                     }
                     0x03 => {
-                        // Dissociate：assoc_id u16——注销会话（资源释放面）
+                        // Dissociate: assoc_id u16 -- deregister the session (resource-release face)
                         if buf.len() == 4 {
                             let assoc = u16::from_be_bytes([buf[2], buf[3]]);
                             assoc_table.lock().unwrap().remove(&assoc);
@@ -501,7 +510,7 @@ async fn handle_mirror_connection(
         })
     };
 
-    // ---- 双向流：Connect 命令 → 真实 TCP 中继 ----
+    // ---- Bi streams: Connect command -> real TCP relay ----
     let bi_loop = {
         let conn = conn.clone();
         let stats = stats.clone();
@@ -529,7 +538,8 @@ async fn handle_mirror_connection(
                         let _ = send.reset(0x01u32.into());
                         return;
                     };
-                    // 协议无响应面：目标不可达由流收束承载（reset ≠ 静默吞）
+                    // the protocol has no response face: an unreachable target is carried by
+                    // stream teardown (a reset is not a silent swallow)
                     let Some(sock_addr) = addr.socket_addr() else {
                         let _ = send.reset(0x01u32.into());
                         return;
@@ -549,7 +559,7 @@ async fn handle_mirror_connection(
                         }
                     };
                     let (mut tr, mut tw) = tcp.into_split();
-                    // 双向并发中继（半双工顺序拷贝会在回读时死锁）
+                    // concurrent bidirectional relay (half-duplex sequential copying deadlocks on readback)
                     let up = tokio::spawn(async move {
                         let n = tokio::io::copy(&mut recv, &mut tw).await.unwrap_or(0);
                         let _ = tw.shutdown().await;
@@ -567,11 +577,11 @@ async fn handle_mirror_connection(
         })
     };
 
-    // ---- 数据报：Packet 命令 → 真实 UDP 中继（会话表 + 分片重组 + 回源）----
+    // ---- Datagrams: Packet command -> real UDP relay (session table + fragment reassembly + return-to-source) ----
     let max_dgram = conn.max_datagram_size().unwrap_or(1200);
     let down_pkt = AtomicU16::new(0);
     let injected = AtomicBool::new(false);
-    // (assoc, pkt_id) → (frag_total, fid → 载荷, 首片地址)
+    // (assoc, pkt_id) -> (frag_total, fid -> payload, first-fragment address)
     type FragEntry = (u8, BTreeMap<u8, Vec<u8>>, MAddr);
     let mut reassembly: HashMap<(u16, u16), FragEntry> = HashMap::new();
     loop {
@@ -585,7 +595,8 @@ async fn handle_mirror_connection(
         if total > 1 {
             stats.fragmented_uplink.fetch_add(1, Ordering::SeqCst);
         }
-        // 同一 (assoc, pkt_id) 全片齐才处理（首片带地址、后续片 None）
+        // process only once all fragments of one (assoc, pkt_id) have arrived (the first fragment
+        // carries the address, later ones None)
         let (whole, src) = if total <= 1 {
             (payload.to_vec(), addr)
         } else {
@@ -603,7 +614,7 @@ async fn handle_mirror_connection(
             if entry.1.len() != entry.0 as usize {
                 continue;
             }
-            let (_, frags, first_addr) = reassembly.remove(&(assoc, pkt)).expect("已摘除");
+            let (_, frags, first_addr) = reassembly.remove(&(assoc, pkt)).expect("already removed");
             let mut v = Vec::with_capacity(frags.values().map(|f| f.len()).sum());
             for i in 0..total {
                 if let Some(piece) = frags.get(&i) {
@@ -634,15 +645,16 @@ async fn handle_mirror_connection(
             continue;
         }
 
-        // 会话过滤面：注入外来 assoc 数据报（客户端须丢弃并计数）
+        // session filter face: inject one foreign-assoc datagram (the client must drop and count it)
         if inject_foreign && !injected.swap(true, Ordering::SeqCst) {
             let bogus = assoc ^ 0x5555;
             let noise = encode_packet(bogus, 0xBEEF, 1, 0, &src, b"noise");
             let _ = conn.send_datagram(Bytes::from(noise));
         }
 
-        // 回源方向：读回声 → 服务端语义回包（地址 = 协议头首片地址；
-        // 超数据报尺寸回包分片：首片带地址、后续片 None 单字节）
+        // Return direction: read the echo -> reply with server semantics (address = the first
+        // fragment's protocol-header address; an oversized reply is fragmented: the first
+        // fragment carries the address, later ones a single None byte)
         let rsock = socket.clone();
         let rconn = conn.clone();
         let pkt_base = down_pkt.fetch_add(1, Ordering::SeqCst);
@@ -680,23 +692,25 @@ async fn handle_mirror_connection(
     stats.closed.fetch_add(1, Ordering::SeqCst);
 }
 
-// ---------- 认证 + TCP 面 ----------
+// ---------- Auth + TCP faces ----------
 
-/// 单次 TCP 往返：写入载荷、逐字节读回、EOF 收束后取转发报告
+/// One TCP roundtrip: write the payload, read it back byte-by-byte, take the forward report
+/// after EOF teardown
 async fn drive_tcp_roundtrip(connector: &TuicConnector, port: u16, payload: &[u8]) -> FlowReport {
     let (flow, mut client) = make_tcp_flow("127.0.0.1", port).await;
     let (forwarded, ()) = tokio::join!(
         connector.forward(flow),
-        // async move：client 归驱动块所有，块完成即 drop → FIN → 全链收束
-        // （借用捕获会在函数返回前持有半边，join 与 EOF 收束互锁）
+        // async move: the client is owned by the drive block; block completion drops it -> FIN ->
+        // whole-chain teardown (borrow capture would hold the half past function return,
+        // deadlocking join against EOF teardown)
         async move {
-            client.write_all(payload).await.expect("写客户端半边");
+            client.write_all(payload).await.expect("write client half");
             let mut echoed = vec![0u8; payload.len()];
-            client.read_exact(&mut echoed).await.expect("读回声");
-            assert_eq!(&echoed, payload, "TCP 往返须逐字节一致");
+            client.read_exact(&mut echoed).await.expect("read echo");
+            assert_eq!(&echoed, payload, "TCP roundtrip must be byte-exact");
         }
     );
-    forwarded.expect("转发失败")
+    forwarded.expect("forward failed")
 }
 
 #[tokio::test]
@@ -705,55 +719,67 @@ async fn tcp_roundtrip_reuses_session_and_reports_bytes() {
     let mirror = spawn_mirror("tuic-secret", false).await;
     let connector = connector_at(mirror.addr, "tuic-secret");
 
-    // 往返一：完整建连（认证 + Connect + 中继）+ 字节统计
+    // Roundtrip one: full connection setup (auth + Connect + relay) + byte stats
     let payload = deterministic(4096);
     let report = timeout(
         Duration::from_secs(15),
         drive_tcp_roundtrip(&connector, echo.port(), &payload),
     )
     .await
-    .expect("往返限时");
+    .expect("roundtrip timed out");
     assert_eq!(
         report.upstream,
         payload.len() as u64,
-        "上行字节统计（协议头认证 + Connect + 中继）"
+        "uplink byte stats (protocol-header auth + Connect + relay)"
     );
-    assert_eq!(report.downstream, payload.len() as u64, "下行字节统计");
+    assert_eq!(
+        report.downstream,
+        payload.len() as u64,
+        "downlink byte stats"
+    );
 
-    // 往返二：同一连接器（会话复用——单 QUIC 连接承载多 Connect）
+    // Roundtrip two: same connector (session reuse -- one QUIC connection carries multiple Connects)
     let report2 = timeout(
         Duration::from_secs(15),
         drive_tcp_roundtrip(&connector, echo.port(), &payload),
     )
     .await
-    .expect("往返限时");
-    assert_eq!(report2.upstream, payload.len() as u64, "复用后上行统计");
-    assert_eq!(report2.downstream, payload.len() as u64, "复用后下行统计");
+    .expect("roundtrip timed out");
+    assert_eq!(
+        report2.upstream,
+        payload.len() as u64,
+        "post-reuse uplink stats"
+    );
+    assert_eq!(
+        report2.downstream,
+        payload.len() as u64,
+        "post-reuse downlink stats"
+    );
     assert_eq!(
         mirror.stats.connections.load(Ordering::SeqCst),
         1,
-        "会话复用：两次转发仅一次 QUIC 连接"
+        "session reuse: two forwards over a single QUIC connection"
     );
     assert!(
         mirror.stats.auth_ok.load(Ordering::SeqCst) >= 1,
-        "认证成功（exporter 自验通过）"
+        "auth succeeded (exporter self-verify passed)"
     );
 }
 
-// ---------- 失败面 ----------
+// ---------- Failure faces ----------
 
 #[tokio::test]
 async fn wrong_token_refused_by_name() {
     let mirror = spawn_mirror("server-pass", false).await;
-    // 客户端密码 ≠ 服务端密码 → exporter token 不匹配
+    // client password != server password -> exporter token mismatch
     let connector = connector_at(mirror.addr, "client-pass");
     let (flow, _client) = make_tcp_flow("127.0.0.1", 9).await;
 
     let err = match timeout(Duration::from_secs(15), connector.forward(flow))
         .await
-        .expect("转发限时")
+        .expect("forward timed out")
     {
-        Ok(_) => panic!("错误 token 必须失败"),
+        Ok(_) => panic!("a wrong token must fail"),
         Err(e) => e,
     };
     // v5 has no auth response face: refusal surfaces via teardown - the failure must
@@ -764,11 +790,11 @@ async fn wrong_token_refused_by_name() {
         rendered.contains("token mismatch")
             || rendered.contains("TUIC relay transfer failed")
             || rendered.contains("TUIC bidirectional stream"),
-        "认证拒绝须具名浮出: {rendered}"
+        "auth refusal must surface by name: {rendered}"
     );
     assert!(
         mirror.stats.auth_failed.load(Ordering::SeqCst) >= 1,
-        "服务端 token 校验失败计数"
+        "server token-validation failure count"
     );
 }
 
@@ -776,8 +802,8 @@ async fn wrong_token_refused_by_name() {
 async fn v4_refused_by_name() {
     let mirror = spawn_mirror("tuic-secret", false).await;
 
-    // rogue 客户端：v4 形状 Authenticate（仅 32 字节 digest、无 UUID——
-    // EAimTY impl-0.7 证据），VER 取非 0x05 版本字节
+    // rogue client: v4-shaped Authenticate (only a 32-byte digest, no UUID --
+    // EAimTY impl-0.7 evidence), with VER set to a non-0x05 version byte
     #[derive(Debug)]
     struct AcceptAll;
     impl rustls::client::danger::ServerCertVerifier for AcceptAll {
@@ -815,7 +841,7 @@ async fn v4_refused_by_name() {
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("协议版本")
+    .expect("protocol versions")
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptAll))
     .with_no_client_auth();
@@ -826,35 +852,35 @@ async fn v4_refused_by_name() {
     )));
     let conn = endpoint
         .connect(mirror.addr, "localhost")
-        .expect("连接发起")
+        .expect("connect initiation")
         .await
-        .expect("握手");
+        .expect("handshake");
 
-    let mut auth = conn.open_uni().await.expect("认证流");
-    let mut frame = vec![0x02u8, 0x00]; // VER≠0x05 + TYPE_AUTHENTICATE
+    let mut auth = conn.open_uni().await.expect("auth stream");
+    let mut frame = vec![0x02u8, 0x00]; // VER!=0x05 + TYPE_AUTHENTICATE
     frame.extend_from_slice(&[0xABu8; 32]);
-    auth.write_all(&frame).await.expect("写认证帧");
+    auth.write_all(&frame).await.expect("write auth frame");
     let _ = auth.finish();
 
-    // 镜像点名拒绝（VER≠0x05）→ 连接收束
+    // mirror named refusal (VER!=0x05) -> connection teardown
     assert!(
         wait_for(
             || mirror.stats.version_refused.load(Ordering::SeqCst) >= 1,
             Duration::from_secs(3),
         )
         .await,
-        "镜像须拒绝 VER≠0x05"
+        "mirror must refuse VER!=0x05"
     );
-    sleep(Duration::from_millis(200)).await; // 收束帧送达本地
+    sleep(Duration::from_millis(200)).await; // let the teardown frame reach the local side
     match conn.open_bi().await {
         Err(quinn::ConnectionError::ApplicationClosed(closed)) => {
             let reason = String::from_utf8_lossy(&closed.reason);
             assert!(
                 reason.contains("unsupported version"),
-                "拒绝理由须逐字可观测: {reason}"
+                "refusal reason must be observable verbatim: {reason}"
             );
         }
-        other => panic!("连接须被具名收束: {other:?}"),
+        other => panic!("connection must be torn down by name: {other:?}"),
     }
 }
 
@@ -862,34 +888,35 @@ async fn v4_refused_by_name() {
 async fn tcp_dial_failure_teardown() {
     let mirror = spawn_mirror("tuic-secret", false).await;
     let connector = connector_at(mirror.addr, "tuic-secret");
-    // 客户端半边持有不写：中继读环只有对端流收束一条出路
+    // the client half is held without writing: the relay read loop has exactly one exit, the
+    // peer stream teardown
     let (flow, _client) = make_tcp_flow("127.0.0.1", 1).await;
 
-    // 目标 127.0.0.1:1（关闭端口）→ 镜像拨号失败 → 流收束（reset）
+    // target 127.0.0.1:1 (closed port) -> mirror dial failure -> stream teardown (reset)
     let err = match timeout(Duration::from_secs(15), connector.forward(flow))
         .await
-        .expect("转发限时")
+        .expect("forward timed out")
     {
-        Ok(_) => panic!("拨号失败不得伪装成功（协议无响应面，收束即失败）"),
+        Ok(_) => panic!("dial failure must not masquerade as success (the protocol has no response face; teardown is the failure)"),
         Err(e) => e,
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("TUIC relay transfer failed"),
-        "拨号失败须由流收束浮出: {rendered}"
+        "dial failure must surface via stream teardown: {rendered}"
     );
     assert!(
         mirror.stats.dial_failures.load(Ordering::SeqCst) >= 1,
-        "镜像拨号失败计数"
+        "mirror dial-failure count"
     );
 }
 
-// ---------- UDP 面 ----------
+// ---------- UDP faces ----------
 
 #[tokio::test]
 async fn udp_roundtrip_with_header_source_address() {
     let echo = spawn_udp_echo().await;
-    // 注入外来 assoc 数据报：会话过滤验收面
+    // inject a foreign-assoc datagram: session-filter acceptance face
     let mirror = spawn_mirror("tuic-secret", true).await;
     let udp = udp_connector_of(mirror.addr, "tuic-secret");
 
@@ -898,45 +925,50 @@ async fn udp_roundtrip_with_header_source_address() {
         udp.connect_relay(udp_ctx("127.0.0.1", echo.port()), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timed out")
+    .expect("association failed");
 
     let payload = deterministic(1200);
     relay
         .send_to(&target_of(&echo), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
 
     let mut buf = vec![0u8; 65536];
     let (ft, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .expect("recv 失败");
-    assert_eq!(n, payload.len(), "载荷长度");
-    assert_eq!(&buf[..n], &payload, "载荷须逐字节一致");
-    // 协议头源地址逐字段（旁路面：地址取自 Packet 头，非关联参数）
-    assert_eq!(ft.host, "127.0.0.1", "协议头源地址 host");
-    assert_eq!(ft.port, echo.port(), "协议头源地址 port");
-    assert_eq!(ft.proto, TargetProto::Udp, "协议头源地址 proto");
+        .expect("recv timed out")
+        .expect("recv failed");
+    assert_eq!(n, payload.len(), "payload length");
+    assert_eq!(&buf[..n], &payload, "payload must be byte-exact");
+    // protocol-header source address per field (bypass face: the address comes from the Packet
+    // header, not the association parameters)
+    assert_eq!(ft.host, "127.0.0.1", "protocol-header source address host");
+    assert_eq!(ft.port, echo.port(), "protocol-header source address port");
+    assert_eq!(
+        ft.proto,
+        TargetProto::Udp,
+        "protocol-header source address proto"
+    );
 
-    // 统计面：完整交付计数 + 外来 assoc 丢弃计数 + 无分片丢失
+    // stats faces: full delivery count + foreign-assoc drop count + no fragment loss
     assert_eq!(
         relay.stats().datagrams_relayed.load(Ordering::SeqCst),
         1,
-        "完整交付计数"
+        "full delivery count"
     );
     assert_eq!(
         relay.stats().frag_dropped.load(Ordering::SeqCst),
         0,
-        "无分片丢失"
+        "no fragment loss"
     );
     assert!(
         wait_for(|| relay.unknown_dropped() >= 1, Duration::from_secs(2),).await,
-        "外来 assoc 数据报须丢弃计数"
+        "the foreign-assoc datagram must be dropped and counted"
     );
     assert!(
         mirror.stats.datagrams_relayed.load(Ordering::SeqCst) >= 1,
-        "服务端中继计数"
+        "server relay count"
     );
 }
 
@@ -951,37 +983,42 @@ async fn fragmented_payload_reassembles_byte_exact() {
         udp.connect_relay(udp_ctx("127.0.0.1", echo.port()), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timed out")
+    .expect("association failed");
 
-    // 8KB 载荷：上行必分片（QUIC 数据报 ~1200B 上限）；回声 8KB：下行同样分片
+    // 8KB payload: the uplink must fragment (QUIC datagram ~1200B cap); the 8KB echo fragments
+    // the downlink too
     let payload = deterministic(8192);
     relay
         .send_to(&target_of(&echo), &payload)
         .await
-        .expect("分片发送失败");
+        .expect("fragmented send failed");
 
     let mut buf = vec![0u8; 65536];
     let (ft, n) = timeout(Duration::from_secs(10), relay.recv_from(&mut buf))
         .await
-        .expect("下行重装配限时")
-        .expect("下行重装配失败");
-    assert_eq!(n, payload.len(), "重组载荷长度");
-    assert_eq!(&buf[..n], &payload, "分片重组须逐字节一致");
-    assert_eq!(ft.port, echo.port(), "协议头源地址 port");
+        .expect("downlink reassembly timed out")
+        .expect("downlink reassembly failed");
+    assert_eq!(n, payload.len(), "reassembled payload length");
+    assert_eq!(
+        &buf[..n],
+        &payload,
+        "fragment reassembly must be byte-exact"
+    );
+    assert_eq!(ft.port, echo.port(), "protocol-header source address port");
     assert_eq!(
         relay.stats().datagrams_relayed.load(Ordering::SeqCst),
         1,
-        "重装配后完整交付一次"
+        "exactly one full delivery after reassembly"
     );
     assert_eq!(
         relay.stats().frag_dropped.load(Ordering::SeqCst),
         0,
-        "分片丢失面"
+        "fragment-loss face"
     );
     assert!(
         mirror.stats.fragmented_uplink.load(Ordering::SeqCst) >= 2,
-        "超尺寸上行须多分片"
+        "an oversized uplink must be split into multiple fragments"
     );
 }
 
@@ -996,23 +1033,27 @@ async fn dissociate_releases_server_association() {
         udp.connect_relay(udp_ctx("127.0.0.1", echo.port()), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timed out")
+    .expect("association failed");
 
-    // 会话活性：往返一包
+    // session liveness: one packet roundtrip
     let payload = deterministic(256);
     relay
         .send_to(&target_of(&echo), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
     let mut buf = vec![0u8; 65536];
     let (_, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .expect("recv 失败");
-    assert_eq!(n, payload.len(), "Dissociate 前会话须已建立");
+        .expect("recv timed out")
+        .expect("recv failed");
+    assert_eq!(
+        n,
+        payload.len(),
+        "the session must be established before Dissociate"
+    );
 
-    // 资源释放：relay drop → Dissociate 单向流 → 服务端注销计数
+    // resource release: relay drop -> Dissociate uni stream -> server deregistration count
     drop(relay);
     assert!(
         wait_for(
@@ -1020,11 +1061,11 @@ async fn dissociate_releases_server_association() {
             Duration::from_secs(3),
         )
         .await,
-        "relay drop 须发出 Dissociate 并被服务端注销"
+        "relay drop must send Dissociate and be deregistered server-side"
     );
 }
 
-// ---------- 取消/资源释放面 ----------
+// ---------- Cancel / resource-release faces ----------
 
 #[tokio::test]
 async fn cancel_drops_relay_and_releases_server_connection() {
@@ -1037,24 +1078,28 @@ async fn cancel_drops_relay_and_releases_server_connection() {
         udp.connect_relay(udp_ctx("127.0.0.1", echo.port()), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timed out")
+    .expect("association failed");
 
-    // 会话活性：往返一包
+    // session liveness: one packet roundtrip
     let payload = deterministic(256);
     relay
         .send_to(&target_of(&echo), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
     let mut buf = vec![0u8; 65536];
     let (_, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .expect("recv 失败");
-    assert_eq!(n, payload.len(), "取消前会话须已建立");
+        .expect("recv timed out")
+        .expect("recv failed");
+    assert_eq!(
+        n,
+        payload.len(),
+        "the session must be established before cancel"
+    );
 
-    // 中途取消：relay drop（Dissociate 尽力而为）+ 连接器 drop（缓存会话
-    // 归还）→ QUIC 连接收束 → 对端各循环收束（closed 计数）
+    // mid-flight cancel: relay drop (Dissociate best-effort) + connector drop (cached session
+    // returned) -> QUIC connection teardown -> all peer loops wind down (closed count)
     let started = mirror.stats.connections.load(Ordering::SeqCst);
     drop(relay);
     drop(udp);
@@ -1064,7 +1109,7 @@ async fn cancel_drops_relay_and_releases_server_connection() {
             Duration::from_secs(3),
         )
         .await,
-        "取消后对端连接须收束（connections={} closed={}）",
+        "the peer connection must tear down after cancel (connections={} closed={})",
         mirror.stats.connections.load(Ordering::SeqCst),
         mirror.stats.closed.load(Ordering::SeqCst)
     );

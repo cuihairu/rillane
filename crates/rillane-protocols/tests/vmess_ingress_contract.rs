@@ -1,20 +1,22 @@
-//! RIL-137 VMess 入口契约（真实对端，crate 出口连接器双面回环）。
+//! RIL-137 VMess ingress contract (real peer, crate egress connector dual-end loopback).
 //!
-//! 驱动真实 `IngressEndpoint::run`（裸 TCP 承载 + AEAD 封头认证 + authID
-//! CRC/±120s 窗/防重放 + 明文请求头严格解析 + 分块数据面 + 单目标
-//! UDP-over-TCP 帧），客户端用 crate 真实出口面（VmessConnector /
-//! VmessUdpRelay raw 单目标），上游为真 TCP/UDP 回声服务。验收面：
-//! 成功——TCP 4KB 经入口往返（AES-GCM/ChaCha20 两 security 客户端自选）
-//!       + 元数据（tags/annotations）+ 统计；UDP 数据报经入口会话表往返；
-//! 取消/资源释放——客户端收束关联（TCP EOF）触发会话即时出表；
-//!       会话空闲回收（sweep_once 驱动）同样出表；
-//! 失败——错 UUID 派生 cmdKey，封头长度块 AEAD 开面即败，客户端收不到
-//!       任何回声字节（恒时面：无 GCM 剖析侧信道差异可辨）；
-//! UDP 未启用面——CMD 0x02 被拒（响应头不发、关联收束），TCP 通路照常；
-//! 平台旁路——fake-ip 池段目标回填原域名（TCP 元数据 + UDP 端到端）。
-//! authID 时间窗/防重放缓存语义为纯状态面，由 inbound/vmess.rs 内联单测
-//! 覆盖（crate 客户端面每次建连换 rand4，线上无双连同 authID 的触发路径；
-//! 线级重放需手造封头字节，黑盒面不重复实现生产原语）。
+//! Drives the real `IngressEndpoint::run` (bare TCP carriage + AEAD sealed-header auth + authID
+//! CRC / ±120s window / anti-replay + strict plaintext request-header parsing + chunked data
+//! plane + single-target UDP-over-TCP frames); the client uses the crate's real egress surface
+//! (VmessConnector / VmessUdpRelay raw single-target), with a real TCP/UDP echo service upstream.
+//! Acceptance surface:
+//! success — TCP 4KB roundtrip through the ingress (AES-GCM/ChaCha20, both securities client-chosen)
+//!       + metadata (tags/annotations) + stats; UDP datagrams roundtrip via the ingress session table;
+//! cancel/resource release — client closes the association (TCP EOF) which evicts the session at once;
+//!       idle session reclamation (driven by sweep_once) evicts likewise;
+//! failure — wrong-UUID-derived cmdKey makes AEAD opening of the sealed length block fail outright,
+//!       client receives no echo bytes (constant-time surface: no GCM-parsing side-channel difference to observe);
+//! UDP disabled surface — CMD 0x02 is refused (no response header, association closes), TCP path unaffected;
+//! platform bypass — fake-ip pool-range targets reversed to the original domain (TCP metadata + UDP end-to-end).
+//! authID time-window/anti-replay cache semantics are pure state surfaces, covered by inline unit
+//! tests in inbound/vmess.rs (the crate client surface picks a fresh rand4 per connection; production
+//! has no path that reuses one authID across connections; wire-level replay needs handcrafted header
+//! bytes, and the black-box surface does not reimplement production primitives).
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -48,12 +50,12 @@ use tokio::{
 const INGRESS_NAME: &str = "vm-in";
 const UUID: &str = "b831381d-6324-4d2a-b1e7-1bf75a1db7b3";
 const WRONG_UUID: &str = "47840d09-1911-4ef9-b5e3-30687d1f532f";
-/// 会话空闲上限（测试档：sweep_once 驱动免真钟等待）
+/// Session idle cap (test tier: sweep_once driven, no real clock waiting)
 const SESSION_IDLE: Duration = Duration::from_secs(2);
 
-// ---------- 测试台架 ----------
+// ---------- Test bench ----------
 
-/// 记录型路由器：捕获 route 上下文（元数据断言），决策恒直连
+/// Recording router: captures route contexts (metadata assertions), always decides direct
 #[derive(Default)]
 struct RecordingRouter {
     flows: Mutex<Vec<FlowContext>>,
@@ -73,8 +75,8 @@ impl FlowRouter for RecordingRouter {
     }
 }
 
-/// 计量型回声出口：连真回声服务双向搬运（与真实出口连接器同形），
-/// 记录在途连接数与搬运字节
+/// Metered echo output: bidirectional pumping against a real echo service (same shape as the
+/// real egress connector), records in-flight connections and pumped bytes
 struct EchoOutput {
     addr: SocketAddr,
     active: AtomicUsize,
@@ -118,7 +120,7 @@ impl FlowOutput for EchoOutput {
 async fn spawn_tcp_echo() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("回声 TCP 绑定");
+        .expect("echo TCP bind");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -137,7 +139,7 @@ async fn spawn_tcp_echo() -> SocketAddr {
 async fn spawn_udp_echo() -> SocketAddr {
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
-        .expect("回声 UDP 绑定");
+        .expect("echo UDP bind");
     let addr = sock.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 65535];
@@ -151,9 +153,9 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
-/// 占位 127.0.0.1:0 摘一个空闲端口（入口内部持有 listener，测试侧无法反查）
+/// Placeholder 127.0.0.1:0 grab of a free port (the ingress holds the listener internally, the test side cannot query it)
 fn reserve_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("占位绑定");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("placeholder bind");
     let port = l.local_addr().unwrap().port();
     drop(l);
     port
@@ -166,7 +168,7 @@ struct Harness {
     router: Arc<RecordingRouter>,
 }
 
-/// 起 VMess 入口（裸 TCP 面 + 可选分块 UDP 面；fake_ip 默认关）
+/// Starts the VMess ingress (bare TCP plane + optional chunked UDP plane; fake_ip off by default)
 async fn make_ingress(
     uuid: &str,
     udp: bool,
@@ -182,7 +184,7 @@ async fn make_ingress(
         ..Default::default()
     };
     let table = UdpSessionTable::new(config, router.clone(), clock.clone() as Arc<dyn Clock>)
-        .expect("会话表装配");
+        .expect("session table assembly");
     let udp_parts = udp.then(|| VmessUdpParts {
         table: table.clone(),
         connector: Arc::new(DirectUdpConnector),
@@ -194,10 +196,10 @@ async fn make_ingress(
         udp_parts,
         fake_ip,
     )
-    .expect("入口装配");
+    .expect("ingress assembly");
     let output = EchoOutput::new(echo);
     tokio::spawn(Arc::new(ingress).run(router.clone() as Arc<dyn FlowRouter>, output));
-    // TCP 监听就绪窗口（占位端口已被本进程释放即复用，无跨进程竞态面）
+    // TCP listen readiness window (the placeholder port was released by this process itself and is reused, no cross-process race)
     sleep(Duration::from_millis(100)).await;
     Harness {
         port,
@@ -207,8 +209,8 @@ async fn make_ingress(
     }
 }
 
-/// crate 真实出口连接器作对端（裸 TCP：tls=false——VMess AEAD 封头即认证
-/// 面；security 客户端自选，缺省 AES-128-GCM）
+/// The crate's real egress connector as peer (bare TCP: tls=false — the VMess AEAD sealed header
+/// is itself the auth surface; security is client-chosen, default AES-128-GCM)
 fn client_connector(h: &Harness, uuid: &str) -> VmessConnector {
     client_connector_with_security(h, uuid, VmessSecurity::Aes128Gcm)
 }
@@ -222,14 +224,14 @@ fn client_connector_with_security(
         "127.0.0.1".to_string(),
         h.port,
         uuid.to_string(),
-        0, // alter_id（AEAD 口径恒 0）
+        0, // alter_id (always 0 under the AEAD spec)
         security,
         "tcp".to_string(),
         None,  // path
         None,  // host
         None,  // grpc_service_name
         None,  // grpc_reuse
-        false, // tls：裸 TCP 承载
+        false, // tls: bare TCP carriage
         false, // skip_cert_verify
         None,  // sni
         None,  // alpn
@@ -247,10 +249,10 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) {
         }
         sleep(Duration::from_millis(20)).await;
     }
-    panic!("条件在 {limit:?} 内未达成");
+    panic!("condition not met within {limit:?}");
 }
 
-/// 真出口连接器驱动的 TCP 4KB 往返（duplex 流作入口侧消费端）
+/// TCP 4KB roundtrip driven by the real egress connector (duplex stream as the ingress-side consumer)
 async fn tcp_roundtrip(connector: VmessConnector, target: FlowTarget) -> Vec<u8> {
     let (client_side, ingress_side) = tokio::io::duplex(64 * 1024);
     let flow = Flow {
@@ -262,25 +264,31 @@ async fn tcp_roundtrip(connector: VmessConnector, target: FlowTarget) -> Vec<u8>
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let mut client = client_side;
     let payload: Vec<u8> = (0..4096u32).map(|i| (i % 249) as u8).collect();
-    client.write_all(&payload).await.expect("上行写入");
+    client.write_all(&payload).await.expect("uplink write");
     let mut got = vec![0u8; payload.len()];
     timeout(Duration::from_secs(5), client.read_exact(&mut got))
         .await
-        .expect("回声超时")
-        .expect("回声读取");
-    // 收束客户端半 → 双向搬运 EOF → forward 归还统计
+        .expect("echo timeout")
+        .expect("echo read");
+    // Close the client half -> bidirectional pump hits EOF -> forward returns stats
     drop(client);
     let report = timeout(Duration::from_secs(5), handle)
         .await
-        .expect("forward 收束超时")
+        .expect("forward close timeout")
         .expect("forward join")
-        .expect("forward 成功");
-    assert!(report.upstream > 0, "客户端统计上行字节: {report:?}");
-    assert!(report.downstream > 0, "客户端统计下行字节: {report:?}");
+        .expect("forward success");
+    assert!(
+        report.upstream > 0,
+        "client stats upstream bytes: {report:?}"
+    );
+    assert!(
+        report.downstream > 0,
+        "client stats downstream bytes: {report:?}"
+    );
     got
 }
 
-/// 经 crate 真实 UDP 出口面建立关联（raw 单目标：封头 + 响应头 + 逐报一块）
+/// Associates via the crate's real UDP egress surface (raw single-target: sealed header + response header + one datagram per frame)
 async fn udp_associate(h: &Harness, target: FlowTarget) -> Arc<dyn UdpRelay> {
     let connector = client_connector(h, UUID);
     let udp = VmessUdpConnector::from_connector(&connector);
@@ -291,10 +299,10 @@ async fn udp_associate(h: &Harness, target: FlowTarget) -> Arc<dyn UdpRelay> {
     };
     udp.associate(ctx, &RouteDecision::direct("direct-out".to_string()))
         .await
-        .expect("UDP 关联")
+        .expect("UDP associate")
 }
 
-// ---------- 成功面：TCP 往返 + 元数据 + 统计（两 security） ----------
+// ---------- Success surface: TCP roundtrip + metadata + stats (both securities) ----------
 
 #[tokio::test]
 async fn tcp_roundtrip_carries_metadata_and_stats() {
@@ -310,28 +318,28 @@ async fn tcp_roundtrip_carries_metadata_and_stats() {
         },
     )
     .await;
-    assert_eq!(got.len(), 4096, "回声长度");
+    assert_eq!(got.len(), 4096, "echo length");
 
-    // 元数据：入口标签 + 节点名 + 客户端地址 + 直连目标
+    // Metadata: ingress tag + node name + client address + direct target
     let flows = h.router.recorded();
-    assert_eq!(flows.len(), 1, "恰一路 TCP flow");
+    assert_eq!(flows.len(), 1, "exactly one TCP flow");
     let ctx = &flows[0];
     assert_eq!(ctx.target.host, echo.ip().to_string());
     assert_eq!(ctx.target.port, echo.port());
     assert_eq!(ctx.target.proto, TargetProto::Tcp);
     assert!(
         ctx.metadata.tags.iter().any(|i| i == "ingress:vmess"),
-        "入口标签缺失：{:?}",
+        "ingress tag missing: {:?}",
         ctx.metadata.tags
     );
     assert!(
         ctx.metadata.tags.contains(&format!("node:{INGRESS_NAME}")),
-        "节点标签缺失：{:?}",
+        "node tag missing: {:?}",
         ctx.metadata.tags
     );
     assert!(
         ctx.metadata.annotations.contains_key("client.addr"),
-        "客户端地址注记缺失"
+        "client address annotation missing"
     );
     assert_eq!(
         ctx.metadata
@@ -342,8 +350,8 @@ async fn tcp_roundtrip_carries_metadata_and_stats() {
     );
 }
 
-/// ChaCha20-Poly1305 security（0x04）客户端自选同样受理（AEAD 面仅
-/// 0x03/0x04 两态，服务端照客户端选择开数据面）
+/// ChaCha20-Poly1305 security (0x04) client-chosen is accepted too (the AEAD surface has only
+/// the 0x03/0x04 two states; the server opens the data plane per the client's choice)
 #[tokio::test]
 async fn tcp_roundtrip_with_chacha20_security() {
     let echo = spawn_tcp_echo().await;
@@ -358,11 +366,11 @@ async fn tcp_roundtrip_with_chacha20_security() {
         },
     )
     .await;
-    assert_eq!(got.len(), 4096, "ChaCha20 面回声长度");
-    assert_eq!(h.router.recorded().len(), 1, "恰一路 TCP flow");
+    assert_eq!(got.len(), 4096, "ChaCha20 surface echo length");
+    assert_eq!(h.router.recorded().len(), 1, "exactly one TCP flow");
 }
 
-// ---------- 成功面：UDP 数据报经会话表往返 ----------
+// ---------- Success surface: UDP datagrams roundtrip via the session table ----------
 
 #[tokio::test]
 async fn udp_datagram_roundtrip_via_session_table() {
@@ -375,22 +383,32 @@ async fn udp_datagram_roundtrip_via_session_table() {
     };
     let relay = udp_associate(&h, target.clone()).await;
     let payload = b"ingress-udp-ping".to_vec();
-    relay.send_to(&target, &payload).await.expect("上行数据报");
+    relay
+        .send_to(&target, &payload)
+        .await
+        .expect("uplink datagram");
     let mut rbuf = vec![0u8; 65535];
     let (from, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut rbuf))
         .await
-        .expect("回程超时")
-        .expect("回程读取");
-    assert_eq!(&rbuf[..n], &payload[..], "数据报回声字节");
-    // raw 单目标：回程按关联目标对齐（relay 返回其绑定目标）
-    assert_eq!(from.host, echo.ip().to_string(), "回程目标主机");
-    assert_eq!(from.port, echo.port(), "回程目标端口");
-    // 会话入表（与出口 ASSOCIATE/TUN 同表语义）
-    assert_eq!(h.table.snapshot().sessions_active, 1, "UDP 会话粘滞在表");
-    assert!(h.table.snapshot().bytes_up > 0, "表级上行字节入账");
+        .expect("return-leg timeout")
+        .expect("return-leg read");
+    assert_eq!(&rbuf[..n], &payload[..], "datagram echo bytes");
+    // raw single-target: return leg aligned to the association target (relay returns its bound target)
+    assert_eq!(from.host, echo.ip().to_string(), "return-leg target host");
+    assert_eq!(from.port, echo.port(), "return-leg target port");
+    // Session enters the table (same table semantics as egress ASSOCIATE/TUN)
+    assert_eq!(
+        h.table.snapshot().sessions_active,
+        1,
+        "UDP session sticks in the table"
+    );
+    assert!(
+        h.table.snapshot().bytes_up > 0,
+        "table-level upstream bytes accounted"
+    );
 }
 
-// ---------- 取消面：客户端收束关联 → 会话即时出表 ----------
+// ---------- Cancel surface: client closes the association -> session leaves the table at once ----------
 
 #[tokio::test]
 async fn eof_closes_association_releasing_resources() {
@@ -402,14 +420,17 @@ async fn eof_closes_association_releasing_resources() {
         proto: TargetProto::Udp,
     };
     let relay = udp_associate(&h, target.clone()).await;
-    relay.send_to(&target, b"ping").await.expect("上行数据报");
+    relay
+        .send_to(&target, b"ping")
+        .await
+        .expect("uplink datagram");
     wait_for(
         || h.table.snapshot().sessions_active == 1,
         Duration::from_secs(5),
     )
     .await;
 
-    // 客户端丢弃 relay（裸 TCP 流收束）→ 服务端 uplink EOF → 会话即时回收
+    // Client drops the relay (bare TCP stream closes) -> server uplink EOF -> session reclaimed at once
     drop(relay);
     wait_for(
         || h.table.snapshot().sessions_active == 0,
@@ -418,7 +439,7 @@ async fn eof_closes_association_releasing_resources() {
     .await;
 }
 
-// ---------- 资源释放面：空闲回收出表 ----------
+// ---------- Resource release surface: idle reclamation evicts from the table ----------
 
 #[tokio::test]
 async fn idle_session_is_reclaimed_releasing_resources() {
@@ -430,17 +451,23 @@ async fn idle_session_is_reclaimed_releasing_resources() {
         proto: TargetProto::Udp,
     };
     let relay = udp_associate(&h, target.clone()).await;
-    relay.send_to(&target, b"ping").await.expect("上行数据报");
+    relay
+        .send_to(&target, b"ping")
+        .await
+        .expect("uplink datagram");
     wait_for(
         || h.table.snapshot().sessions_active == 1,
         Duration::from_secs(5),
     )
     .await;
 
-    // relay 保持存活（裸 TCP 流未断）→ 拨钟过空闲上限 → sweep 回收
+    // relay stays alive (bare TCP stream intact) -> clock advanced past the idle cap -> sweep reclaims
     h.clock.advance(SESSION_IDLE.as_secs() + 1);
     let stats = sweep_once(&h.table);
-    assert_eq!(stats.sessions_expired, 1, "空闲会话应被回收");
+    assert_eq!(
+        stats.sessions_expired, 1,
+        "idle session should be reclaimed"
+    );
     wait_for(
         || h.table.snapshot().sessions_active == 0,
         Duration::from_secs(5),
@@ -448,14 +475,14 @@ async fn idle_session_is_reclaimed_releasing_resources() {
     .await;
 }
 
-// ---------- 失败面：错 UUID 无回声字节 ----------
+// ---------- Failure surface: wrong UUID yields no echo bytes ----------
 
 #[tokio::test]
 async fn wrong_uuid_delivers_no_echo_bytes() {
     let echo = spawn_tcp_echo().await;
     let h = make_ingress(UUID, false, echo, None).await;
-    // 客户端用错 UUID（cmdKey 派生不同 → 封头长度块 AEAD 开面即败，
-    // 服务端响应头不发即收束）
+    // Client uses the wrong UUID (different cmdKey derivation -> AEAD opening of the sealed length
+    // block fails outright, server closes without sending a response header)
     let connector = client_connector(&h, WRONG_UUID);
     let (client_side, ingress_side) = tokio::io::duplex(64 * 1024);
     let flow = Flow {
@@ -471,31 +498,31 @@ async fn wrong_uuid_delivers_no_echo_bytes() {
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let mut client = client_side;
     let _ = client.write_all(b"secret-request").await;
-    // 收口：EOF 或错误均可，但任何读到的字节都不得是回声
+    // Closeout: EOF or error both fine, but no byte read may be an echo
     let mut buf = Vec::new();
     let outcome = timeout(Duration::from_secs(5), client.read_to_end(&mut buf)).await;
     match outcome {
         Ok(Ok(_)) => {}
         Ok(Err(_)) => {}
-        Err(_) => panic!("错 UUID 连接须收束（EOF/错误），不得悬挂"),
+        Err(_) => panic!("wrong-UUID connection must close (EOF/error), must not hang"),
     }
     assert!(
         buf.is_empty(),
-        "错 UUID 不得收到任何回声字节：{}",
+        "wrong UUID must not receive any echo bytes: {}",
         buf.len()
     );
     drop(client);
     let _ = timeout(Duration::from_secs(5), handle).await;
 }
 
-// ---------- UDP 未启用面 ----------
+// ---------- UDP disabled surface ----------
 
 #[tokio::test]
 async fn udp_disabled_refuses_associate_but_tcp_works() {
     let tcp_echo = spawn_tcp_echo().await;
     let h = make_ingress(UUID, false, tcp_echo, None).await;
 
-    // TCP 通路不受 UDP 关闭影响
+    // TCP path unaffected by UDP being off
     let got = tcp_roundtrip(
         client_connector(&h, UUID),
         FlowTarget {
@@ -507,7 +534,7 @@ async fn udp_disabled_refuses_associate_but_tcp_works() {
     .await;
     assert_eq!(got.len(), 4096);
 
-    // CMD 0x02 被拒：udp 门关即收束（响应头不发）→ 客户端关联报错
+    // CMD 0x02 refused: udp gate closed means close (no response header) -> client associate errors
     let connector = client_connector(&h, UUID);
     let udp = VmessUdpConnector::from_connector(&connector);
     let ctx = FlowContext {
@@ -522,23 +549,34 @@ async fn udp_disabled_refuses_associate_but_tcp_works() {
     let outcome = udp
         .associate(ctx, &RouteDecision::direct("direct-out".to_string()))
         .await;
-    assert!(outcome.is_err(), "udp 门关闭时关联必须失败");
-    // 无会话入表（关联从未建立）
-    assert_eq!(h.table.snapshot().sessions_active, 0, "不得有会话粘滞");
+    assert!(
+        outcome.is_err(),
+        "associate must fail when the udp gate is closed"
+    );
+    // No session enters the table (association never established)
+    assert_eq!(
+        h.table.snapshot().sessions_active,
+        0,
+        "no session may stick"
+    );
 }
 
-// ---------- 平台旁路面：fake-ip 池段回填原域名 ----------
+// ---------- Platform bypass surface: fake-ip pool targets reversed to the original domain ----------
 
 #[tokio::test]
 async fn fakeip_targets_reversed_to_original_domains() {
     let tcp_echo = spawn_tcp_echo().await;
     let udp_echo = spawn_udp_echo().await;
-    let table = Arc::new(fake_ip::FakeIpTable::from_cidr("198.18.0.0/15").expect("fake-ip 池装配"));
+    let table =
+        Arc::new(fake_ip::FakeIpTable::from_cidr("198.18.0.0/15").expect("fake-ip pool assembly"));
     let domain = "fakeip-reverse.example.test";
     let fake: Ipv4Addr = table.alloc(domain);
-    assert!(table.reverse(&fake).is_some(), "池内地址须可反查");
+    assert!(
+        table.reverse(&fake).is_some(),
+        "in-pool address must reverse-lookup"
+    );
 
-    // TCP：目标为池段假 IP → 路由面看到原域名 + dns.fakeip 注记
+    // TCP: target is an in-pool fake IP -> routing surface sees the original domain + dns.fakeip annotation
     let h = make_ingress(UUID, false, tcp_echo, Some(table.clone())).await;
     let got = tcp_roundtrip(
         client_connector(&h, UUID),
@@ -549,10 +587,17 @@ async fn fakeip_targets_reversed_to_original_domains() {
         },
     )
     .await;
-    assert_eq!(got.len(), 4096, "回声经回填域名照常往返");
+    assert_eq!(
+        got.len(),
+        4096,
+        "echo roundtrips as usual via the reversed domain"
+    );
     let flows = h.router.recorded();
     assert_eq!(flows.len(), 1);
-    assert_eq!(flows[0].target.host, domain, "假 IP 须回填原域名");
+    assert_eq!(
+        flows[0].target.host, domain,
+        "fake IP must be reversed to the original domain"
+    );
     assert_eq!(
         flows[0]
             .metadata
@@ -562,7 +607,7 @@ async fn fakeip_targets_reversed_to_original_domains() {
         Some(domain)
     );
 
-    // UDP：数据报目标为池段假 IP → 回填域名可解析（localhost 级）→ 端到端往返
+    // UDP: datagram target is an in-pool fake IP -> reversed domain resolvable (localhost-level) -> end-to-end roundtrip
     let resolvable = "localhost";
     let fake_udp: Ipv4Addr = table.alloc(resolvable);
     let h2 = make_ingress(UUID, true, udp_echo, Some(table.clone())).await;
@@ -585,23 +630,23 @@ async fn fakeip_targets_reversed_to_original_domains() {
             b"fakeip-udp",
         )
         .await
-        .expect("上行数据报");
+        .expect("uplink datagram");
     let mut rbuf = vec![0u8; 65535];
     let (_from, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut rbuf))
         .await
-        .expect("回程超时")
-        .expect("回程读取");
+        .expect("return-leg timeout")
+        .expect("return-leg read");
     assert_eq!(
         &rbuf[..n],
         b"fakeip-udp",
-        "假 IP 数据报经回填域名端到端往返"
+        "fake IP datagram roundtrips end-to-end via the reversed domain"
     );
     let flows = h2.router.recorded();
     assert!(
         flows
             .iter()
             .any(|f| f.target.proto == TargetProto::Udp && f.target.host == resolvable),
-        "UDP 路由面须看到回填域名：{:?}",
+        "UDP routing surface must see the reversed domain: {:?}",
         flows.iter().map(|f| &f.target).collect::<Vec<_>>()
     );
 }

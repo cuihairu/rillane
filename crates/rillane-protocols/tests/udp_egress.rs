@@ -1,10 +1,12 @@
-//! P0-3 出站 UDP 载荷测试（udp-relay-path.md §3.3/§3.5）。
-//! 覆盖：ss 加密方法构建期校验、ss UDP 发送路径（真 socket 到环回假服务器，
-//! AEAD 封包由 shadowsocks crate 承担，本测试钉住"包到达服务器端点"与
-//! §3.3 R7 固定目标的结构性保证）、wg allowed_ips 预检与 MTU 上限。
+//! P0-3 outbound UDP payload tests (udp-relay-path.md §3.3/§3.5).
+//! Coverage: ss cipher method validation at construction, ss UDP send path (real socket to a loopback
+//! fake server; AEAD sealing is handled by the shadowsocks crate — this test pins "the packet reaches
+//! the server endpoint" and the structural guarantee of the fixed target in §3.3 R7), wg allowed_ips
+//! precheck and MTU cap.
 //!
-//! 注：ss 完整收包往返需要 shadowsocks-service 的服务端实现（仓库未依赖，
-//! 解密回包验证归 P0-5 联调/CI 集成），此处验证发送路径与错误分类前置条件。
+//! Note: a full ss receive roundtrip requires the shadowsocks-service server implementation (not a
+//! repo dependency; decrypt-reply verification belongs to P0-5 integration/CI), so only the send path
+//! and error-classification preconditions are verified here.
 
 use rillane_core::udp::EgressUdpConnector as _;
 use rillane_core::{FlowContext, FlowId, RouteDecision, RoutePath, RouteType, TargetProto};
@@ -37,7 +39,7 @@ fn decision() -> RouteDecision {
 
 #[test]
 fn ss_method_rejected_at_construction() {
-    // §3.1 能力扫描同口径：配置错误构建期暴露
+    // Same posture as the §3.1 capability scan: configuration errors surface at construction
     let err = match ShadowsocksConnector::new(
         "127.0.0.1".into(),
         8388,
@@ -47,7 +49,7 @@ fn ss_method_rejected_at_construction() {
         None,
     ) {
         Err(e) => e,
-        Ok(_) => panic!("无效加密方法应构建失败"),
+        Ok(_) => panic!("invalid cipher method must fail at construction"),
     };
     assert!(
         format!("{err:#}").contains("unsupported cipher method"),
@@ -57,7 +59,7 @@ fn ss_method_rejected_at_construction() {
 
 #[tokio::test]
 async fn ss_udp_send_path_reaches_server_endpoint() {
-    // 环回假 ss 服务器：只收不解（AEAD 内容校验超出本测试范围）
+    // Loopback fake ss server: receives but does not decrypt (AEAD content check is out of scope)
     let fake_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_port = fake_server.local_addr().unwrap().port();
 
@@ -72,7 +74,7 @@ async fn ss_udp_send_path_reaches_server_endpoint() {
     .unwrap();
     let udp = ShadowsocksUdpConnector::from_connector(&conn);
 
-    // §3.3 R7：关联时固定目标 example.com:53（DNS 式载荷）
+    // §3.3 R7: target example.com:53 pinned at associate time (DNS-style payload)
     let relay = udp
         .associate(flow_ctx("example.com", 53), &decision())
         .await
@@ -90,25 +92,27 @@ async fn ss_udp_send_path_reaches_server_endpoint() {
     let mut buf = [0u8; 2048];
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), fake_server.recv_from(&mut buf))
         .await
-        .expect("假 ss 服务器应在 2s 内收到首个数据报")
+        .expect("fake ss server should receive the first datagram within 2s")
         .unwrap();
-    assert!(n > 0, "收到的 AEAD 封包非空");
+    assert!(n > 0, "received AEAD packet is non-empty");
 
-    // R7 结构性保证：send_to 参数里的不同目标不影响封包去向（目标在关联时固定）
+    // R7 structural guarantee: a different target in the send_to argument does not change the packet's
+    // destination (the target is pinned at associate time)
     relay
         .send_to(&flow_ctx("other.example", 9999).target, b"xx")
         .await
         .unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(2), fake_server.recv_from(&mut buf))
         .await
-        .expect("第二个数据报也应到达同一 ss 服务器端点")
+        .expect("second datagram should also reach the same ss server endpoint")
         .unwrap();
 }
 
 #[tokio::test]
 async fn ss_udp_assoc_preserves_fixed_target_downlink_source() {
-    // 下行路径前提：associate 上下文目标进入 relay（type 级保证，经由编译）；
-    // 此处验证 connector 可并发关联多个互不干扰的 relay
+    // Downlink path premise: the associate context target enters the relay (type-level guarantee,
+    // verified by compilation); here we verify the connector can concurrently associate multiple
+    // non-interfering relays
     let fake_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_port = fake_server.local_addr().unwrap().port();
     let conn = ShadowsocksConnector::new(
@@ -139,7 +143,7 @@ async fn ss_udp_assoc_preserves_fixed_target_downlink_source() {
     let mut buf = [0u8; 512];
     tokio::time::timeout(Duration::from_secs(2), fake_server.recv_from(&mut buf))
         .await
-        .expect("两个 relay 的封包都应到达服务器")
+        .expect("both relays' packets should reach the server")
         .unwrap();
 }
 
@@ -152,14 +156,14 @@ fn wg_connector(allowed: Option<Vec<String>>, mtu: Option<u16>) -> WireguardUdpC
 #[tokio::test]
 async fn wg_allowed_ips_precheck_blocks_and_permits() {
     let wg = wg_connector(Some(vec!["10.8.0.0/24".into()]), None);
-    // 网段外：Route 类错误（§3.6 拆映射+清决策），错误信息可分类
+    // Outside the subnet: Route-class error (§3.6 split mapping + clear decision); error is classifiable
     let err = match wg.associate(flow_ctx("8.8.8.8", 53), &decision()).await {
         Err(e) => e,
-        Ok(_) => panic!("网段外目标应被 allowed_ips 预检拦截"),
+        Ok(_) => panic!("out-of-subnet target should be blocked by the allowed_ips precheck"),
     };
     let msg = format!("{err:#}");
     assert!(msg.contains("allowed_ips"), "{msg}");
-    // 网段内：本地 socket 建立成功（connect 不发包，内核路由接管）
+    // Inside the subnet: local socket established successfully (connect sends no packet; kernel routing takes over)
     let _relay = wg
         .associate(flow_ctx("10.8.0.7", 3074), &decision())
         .await
@@ -168,7 +172,7 @@ async fn wg_allowed_ips_precheck_blocks_and_permits() {
 
 #[tokio::test]
 async fn wg_mtu_cap_drops_oversize_before_send() {
-    // mtu=1500 → 载荷上限 1420；超限在 connector 侧拦截（R8 丢弃，不发网络包）
+    // mtu=1500 → payload cap 1420; oversize is blocked on the connector side (R8 drop, no network packet)
     let wg = wg_connector(Some(vec!["10.8.0.0/24".into()]), Some(1500));
     let relay = wg
         .associate(flow_ctx("10.8.0.7", 3074), &decision())
@@ -179,7 +183,7 @@ async fn wg_mtu_cap_drops_oversize_before_send() {
         .await
     {
         Err(e) => e,
-        Ok(_) => panic!("超过 MTU 上限的包应被丢弃"),
+        Ok(_) => panic!("packet over the MTU cap should be dropped"),
     };
     assert!(format!("{err:#}").contains("MTU"), "{err:#}");
 }
@@ -188,7 +192,7 @@ async fn wg_mtu_cap_drops_oversize_before_send() {
 async fn wg_invalid_cidr_rejected_at_construction() {
     let err = match WireguardUdpConnector::new(Some(vec!["nonsense".into()]), None) {
         Err(e) => e,
-        Ok(_) => panic!("无效 allowed_ips 应构建失败"),
+        Ok(_) => panic!("invalid allowed_ips must fail at construction"),
     };
     assert!(
         format!("{err:#}").contains("invalid WireGuard allowed_ips"),
@@ -198,11 +202,11 @@ async fn wg_invalid_cidr_rejected_at_construction() {
 
 #[tokio::test]
 async fn wg_domain_target_resolves_then_precheck_applies_to_ip() {
-    // 域名目标：先解析成 IP 再过 allowed_ips（localhost 不在 10.8.0.0/24 → 拦截）
+    // Domain target: resolve to IP first, then apply allowed_ips (localhost not in 10.8.0.0/24 → blocked)
     let wg = wg_connector(Some(vec!["10.8.0.0/24".into()]), None);
     let res = wg.associate(flow_ctx("localhost", 53), &decision()).await;
     match res {
         Err(e) => assert!(format!("{e:#}").contains("allowed_ips"), "{e:#}"),
-        Ok(_) => panic!("localhost（127.0.0.1/::1）不应落在 10.8.0.0/24 内"),
+        Ok(_) => panic!("localhost (127.0.0.1/::1) should not fall within 10.8.0.0/24"),
     }
 }

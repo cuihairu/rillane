@@ -1,14 +1,16 @@
-//! XTLS Vision（xtls-rprx-vision）验收合约（RIL-108）：真实对端 = rustls
-//! TLS 服务端面（rcgen 自签 / fork REALITY 服务端）× xray 同语义回显面
-//! （线规格独立实现：UUID 门控 + `[command, clen, plen]` + content +
-//! padding 组帧；服务端写规则同构——回显内容含完整内层 ApplicationData
-//! 记录即发 Direct 并切裸传）。
+//! XTLS Vision (xtls-rprx-vision) acceptance contract (RIL-108): real peer =
+//! rustls TLS server plane (rcgen self-signed / forked REALITY server) x xray
+//! equivalent echo plane (independent wire-spec implementation: UUID gate +
+//! `[command, clen, plen]` + content + padding framing; server write rules are
+//! isomorphic - a complete inner ApplicationData record in echoed content
+//! triggers Direct and a switch to raw mode).
 //!
-//! 覆盖验收面：成功（TLS1.3 内层 → Direct 裸传切换往返；非 TLS → End
-//! 留在外层 TLS 内往返）、统计（FlowReport 字节口径）、取消、资源释放、
-//! 不支持组合明确拒绝（外层 TLS1.2 命名拒绝、UDP+vision 拒绝）。
-//! 平台旁路：拨号走 net_mark::connect_tcp 同一 TCP 面（与普通 VLESS
-//! 无差异，不重复测平台面）。
+//! Coverage: success (TLS 1.3 inner -> Direct raw-switch roundtrip; non-TLS ->
+//! End, staying inside the outer TLS, roundtrip), stats (FlowReport byte
+//! accounting), cancellation, resource release, explicit refusal of unsupported
+//! combinations (outer TLS 1.2 named refusal, UDP+vision refusal).
+//! Platform bypass: dialing uses the same TCP plane as net_mark::connect_tcp
+//! (identical to plain VLESS; the platform plane is not retested).
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +39,7 @@ const TEST_UUID: &str = "b831381d-6324-4d2a-b1e7-1bf75a1db7b3";
 const SHORT_ID_HEX: &str = "0102030405060708";
 const PEER_SNI: &str = "target.example";
 
-/// 请求 addons（xray Addons protobuf：`0x0A 0x10` + flow 串）
+/// Request addons (xray Addons protobuf: `0x0A 0x10` + flow string)
 fn vision_addons() -> Vec<u8> {
     let mut opt = vec![0x0A, 0x10];
     opt.extend_from_slice(b"xtls-rprx-vision");
@@ -46,7 +48,7 @@ fn vision_addons() -> Vec<u8> {
 
 fn uuid_bytes() -> [u8; 16] {
     *uuid::Uuid::parse_str(TEST_UUID)
-        .expect("测试 uuid")
+        .expect("test uuid")
         .as_bytes()
 }
 
@@ -56,25 +58,26 @@ fn rillane_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     rustls::crypto::CryptoProvider::get_default()
-        .expect("provider 已安装")
+        .expect("provider installed")
         .clone()
 }
 
 // ---------------------------------------------------------------------------
-// 内层 TLS 形流量构造（触发过滤窗嗅探面：CH → is_tls；SH+TLS1.3 扩展 →
-// EnableXtls；完整 ApplicationData 记录 → Direct）
+// Inner TLS-shaped traffic construction (triggers the filter-window sniffing
+// plane: CH -> is_tls; SH + TLS 1.3 extension -> EnableXtls; complete
+// ApplicationData record -> Direct)
 // ---------------------------------------------------------------------------
 
 fn inner_ch() -> Vec<u8> {
-    // 记录头 [0x16,0x03,0x01,len_hi,len_lo] + 握手类型 0x01 + 32B 主体
+    // Record header [0x16,0x03,0x01,len_hi,len_lo] + handshake type 0x01 + 32B body
     let mut r = vec![0x16, 0x03, 0x01, 0x00, 0x21, 0x01];
     r.resize(5 + 33, 0xA5);
     r
 }
 
 fn inner_sh_tls13() -> Vec<u8> {
-    // 记录头 [0x16,0x03,0x03,len] + 握手类型 0x02 + 主体（尾部内嵌
-    // TLS1.3 supported_versions 扩展字节 [00 2b 00 02 03 04]）
+    // Record header [0x16,0x03,0x03,len] + handshake type 0x02 + body (with the
+    // TLS 1.3 supported_versions extension bytes [00 2b 00 02 03 04] at the end)
     let body_len = 40;
     let mut r = vec![0x16, 0x03, 0x03, 0x00, body_len as u8, 0x02];
     r.resize(5 + body_len, 0x5A);
@@ -84,7 +87,7 @@ fn inner_sh_tls13() -> Vec<u8> {
 }
 
 fn inner_appdata(payload: &[u8]) -> Vec<u8> {
-    // 完整内层 ApplicationData 记录：`17 03 03` + 长度自洽
+    // Complete inner ApplicationData record: `17 03 03` + self-consistent length
     let mut r = vec![0x17, 0x03, 0x03];
     r.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     r.extend_from_slice(payload);
@@ -92,14 +95,15 @@ fn inner_appdata(payload: &[u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// 服务端回显面（线规格独立实现——不经被测 crate 的 FrameBuilder）
+// Server echo plane (independent wire-spec implementation - not using the
+// FrameBuilder of the crate under test)
 // ---------------------------------------------------------------------------
 
 const CMD_CONTINUE: u8 = 0x00;
 const CMD_DIRECT: u8 = 0x02;
 
-/// 服务端帧组装（首帧前置一次 UUID；padding 恒 0——xray rand 可为 0，
-/// 客户端解码器必须兼容）
+/// Server frame assembly (UUID prepended once to the first frame; padding is
+/// always 0 - xray rand may be 0, so the client decoder must tolerate it)
 fn server_frame(cmd: u8, content: &[u8], uuid_once: &mut Option<[u8; 16]>) -> Vec<u8> {
     let mut f = Vec::with_capacity(21 + content.len());
     if let Some(u) = uuid_once.take() {
@@ -112,8 +116,9 @@ fn server_frame(cmd: u8, content: &[u8], uuid_once: &mut Option<[u8; 16]>) -> Ve
     f
 }
 
-/// 完整内层 ApplicationData 记录判定（独立实现：`17 03 03` 起，逐记录
-/// 长度自洽恰好耗尽）
+/// Complete inner ApplicationData record detection (independent implementation:
+/// starts with `17 03 03`, each record length is self-consistent and exactly
+/// exhausts the buffer)
 fn sees_complete_appdata(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 5 <= bytes.len() {
@@ -126,13 +131,16 @@ fn sees_complete_appdata(bytes: &[u8]) -> bool {
     i == bytes.len() && !bytes.is_empty()
 }
 
-/// VLESS 请求头读取（校验 Opt 恰携 vision addons——xray 服务端按名
-/// 期望分帧的镜像面）
+/// VLESS request header read (verifies Opt carries exactly the vision addons -
+/// the mirror of xray's server-side name-based framing expectation)
 async fn read_vless_vision_request<S: AsyncRead + Unpin>(r: &mut S) -> io::Result<()> {
     let mut head = [0u8; 18];
     r.read_exact(&mut head).await?;
     if head[0] != 0x00 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "版本非 0"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "version is not 0",
+        ));
     }
     let opt_len = head[17] as usize;
     let mut opt = vec![0u8; opt_len];
@@ -140,7 +148,7 @@ async fn read_vless_vision_request<S: AsyncRead + Unpin>(r: &mut S) -> io::Resul
     if opt != vision_addons() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Opt 未携 vision addons",
+            "Opt does not carry vision addons",
         ));
     }
     let mut tail = [0u8; 4]; // cmd(1)+port(2)+atype(1)
@@ -156,7 +164,7 @@ async fn read_vless_vision_request<S: AsyncRead + Unpin>(r: &mut S) -> io::Resul
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("非法 atype: {other}"),
+                format!("invalid atype: {other}"),
             ));
         }
     };
@@ -165,8 +173,9 @@ async fn read_vless_vision_request<S: AsyncRead + Unpin>(r: &mut S) -> io::Resul
     Ok(())
 }
 
-/// Direct 切换后的裸传驱动面（外层 TLS 记录态之外的原始 TCP）——
-/// xray 切裸后读写不再经 TLS 记录态，测试服务端镜像同口径。
+/// Raw-mode driver after the Direct switch (raw TCP outside the outer TLS record
+/// state) - xray reads and writes raw TCP after switching, no longer through
+/// TLS records; the test server mirrors this behavior.
 trait VisionRawTap {
     fn raw(&mut self) -> &mut TcpStream;
 }
@@ -183,8 +192,9 @@ impl VisionRawTap for rillane_protocols::outbound::TlsAdapter<rustls::ServerConn
     }
 }
 
-/// xray 同语义 Vision 回显：解码客户端帧 → 回显（完整内层 ApplicationData
-/// 记录 → Direct 帧并切裸传；End 后客户端明文 → 原样经外层 TLS 回显）。
+/// xray-equivalent Vision echo: decode client frames -> echo (complete inner
+/// ApplicationData record -> Direct frame and switch to raw mode; after End,
+/// client plaintext -> echoed verbatim inside the outer TLS).
 async fn vision_echo<S: AsyncRead + AsyncWrite + Unpin + VisionRawTap>(
     s: &mut S,
     uuid: [u8; 16],
@@ -199,7 +209,7 @@ async fn vision_echo<S: AsyncRead + AsyncWrite + Unpin + VisionRawTap>(
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = if raw {
-            // 裸态读写原始 TCP（EOF 即干净断开，不再有 TLS 记录）
+            // Raw mode reads/writes raw TCP (EOF means a clean disconnect; no TLS records remain)
             s.raw().read(&mut buf).await?
         } else {
             s.read(&mut buf).await?
@@ -214,9 +224,10 @@ async fn vision_echo<S: AsyncRead + AsyncWrite + Unpin + VisionRawTap>(
         }
         let signal = decoder.push(&buf[..n]);
         let decoded = decoder.take();
-        // 服务端写向一律 Continue 分帧（End 只解客户端来向的分帧，服务端
-        // 自身写向按 xray XtlsPadding 继续 padding，直至自身过滤窗见完整
-        // 内层 ApplicationData 记录才 Direct 并切裸传）
+        // Server writes always use Continue framing (End applies only to the
+        // client-to-server direction; the server's own writes keep padding per
+        // xray XtlsPadding until its own filter window sees a complete inner
+        // ApplicationData record, then switches to Direct and raw mode)
         if !decoded.is_empty() {
             if sees_complete_appdata(&decoded) {
                 let frame = server_frame(CMD_DIRECT, &decoded, &mut uuid_once);
@@ -231,7 +242,7 @@ async fn vision_echo<S: AsyncRead + AsyncWrite + Unpin + VisionRawTap>(
         }
         match signal {
             VisionSignal::Direct => raw = true,
-            // Plain（End 后客户端明文）只改来向读面，写向分帧不变
+            // Plain (client plaintext after End) only changes the read side; write framing is unchanged
             VisionSignal::Plain | VisionSignal::Frames => {}
         }
     }
@@ -244,29 +255,29 @@ async fn vision_echo<S: AsyncRead + AsyncWrite + Unpin + VisionRawTap>(
 }
 
 // ---------------------------------------------------------------------------
-// 普通 TLS 服务端面（rcgen 自签；TLS1.3 常规 / TLS1.2 拒绝面变体）
+// Plain TLS server plane (rcgen self-signed; TLS 1.3 regular / TLS 1.2 refusal variant)
 // ---------------------------------------------------------------------------
 
 async fn spawn_vision_tls_server(
     versions: &'static [&'static rustls::SupportedProtocolVersion],
     ended: Arc<AtomicUsize>,
 ) -> std::net::SocketAddr {
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("rcgen self-signed");
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(certified.cert.pem().as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
+            .expect("certificate PEM parsing");
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
         certified.key_pair.serialize_pem().as_bytes(),
     )
-    .expect("私钥读取");
+    .expect("private key read");
     let builder = rustls::ServerConfig::builder_with_provider(rillane_tls_provider())
         .with_protocol_versions(versions)
-        .expect("协议版本")
+        .expect("protocol versions")
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .expect("服务端证书装配");
+        .expect("server certificate assembly");
     let acceptor = TlsAcceptor::from(Arc::new(builder));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -283,7 +294,7 @@ async fn spawn_vision_tls_server(
                 .await;
                 ended.fetch_add(1, Ordering::SeqCst);
                 if let Err(e) = result {
-                    eprintln!("Vision 测试服务端错误: {e:#}");
+                    eprintln!("Vision test server error: {e:#}");
                 }
             });
         }
@@ -294,8 +305,8 @@ async fn spawn_vision_tls_server(
 const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
 
-/// Vision 连接器（普通 TLS 面；sni 缺省 = server 地址，SAN=localhost
-/// 由 skip_cert_verify 放行）
+/// Vision connector (plain TLS plane; sni defaults to the server address,
+/// SAN=localhost is allowed by skip_cert_verify)
 fn vision_tls_connector(addr: std::net::SocketAddr) -> VlessConnector {
     VlessConnector::new(
         addr.ip().to_string(),
@@ -311,7 +322,7 @@ fn vision_tls_connector(addr: std::net::SocketAddr) -> VlessConnector {
         None,
         None,
         true,
-        true, // 环回自签证书
+        true, // loopback self-signed certificate
         None,
         None,
         TlsFingerprint::None,
@@ -334,11 +345,12 @@ fn make_flow(client: tokio::io::DuplexStream) -> Flow {
 }
 
 // ---------------------------------------------------------------------------
-// 验收·成功面：TLS1.3 内层 → Direct 裸传切换往返 + 统计
+// Acceptance - success: TLS 1.3 inner -> Direct raw-switch roundtrip + stats
 // ---------------------------------------------------------------------------
 
-/// 锁步驱动（每次写一个包、等回显到齐再写下一个——保证过滤窗逐包
-/// 观察序与真实 TLS 连接一致，不依赖调度时序）
+/// Lockstep driver (write one packet, wait for its echo, then write the next -
+/// guarantees the filter window observes packets in the same order as a real
+/// TLS connection, without relying on scheduling timing)
 #[tokio::test]
 async fn vision_tls13_inner_direct_switch_roundtrip_with_stats() {
     let ended = Arc::new(AtomicUsize::new(0));
@@ -354,47 +366,61 @@ async fn vision_tls13_inner_direct_switch_roundtrip_with_stats() {
     let app_rec = inner_appdata(&[0xAB; 48]);
     let trailing = inner_appdata(&[0xCD; 32]);
 
-    // 锁步：CH（Continue 帧）→ SH（置位 EnableXtls）→ 完整 AppData
-    // 记录（Direct 帧 + 双向切裸传）→ 裸传尾包
-    app.write_all(&ch).await.expect("写 CH");
+    // Lockstep: CH (Continue frame) -> SH (sets EnableXtls) -> complete AppData
+    // record (Direct frame + raw switch both ways) -> raw trailing packet
+    app.write_all(&ch).await.expect("write CH");
     let mut echoed = vec![0u8; ch.len()];
-    app.read_exact(&mut echoed).await.expect("CH 回显");
-    assert_eq!(echoed, ch, "CH 回环一致");
+    app.read_exact(&mut echoed).await.expect("CH echo");
+    assert_eq!(echoed, ch, "CH roundtrip consistent");
 
-    app.write_all(&sh).await.expect("写 SH");
+    app.write_all(&sh).await.expect("write SH");
     let mut echoed = vec![0u8; sh.len()];
-    app.read_exact(&mut echoed).await.expect("SH 回显");
-    assert_eq!(echoed, sh, "SH 回环一致");
+    app.read_exact(&mut echoed).await.expect("SH echo");
+    assert_eq!(echoed, sh, "SH roundtrip consistent");
 
-    app.write_all(&app_rec).await.expect("写 AppData");
+    app.write_all(&app_rec).await.expect("write AppData");
     let mut echoed = vec![0u8; app_rec.len()];
-    app.read_exact(&mut echoed).await.expect("AppData 回显");
-    assert_eq!(echoed, app_rec, "AppData 经 Direct 帧回环一致");
+    app.read_exact(&mut echoed).await.expect("AppData echo");
+    assert_eq!(
+        echoed, app_rec,
+        "AppData roundtrip consistent via Direct frame"
+    );
 
-    app.write_all(&trailing).await.expect("写裸传尾包");
+    app.write_all(&trailing)
+        .await
+        .expect("write raw trailing packet");
     let mut echoed = vec![0u8; trailing.len()];
-    app.read_exact(&mut echoed).await.expect("尾包回显");
-    assert_eq!(echoed, trailing, "尾包经裸传回环一致（零字节损失）");
+    app.read_exact(&mut echoed)
+        .await
+        .expect("trailing packet echo");
+    assert_eq!(
+        echoed, trailing,
+        "trailing packet roundtrip consistent via raw mode (zero-byte loss)"
+    );
 
-    // 上行半关 → 服务端收束 → 下行 EOF → 中继返回统计
+    // Upstream half-close -> server wind-down -> downstream EOF -> relay returns stats
     drop(app);
-    let report = task.await.expect("forward 任务").expect("转发成功");
+    let report = task
+        .await
+        .expect("forward task")
+        .expect("forward succeeded");
     let total = (ch.len() + sh.len() + app_rec.len() + trailing.len()) as u64;
-    assert_eq!(report.upstream, total, "上行统计 = 应用字节");
-    assert_eq!(report.downstream, total, "下行统计 = 回显字节");
+    assert_eq!(report.upstream, total, "upstream stats = application bytes");
+    assert_eq!(report.downstream, total, "downstream stats = echoed bytes");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while ended.load(Ordering::SeqCst) == 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "服务端 2s 内应见连接收束（资源释放）"
+            "server should see connection wind-down within 2s (resource release)"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 验收·成功面：非 TLS 内层 → End 收束（全程留在外层 TLS 之内）往返
+// Acceptance - success: non-TLS inner -> End wind-down (staying inside the
+// outer TLS the whole time) roundtrip
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -407,34 +433,38 @@ async fn vision_tls_end_path_roundtrip_non_tls() {
     let flow = make_flow(client);
     let task = tokio::spawn(async move { connector.forward(flow).await });
 
-    // 16 包 × 100B 非 TLS 流量：过滤窗 8 包耗尽后 End 收束，余包直通
+    // 16 packets x 100B non-TLS traffic: after the filter window's 8 packets are
+    // exhausted, End winds down; the remaining packets pass through directly
     let mut total = 0u64;
     for i in 0..16u16 {
         let pkt: Vec<u8> = (0..100u16).map(|j| ((i * 100 + j) % 251) as u8).collect();
-        app.write_all(&pkt).await.expect("写包");
+        app.write_all(&pkt).await.expect("write packet");
         let mut echoed = vec![0u8; pkt.len()];
-        app.read_exact(&mut echoed).await.expect("包回显");
-        assert_eq!(echoed, pkt, "第 {} 包回环一致", i + 1);
+        app.read_exact(&mut echoed).await.expect("packet echo");
+        assert_eq!(echoed, pkt, "packet {} roundtrip consistent", i + 1);
         total += pkt.len() as u64;
     }
 
     drop(app);
-    let report = task.await.expect("forward 任务").expect("转发成功");
-    assert_eq!(report.upstream, total, "上行统计 = 应用字节");
-    assert_eq!(report.downstream, total, "下行统计 = 回显字节");
+    let report = task
+        .await
+        .expect("forward task")
+        .expect("forward succeeded");
+    assert_eq!(report.upstream, total, "upstream stats = application bytes");
+    assert_eq!(report.downstream, total, "downstream stats = echoed bytes");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while ended.load(Ordering::SeqCst) == 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "服务端 2s 内应见连接收束（资源释放）"
+            "server should see connection wind-down within 2s (resource release)"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 验收·失败面：外层 TLS1.2 命名拒绝（xray 同口径：握手后校验）
+// Acceptance - failure: outer TLS 1.2 named refusal (xray equivalent: verified after handshake)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -447,22 +477,28 @@ async fn vision_outer_tls12_named_refusal() {
     let flow = make_flow(client);
     let result = connector.forward(flow).await;
 
-    let msg = format!("{:#}", result.expect_err("TLS1.2 外层应命名拒绝"));
-    assert!(msg.contains("TLS 1.3"), "应点名需外层 TLS1.3: {msg}");
+    let msg = format!(
+        "{:#}",
+        result.expect_err("outer TLS 1.2 should be named-refused")
+    );
+    assert!(
+        msg.contains("TLS 1.3"),
+        "should name the required outer TLS 1.3: {msg}"
+    );
     drop(app);
-    // 服务端连接收束（拒绝后客户端断开，服务面退出）
+    // Server connection wind-down (the client disconnects after refusal; the server face exits)
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while ended.load(Ordering::SeqCst) == 0 {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "服务端 2s 内应见连接结束（资源释放）"
+            "server should see connection end within 2s (resource release)"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 验收·取消面：任务丢弃 = 连接丢弃，对端可见收束（资源释放）
+// Acceptance - cancellation: task drop = connection drop, peer-visible wind-down (resource release)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -475,8 +511,9 @@ async fn vision_cancel_releases_connection() {
     let flow = make_flow(client);
     let task = tokio::spawn(async move { connector.forward(flow).await });
 
-    // 标记流写入即代表 forward 已过握手进入中继面（回环 RTT 极短）
-    app.write_all(b"cancel-marker").await.expect("标记写入");
+    // Writing the marker stream means forward has passed the handshake and
+    // entered the relay plane (loopback RTT is extremely short)
+    app.write_all(b"cancel-marker").await.expect("marker write");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     task.abort();
@@ -486,14 +523,14 @@ async fn vision_cancel_releases_connection() {
     while ended.load(Ordering::SeqCst) == before {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "对端 2s 内应见连接结束（资源释放）"
+            "peer should see connection end within 2s (resource release)"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 // ---------------------------------------------------------------------------
-// 验收·不支持组合：Vision 仅 TCP 承载——UDP 命令点名拒绝
+// Acceptance - unsupported combination: Vision is TCP-only - UDP command is named-refused
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -534,16 +571,16 @@ async fn vision_udp_associate_named_refusal() {
         .associate(ctx, &decision)
         .await
         .err()
-        .expect("vision UDP 应点名拒绝");
+        .expect("vision UDP should be named-refused");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("xtls-rprx-vision") && msg.contains("TCP"),
-        "应点名 vision 仅 TCP: {msg}"
+        "should name vision as TCP-only: {msg}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 验收·REALITY 组合：fork 服务端面 + Vision 分帧 e2e（Direct 往返）
+// Acceptance - REALITY combination: forked server plane + Vision framing e2e (Direct roundtrip)
 // ---------------------------------------------------------------------------
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -580,9 +617,11 @@ impl PeerKey {
     }
 }
 
-/// 目标模板（fork 配方）：单步驱动普通 rustls 握手（CH → 服务端首飞），
-/// 截取服务端首飞记录内 ServerHello 握手字节——PreparedServerHello 校验
-/// 其形状并只替换 key share（reality_contract 同构；全测试共享一次）
+/// Target template (fork recipe): drive a plain rustls handshake in one step
+/// (CH -> server first flight), capture the ServerHello handshake bytes from
+/// the server's first-flight record - PreparedServerHello validates its shape
+/// and only replaces the key share (isomorphic to reality_contract; shared
+/// once across all tests)
 fn capture_target_template() -> Vec<u8> {
     #[derive(Debug)]
     struct AcceptAll;
@@ -618,7 +657,7 @@ fn capture_target_template() -> Vec<u8> {
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            // 模板捕获面：rcgen 默认 ECDSA 证书——广告 ECDSA+Ed25519 全谱
+            // Template capture plane: rcgen defaults to ECDSA certificates - advertise the full ECDSA+Ed25519 spectrum
             vec![
                 rustls::SignatureScheme::ED25519,
                 rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -635,27 +674,27 @@ fn capture_target_template() -> Vec<u8> {
         p
     };
 
-    let certified =
-        rcgen::generate_simple_self_signed(vec![PEER_SNI.to_string()]).expect("自签证书");
+    let certified = rcgen::generate_simple_self_signed(vec![PEER_SNI.to_string()])
+        .expect("self-signed certificate");
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(certified.cert.pem().as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM");
+            .expect("certificate PEM");
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
         certified.key_pair.serialize_pem().as_bytes(),
     )
-    .expect("私钥");
+    .expect("private key");
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(x25519_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS1.3")
+        .expect("TLS 1.3")
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .expect("服务端装配");
+        .expect("server assembly");
     let mut server = rustls::ServerConnection::new(Arc::new(server_config)).expect("server conn");
 
     let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(x25519_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS1.3")
+        .expect("TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
         .with_no_client_auth();
@@ -665,17 +704,25 @@ fn capture_target_template() -> Vec<u8> {
     )
     .expect("client conn");
 
-    // 单步驱动：CH → 服务端首飞（ServerHello 记录 + 密文后续）
+    // One-step drive: CH -> server first flight (ServerHello record + ciphertext remainder)
     let mut wire = Vec::new();
-    client.write_tls(&mut wire).expect("写 ClientHello");
-    server.read_tls(&mut &wire[..]).expect("读 ClientHello");
-    server.process_new_packets().expect("处理 ClientHello");
+    client.write_tls(&mut wire).expect("write ClientHello");
+    server.read_tls(&mut &wire[..]).expect("read ClientHello");
+    server.process_new_packets().expect("process ClientHello");
     let mut resp = Vec::new();
-    server.write_tls(&mut resp).expect("写服务端首飞");
-    assert_eq!(resp[0], 22, "首飞首记录须为握手记录");
+    server
+        .write_tls(&mut resp)
+        .expect("write server first flight");
+    assert_eq!(
+        resp[0], 22,
+        "first-flight first record must be a handshake record"
+    );
     let sh_len = u16::from_be_bytes([resp[3], resp[4]]) as usize;
     let template = resp[5..5 + sh_len].to_vec();
-    assert_eq!(template[0], 2, "模板须为 ServerHello 握手消息");
+    assert_eq!(
+        template[0], 2,
+        "template must be a ServerHello handshake message"
+    );
     template
 }
 
@@ -685,8 +732,9 @@ struct HmacCertSigner {
     tag: Vec<u8>,
 }
 
-/// rcgen 远程签名面（HMAC 证书标签即“签名”字节——与 REALITY 认证语义
-/// 对齐，reality_contract 同构）
+/// rcgen remote signing plane (the HMAC certificate tag doubles as the
+/// "signature" bytes - aligned with REALITY's authentication semantics,
+/// isomorphic to reality_contract)
 impl rcgen::RemoteKeyPair for HmacCertSigner {
     fn public_key(&self) -> &[u8] {
         &self.public_key
@@ -701,14 +749,17 @@ impl rcgen::RemoteKeyPair for HmacCertSigner {
     }
 }
 
-/// REALITY Vision 服务面：认证 → 握手 → vision_echo（同语义回显）
+/// REALITY Vision server plane: authenticate -> handshake -> vision_echo (equivalent echo)
 async fn serve_reality_vision_peer(mut tcp: TcpStream, peer: &PeerKey) -> io::Result<()> {
     use ed25519_dalek::pkcs8::EncodePrivateKey;
 
     let mut hdr = [0u8; 5];
     tcp.read_exact(&mut hdr).await?;
     if hdr[0] != 22 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "非握手记录"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a handshake record",
+        ));
     }
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     let mut ch = vec![0u8; len];
@@ -723,18 +774,21 @@ async fn serve_reality_vision_peer(mut tcp: TcpStream, peer: &PeerKey) -> io::Re
     let aad = zero_session_id_slot(&hello);
     let session = open_session_id(&auth_key, &random[20..32], &sealed, &aad)?;
     if session.version != CORE_VERSION {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "版本不符"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "version mismatch",
+        ));
     }
     if session.timestamp.abs_diff(now_unix_u32()) > 300 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "时间戳越窗",
+            "timestamp out of window",
         ));
     }
     if session.short_id != peer.short_id {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "short_id 不符",
+            "short_id mismatch",
         ));
     }
 
@@ -750,10 +804,10 @@ async fn serve_reality_vision_peer(mut tcp: TcpStream, peer: &PeerKey) -> io::Re
     let key_pair = rcgen::KeyPair::from_remote(Box::new(signer))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("rcgen: {e}")))?;
     let params = rcgen::CertificateParams::new(vec![PEER_SNI.to_string()])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("rcgen 参数: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("rcgen params: {e}")))?;
     let cert = params
         .self_signed(&key_pair)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("rcgen 签发: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("rcgen signing: {e}")))?;
     let pkcs8 = ed
         .to_pkcs8_der()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("pkcs8: {e}")))?;
@@ -761,7 +815,7 @@ async fn serve_reality_vision_peer(mut tcp: TcpStream, peer: &PeerKey) -> io::Re
         rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()),
     );
     let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("签名密钥: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("signing key: {e}")))?;
     let resolver = rustls::sign::SingleCertAndKey::from(rustls::sign::CertifiedKey::new(
         vec![cert.der().to_owned()],
         signing_key,
@@ -771,21 +825,26 @@ async fn serve_reality_vision_peer(mut tcp: TcpStream, peer: &PeerKey) -> io::Re
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("版本: {e}")))?
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("versions: {e}")))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
     let mut template = peer_template();
     template[39..71].copy_from_slice(&sealed);
     let prepared = rustls::reality::PreparedServerHello::new(&hello, &template, &provider)
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("对端准备: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("peer preparation: {e}"),
+            )
+        })?;
     let mut conn = rustls::ServerConnection::new_reality(Arc::new(server_config), prepared)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("REALITY 服务端: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("REALITY server: {e}")))?;
     let mut record = hdr.to_vec();
     record.extend_from_slice(&hello);
     conn.read_tls(&mut &record[..])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("CH 回灌: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("CH replay: {e}")))?;
     conn.process_new_packets()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("CH 处理: {e}")))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("CH processing: {e}")))?;
     let mut tls = handshake(tcp, conn).await?;
     vision_echo(&mut tls, uuid_bytes()).await
 }
@@ -810,7 +869,7 @@ async fn spawn_reality_vision_peer(
                 let result = serve_reality_vision_peer(tcp, &peer).await;
                 ended.fetch_add(1, Ordering::SeqCst);
                 if let Err(e) = result {
-                    eprintln!("REALITY Vision 服务端错误: {e:#}");
+                    eprintln!("REALITY Vision server error: {e:#}");
                 }
             });
         }
@@ -856,24 +915,30 @@ async fn vision_reality_combo_direct_switch_roundtrip() {
     let sh = inner_sh_tls13();
     let app_rec = inner_appdata(&[0x77; 40]);
 
-    app.write_all(&ch).await.expect("写 CH");
+    app.write_all(&ch).await.expect("write CH");
     let mut echoed = vec![0u8; ch.len()];
-    app.read_exact(&mut echoed).await.expect("CH 回显");
+    app.read_exact(&mut echoed).await.expect("CH echo");
     assert_eq!(echoed, ch);
 
-    app.write_all(&sh).await.expect("写 SH");
+    app.write_all(&sh).await.expect("write SH");
     let mut echoed = vec![0u8; sh.len()];
-    app.read_exact(&mut echoed).await.expect("SH 回显");
+    app.read_exact(&mut echoed).await.expect("SH echo");
     assert_eq!(echoed, sh);
 
-    app.write_all(&app_rec).await.expect("写 AppData");
+    app.write_all(&app_rec).await.expect("write AppData");
     let mut echoed = vec![0u8; app_rec.len()];
-    app.read_exact(&mut echoed).await.expect("AppData 回显");
-    assert_eq!(echoed, app_rec, "REALITY+Vision Direct 帧回环一致");
+    app.read_exact(&mut echoed).await.expect("AppData echo");
+    assert_eq!(
+        echoed, app_rec,
+        "REALITY+Vision Direct frame roundtrip consistent"
+    );
 
     drop(app);
-    let report = task.await.expect("forward 任务").expect("转发成功");
+    let report = task
+        .await
+        .expect("forward task")
+        .expect("forward succeeded");
     let total = (ch.len() + sh.len() + app_rec.len()) as u64;
-    assert_eq!(report.upstream, total, "上行统计 = 应用字节");
-    assert_eq!(report.downstream, total, "下行统计 = 回显字节");
+    assert_eq!(report.upstream, total, "upstream stats = application bytes");
+    assert_eq!(report.downstream, total, "downstream stats = echoed bytes");
 }

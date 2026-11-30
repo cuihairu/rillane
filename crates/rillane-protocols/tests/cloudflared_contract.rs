@@ -1,21 +1,22 @@
-//! Cloudflared 出口连接器契约测试（RIL-128）。
+//! Cloudflared egress connector contract tests (RIL-128).
 //!
-//! 两层（与 tailcat_contract 同构）：
-//! - **CI 可跑**（不触网）：UDP 目标具名拒绝（forward 在触网前判负）+
-//!   hostname/path/CF Access 令牌成对建期具名拒绝（构造期判负，不建
-//!   TLS、不拨 edge）。
-//! - **`#[ignore]` 真机对端**（本地手动验收，CI 不跑）：本仓
-//!   `CloudflaredConnector` 经真实 Cloudflare edge 拨 WS 回显 roundtrip
-//!   ——对端链路 = CF edge（生产）→ QUIC/H2 隧道 → 隧道客户端（载具
-//!   libcfd 0.2.0 参考实现，quick tunnel 自预配）→ 本机回显桥。命名
-//!   隧道经环境变量外配（隧道客户端已由运维运行，载具不入验收门）：
-//!   - `RIL_CLOUDFLARED_HOSTNAME`：命名隧道公共主机名（缺失即自预配
-//!     quick tunnel——trycloudflare.com 匿名隧道）
-//!   - `RIL_CLOUDFLARED_PATH`：WS upgrade 路径（缺省 `/ws`）
-//!   - `RIL_CLOUDFLARED_ACCESS_ID` / `RIL_CLOUDFLARED_ACCESS_SECRET`：
-//!     CF Access 服务令牌（命名隧道受 Access 保护时；须成对）
+//! Two layers (isomorphic to tailcat_contract):
+//! - **CI-runnable** (no network): named refusal of UDP targets (forward judges failure before touching
+//!   the network) + hostname/path/CF Access token paired named refusal at construction (judged at
+//!   construction, no TLS built, no edge dialed).
+//! - **`#[ignore]` real-machine peer** (local manual acceptance, not run in CI): this repo's
+//!   `CloudflaredConnector` dials the WS echo roundtrip through the real Cloudflare edge
+//!   — peer chain = CF edge (production) → QUIC/H2 tunnel → tunnel client (carrier
+//!   libcfd 0.2.0 reference implementation, quick tunnel self-provisioned) → local echo bridge. Named
+//!   tunnels are configured externally via env vars (the tunnel client is already run by ops; the carrier
+//!   stays out of the acceptance gate):
+//!   - `RIL_CLOUDFLARED_HOSTNAME`: named tunnel public hostname (when missing, self-provisions a
+//!     quick tunnel — trycloudflare.com anonymous tunnel)
+//!   - `RIL_CLOUDFLARED_PATH`: WS upgrade path (default `/ws`)
+//!   - `RIL_CLOUDFLARED_ACCESS_ID` / `RIL_CLOUDFLARED_ACCESS_SECRET`:
+//!     CF Access service tokens (when the named tunnel is Access-protected; must be paired)
 //!
-//! 搭建步骤见 docs/protocol-backends.md#cloudflared 真机对端小节。
+//! Setup steps: see the docs/protocol-backends.md#cloudflared real-machine peer section.
 
 use rillane_core::{EgressConnector, Flow, FlowId, FlowTarget, TargetProto};
 use rillane_protocols::CloudflaredConnector;
@@ -24,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 
-/// 进程级 rustls 提供者（fork 版要求显式 install_default）。
+/// Process-level rustls provider (the fork requires explicit install_default).
 fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -57,20 +58,22 @@ fn udp_flow(host: &str, port: u16) -> Flow {
     }
 }
 
-/// UDP 应用面判负：forward 在触网前具名拒绝（catalog udp=false 口径）。
+/// UDP application-face failure: forward refuses by name before touching the network (catalog udp=false posture).
 #[tokio::test]
 async fn udp_target_is_named_refused() {
     install_tls_provider();
-    let c = CloudflaredConnector::new("x.example".into(), "/".into(), None, None).expect("连接器");
+    let c =
+        CloudflaredConnector::new("x.example".into(), "/".into(), None, None).expect("connector");
     let flow = udp_flow("x.example", 443);
     let err = c.forward(flow).await.unwrap_err().to_string();
     assert!(
         err.contains("only delivers the TCP application face"),
-        "UDP 应具名拒绝：{err}"
+        "UDP should be named refused: {err}"
     );
 }
 
-/// hostname 建期具名拒绝：空/scheme/带端口均在构造期失败（触网前判负）。
+/// hostname named refusal at construction: empty/scheme/port-carrying all fail at construction
+/// (judged before touching the network).
 #[tokio::test]
 async fn bad_hostname_is_named_at_construction() {
     install_tls_provider();
@@ -79,11 +82,14 @@ async fn bad_hostname_is_named_at_construction() {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("hostname"), "建期具名拒绝（{bad:?}）：{err}");
+        assert!(
+            err.contains("hostname"),
+            "named refusal at construction ({bad:?}): {err}"
+        );
     }
 }
 
-/// path 建期具名拒绝：不以 / 起首构造期失败。
+/// path named refusal at construction: not starting with / fails at construction.
 #[tokio::test]
 async fn bad_path_is_named_at_construction() {
     install_tls_provider();
@@ -92,12 +98,15 @@ async fn bad_path_is_named_at_construction() {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("path"), "建期具名拒绝（{bad:?}）：{err}");
+        assert!(
+            err.contains("path"),
+            "named refusal at construction ({bad:?}): {err}"
+        );
     }
 }
 
-/// CF Access 令牌成对建期具名拒绝：id 无 secret / secret 无 id 均拒绝
-/// （不静默降级为匿名——连接必失败且无报错）。
+/// CF Access token pair named refusal at construction: id without secret / secret without id both refused
+/// (no silent fallback to anonymous — the connection must fail with no error).
 #[tokio::test]
 async fn half_token_pair_is_named_at_construction() {
     install_tls_provider();
@@ -109,21 +118,24 @@ async fn half_token_pair_is_named_at_construction() {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("paired"), "建期具名拒绝：{err}");
+        assert!(
+            err.contains("paired"),
+            "named refusal at construction: {err}"
+        );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 真机对端（#[ignore]）
+// Real-machine peer (#[ignore])
 // ---------------------------------------------------------------------------
 
-/// 本机回显监听（隧道 origin 桥接到此——CF edge → 隧道 → origin 桥 →
-/// 本机 TCP 服务，与 cloudflared 端到端口转发同口径）。
+/// Local echo listener (the tunnel origin bridges to this — CF edge → tunnel → origin bridge →
+/// local TCP service, same posture as cloudflared port forwarding).
 async fn spawn_local_echo() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
-        .expect("本机回显监听");
-    let address = listener.local_addr().expect("回显地址");
+        .expect("local echo listener");
+    let address = listener.local_addr().expect("echo address");
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -147,8 +159,9 @@ async fn spawn_local_echo() -> std::net::SocketAddr {
     address
 }
 
-/// WS origin：应答 upgrade（RFC 6455 accept）并把裸字节桥接到本机回显
-/// 监听（edge 终结 WS 帧后 origin 侧收到裸字节——载具 pump 同口径）。
+/// WS origin: answers the upgrade (RFC 6455 accept) and bridges raw bytes to the local echo
+/// listener (after the edge terminates WS frames the origin side receives raw bytes — same posture
+/// as the carrier pump).
 #[derive(Clone)]
 struct BridgeEchoOrigin {
     echo: std::net::SocketAddr,
@@ -159,7 +172,7 @@ impl libcfd::StreamOrigin<libcfd::WebSocketResponder> for BridgeEchoOrigin {
         let echo = self.echo;
         tokio::spawn(async move {
             let Ok(sock) = tokio::net::TcpStream::connect(echo).await else {
-                return respond.fail(format!("回显监听不可达：{echo}"));
+                return respond.fail(format!("echo listener unreachable: {echo}"));
             };
             let key = request
                 .headers
@@ -171,7 +184,7 @@ impl libcfd::StreamOrigin<libcfd::WebSocketResponder> for BridgeEchoOrigin {
                 "Sec-WebSocket-Accept",
                 libcfd::websocket_accept(key)
                     .parse()
-                    .expect("合法 accept 头值"),
+                    .expect("valid accept header value"),
             );
             respond.upgrade(libcfd::WebSocketConnection {
                 response: libcfd::Response::new(
@@ -185,7 +198,7 @@ impl libcfd::StreamOrigin<libcfd::WebSocketResponder> for BridgeEchoOrigin {
     }
 }
 
-/// 恒 404 的 HTTP origin（验收门仅走 WS 面）。
+/// HTTP origin that always returns 404 (the acceptance gate only exercises the WS face).
 struct NoHttpOrigin;
 
 impl libcfd::HttpOrigin for NoHttpOrigin {
@@ -198,7 +211,7 @@ impl libcfd::HttpOrigin for NoHttpOrigin {
     }
 }
 
-/// 一轮 roundtrip：连接器 forward + 回显断言（返回 FlowReport）。
+/// One roundtrip round: connector forward + echo assertion (returns FlowReport).
 async fn roundtrip_once(
     hostname: &str,
     path: &str,
@@ -212,39 +225,39 @@ async fn roundtrip_once(
     client.write_all(msg).await?;
     let mut buf = vec![0u8; msg.len()];
     match timeout(Duration::from_secs(30), client.read_exact(&mut buf)).await {
-        Ok(Ok(n)) => assert_eq!(&buf[..n], msg, "真实对端应字节精确回显"),
+        Ok(Ok(n)) => assert_eq!(&buf[..n], msg, "real peer should echo byte-exact"),
         Ok(Err(e)) => {
-            // 回显读失败时回吐 forward 侧真实错误（否则只看到被掩盖的 EOF）
+            // When the echo read fails, surface the forward-side real error (otherwise only the masked EOF is seen)
             let forward_err = match timeout(Duration::from_secs(5), task).await {
-                Ok(Ok(Ok(r))) => format!("forward 竟成功：{r:?}"),
+                Ok(Ok(Ok(r))) => format!("forward unexpectedly succeeded: {r:?}"),
                 Ok(Ok(Err(e))) => format!("{e:#}"),
-                Ok(Err(e)) => format!("join 失败：{e}"),
-                Err(_) => "forward 收尾超时（回显读失败）".to_string(),
+                Ok(Err(e)) => format!("join failed: {e}"),
+                Err(_) => "forward wrap-up timed out (echo read failed)".to_string(),
             };
-            anyhow::bail!("回显读失败（{e}）；forward 侧错误：{forward_err}")
+            anyhow::bail!("echo read failed ({e}); forward-side error: {forward_err}")
         }
-        Err(_) => anyhow::bail!("回显读超时（30s）"),
+        Err(_) => anyhow::bail!("echo read timed out (30s)"),
     }
     drop(client);
     let report = timeout(Duration::from_secs(10), task)
         .await
-        .map_err(|_| anyhow::anyhow!("forward 收尾超时"))?
-        .map_err(|e| anyhow::anyhow!("forward 任务失败：{e}"))?
-        .map_err(|e| anyhow::anyhow!("forward 失败：{e:#}"))?;
+        .map_err(|_| anyhow::anyhow!("forward wrap-up timed out"))?
+        .map_err(|e| anyhow::anyhow!("forward task failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("forward failed: {e:#}"))?;
     anyhow::ensure!(
         report.upstream >= msg.len() as u64,
-        "upstream 计入：{:?}",
+        "upstream accounted: {:?}",
         report
     );
     Ok(report)
 }
 
-/// 真机对端：真实 Cloudflare edge（生产）→ 隧道 → 本机回显桥的 WS
-/// roundtrip。quick tunnel 自预配（trycloudflare.com，匿名）或命名隧道
-/// 外配（环境变量，隧道客户端已由运维运行）。quick tunnel 生效需数秒，
-/// 重试窗口 8×5s（载具 poll_public 同口径）。
+/// Real-machine peer: WS roundtrip through real Cloudflare edge (production) → tunnel → local echo
+/// bridge. Quick tunnel self-provisioned (trycloudflare.com, anonymous) or named tunnel
+/// externally configured (env vars, tunnel client already run by ops). Quick tunnel takes
+/// seconds to become effective, retry window 8x5s (same posture as carrier poll_public).
 #[tokio::test]
-#[ignore = "真机对端（真实 Cloudflare edge + quick tunnel 自预配/命名隧道），本地手动验收用"]
+#[ignore = "real-machine peer (real Cloudflare edge + quick tunnel self-provision/named tunnel), for local manual acceptance"]
 async fn real_peer_cloudflared_roundtrip() {
     install_tls_provider();
 
@@ -255,9 +268,9 @@ async fn real_peer_cloudflared_roundtrip() {
         std::env::var("RIL_CLOUDFLARED_ACCESS_SECRET").ok(),
     );
 
-    // 命名隧道外配：隧道客户端已由运维运行（cloudflared），验收门只起
-    // 本机回显与连接器。quick 自预配：载具 libcfd 起隧道客户端（真实
-    // edge 注册 + QUIC/H2），origin 桥本机回显。
+    // Named tunnel externally configured: the tunnel client is already run by ops (cloudflared); the
+    // acceptance gate only starts the local echo and the connector. Quick self-provision: the carrier
+    // libcfd starts the tunnel client (real edge registration + QUIC/H2), origin bridges the local echo.
     let (hostname, _tunnel_task, _shutdown_tx) = if let Some(hostname) = external {
         (hostname, None, None)
     } else {
@@ -265,11 +278,11 @@ async fn real_peer_cloudflared_roundtrip() {
         let origin = libcfd::Origin::http(NoHttpOrigin).with_websocket(BridgeEchoOrigin { echo });
         let tunnel = libcfd::create_quick_tunnel(&libcfd::QuickTunnelOptions::default())
             .await
-            .expect("quick tunnel 申请（trycloudflare.com）");
+            .expect("quick tunnel request (trycloudflare.com)");
         let hostname = tunnel
             .url()
             .strip_prefix("https://")
-            .expect("quick tunnel URL 形态")
+            .expect("quick tunnel URL shape")
             .to_string();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let edge = libcfd::EdgeConnector::new(libcfd::EdgeOptions::default());
@@ -282,7 +295,7 @@ async fn real_peer_cloudflared_roundtrip() {
         (hostname, Some(task), Some(shutdown_tx))
     };
 
-    // 重试窗口：quick tunnel 生效需数秒（edge 注册 + DNS 传播）
+    // Retry window: quick tunnel takes seconds to become effective (edge registration + DNS propagation)
     let mut last_err = String::new();
     let mut report = None;
     for _ in 0..8 {
@@ -297,10 +310,10 @@ async fn real_peer_cloudflared_roundtrip() {
             }
         }
     }
-    let report = report.unwrap_or_else(|| panic!("真机对端 roundtrip 未通过：{last_err}"));
+    let report = report.unwrap_or_else(|| panic!("real-machine peer roundtrip failed: {last_err}"));
     eprintln!("cloudflared real-peer roundtrip ok: {report:?}");
 
-    // 收尾：停隧道客户端（quick 路径）
+    // Wrap-up: stop the tunnel client (quick path)
     if let Some(tx) = _shutdown_tx {
         let _ = tx.send(());
     }

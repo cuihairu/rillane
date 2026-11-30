@@ -1,8 +1,8 @@
-//! P1-5 §8.2 端到端（M4 验收）：mock trojan TLS 服务端（rcgen 自签证书 +
-//! rustls acceptor，环回无特权）× 串行 N ≥ 10 同目标转发 → §0.2 判据：
-//! acquires hit ≥ N−1、reuse_ratio ≥ (N−1)/N、前台拨号增量 ≤ 1，
-//! 且 `rillane_tls_handshakes_total` 数据源（factory 握手观测）出现 resumed ≥ 1
-//! ——D-5 共享 ClientConfig 会话恢复生效的端到端证据。
+//! P1-5 §8.2 end-to-end (M4 acceptance): mock trojan TLS server (rcgen self-signed cert +
+//! rustls acceptor, unprivileged loopback) x serial N >= 10 same-target forwards -> §0.2 criteria:
+//! acquires hit >= N-1, reuse_ratio >= (N-1)/N, foreground dial delta <= 1,
+//! and `rillane_tls_handshakes_total` source (factory handshake observation) shows resumed >= 1
+//! -- end-to-end evidence that D-5 shared ClientConfig session resumption works.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -36,7 +36,7 @@ fn pooled_policy() -> PoolPolicy {
     }
 }
 
-/// duplex 客户端半边 + Flow（io 为对端）
+/// duplex client half + Flow (io is the peer side)
 fn make_flow(host: &str, port: u16) -> (rillane_core::Flow, tokio::io::DuplexStream) {
     let (client, outbound_side) = tokio::io::duplex(4096);
     let flow = rillane_core::Flow {
@@ -52,19 +52,25 @@ fn make_flow(host: &str, port: u16) -> (rillane_core::Flow, tokio::io::DuplexStr
     (flow, client)
 }
 
-/// 往返一次并收尾：写 payload → 读回 → shutdown → join forward
+/// One roundtrip then finish: write payload -> read back -> shutdown -> join forward
 async fn roundtrip_and_finish(
     mut client: tokio::io::DuplexStream,
     handle: tokio::task::JoinHandle<anyhow::Result<rillane_core::FlowReport>>,
     payload: &[u8],
 ) -> rillane_core::FlowReport {
-    client.write_all(payload).await.expect("客户端写入");
+    client.write_all(payload).await.expect("client write");
     client.flush().await.expect("flush");
     let mut buf = vec![0u8; payload.len()];
-    client.read_exact(&mut buf).await.expect("读回");
-    assert_eq!(&buf, payload, "echo 往返");
-    client.shutdown().await.expect("半关触发 relay 收尾");
-    handle.await.expect("forward join").expect("forward 成功")
+    client.read_exact(&mut buf).await.expect("read back");
+    assert_eq!(&buf, payload, "echo roundtrip");
+    client
+        .shutdown()
+        .await
+        .expect("half-close triggers relay finish");
+    handle
+        .await
+        .expect("forward join")
+        .expect("forward success")
 }
 
 async fn wait_until(cond: impl Fn() -> bool) {
@@ -74,42 +80,42 @@ async fn wait_until(cond: impl Fn() -> bool) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("条件未在 5s 内满足");
+    panic!("condition not met within 5s");
 }
 
-/// mock trojan TLS 服务端：rcgen 自签 → rustls acceptor → 解析 trojan 请求头
-/// （56 hex + CRLF + CMD + ATYP + 地址 + 端口 + CRLF，校验 hash 形态）→ echo。
-/// 返回（地址，服务端接受的 TLS 连接数，服务端见到的密码 hash 集）。
+/// mock trojan TLS server: rcgen self-signed -> rustls acceptor -> parse trojan request header
+/// (56 hex + CRLF + CMD + ATYP + address + port + CRLF, validate hash shape) -> echo.
+/// Returns (address, TLS connection count accepted by the server, password hash set seen).
 async fn spawn_trojan_tls_server() -> (
     std::net::SocketAddr,
     Arc<AtomicUsize>,
     Arc<std::sync::Mutex<Vec<String>>>,
 ) {
-    // 自签证书（SAN=localhost；客户端 skip_cert_verify 不校验链）
+    // self-signed cert (SAN=localhost; client skip_cert_verify skips chain validation)
     let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen self-sign");
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
-    let key =
-        rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+            .expect("cert PEM parse");
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .expect("private key read");
 
-    // 服务端与客户端同涉双提供方歧义：显式安装 ring（一次性；客户端工厂
-    // 侧 tls.rs 亦同法，先到先装互尊重）
+    // server and client share the dual-provider ambiguity: install ring explicitly (once; the
+    // client factory side tls.rs does the same, first install wins)
     let provider = rillane_tls_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
-    // 会话恢复服务端侧：rustls 默认 ticketer（NewSessionTicket）即启用，
-    // 客户端 resumed 断言依赖于此，无需显式配置
+        .expect("protocol versions");
+    // session resumption server side: rustls default ticketer (NewSessionTicket) enables it;
+    // the client resumed assertion depends on this, no explicit config needed
     let config = Arc::new(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配"),
+            .expect("server cert assembly"),
     );
     let acceptor = TlsAcceptor::from(config);
 
@@ -134,7 +140,7 @@ async fn spawn_trojan_tls_server() -> (
                 };
                 conns_task.fetch_add(1, Ordering::SeqCst);
 
-                // trojan 请求头：hash(56) CRLF CMD(1) ATYP(1) ...
+                // trojan request header: hash(56) CRLF CMD(1) ATYP(1) ...
                 let mut head = [0u8; 56 + 2 + 1 + 1];
                 if tls.read_exact(&mut head).await.is_err() {
                     return;
@@ -142,7 +148,7 @@ async fn spawn_trojan_tls_server() -> (
                 let hash = String::from_utf8_lossy(&head[..56]).to_string();
                 assert!(
                     hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "hash 应为 56 位 hex：{hash}"
+                    "hash must be 56 hex chars: {hash}"
                 );
                 hashes_task.lock().expect("hashes lock").push(hash);
                 match head[59] {
@@ -169,10 +175,11 @@ async fn spawn_trojan_tls_server() -> (
                     return;
                 }
 
-                // echo 至 EOF（trojan 无独立应答头语义对本连接器成立：客户端
-                // bind 只写不读，中继字节即 echo 往返）。收尾 shutdown 发
-                // close_notify——rustls 对无 close_notify 的裸 EOF 视为错误
-                //（UnexpectedEof），不发则 copy_bidirectional 以 Err 收场。
+                // echo until EOF (trojan has no separate response-header semantics for this
+                // connector: the client bind writes without reading, so relayed bytes are the
+                // echo roundtrip). Finish with shutdown sending close_notify -- rustls treats a
+                // bare EOF without close_notify as an error (UnexpectedEof); without it
+                // copy_bidirectional ends with Err.
                 let mut buf = [0u8; 4096];
                 loop {
                     match tls.read(&mut buf).await {
@@ -193,19 +200,20 @@ async fn spawn_trojan_tls_server() -> (
     (addr, conns, hashes)
 }
 
-/// 进程级 ring 安装（与 tls.rs 同法；测试 crate 不可见私有 helper，此处独立）
+/// Process-level ring install (same as tls.rs; the private helper is not visible to the test
+/// crate, so duplicated here)
 fn rillane_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INSTALL.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     rustls::crypto::CryptoProvider::get_default()
-        .expect("provider 已安装")
+        .expect("provider installed")
         .clone()
 }
 
-/// §8.2 主验收：N=12 串行同目标 trojan-over-TLS 转发 → 命中 11 / miss 1 /
-/// 前台拨号 1 / reuse_ratio ≥ 11/12 / resumed ≥ 1（full 链仅首拨一条）。
+/// §8.2 main acceptance: N=12 serial same-target trojan-over-TLS forwards -> 11 hits / 1 miss /
+/// 1 foreground dial / reuse_ratio >= 11/12 / resumed >= 1 (the full chain is only the first dial).
 #[tokio::test]
 async fn trojan_tls_pooled_serial_reuse_and_resumption() {
     let (addr, server_conns, server_hashes) = spawn_trojan_tls_server().await;
@@ -248,53 +256,67 @@ async fn trojan_tls_pooled_serial_reuse_and_resumption() {
         assert_eq!(report.upstream, payload.len() as u64);
         payloads.push(payload);
 
-        // 水位补充落地后再发下一流 → 命中路径确定（串行同键）
+        // send the next flow only after the watermark refill lands -> hit path deterministic (serial same key)
         wait_until(|| pool.idle_count_of(&key) >= 1).await;
     }
 
-    // §0.2 判据 1：命中 ≥ N−1（本场景确定形态 = miss 1 + hit N−1）
+    // §0.2 criterion 1: hits >= N-1 (this scenario's deterministic shape = 1 miss + N-1 hits)
     let snap = pool.snapshot();
-    assert_eq!(snap.acquires_hit, (FLOWS - 1) as u64, "流 2..N 全命中");
-    assert_eq!(snap.acquires_miss, 1, "仅首流前台 miss");
-    assert_eq!(snap.acquires_stale_redial, 0, "活连接无 stale");
+    assert_eq!(snap.acquires_hit, (FLOWS - 1) as u64, "flows 2..N all hit");
+    assert_eq!(
+        snap.acquires_miss, 1,
+        "only the first flow misses in the foreground"
+    );
+    assert_eq!(
+        snap.acquires_stale_redial, 0,
+        "live connections never go stale"
+    );
 
-    // §0.2 判据 2：reuse_ratio ≥ (N−1)/N
+    // §0.2 criterion 2: reuse_ratio >= (N-1)/N
     assert!(
         snap.reuse_ratio() >= (FLOWS - 1) as f64 / FLOWS as f64,
-        "reuse_ratio = {} 应 ≥ {}",
+        "reuse_ratio = {} must be >= {}",
         snap.reuse_ratio(),
         (FLOWS - 1) as f64 / FLOWS as f64
     );
 
-    // §0.2 判据 3：前台拨号增量 ≤ 1（补充拨号另计 origin=refill）
+    // §0.2 criterion 3: foreground dial delta <= 1 (refill dials counted separately as origin=refill)
     assert_eq!(snap.dials_foreground_ok, 1);
-    assert!(snap.dials_refill_ok >= 1, "借出消耗必有补充");
+    assert!(
+        snap.dials_refill_ok >= 1,
+        "consumed borrows must have refills"
+    );
 
-    // D-5 会话恢复端到端：首拨 full，其后 resumed（ticketer 默认启用）。
-    // full ≤ 2：首拨必 full；首次补充拨号与首流 relay 读入 NewSessionTicket
-    // 存在观测竞态（ticket 随首连接应用数据异步入缓存，补充 ClientHello 可
-    // 先于入缓存发出）→ 该一拨也可能 full，其后拨号全部 resumed。
+    // D-5 session resumption end-to-end: first dial full, the rest resumed (ticketer on by default).
+    // full <= 2: the first dial is necessarily full; the first refill dial races the first flow's
+    // relay read of NewSessionTicket (the ticket is cached asynchronously with the first
+    // connection's application data; the refill ClientHello may go out before it is cached)
+    // -> that one dial may also be full; every later dial is resumed.
     let (full, full_hrr, resumed) = factory.handshake_snapshot();
     assert!(
         resumed >= 1,
-        "应有会话恢复握手：{full}/{full_hrr}/{resumed}"
+        "expected session-resumption handshakes: {full}/{full_hrr}/{resumed}"
     );
     assert!(
         full + full_hrr <= 2,
-        "完整握手 ≤ 首拨+首补充（ticket 观测竞态上界）：{full}/{full_hrr}/{resumed}"
+        "full handshakes <= first dial + first refill (ticket observation race upper bound): {full}/{full_hrr}/{resumed}"
     );
 
-    // 服务端面：每流 + 每次补充 = 独立 TLS 连接（借出即消费不归还，D-1）
+    // server side: each flow + each refill = one independent TLS connection (borrows are consumed
+    // without return, D-1)
     let seen = server_hashes.lock().expect("hashes lock").clone();
-    assert!(seen.iter().all(|h| h.len() == 56), "服务端只见合法 hash 头");
+    assert!(
+        seen.iter().all(|h| h.len() == 56),
+        "server sees only valid hash headers"
+    );
     assert!(
         server_conns.load(Ordering::SeqCst) >= FLOWS,
-        "服务端连接数 ≥ 流数（消耗形；补充另增）"
+        "server connection count >= flow count (consumption shape; refills add more)"
     );
     let _ = payloads;
 }
 
-// ==== Trojan over WS（trojan-go 惯例；clash 导出/导入往返面，2026-10-07）====
+// ==== Trojan over WS (trojan-go convention; clash export/import roundtrip face, 2026-10-07) ====
 
 use base64::engine::general_purpose::STANDARD as WS_BASE64;
 use base64::Engine as _;
@@ -302,7 +324,7 @@ use sha1::{Digest, Sha1};
 
 const WS_MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// WS 帧解码（客户端→服务端恒掩码）；返回 opcode 与去掩码载荷
+/// WS frame decode (client->server always masked); returns opcode and unmasked payload
 async fn read_client_frame<S>(stream: &mut S) -> anyhow::Result<(u8, Vec<u8>)>
 where
     S: tokio::io::AsyncRead + Unpin,
@@ -332,7 +354,7 @@ where
     Ok((hdr[0] & 0x0f, payload))
 }
 
-/// 服务端→客户端帧编码（无掩码）
+/// Server->client frame encode (unmasked)
 fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut f = vec![0x80u8 | (opcode & 0x0f)];
     if payload.len() <= 125 {
@@ -348,12 +370,13 @@ fn server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     f
 }
 
-/// mock trojan-ws TLS 服务端：TLS accept → HTTP Upgrade（解析 path/Host/Key，
-/// 回 101 + Sec-WebSocket-Accept）→ 首个 binary 帧应为一个完整 trojan 请求头
-/// → 逐帧 echo 至 Close。`dead_first` = 首条连接 TLS 握手完成后即关闭（死闲
-/// 连接槽，同 pool_connectors::spawn_vless_mock 的首连接死亡形态，供池借出
-/// 侧 upgrade 失败 → D-11 stale 重拨触发面）。返回（地址，hash 集，见到的
-/// path，见到的 Host）。
+/// mock trojan-ws TLS server: TLS accept -> HTTP Upgrade (parse path/Host/Key,
+/// reply 101 + Sec-WebSocket-Accept) -> the first binary frame must be a complete trojan
+/// request header -> frame-by-frame echo until Close. `dead_first` = close right after the
+/// first connection's TLS handshake completes (dead idle connection slot, same shape as
+/// pool_connectors::spawn_vless_mock's dying first connection, giving the pool borrow side
+/// an upgrade failure -> D-11 stale redial trigger face). Returns (address, hash set, seen
+/// path, seen Host).
 #[allow(clippy::type_complexity)]
 async fn spawn_trojan_ws_tls_server(
     dead_first: bool,
@@ -364,25 +387,25 @@ async fn spawn_trojan_ws_tls_server(
     Arc<std::sync::Mutex<String>>,
 ) {
     let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen self-sign");
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
-    let key =
-        rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+            .expect("cert PEM parse");
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .expect("private key read");
 
     let provider = rillane_tls_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol versions");
     let config = Arc::new(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配"),
+            .expect("server cert assembly"),
     );
     let acceptor = TlsAcceptor::from(config);
 
@@ -411,12 +434,13 @@ async fn spawn_trojan_ws_tls_server(
                     return;
                 };
                 if dead_first && n == 1 {
-                    // 死闲连接：TLS 握手完成后立即断开（无 close_notify），
-                    // 池借出侧 upgrade 首读即败 → D-11 stale 重拨触发面
+                    // dead idle connection: drop immediately after the TLS handshake (no
+                    // close_notify); the pool borrow side's upgrade fails on first read
+                    // -> D-11 stale redial trigger face
                     return;
                 }
 
-                // HTTP Upgrade 请求（读至头部结束符）
+                // HTTP Upgrade request (read until the end-of-headers marker)
                 let mut buf: Vec<u8> = Vec::new();
                 let mut tmp = [0u8; 1024];
                 loop {
@@ -456,7 +480,7 @@ async fn spawn_trojan_ws_tls_server(
                     return;
                 }
 
-                // 首个 binary 帧 = 完整 trojan 请求头
+                // first binary frame = complete trojan request header
                 let Ok((0x2, payload)) = read_client_frame(&mut tls).await else {
                     return;
                 };
@@ -466,14 +490,14 @@ async fn spawn_trojan_ws_tls_server(
                 let hash = String::from_utf8_lossy(&payload[..56]).to_string();
                 assert!(
                     hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "trojan 请求头应 56 位 hex：{hash}"
+                    "trojan request header must be 56 hex chars: {hash}"
                 );
                 hashes_task.lock().expect("hashes lock").push(hash);
                 *path_task.lock().expect("path lock") = path;
                 *host_task.lock().expect("host lock") = ws_host;
 
-                // 逐帧 echo 至 Close（Close 后回 Close 并关 TLS——下行侧经
-                // read_binary 的 None 语义收敛）
+                // frame-by-frame echo until Close (on Close, reply Close and close TLS -- the
+                // downlink side converges via read_binary's None semantics)
                 loop {
                     match read_client_frame(&mut tls).await {
                         Ok((0x8, _)) | Err(_) => {
@@ -495,8 +519,8 @@ async fn spawn_trojan_ws_tls_server(
     (addr, hashes, path_slot, host_slot)
 }
 
-/// Trojan over WS（inline 路径）：upgrade path/Host 解析、请求头在首个
-/// binary 帧、echo 往返、客户端半关 → Close 传播收尾。
+/// Trojan over WS (inline path): upgrade path/Host parsing, request header in the first
+/// binary frame, echo roundtrip, client half-close -> Close propagation finish.
 #[tokio::test]
 async fn trojan_ws_inline_roundtrip_request_in_first_frame() {
     let (addr, hashes, path_slot, host_slot) = spawn_trojan_ws_tls_server(false).await;
@@ -506,7 +530,7 @@ async fn trojan_ws_inline_roundtrip_request_in_first_frame() {
         addr.ip().to_string(),
         addr.port(),
         PASSWORD.to_string(),
-        None, // SNI 回退 ws Host 首值
+        None, // SNI falls back to the first ws Host value
         true,
         TlsFingerprint::None,
         "ws".to_string(),
@@ -522,9 +546,13 @@ async fn trojan_ws_inline_roundtrip_request_in_first_frame() {
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let payload = b"trojan-ws-echo";
     let report = roundtrip_and_finish(client, handle, payload).await;
-    assert_eq!(report.upstream, payload.len() as u64, "上行计数");
+    assert_eq!(report.upstream, payload.len() as u64, "uplink count");
 
-    assert_eq!(hashes.lock().expect("hashes lock").len(), 1, "一次请求头");
+    assert_eq!(
+        hashes.lock().expect("hashes lock").len(),
+        1,
+        "one request header"
+    );
     assert_eq!(path_slot.lock().expect("path lock").as_str(), "/ray");
     assert_eq!(
         host_slot.lock().expect("host lock").as_str(),
@@ -532,9 +560,9 @@ async fn trojan_ws_inline_roundtrip_request_in_first_frame() {
     );
 }
 
-/// Trojan over WS（池路径，§4.2 借出后 upgrade）：预置 TLS 传输（warm）→
-/// acquire 命中 → upgrade 与协议段均在借出后进行（path/Host 上线）→
-/// 首 binary 帧请求头 + echo 往返；hit=1 / miss=0 / 无 stale。
+/// Trojan over WS (pool path, §4.2 borrow-then-upgrade): prewarm a TLS transport (warm) ->
+/// acquire hits -> upgrade and the protocol phase both happen after the borrow (path/Host go
+/// live) -> first binary frame request header + echo roundtrip; hit=1 / miss=0 / no stale.
 #[tokio::test]
 async fn trojan_ws_pooled_borrow_then_upgrade_roundtrip() {
     let (addr, hashes, path_slot, host_slot) = spawn_trojan_ws_tls_server(false).await;
@@ -547,7 +575,7 @@ async fn trojan_ws_pooled_borrow_then_upgrade_roundtrip() {
         server.clone(),
         port,
         PASSWORD.to_string(),
-        None, // SNI 回退 ws Host 首值 → 键的 sni 同此口径
+        None, // SNI falls back to the first ws Host value -> key sni uses the same rule
         true,
         TlsFingerprint::None,
         "ws".to_string(),
@@ -574,16 +602,20 @@ async fn trojan_ws_pooled_borrow_then_upgrade_roundtrip() {
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let payload = b"trojan-ws-pooled";
     let report = roundtrip_and_finish(client, handle, payload).await;
-    assert_eq!(report.upstream, payload.len() as u64, "上行计数");
+    assert_eq!(report.upstream, payload.len() as u64, "uplink count");
 
     let snap = pool.snapshot();
-    assert_eq!(snap.acquires_hit, 1, "预置连接命中");
+    assert_eq!(snap.acquires_hit, 1, "prewarmed connection hit");
     assert_eq!(snap.acquires_miss, 0);
     assert_eq!(snap.acquires_stale_redial, 0);
-    assert_eq!(snap.dials_warm_ok, 1, "预置 = warm 拨号");
+    assert_eq!(snap.dials_warm_ok, 1, "prewarm = warm dial");
 
-    // upgrade 在借出后进行:服务端面见到的 path/Host/请求头与内联路径同形
-    assert_eq!(hashes.lock().expect("hashes lock").len(), 1, "一次请求头");
+    // upgrade happens after the borrow: server-side path/Host/request header match the inline path shape
+    assert_eq!(
+        hashes.lock().expect("hashes lock").len(),
+        1,
+        "one request header"
+    );
     assert_eq!(path_slot.lock().expect("path lock").as_str(), "/ray");
     assert_eq!(
         host_slot.lock().expect("host lock").as_str(),
@@ -591,10 +623,11 @@ async fn trojan_ws_pooled_borrow_then_upgrade_roundtrip() {
     );
 }
 
-/// Trojan over WS（池路径 D-11）：预置连接已被服务端关闭 → 借出后 upgrade
-/// 首读失败 → note_stale + acquire_fresh 一次性重拨 → 新连接 upgrade +
-/// echo 成立；stale_redial=1 / hit=1（死连接按 hit 弹出，死活由 upgrade
-/// 判定）/ miss=0。path 缺省 `/` 随本用例钉住（None → 服务端见 `GET /`）。
+/// Trojan over WS (pool path D-11): the prewarmed connection was closed by the server ->
+/// the borrowed upgrade's first read fails -> note_stale + acquire_fresh one-shot redial ->
+/// the new connection completes upgrade + echo; stale_redial=1 / hit=1 (the dead connection
+/// pops as a hit, liveness judged by upgrade) / miss=0. The default path `/` is pinned by
+/// this case (None -> server sees `GET /`).
 #[tokio::test]
 async fn trojan_ws_pooled_stale_redial_recovers_from_dead_idle() {
     let (addr, hashes, path_slot, _host_slot) = spawn_trojan_ws_tls_server(true).await;
@@ -611,7 +644,7 @@ async fn trojan_ws_pooled_stale_redial_recovers_from_dead_idle() {
         true,
         TlsFingerprint::None,
         "ws".to_string(),
-        None, // 缺省路径 → "/"
+        None, // default path -> "/"
         Some(vec!["ws.example.com".to_string()]),
         None,
         None,
@@ -627,7 +660,7 @@ async fn trojan_ws_pooled_stale_redial_recovers_from_dead_idle() {
         &[],
         TlsFingerprint::None,
     );
-    // 预置死闲连接（TLS 握手完成后服务端即断开）
+    // prewarm a dead idle connection (the server drops it right after the TLS handshake)
     pool.prewarm(&key, 1);
     wait_until(|| pool.idle_count_of(&key) == 1).await;
 
@@ -635,33 +668,40 @@ async fn trojan_ws_pooled_stale_redial_recovers_from_dead_idle() {
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let payload = b"trojan-ws-stale";
     let report = roundtrip_and_finish(client, handle, payload).await;
-    assert_eq!(report.upstream, payload.len() as u64, "上行计数");
+    assert_eq!(report.upstream, payload.len() as u64, "uplink count");
 
     let snap = pool.snapshot();
-    assert_eq!(snap.acquires_stale_redial, 1, "stale 一次性重拨");
+    assert_eq!(snap.acquires_stale_redial, 1, "stale one-shot redial");
     assert_eq!(
         snap.acquires_hit, 1,
-        "死连接按 hit 弹出（死活由 upgrade 判定）"
+        "dead connection pops as a hit (liveness judged by upgrade)"
     );
-    assert_eq!(snap.acquires_miss, 0, "stale_redial 独立计数不撞 miss");
-    assert_eq!(snap.dials_foreground_ok, 1, "重拨 = 前台新拨");
-    assert_eq!(snap.dials_warm_ok, 1, "预置 = warm 拨号");
+    assert_eq!(
+        snap.acquires_miss, 0,
+        "stale_redial counts separately, never collides with miss"
+    );
+    assert_eq!(
+        snap.dials_foreground_ok, 1,
+        "redial = fresh foreground dial"
+    );
+    assert_eq!(snap.dials_warm_ok, 1, "prewarm = warm dial");
 
-    // 仅重拨后的活连接完成 upgrade + 请求头;path 缺省归一为 "/"
+    // only the live post-redial connection completes upgrade + request header; default path normalizes to "/"
     assert_eq!(
         hashes.lock().expect("hashes lock").len(),
         1,
-        "死连接不应产生请求头"
+        "the dead connection must not produce a request header"
     );
     assert_eq!(path_slot.lock().expect("path lock").as_str(), "/");
 }
 
 // ---------- Trojan over gRPC ----------
 
-/// mock trojan-grpc TLS 服务端：TLS accept → h2 握手 → 校验
-/// POST /{svc}/Tun + te: trailers + content-type: application/grpc → 回 200
-/// → 首条 gRPC 消息应为完整 trojan 请求头（56 hex + CRLF + 寻址 + CRLF）
-/// → 后续消息逐条 echo 至 EOS，回 EOS 收尾。返回（地址，hash 集，见到的路径）。
+/// mock trojan-grpc TLS server: TLS accept -> h2 handshake -> validate
+/// POST /{svc}/Tun + te: trailers + content-type: application/grpc -> reply 200
+/// -> the first gRPC message must be a complete trojan request header (56 hex + CRLF +
+/// addressing + CRLF) -> subsequent messages echoed one by one until EOS, closed with EOS.
+/// Returns (address, hash set, seen path).
 #[allow(clippy::type_complexity)]
 async fn spawn_trojan_grpc_tls_server() -> (
     std::net::SocketAddr,
@@ -669,25 +709,25 @@ async fn spawn_trojan_grpc_tls_server() -> (
     Arc<std::sync::Mutex<String>>,
 ) {
     let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen self-sign");
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
-    let key =
-        rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+            .expect("cert PEM parse");
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .expect("private key read");
 
     let provider = rillane_tls_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol versions");
     let config = Arc::new(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配"),
+            .expect("server cert assembly"),
     );
     let acceptor = TlsAcceptor::from(config);
 
@@ -719,9 +759,10 @@ async fn spawn_trojan_grpc_tls_server() -> (
                         Ok(v) => v,
                         Err(_) => return,
                     };
-                    // h2 连接驱动须留在 accept 循环所在任务：await body.data()
-                    // 期间若无人推进连接，socket 不再被读、双向挂死；per-stream
-                    // 处理独立 spawn，流操作由连接任务唤醒
+                    // h2 connection driving must stay in the task owning the accept loop: while
+                    // awaiting body.data(), if nobody drives the connection the socket stops
+                    // being read and both directions hang; per-stream handling spawns
+                    // independently, stream ops woken by the connection task
                     let hashes_task = hashes_task.clone();
                     let path_task = path_task.clone();
                     tokio::spawn(async move {
@@ -740,7 +781,7 @@ async fn spawn_trojan_grpc_tls_server() -> (
                             .unwrap();
                         let mut stream = respond.send_response(response, false).unwrap();
 
-                        // 重组 gRPC 消息（5B 前缀：旗标 + BE 长度）
+                        // reassemble gRPC messages (5B prefix: flag + BE length)
                         let mut body = req.into_body();
                         let mut buf: Vec<u8> = Vec::new();
                         let mut first = true;
@@ -772,16 +813,20 @@ async fn spawn_trojan_grpc_tls_server() -> (
                                 Some(m) => {
                                     if first {
                                         first = false;
-                                        // 首条消息 = trojan 请求头
-                                        assert!(m.len() >= 56, "请求头长度: {}", m.len());
+                                        // first message = trojan request header
+                                        assert!(
+                                            m.len() >= 56,
+                                            "request header length: {}",
+                                            m.len()
+                                        );
                                         let hash = String::from_utf8_lossy(&m[..56]).to_string();
                                         assert!(
                                             hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                                            "trojan 请求头应 56 位 hex：{hash}"
+                                            "trojan request header must be 56 hex chars: {hash}"
                                         );
                                         hashes_task.lock().expect("hashes lock").push(hash);
                                     } else if !m.is_empty() {
-                                        // 数据消息 echo（回 5B 前缀帧）
+                                        // data message echo (reply with a 5B-prefixed frame)
                                         let mut f = Vec::with_capacity(5 + m.len());
                                         f.push(0u8);
                                         f.extend_from_slice(&(m.len() as u32).to_be_bytes());
@@ -800,8 +845,8 @@ async fn spawn_trojan_grpc_tls_server() -> (
     (addr, hashes, path_slot)
 }
 
-/// Trojan over gRPC（inline 路径）：TLS + ALPN h2 隧道、请求头在首条消息、
-/// echo 往返、客户端半关 → EOS 传播收尾。
+/// Trojan over gRPC (inline path): TLS + ALPN h2 tunnel, request header in the first message,
+/// echo roundtrip, client half-close -> EOS propagation finish.
 #[tokio::test]
 async fn trojan_grpc_inline_roundtrip_request_in_first_message() {
     let (addr, hashes, path_slot) = spawn_trojan_grpc_tls_server().await;
@@ -827,24 +872,24 @@ async fn trojan_grpc_inline_roundtrip_request_in_first_message() {
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let payload = b"trojan-grpc-echo";
     let report = roundtrip_and_finish(client, handle, payload).await;
-    assert_eq!(report.upstream, payload.len() as u64, "上行计数");
-    assert_eq!(report.downstream, payload.len() as u64, "下行计数");
+    assert_eq!(report.upstream, payload.len() as u64, "uplink count");
+    assert_eq!(report.downstream, payload.len() as u64, "downlink count");
 
     wait_until(|| !path_slot.lock().expect("path lock").is_empty()).await;
     assert_eq!(
         path_slot.lock().expect("path lock").as_str(),
         "/grpc-echo/Tun",
-        "gRPC 隧道路径 = /service/Tun"
+        "gRPC tunnel path = /service/Tun"
     );
     let hs = hashes.lock().expect("hashes lock");
-    assert_eq!(hs.len(), 1, "应恰好一条请求头");
+    assert_eq!(hs.len(), 1, "exactly one request header expected");
 }
 
 // ---------- VLESS over h2 ----------
 
-/// mock vless-h2 TLS 服务端：TLS accept → h2 握手 → 校验 POST path → 回 200
-/// → 先发 2B 应答头（ver+optlen=0），随后裸字节流原样 echo 至 EOS、回 EOS
-/// 收尾。返回（地址，上行原始捕获，见到的路径）。
+/// mock vless-h2 TLS server: TLS accept -> h2 handshake -> validate POST path -> reply 200
+/// -> first send a 2B response header (ver+optlen=0), then echo the raw byte stream verbatim
+/// until EOS and finish with EOS. Returns (address, raw uplink capture, seen path).
 #[allow(clippy::type_complexity)]
 async fn spawn_vless_h2_tls_server() -> (
     std::net::SocketAddr,
@@ -852,25 +897,25 @@ async fn spawn_vless_h2_tls_server() -> (
     Arc<std::sync::Mutex<String>>,
 ) {
     let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen self-sign");
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
-    let key =
-        rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+            .expect("cert PEM parse");
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .expect("private key read");
 
     let provider = rillane_tls_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol versions");
     let config = Arc::new(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配"),
+            .expect("server cert assembly"),
     );
     let acceptor = TlsAcceptor::from(config);
 
@@ -902,9 +947,10 @@ async fn spawn_vless_h2_tls_server() -> (
                         Ok(v) => v,
                         Err(_) => return,
                     };
-                    // h2 连接驱动须留在 accept 循环所在任务：await body.data()
-                    // 期间若无人推进连接，socket 不再被读、双向挂死；per-stream
-                    // 处理独立 spawn，流操作由连接任务唤醒
+                    // h2 connection driving must stay in the task owning the accept loop: while
+                    // awaiting body.data(), if nobody drives the connection the socket stops
+                    // being read and both directions hang; per-stream handling spawns
+                    // independently, stream ops woken by the connection task
                     let captured_task = captured_task.clone();
                     let path_task = path_task.clone();
                     tokio::spawn(async move {
@@ -912,13 +958,14 @@ async fn spawn_vless_h2_tls_server() -> (
                         *path_task.lock().expect("path lock") = req.uri().path().to_string();
                         let response = http::Response::builder().status(200).body(()).unwrap();
                         let mut stream = respond.send_response(response, false).unwrap();
-                        // vless 应答头：ver + optlen（opt 为空）
+                        // vless response header: ver + optlen (empty opt)
                         stream
                             .send_data(bytes::Bytes::from_static(&[0u8, 0u8]), false)
                             .unwrap();
                         let mut body = req.into_body();
-                        // 首块含 vless 请求头（头不回显，trojan-grpc mock 同款
-                        // 语义）；头长按寻址形从首块自解析
+                        // the first chunk carries the vless request header (the header is not
+                        // echoed back, same semantics as the trojan-grpc mock); header length
+                        // self-parsed from the first chunk per addressing shape
                         let mut hdr_skip: Option<usize> = Some(0);
                         loop {
                             match body.data().await {
@@ -935,11 +982,11 @@ async fn spawn_vless_h2_tls_server() -> (
                                     let data: &[u8] = match hdr_skip.take() {
                                         Some(0) => {
                                             let hlen = match chunk[21] {
-                                                // atype 用 xray 值：1=IPv4 2=域名 3=IPv6
+                                                // atype uses xray values: 1=IPv4 2=domain 3=IPv6
                                                 0x01 => 22 + 4,
                                                 0x02 => 23 + chunk[22] as usize,
                                                 0x03 => 22 + 16,
-                                                other => panic!("未知 atyp: {other}"),
+                                                other => panic!("unknown atyp: {other}"),
                                             };
                                             &chunk[hlen.min(chunk.len())..]
                                         }
@@ -964,8 +1011,9 @@ async fn spawn_vless_h2_tls_server() -> (
     (addr, captured, path_slot)
 }
 
-/// VLESS over h2（inline 路径）：TLS + ALPN h2 裸流隧道、请求头直写、
-/// 应答头 2B 直读、echo 往返、客户端半关 → EOS 传播收尾。
+/// VLESS over h2 (inline path): TLS + ALPN h2 raw-stream tunnel, request header written
+/// directly, 2B response header read directly, echo roundtrip, client half-close -> EOS
+/// propagation finish.
 #[tokio::test]
 async fn vless_h2_inline_roundtrip_raw_stream() {
     let (addr, captured, path_slot) = spawn_vless_h2_tls_server().await;
@@ -997,23 +1045,23 @@ async fn vless_h2_inline_roundtrip_raw_stream() {
     let handle = tokio::spawn(async move { connector.forward(flow).await });
     let payload = b"vless-h2-echo";
     let report = roundtrip_and_finish(client, handle, payload).await;
-    assert_eq!(report.upstream, payload.len() as u64, "上行计数");
-    assert_eq!(report.downstream, payload.len() as u64, "下行计数");
+    assert_eq!(report.upstream, payload.len() as u64, "uplink count");
+    assert_eq!(report.downstream, payload.len() as u64, "downlink count");
 
     wait_until(|| !path_slot.lock().expect("path lock").is_empty()).await;
     assert_eq!(
         path_slot.lock().expect("path lock").as_str(),
         "/h2-echo",
-        "h2 隧道路径取 h2-opts/path 配置"
+        "h2 tunnel path comes from the h2-opts/path config"
     );
 
-    // 请求头语义：ver=0、uuid 16B、optlen=0、cmd=TCP、端口 443（域寻址）
+    // request header semantics: ver=0, uuid 16B, optlen=0, cmd=TCP, port 443 (domain addressing)
     let cap = captured.lock().expect("capture lock");
-    assert!(cap.len() >= 21, "捕获长度: {}", cap.len());
-    assert_eq!(cap[0], 0x00, "version 字节");
+    assert!(cap.len() >= 21, "captured length: {}", cap.len());
+    assert_eq!(cap[0], 0x00, "version byte");
     let uuid = uuid::Uuid::parse_str("b831381d-6324-4d2a-b1e7-1bf75a1db7b3").unwrap();
-    assert_eq!(&cap[1..17], uuid.as_bytes(), "uuid 字节");
+    assert_eq!(&cap[1..17], uuid.as_bytes(), "uuid bytes");
     assert_eq!(cap[17], 0x00, "optlen");
     assert_eq!(cap[18], 0x01, "cmd=TCP");
-    assert_eq!(&cap[19..21], &443u16.to_be_bytes(), "目标端口 BE");
+    assert_eq!(&cap[19..21], &443u16.to_be_bytes(), "target port BE");
 }

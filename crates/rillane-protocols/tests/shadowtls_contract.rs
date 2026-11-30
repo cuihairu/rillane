@@ -1,17 +1,19 @@
-//! RIL-110 ShadowTLS v2 载具契约（真实对端，全链回环）。
+//! RIL-110 ShadowTLS v2 carrier contract (real peer, full-chain loopback).
 //!
-//! 台架：rcgen 自签伪装站点（rustls acceptor + TLS 回声）+ ShadowTlsIngress
-//! （v2 挑战响应切换）+ 真实 ShadowsocksIngress 内层面 + 真 TCP 回声上游；
-//! 客户端用 crate 出站面 ShadowsocksShadowTlsConnector。验收面：
-//! 成功——SS over shadow-tls v2 全链往返（挑战命中切换）+ FlowReport 字节
-//!       + 载具 router/output 零经手（无寻址面组合边界）；
-//! 失败——错载具口令：TLS 握手照常成功（主动探测防御形态），内层 SS 面
-//!       零流量，连接自然收束；
-//! 无辜访客——不带 shadowtls 包装的裸 TLS 访客经载具与伪装站点端到端
-//!       往返（主动探测防御的核心承诺）；
-//! 主动探测——真 TLS 会话后灌伪挑战记录：不劫持（内层面零流量）、
-//!       载具保持中继不悬挂（访客随伪装站点收束）；
-//! 取消/资源释放——中途丢弃客户端，伪装站点与内层出口在途连接归零。
+//! Rig: rcgen self-signed camo site (rustls acceptor + TLS echo) + ShadowTlsIngress
+//! (v2 challenge-response switching) + real ShadowsocksIngress inner face + real TCP echo
+//! upstream; the client uses the crate's outbound surface ShadowsocksShadowTlsConnector.
+//! Acceptance surfaces:
+//! Success - SS over shadow-tls v2 full-chain roundtrip (challenge hit switches) + FlowReport
+//!       byte counts + carrier router/output untouched (no address face composition boundary);
+//! Failure - wrong carrier password: the TLS handshake still succeeds (active-probe defense
+//!       posture), the inner SS face sees zero traffic, the connection closes naturally;
+//! Innocent visitor - a bare TLS visitor without shadowtls wrapping roundtrips end-to-end
+//!       through the carrier and camo site (the core promise of active-probe defense);
+//! Active probe - feed fake challenge records after a real TLS session: no hijack (zero inner
+//!       traffic), the carrier keeps relaying without hanging (visitor closes with the camo site);
+//! Cancellation/resource release - drop the client mid-stream, in-flight connections to the camo
+//!       site and inner egress drop to zero.
 
 use std::{
     net::SocketAddr,
@@ -43,7 +45,7 @@ const SS_PASSWORD: &str = "inner-ss-password";
 const CARRIER_PASSWORD: &str = "carrier-password";
 const PAYLOAD_LEN: usize = 4096;
 
-// ---------- 共享台架 ----------
+// ---------- Shared rig ----------
 
 fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -51,13 +53,13 @@ fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     rustls::crypto::CryptoProvider::get_default()
-        .expect("provider 已安装")
+        .expect("provider installed")
         .clone()
 }
 
-/// 占位 127.0.0.1:0 摘一个空闲端口（listener 在各面内部持有）
+/// Reserve a free port via 127.0.0.1:0 (listeners are held internally by each surface)
 fn reserve_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("占位绑定");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("placeholder bind");
     let port = l.local_addr().unwrap().port();
     drop(l);
     port
@@ -71,14 +73,14 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration, what: &str) {
         }
         sleep(Duration::from_millis(20)).await;
     }
-    panic!("条件在 {limit:?} 内未达成: {what}");
+    panic!("condition not met within {limit:?}: {what}");
 }
 
-/// 真 TCP 回声上游（内层 SS 面的数据终点）
+/// Real TCP echo upstream (the data endpoint of the inner SS face)
 async fn spawn_tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("回声 TCP 绑定");
+        .expect("echo TCP bind");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -94,34 +96,34 @@ async fn spawn_tcp_echo() -> SocketAddr {
     addr
 }
 
-/// 伪装站点：rcgen 自签（CAMO_DOMAIN）+ rustls acceptor + TLS 回声；
-/// 计在途连接数（资源释放验收）
+/// Camo site: rcgen self-signed (CAMO_DOMAIN) + rustls acceptor + TLS echo;
+/// counts in-flight connections (for the resource-release check)
 struct CamoState {
     conns: AtomicUsize,
 }
 
 async fn spawn_camo_tls_echo() -> (SocketAddr, Arc<CamoState>) {
-    let certified =
-        rcgen::generate_simple_self_signed(vec![CAMO_DOMAIN.to_string()]).expect("rcgen 自签");
+    let certified = rcgen::generate_simple_self_signed(vec![CAMO_DOMAIN.to_string()])
+        .expect("rcgen self-signed cert");
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(certified.cert.pem().as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
+            .expect("certificate PEM parse");
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
         certified.key_pair.serialize_pem().as_bytes(),
     )
-    .expect("私钥读取");
+    .expect("private key read");
     let config = rustls::ServerConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
-        .expect("协议版本")
+        .expect("protocol versions")
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .expect("伪装站点证书装配");
+        .expect("camo site certificate setup");
     let acceptor = TlsAcceptor::from(Arc::new(config));
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("伪装站点 bind");
+        .expect("camo site bind");
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(CamoState {
         conns: AtomicUsize::new(0),
@@ -148,7 +150,7 @@ async fn spawn_camo_tls_echo() -> (SocketAddr, Arc<CamoState>) {
     (addr, state)
 }
 
-/// 内层 SS 面的路由记录器（流量计数；直连决策）
+/// Routing recorder for the inner SS face (flow count; direct decision)
 struct RecordingRouter {
     flows: AtomicUsize,
 }
@@ -173,7 +175,8 @@ impl FlowRouter for RecordingRouter {
     }
 }
 
-/// 内层 SS 面的回声出口：连真回声服务双向搬运并计量（在途连接数供释放验收）
+/// Echo output for the inner SS face: connects to a real echo service and relays both ways with
+/// metering (in-flight count is used for the release check)
 struct EchoOutput {
     addr: SocketAddr,
     active: AtomicUsize,
@@ -203,7 +206,8 @@ impl FlowOutput for EchoOutput {
     }
 }
 
-/// 载具无寻址面：run 的 router/output 不得经手（调用即计数，测试断言为零）
+/// Carrier addressless face: run's router/output must not be touched (each call counts, the
+/// test asserts zero)
 #[derive(Default)]
 struct CountingFace {
     calls: AtomicUsize,
@@ -231,7 +235,7 @@ impl FlowOutput for CountingFace {
     }
 }
 
-/// 全链台架：真 TCP 回声 ← 内层 SS 入口 ← ShadowTLS 载具 ← 伪装站点 TLS 回声
+/// Full-chain rig: real TCP echo <- inner SS ingress <- ShadowTLS carrier <- camo site TLS echo
 struct Rig {
     carrier_addr: SocketAddr,
     ss_router: Arc<RecordingRouter>,
@@ -248,7 +252,7 @@ async fn start_rig() -> Rig {
     });
     let (camo_addr, camo) = spawn_camo_tls_echo().await;
 
-    // 内层 SS 入口（TCP 面）
+    // Inner SS ingress (TCP side)
     let ss_port = reserve_port();
     let ss_router = Arc::new(RecordingRouter {
         flows: AtomicUsize::new(0),
@@ -261,13 +265,13 @@ async fn start_rig() -> Rig {
         None,
         None,
     )
-    .expect("内层 SS 入口装配");
+    .expect("inner SS ingress setup");
     tokio::spawn(Arc::new(ss).run(
         ss_router.clone() as Arc<dyn FlowRouter>,
         echo_out.clone() as Arc<dyn FlowOutput>,
     ));
 
-    // ShadowTLS 载具入口：握手站点 = 伪装站点，数据服务器 = 内层 SS 入口
+    // ShadowTLS carrier ingress: handshake site = camo site, data server = inner SS ingress
     let carrier_port = reserve_port();
     let carrier = ShadowTlsIngress::new(
         "stls-in".into(),
@@ -276,7 +280,7 @@ async fn start_rig() -> Rig {
         camo_addr.to_string(),
         format!("127.0.0.1:{ss_port}"),
     )
-    .expect("载具装配");
+    .expect("carrier setup");
     let carrier_face = Arc::new(CountingFace::default());
     tokio::spawn(Arc::new(carrier).run(
         carrier_face.clone() as Arc<dyn FlowRouter>,
@@ -293,7 +297,7 @@ async fn start_rig() -> Rig {
     }
 }
 
-/// SS over shadow-tls 客户端出站面（skip_cert_verify = 台架自签证书）
+/// SS over shadow-tls client outbound surface (skip_cert_verify = rig's self-signed cert)
 fn carrier_client(addr: SocketAddr, carrier_password: &str) -> Arc<ShadowsocksShadowTlsConnector> {
     Arc::new(
         ShadowsocksShadowTlsConnector::new(
@@ -305,11 +309,11 @@ fn carrier_client(addr: SocketAddr, carrier_password: &str) -> Arc<ShadowsocksSh
             METHOD.into(),
             SS_PASSWORD.into(),
         )
-        .expect("客户端装配"),
+        .expect("client setup"),
     )
 }
 
-/// duplex 客户端半边 + Flow（io 为出口侧；与 anytls_contract 同法）
+/// duplex client half + Flow (io is the outbound side; same approach as anytls_contract)
 fn make_flow() -> (Flow, tokio::io::DuplexStream) {
     let (client, outbound_side) = tokio::io::duplex(64 * 1024);
     let flow = Flow {
@@ -325,7 +329,7 @@ fn make_flow() -> (Flow, tokio::io::DuplexStream) {
     (flow, client)
 }
 
-/// 无辜访客（裸 rustls，无 shadowtls 包装）的放行验证器
+/// Pass-all verifier for the innocent visitor (bare rustls, no shadowtls wrapping)
 #[derive(Debug)]
 struct AcceptAll;
 impl rustls::client::danger::ServerCertVerifier for AcceptAll {
@@ -363,14 +367,14 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAll {
 fn innocent_connector() -> TlsConnector {
     let crypto = rustls::ClientConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()
-        .expect("协议版本")
+        .expect("protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAll))
         .with_no_client_auth();
     TlsConnector::from(Arc::new(crypto))
 }
 
-// ---------- 成功面：SS over shadow-tls 全链往返 + 统计 ----------
+// ---------- Success: SS over shadow-tls full-chain roundtrip + stats ----------
 
 #[tokio::test]
 async fn ss_over_shadowtls_roundtrip_with_stats() {
@@ -385,32 +389,40 @@ async fn ss_over_shadowtls_roundtrip_with_stats() {
 
     let mut payload = vec![0u8; PAYLOAD_LEN];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut payload);
-    client_half.write_all(&payload).await.expect("上行写入");
+    client_half.write_all(&payload).await.expect("uplink write");
     let mut got = vec![0u8; payload.len()];
     timeout(Duration::from_secs(5), client_half.read_exact(&mut got))
         .await
-        .expect("回声超时")
-        .expect("回声读取");
-    assert_eq!(got, payload, "全链往返字节一致");
+        .expect("echo timeout")
+        .expect("echo read");
+    assert_eq!(got, payload, "full-chain roundtrip bytes match");
 
-    // 收束客户端半边：copy_bidirectional 见 EOF 后 forward 才返回
+    // Close the client half: forward only returns after copy_bidirectional sees EOF
     drop(client_half);
     let report = timeout(Duration::from_secs(10), handle)
         .await
-        .expect("forward 收束超时")
-        .expect("forward 任务")
-        .expect("forward 成功");
-    assert_eq!(report.upstream, payload.len() as u64, "上行统计字节");
-    assert_eq!(report.downstream, payload.len() as u64, "下行统计字节");
-    assert_eq!(rig.ss_router.flow_count(), 1, "内层 SS 面恰一流量");
+        .expect("forward close timeout")
+        .expect("forward task")
+        .expect("forward success");
+    assert_eq!(report.upstream, payload.len() as u64, "uplink stats bytes");
+    assert_eq!(
+        report.downstream,
+        payload.len() as u64,
+        "downlink stats bytes"
+    );
+    assert_eq!(
+        rig.ss_router.flow_count(),
+        1,
+        "inner SS face sees exactly one flow"
+    );
     assert_eq!(
         rig.carrier_face.calls.load(Ordering::SeqCst),
         0,
-        "载具无寻址面：router/output 不得经手"
+        "carrier has no address face: router/output must not be touched"
     );
 }
 
-// ---------- 失败面：错载具口令 → 无辜中继、内层面零流量 ----------
+// ---------- Failure: wrong carrier password -> innocent relay, zero inner traffic ----------
 
 #[tokio::test]
 async fn wrong_carrier_password_keeps_inner_silent() {
@@ -423,88 +435,103 @@ async fn wrong_carrier_password_keeps_inner_silent() {
         async move { conn.forward(flow).await }
     });
 
-    // TLS 握手经载具照常完成（挑战属切换面，不属握手面）——此处若握手
-    // 失败说明载具把无辜形态掐死，直接暴露
+    // The TLS handshake still completes through the carrier (the challenge belongs to the
+    // switching face, not the handshake face) - a handshake failure here would mean the
+    // carrier kills the innocent posture and is directly exposed
     for _ in 0..8 {
         client_half
             .write_all(&[0xAB; PAYLOAD_LEN])
             .await
-            .expect("灌数");
+            .expect("inject bytes");
     }
 
-    // 载具对错口令记录转入无辜中继 → 全部落到伪装站点 → 伪装站点解密
-    // 失败收束 → 载具中继随对端收束（forward 自然返回，不悬挂）
+    // A wrong password is logged by the carrier and switched to the innocent relay -> everything
+    // lands on the camo site -> camo decryption fails and closes -> the carrier relay closes with
+    // its peer (forward returns naturally, no hang)
     let _ = timeout(Duration::from_secs(10), handle)
         .await
-        .expect("forward 未收束（无辜中继不得悬挂）");
+        .expect("forward did not close (innocent relay must not hang)");
     assert_eq!(
         rig.ss_router.flow_count(),
         0,
-        "错口令不得切换：内层 SS 面零流量"
+        "wrong password must not switch: inner SS face sees zero traffic"
     );
 }
 
-// ---------- 无辜访客：裸 TLS 经载具与伪装站点端到端 ----------
+// ---------- Innocent visitor: bare TLS reaches the camo site end-to-end ----------
 
 #[tokio::test]
 async fn innocent_tls_visitor_reaches_handshake_site() {
     let rig = start_rig().await;
     let connector = innocent_connector();
-    let tcp = TcpStream::connect(rig.carrier_addr).await.expect("连载具");
-    let mut tls = connector
-        .connect(CAMO_DOMAIN.try_into().expect("SNI 名"), tcp)
+    let tcp = TcpStream::connect(rig.carrier_addr)
         .await
-        .expect("无辜访客 TLS 握手经载具照常成功");
+        .expect("connect to carrier");
+    let mut tls = connector
+        .connect(CAMO_DOMAIN.try_into().expect("SNI name"), tcp)
+        .await
+        .expect("innocent visitor TLS handshake through carrier succeeds as usual");
 
-    // 真会话应用数据经载具往返（前几条记录走挑战比对旁路，>3 条后走
-    // 无辜中继——两条路径都须是纯中继语义）
+    // Real-session application data roundtrips through the carrier (the first few records take
+    // the challenge-comparison bypass, after >3 records the innocent relay - both paths must be
+    // pure relay semantics)
     for i in 0..5u8 {
         let msg = format!("innocent-ping-{i}");
-        tls.write_all(msg.as_bytes()).await.expect("无辜访客上行");
+        tls.write_all(msg.as_bytes())
+            .await
+            .expect("innocent visitor uplink");
         let mut got = vec![0u8; msg.len()];
         timeout(Duration::from_secs(5), tls.read_exact(&mut got))
             .await
-            .expect("无辜访客回声超时")
-            .expect("无辜访客回声读取");
+            .expect("innocent visitor echo timeout")
+            .expect("innocent visitor echo read");
         assert_eq!(got, msg.as_bytes());
     }
-    assert_eq!(rig.ss_router.flow_count(), 0, "无辜访客不得触达内层 SS 面");
+    assert_eq!(
+        rig.ss_router.flow_count(),
+        0,
+        "innocent visitor must not reach the inner SS face"
+    );
 }
 
-// ---------- 主动探测：伪挑战记录不劫持、中继不悬挂 ----------
+// ---------- Active probe: bogus challenge records do not hijack or hang ----------
 
 #[tokio::test]
 async fn bogus_challenge_records_never_hijack() {
     let rig = start_rig().await;
     let connector = innocent_connector();
-    let tcp = TcpStream::connect(rig.carrier_addr).await.expect("连载具");
-    let tls = connector
-        .connect(CAMO_DOMAIN.try_into().expect("SNI 名"), tcp)
+    let tcp = TcpStream::connect(rig.carrier_addr)
         .await
-        .expect("真 TLS 握手经载具照常成功");
+        .expect("connect to carrier");
+    let tls = connector
+        .connect(CAMO_DOMAIN.try_into().expect("SNI name"), tcp)
+        .await
+        .expect("real TLS handshake through carrier succeeds as usual");
 
-    // 收回裸流（会话弃用）：裸灌 4 条形状合法、挑战恒错的伪记录
+    // Reclaim the bare stream (session discarded): raw-inject four well-formed records with
+    // always-wrong challenges
     let (mut sock, _session) = tls.into_inner();
     for i in 0..4u8 {
         let mut rec = vec![0x17, 0x03, 0x03, 0x00, 8];
         rec.extend_from_slice(&[i.wrapping_add(0x80); 8]);
-        sock.write_all(&rec).await.ok(); // 伪装站点可能先行收束，写失败容忍
+        sock.write_all(&rec).await.ok(); // the camo site may close first; tolerate write failure
     }
 
-    // 载具保持中继：伪装站点的告警/收束字节回传且 EOF（不劫持不悬挂）
+    // The carrier keeps relaying: the camo site's alert/close bytes come back and EOF (no hijack,
+    // no hang)
     let mut got = Vec::new();
     timeout(Duration::from_secs(5), sock.read_to_end(&mut got))
         .await
-        .expect("载具收束超时（主动探测不得悬挂）")
-        .expect("读取收束");
+        .expect("carrier close timeout (active probe must not hang)")
+        .expect("read close");
     assert_eq!(
         rig.ss_router.flow_count(),
         0,
-        "伪挑战不得劫持：内层 SS 面零流量"
+        "bogus challenges must not hijack: inner SS face sees zero traffic"
     );
 }
 
-// ---------- 取消/资源释放：中途丢弃客户端 ----------
+// ---------- Cancellation/resource release: drop the client mid-stream ----------
 
 #[tokio::test]
 async fn drop_mid_stream_releases_sockets() {
@@ -517,34 +544,35 @@ async fn drop_mid_stream_releases_sockets() {
         async move { conn.forward(flow).await }
     });
 
-    // 先注一针探针触发挑战切换（切换由数据驱动），等内层 SS 面见流量
+    // Inject one probe to trigger challenge switching (switching is data-driven), wait for the
+    // inner SS face to see traffic
     let mut client_half = client_half;
-    client_half.write_all(b"probe").await.expect("探针写入");
+    client_half.write_all(b"probe").await.expect("probe write");
     wait_for(
         || rig.ss_router.flow_count() == 1,
         Duration::from_secs(5),
-        "切换完成（内层 SS 面见流量）",
+        "switch complete (inner SS face sees traffic)",
     )
     .await;
 
-    // 切换后在途注水并立刻丢弃客户端半边（在途取消）
+    // After switching, inject in-flight bytes and immediately drop the client half (cancel in flight)
     let _ = client_half.write_all(&[0x11; 65536]).await;
     drop(client_half);
     drop(conn);
     let _ = timeout(Duration::from_secs(5), handle)
         .await
-        .expect("forward 收束超时");
+        .expect("forward close timeout");
 
     wait_for(
         || rig.echo_out.active() == 0,
         Duration::from_secs(5),
-        "内层出口在途归零",
+        "inner egress in-flight count back to zero",
     )
     .await;
     wait_for(
         || rig.camo.conns.load(Ordering::SeqCst) == 0,
         Duration::from_secs(5),
-        "伪装站点在途归零",
+        "camo site in-flight count back to zero",
     )
     .await;
 }

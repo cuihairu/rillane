@@ -1,20 +1,24 @@
-//! RIL-122 OpenVPN 出口面验收。
+//! RIL-122 OpenVPN egress acceptance.
 //!
-//! 镜像对端 = 进程内 corevpn-protocol 0.6.0 服务端角色（载具
-//! `ProtocolSession::new_server` + `TlsHandler` + rcgen 自签 CA），实现
-//! HARD_RESET_V2 → TLS 握手 → KeyMethodV2（服务端格式，无 pre_master）→
-//! PUSH_REPLY → PRF 数据通道密钥派生（服务端向，install_keys(true)）；数据面
-//! = UDP 数据通道加密 IP 包骑一个用户态 smoltcp 监听栈（镜像侧回环——客户
-//! 端栈与镜像栈经数据通道互换 IP 包，镜像监听端口并原样回显）。线格式钉定
-//! 自 corevpn-protocol 0.6.0（见 docs/protocol-backends.md#openvpn）。
+//! Mirror peer = in-process corevpn-protocol 0.6.0 server role (vehicle
+//! `ProtocolSession::new_server` + `TlsHandler` + rcgen self-signed CA),
+//! implementing HARD_RESET_V2 -> TLS handshake -> KeyMethodV2 (server format,
+//! no pre_master) -> PUSH_REPLY -> PRF data-channel key derivation (server
+//! direction, install_keys(true)); the data plane is UDP data-channel-encrypted
+//! IP packets riding a user-space smoltcp listener stack (mirror-side loopback -
+//! the client stack and the mirror stack exchange IP packets over the data
+//! channel, the mirror listens on a port and echoes verbatim). The wire format
+//! is pinned to corevpn-protocol 0.6.0 (see docs/protocol-backends.md#openvpn).
 //!
-//! 验收面：成功（镜像栈与客户端栈握手 + 回显 + 统计可观测 + 会话共享——
-//! 两条流共一条隧道）、失败（CA/证书缺失具名）、取消（流中途丢弃 →
-//! forward 收束）、平台旁路（UDP 应用面具名拒绝）。
+//! Acceptance coverage: success (mirror and client stacks handshake + echo +
+//! observable stats + session sharing - two flows over one tunnel), failure
+//! (missing CA/certificate named), cancellation (flow dropped mid-flight ->
+//! forward winds down), platform bypass (UDP application plane named-refused).
 //!
-//! 真机交叉面：本席 apt openvpn 2.7.0 真实对端（/home/cui/ovpnsrv，
-//! 127.0.0.1:21194）见 `real_peer_openvpn_2_7_roundtrip`（`#[ignore]`，
-//! 本地手动验收用——sudo 服务，CI 不跑）。
+//! Real-peer cross-check: this seat's apt openvpn 2.7.0 real peer
+//! (/home/cui/ovpnsrv, 127.0.0.1:21194) is in
+//! `real_peer_openvpn_2_7_roundtrip` (`#[ignore]`; for local manual acceptance
+//! only - sudo service, not run in CI).
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -40,9 +44,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
 
-// ---------------- 测试脚手架 ----------------
+// ---------------- Test scaffolding ----------------
 
-/// 进程级 rustls 提供者（fork 版要求显式 install_default）。
+/// Process-level rustls provider (the fork requires an explicit install_default).
 fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -86,26 +90,29 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     cond()
 }
 
-/// OpenVPN PING 魔术载荷（与连接器同值；收到即原样回，不入栈）。
+/// OpenVPN PING magic payload (same value as the connector; echoed verbatim on
+/// receipt, never entering the stack).
 const PING_PAYLOAD: [u8; 16] = [
     0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
 ];
 
-/// rcgen 自签 CA（is_ca=true——载具根库 `RootCertStore::add` 要求 CA 位）。
-/// 返回 (cert_pem, key_pem)。同一 CA 兼作镜像服务端证书与客户端证书
-/// （服务端 with_no_client_auth、客户端核验器放宽——均不校链）。
+/// rcgen self-signed CA (is_ca=true - the vehicle root store's
+/// `RootCertStore::add` requires the CA bit). Returns (cert_pem, key_pem). The
+/// same CA doubles as the mirror server certificate and the client certificate
+/// (server uses with_no_client_auth, the client verifier is relaxed - neither
+/// checks the chain).
 fn mirror_ca_certs() -> (String, String) {
     let mut params =
-        rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("rcgen 参数");
+        rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("rcgen params");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key_pair = rcgen::KeyPair::generate().expect("CA 密钥");
-    let cert = params.self_signed(&key_pair).expect("CA 自签");
+    let key_pair = rcgen::KeyPair::generate().expect("CA key");
+    let cert = params.self_signed(&key_pair).expect("CA self-signing");
     (cert.pem(), key_pair.serialize_pem())
 }
 
-// ---------------- 镜像侧（corevpn 服务端角色 + smoltcp 监听栈） ----------------
+// ---------------- Mirror side (corevpn server role + smoltcp listener stack) ----------------
 
-/// 镜像监听栈 phy（与客户端栈同构：rx/tx 包队列）。
+/// Mirror listener stack phy (isomorphic to the client stack: rx/tx packet queues).
 struct MirrorPhy {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
@@ -180,7 +187,7 @@ struct MirrorInner {
     listen_port: u16,
 }
 
-/// 镜像 smoltcp 监听栈：10.8.0.1/24，监听 echo_port，收数据原样回显。
+/// Mirror smoltcp listener stack: 10.8.0.1/24, listens on echo_port, echoes received data verbatim.
 struct VpnEchoStack {
     inner: StdMutex<MirrorInner>,
     established: AtomicBool,
@@ -209,7 +216,9 @@ impl VpnEchoStack {
             SocketBuffer::new(vec![0u8; buf_size]),
         );
         listener_sock.set_nagle_enabled(false);
-        listener_sock.listen(listen_port).expect("镜像监听端口");
+        listener_sock
+            .listen(listen_port)
+            .expect("mirror listen port");
         let mut sockets = SocketSet::new(vec![]);
         let listener = sockets.add(listener_sock);
         Self {
@@ -300,13 +309,13 @@ impl VpnEchoStack {
     }
 }
 
-/// 镜像观测状态（硬复位次数 + 会话收束）。
+/// Mirror observation state (hard-reset count + session wind-down).
 struct MirrorStats {
-    /// 硬复位次数（观测会话共享：两条流恰 1 次硬复位）
+    /// Hard-reset count (session sharing observed: two flows produce exactly 1 hard reset)
     hard_resets: AtomicU64,
-    /// 会话建立（密钥安装完成）
+    /// Session established (key installation complete)
     established: AtomicBool,
-    /// 会话终止（错误/对端断开）
+    /// Session terminated (error/peer disconnect)
     down: AtomicBool,
 }
 
@@ -334,7 +343,7 @@ struct VpnMirror {
 }
 
 impl VpnMirror {
-    /// 补发 ACK 与重传（与连接器同口径）。
+    /// Emit pending ACKs and retransmits (same semantics as the connector).
     fn acks_and_retransmits(session: &mut ProtocolSession) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if session.should_send_ack() {
@@ -348,11 +357,11 @@ impl VpnMirror {
         out
     }
 
-    /// TLS 待发数据收拢成控制包（与连接器 flush_tls 同口径）。
+    /// Collect pending TLS data into control packets (same semantics as the connector's flush_tls).
     fn flush_tls(session: &mut ProtocolSession, tls: &mut TlsHandler) -> Result<Vec<Vec<u8>>> {
         let mut all = Vec::new();
         while tls.wants_write() {
-            match tls.get_outgoing().context("TLS 出包失败")? {
+            match tls.get_outgoing().context("TLS outgoing failed")? {
                 Some(out) => all.extend_from_slice(&out),
                 None => break,
             }
@@ -362,15 +371,18 @@ impl VpnMirror {
         }
         let ctrl = session
             .create_control_packets(Bytes::from(all))
-            .context("控制包构造失败")?;
+            .context("control packet construction failed")?;
         Ok(ctrl.into_iter().map(|b| b.to_vec()).collect())
     }
 
-    /// 处理一个 UDP 报文 → 待发报文队列。
+    /// Process one UDP datagram -> queue of packets to send.
     fn handle_packet(&self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
         let mut core = self.inner.lock().unwrap();
         let mut out = Vec::new();
-        let result = core.session.process_packet(data).context("报文处理失败")?;
+        let result = core
+            .session
+            .process_packet(data)
+            .context("packet processing failed")?;
         match result {
             ProcessedPacket::HardReset { .. } => {
                 self.stats.hard_resets.fetch_add(1, Ordering::Relaxed);
@@ -382,13 +394,17 @@ impl VpnMirror {
             ProcessedPacket::TlsData(records) => {
                 core.tls
                     .process_tls_records(records)
-                    .context("TLS 处理失败")?;
-                // 握手完成后收取客户端 KeyMethodV2 明文（跨报文累积）
+                    .context("TLS processing failed")?;
+                // After the handshake completes, collect the client's KeyMethodV2
+                // plaintext (accumulated across datagrams)
                 if core.tls.is_handshake_complete() && core.client_km.is_none() {
                     let mut buf = [0u8; 8192];
                     let mut acc = Vec::new();
                     loop {
-                        let n = core.tls.read_plaintext(&mut buf).context("TLS 读失败")?;
+                        let n = core
+                            .tls
+                            .read_plaintext(&mut buf)
+                            .context("TLS read failed")?;
                         if n == 0 {
                             break;
                         }
@@ -396,7 +412,8 @@ impl VpnMirror {
                     }
                     if let Ok(km) = KeyMethodV2::parse(&acc) {
                         core.client_km = Some(km);
-                        // 服务端密钥交换 + PUSH_REPLY（密钥先装——对端数据先到无 KeyNotAvailable）
+                        // Server key exchange + PUSH_REPLY (install keys first, so
+                        // peer data arriving early doesn't hit KeyNotAvailable)
                         let srv_random1: [u8; 32] = random_bytes();
                         let srv_random2: [u8; 32] = random_bytes();
                         let srv_km = KeyMethodV2 {
@@ -422,15 +439,17 @@ impl VpnMirror {
                         let mut push_text = srv_km.encode(true);
                         push_text.push(0);
                         push_text.extend_from_slice(push.encode().as_bytes());
-                        core.tls.write_plaintext(&push_text).context("TLS 写失败")?;
+                        core.tls
+                            .write_plaintext(&push_text)
+                            .context("TLS write failed")?;
 
-                        // PRF 派生（服务端向：pre_master 来自客户端 KM）
-                        let client_km = core.client_km.as_ref().expect("刚写入");
+                        // PRF derivation (server direction: pre_master comes from the client KM)
+                        let client_km = core.client_km.as_ref().expect("just written");
                         let client_sid = core
                             .session
                             .remote_session_id()
                             .copied()
-                            .context("缺客户端会话 id")?;
+                            .context("missing client session id")?;
                         let server_sid = *core.session.local_session_id();
                         let mut seed1 = Vec::with_capacity(64);
                         seed1.extend_from_slice(&client_km.random1);
@@ -441,7 +460,7 @@ impl VpnMirror {
                             &seed1,
                             48,
                         )
-                        .context("PRF master secret 失败")?;
+                        .context("PRF master secret failed")?;
                         let mut seed2 = Vec::with_capacity(80);
                         seed2.extend_from_slice(&client_km.random2);
                         seed2.extend_from_slice(&srv_random2);
@@ -449,7 +468,7 @@ impl VpnMirror {
                         seed2.extend_from_slice(&server_sid);
                         let key_block =
                             openvpn_prf(&master_secret, b"OpenVPN key expansion", &seed2, 256)
-                                .context("PRF key expansion 失败")?;
+                                .context("PRF key expansion failed")?;
                         let km = KeyMaterial::from_openvpn_key2_block(&key_block);
                         core.session.install_keys(&km, true);
                         core.session.set_state(ProtocolState::Established);
@@ -478,10 +497,13 @@ impl VpnMirror {
         Ok(out)
     }
 
-    /// 出栈 IP 包加密（数据面）。
+    /// Encrypt outbound IP packets (data plane).
     fn encrypt_outbound(&self, pkt: Vec<u8>) -> Result<Vec<u8>> {
         let mut core = self.inner.lock().unwrap();
-        let enc = core.session.encrypt_data(&pkt).context("数据加密失败")?;
+        let enc = core
+            .session
+            .encrypt_data(&pkt)
+            .context("data encryption failed")?;
         Ok(enc.to_vec())
     }
 }
@@ -493,16 +515,18 @@ fn cipher_name(c: CipherSuite) -> &'static str {
     }
 }
 
-/// 启动镜像对端：绑定随机 UDP 端口，返回 (地址, 观测状态, 监听栈)。
+/// Spawn the mirror peer: binds a random UDP port, returns (address, observation state, listener stack).
 async fn spawn_vpn_mirror(echo_port: u16) -> (SocketAddr, Arc<MirrorStats>, Arc<VpnEchoStack>) {
     install_tls_provider();
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("绑定镜像端口");
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("mirror port bind");
     let addr = socket.local_addr().unwrap();
     let (cert_pem, key_pem) = mirror_ca_certs();
-    let certs = load_certs_from_pem(&cert_pem).expect("服务端证书解析");
-    let key = load_key_from_pem(&key_pem).expect("服务端私钥解析");
-    let server_config = create_server_config(certs, key, None).expect("服务端 TLS 配置");
-    let tls = TlsHandler::new(server_config).expect("TLS 处理器");
+    let certs = load_certs_from_pem(&cert_pem).expect("server certificate parsing");
+    let key = load_key_from_pem(&key_pem).expect("server private key parsing");
+    let server_config = create_server_config(certs, key, None).expect("server TLS config");
+    let tls = TlsHandler::new(server_config).expect("TLS handler");
     let cipher = CipherSuite::Aes256Gcm;
     let session = ProtocolSession::new_server(cipher);
     let stats = Arc::new(MirrorStats::default());
@@ -572,7 +596,7 @@ async fn spawn_vpn_mirror(echo_port: u16) -> (SocketAddr, Arc<MirrorStats>, Arc<
     (addr, stats, stack)
 }
 
-/// 连接器（CA + 客户端证书自签 CA 复用）。
+/// Connector (CA reused for both the CA and the client certificate).
 fn connector_at(addr: SocketAddr) -> OpenVpnConnector {
     let (cert_pem, key_pem) = mirror_ca_certs();
     OpenVpnConnector::new(
@@ -586,19 +610,19 @@ fn connector_at(addr: SocketAddr) -> OpenVpnConnector {
         None,
         Some("localhost".into()),
     )
-    .expect("连接器")
+    .expect("connector")
 }
 
-// ---------------- 验收测试 ----------------
+// ---------------- Acceptance tests ----------------
 
-/// 成功 + 统计 + 会话共享：两条 TCP 流经同一镜像隧道回显，FlowReport 可观测。
+/// Success + stats + session sharing: two TCP flows echo over the same mirror tunnel, FlowReport observable.
 #[tokio::test]
 async fn mirror_success_roundtrip_and_stats() {
     let echo_port = 18090;
     let (addr, stats, stack) = spawn_vpn_mirror(echo_port).await;
     let connector = Arc::new(connector_at(addr));
 
-    // 流 1：回显 roundtrip
+    // Flow 1: echo roundtrip
     let (flow, mut client) = tcp_flow("10.8.0.1", echo_port);
     let task = tokio::spawn({
         let c = connector.clone();
@@ -609,33 +633,34 @@ async fn mirror_success_roundtrip_and_stats() {
     let mut buf = vec![0u8; msg.len()];
     let n = timeout(Duration::from_secs(20), client.read_exact(&mut buf))
         .await
-        .expect("回显超时")
-        .expect("读回显");
+        .expect("echo timeout")
+        .expect("echo read");
     assert_eq!(n, msg.len());
-    assert_eq!(&buf, msg, "镜像应原样回显");
+    assert_eq!(&buf, msg, "mirror should echo verbatim");
     drop(client);
 
     let report = timeout(Duration::from_secs(5), task)
         .await
-        .expect("forward 超时")
-        .expect("forward 错误")
-        .expect("forward 失败");
+        .expect("forward timeout")
+        .expect("forward error")
+        .expect("forward failed");
     assert!(
         report.upstream >= msg.len() as u64,
-        "upstream 应计入回显字节：{:?}",
+        "upstream should include echoed bytes: {:?}",
         report
     );
     assert!(
         report.downstream >= msg.len() as u64,
-        "downstream 应计入回显字节：{:?}",
+        "downstream should include echoed bytes: {:?}",
         report
     );
     assert!(
         stats.established.load(Ordering::Acquire),
-        "镜像应安装数据通道密钥"
+        "mirror should have installed data-channel keys"
     );
 
-    // 会话共享：第二条流复用同一隧道（不再硬复位——hard_resets 仍为 1）
+    // Session sharing: the second flow reuses the same tunnel (no more hard
+    // resets - hard_resets stays at 1)
     let (flow2, mut client2) = tcp_flow("10.8.0.1", echo_port);
     let task2 = tokio::spawn({
         let c = connector.clone();
@@ -646,27 +671,31 @@ async fn mirror_success_roundtrip_and_stats() {
     let mut buf2 = vec![0u8; msg2.len()];
     let n2 = timeout(Duration::from_secs(20), client2.read_exact(&mut buf2))
         .await
-        .expect("回显2超时")
-        .expect("读回显2");
+        .expect("echo 2 timeout")
+        .expect("echo 2 read");
     assert_eq!(n2, msg2.len());
-    assert_eq!(&buf2, msg2, "第二流应回显");
+    assert_eq!(&buf2, msg2, "second flow should echo");
     drop(client2);
     let _ = timeout(Duration::from_secs(5), task2).await;
 
     assert_eq!(
         stats.hard_resets.load(Ordering::Relaxed),
         1,
-        "会话共享：两流共用一条隧道，硬复位应为 1"
+        "session sharing: two flows over one tunnel, hard resets should be 1"
     );
     assert!(
         stack.echo_bytes.load(Ordering::Relaxed) >= (msg.len() + msg2.len()) as u64,
-        "镜像应回显两流字节：{}",
+        "mirror should echo both flows' bytes: {}",
         stack.echo_bytes.load(Ordering::Relaxed)
     );
-    assert!(stack.established.load(Ordering::Relaxed), "镜像应建立连接");
+    assert!(
+        stack.established.load(Ordering::Relaxed),
+        "mirror should have established the connection"
+    );
 }
 
-/// 建期失败（CA 缺失）：构造即具名错误，不触达网络。
+/// Construction-time failure (missing CA): a named error at construction, no
+/// network touched.
 #[tokio::test]
 async fn mirror_missing_ca_is_named() {
     let (cert_pem, key_pem) = mirror_ca_certs();
@@ -682,16 +711,16 @@ async fn mirror_missing_ca_is_named() {
         None,
     ) {
         Err(e) => e,
-        Ok(_) => panic!("CA 缺失应构造失败"),
+        Ok(_) => panic!("missing CA should fail construction"),
     };
     let msg = format!("{err:#}");
     assert!(
         msg.contains("CA certificate missing") || msg.contains("ca_pem"),
-        "CA 缺失应具名：{msg}"
+        "missing CA should be named: {msg}"
     );
 }
 
-/// 平台旁路：UDP 应用面具名拒绝（不建会话）。
+/// Platform bypass: UDP application plane named-refused (no session created).
 #[tokio::test]
 async fn mirror_udp_flow_is_named_refused() {
     let echo_port = 18092;
@@ -702,16 +731,16 @@ async fn mirror_udp_flow_is_named_refused() {
     let msg = format!("{err:#}");
     assert!(
         msg.contains("TCP application plane") || msg.contains("UDP"),
-        "UDP 应具名拒绝：{msg}"
+        "UDP should be named-refused: {msg}"
     );
     assert_eq!(
         stats.hard_resets.load(Ordering::Relaxed),
         0,
-        "UDP 拒绝应在会话建立前：不触达镜像"
+        "UDP refusal should precede session establishment: mirror untouched"
     );
 }
 
-/// 取消：流中途丢弃 → forward 收束（不挂死）。
+/// Cancellation: flow dropped mid-flight -> forward winds down (no hanging).
 #[tokio::test]
 async fn mirror_cancel_drops_flow() {
     let echo_port = 18093;
@@ -723,14 +752,17 @@ async fn mirror_cancel_drops_flow() {
     let _ = client.write_all(b"cancel-mid-flight").await;
     drop(client);
     let result = timeout(Duration::from_secs(10), task).await;
-    assert!(result.is_ok(), "流取消后 forward 应在超时前收束");
+    assert!(
+        result.is_ok(),
+        "after flow cancellation forward should wind down before timeout"
+    );
     assert!(
         wait_for(
             || stack.established.load(Ordering::Relaxed),
             Duration::from_secs(5)
         )
         .await,
-        "取消前镜像应已建立连接"
+        "mirror should have established the connection before cancellation"
     );
     assert!(
         wait_for(
@@ -738,29 +770,33 @@ async fn mirror_cancel_drops_flow() {
             Duration::from_secs(5)
         )
         .await,
-        "取消后镜像应观测到连接收束"
+        "mirror should observe connection wind-down after cancellation"
     );
 }
 
-// ---------------- 真机对端（本地 apt openvpn 2.7.0，sudo 服务） ----------------
+// ---------------- Real peer (local apt openvpn 2.7.0, sudo service) ----------------
 
-/// 真机对端：本地 openvpn 2.7.0（/home/cui/ovpnsrv，127.0.0.1:21194，
-/// 证书认证 + 10.8.0.0/24）。本地手动验收用（CI 不跑：sudo 服务 +
-/// 本席专属；对端证书与监听栈须预先就绪——脚本见 docs/protocol-backends.md
-/// #openvpn 真机对端小节）。
+/// Real peer: local openvpn 2.7.0 (/home/cui/ovpnsrv, 127.0.0.1:21194,
+/// certificate auth + 10.8.0.0/24). For local manual acceptance only (not run
+/// in CI: sudo service + seat-specific; the peer certificates and the listener
+/// stack must be prepared in advance - see the real-peer section under
+/// docs/protocol-backends.md#openvpn for the scripts).
 ///
-/// 判定：完整隧道拨号 + 10.8.0.1:PORT 回显 roundtrip（客户端栈 10.8.0.2/24
-/// 经真实 openvpn 服务端路由至 10.8.0.1 上本地 TCP 监听栈）。
+/// Verdict: full tunnel dial + 10.8.0.1:PORT echo roundtrip (the client stack
+/// at 10.8.0.2/24 routed through the real openvpn server to the local TCP
+/// listener stack on 10.8.0.1).
 #[tokio::test]
-#[ignore = "真机对端（本席 sudo openvpn /home/cui/ovpnsrv），本地手动验收用"]
+#[ignore = "real peer (this seat's sudo openvpn /home/cui/ovpnsrv); local manual acceptance only"]
 async fn real_peer_openvpn_2_7_roundtrip() {
     install_tls_provider();
-    // 对端凭据（/home/cui/ovpnsrv 持久化；缺失即明确失败）
+    // Peer credentials (persisted at /home/cui/ovpnsrv; a clear failure if missing)
     let dir = std::path::Path::new("/home/cui/ovpnsrv");
     let ca = std::fs::read_to_string(dir.join("ca.crt"))
-        .expect("对端 CA 缺失：请先按 docs/protocol-backends.md#openvpn 真机对端小节搭建");
-    let cert = std::fs::read_to_string(dir.join("client.crt")).expect("对端客户端证书缺失");
-    let key = std::fs::read_to_string(dir.join("client.key")).expect("对端客户端私钥缺失");
+        .expect("peer CA missing: set it up first per the docs/protocol-backends.md#openvpn real-peer section");
+    let cert =
+        std::fs::read_to_string(dir.join("client.crt")).expect("peer client certificate missing");
+    let key =
+        std::fs::read_to_string(dir.join("client.key")).expect("peer client private key missing");
     let connector = OpenVpnConnector::new(
         "127.0.0.1".into(),
         21194,
@@ -772,14 +808,16 @@ async fn real_peer_openvpn_2_7_roundtrip() {
         None,
         Some("localhost".into()),
     )
-    .expect("连接器");
+    .expect("connector");
 
-    // 10.8.0.1 上本地 TCP 回显监听（非特权端口；openvpn 服务端 tun0=10.8.0.1）。
-    // bind 只占端口——**必须有 accept 回显任务**：否则内核回了 SYN-ACK 后无人
-    // accept，回显永不返回（隧道数据面已通，服务端日志可见全链握手）。
+    // Local TCP echo listener on 10.8.0.1 (unprivileged port; the openvpn
+    // server's tun0=10.8.0.1). bind only reserves the port - an accept echo task
+    // **is mandatory**: otherwise the kernel replies SYN-ACK with nobody to
+    // accept, and the echo never returns (the tunnel data plane is already up;
+    // the full handshake chain is visible in the server logs).
     let listener = tokio::net::TcpListener::bind("10.8.0.1:0")
         .await
-        .expect("10.8.0.1 监听（须本席 root/服务端 tun 就绪）");
+        .expect("10.8.0.1 listen (requires this seat's root / the server's tun to be ready)");
     let echo_port = listener.local_addr().unwrap().port();
     let echo_task = tokio::spawn(async move {
         let Ok((mut stream, _addr)) = listener.accept().await else {
@@ -805,19 +843,19 @@ async fn real_peer_openvpn_2_7_roundtrip() {
     let mut buf = vec![0u8; msg.len()];
     let n = timeout(Duration::from_secs(30), client.read_exact(&mut buf))
         .await
-        .expect("回显超时")
-        .expect("读回显");
-    assert_eq!(&buf[..n], msg, "真实对端应回显");
+        .expect("echo timeout")
+        .expect("echo read");
+    assert_eq!(&buf[..n], msg, "real peer should echo");
     echo_task.abort();
     drop(client);
     let report = timeout(Duration::from_secs(5), task)
         .await
-        .expect("forward 超时")
-        .expect("forward 错误")
-        .expect("forward 失败");
+        .expect("forward timeout")
+        .expect("forward error")
+        .expect("forward failed");
     assert!(
         report.upstream >= msg.len() as u64,
-        "upstream 计入：{:?}",
+        "upstream counted: {:?}",
         report
     );
 }

@@ -1,15 +1,18 @@
-//! RIL-130 gRPC gun 流复用契约（真实对端）：mock VLESS-gRPC TLS 服务端
-//! （rcgen 自签 + rustls acceptor + h2 连接驱动驻留 accept 循环 + 5B 帧
-//! 重组/回显 + TCP accept 计数）× `VlessConnector` network=grpc 池面
-//! （gun 复用生产路径）。覆盖三面：
+//! RIL-130 gRPC gun stream multiplexing contract (real peer): mock VLESS-gRPC TLS server
+//! (rcgen self-sign + rustls acceptor + h2 connection driver resident in the accept loop +
+//! 5B frame reassembly/echo + TCP accept count) x the `VlessConnector` network=grpc pool
+//! surface (gun reuse production path). Covers three surfaces:
 //!
-//! 1. 复用主面：两流 ≥ 恰 1 次 TCP accept（单连接多流）+ 每流字节级
-//!    echo + 路径 `/{svc}/Tun` + VLESS 请求头语义 + 池记账（复用面只
-//!    池拨一次，租借随连接生命周期不还池）；
-//! 2. stale 面：服务端首流回毕即断 → 次流复用面命中死连接 → 逐出 +
-//!    重拨恰一次（accepts 2、池前台拨 2）；
-//! 3. 取消面：中止现役流（abort + 半关）→ 流计数回落、共享连接存活 →
-//!    次流照常复用同一连接（accepts 恒 1）。
+//! 1. Reuse main surface: two flows >= exactly 1 TCP accept (single connection, many streams)
+//!    + per-flow byte-exact echo + path `/{svc}/Tun` + VLESS request-header semantics + pool
+//!    accounting (the reuse surface dials through the pool once, the lease lives with the
+//!    connection and is never returned);
+//! 2. Stale surface: server closes right after the first flow finishes -> the next flow's
+//!    reuse surface hits the dead connection -> evict + redial exactly once (accepts 2,
+//!    pool foreground dials 2);
+//! 3. Cancel surface: abort the active stream (abort + half-close) -> stream count drops,
+//!    shared connection survives -> the next flow reuses the same connection as usual
+//!    (accepts stays 1).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -43,7 +46,7 @@ fn pooled_policy() -> PoolPolicy {
     }
 }
 
-/// low_watermark=0：关水位补充拨号——accept 计数纯归 gun 复用面
+/// low_watermark=0: watermark top-up dialing off — the accept count belongs purely to the gun reuse surface
 fn gun_policy() -> PoolPolicy {
     PoolPolicy {
         low_watermark: 0,
@@ -51,7 +54,7 @@ fn gun_policy() -> PoolPolicy {
     }
 }
 
-/// duplex 客户端半边 + Flow（io 为对端）
+/// duplex client half + Flow (io is the peer)
 fn make_flow(host: &str, port: u16) -> (rillane_core::Flow, tokio::io::DuplexStream) {
     let (client, outbound_side) = tokio::io::duplex(4096);
     let flow = rillane_core::Flow {
@@ -67,19 +70,25 @@ fn make_flow(host: &str, port: u16) -> (rillane_core::Flow, tokio::io::DuplexStr
     (flow, client)
 }
 
-/// 往返一次并收尾：写 payload → 读回 → shutdown → join forward
+/// One roundtrip then finish: write payload -> read back -> shutdown -> join forward
 async fn roundtrip_and_finish(
     mut client: tokio::io::DuplexStream,
     handle: tokio::task::JoinHandle<anyhow::Result<rillane_core::FlowReport>>,
     payload: &[u8],
 ) -> rillane_core::FlowReport {
-    client.write_all(payload).await.expect("客户端写入");
+    client.write_all(payload).await.expect("client write");
     client.flush().await.expect("flush");
     let mut buf = vec![0u8; payload.len()];
-    client.read_exact(&mut buf).await.expect("读回");
-    assert_eq!(&buf, payload, "echo 往返");
-    client.shutdown().await.expect("半关触发 relay 收尾");
-    handle.await.expect("forward join").expect("forward 成功")
+    client.read_exact(&mut buf).await.expect("read back");
+    assert_eq!(&buf, payload, "echo roundtrip");
+    client
+        .shutdown()
+        .await
+        .expect("half-close triggers relay finish");
+    handle
+        .await
+        .expect("forward join")
+        .expect("forward success")
 }
 
 async fn wait_until(cond: impl Fn() -> bool) {
@@ -89,29 +98,30 @@ async fn wait_until(cond: impl Fn() -> bool) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("条件未在 5s 内满足");
+    panic!("condition not met within 5s");
 }
 
-/// 等待服务端见到 `want` 条 VLESS 请求头（长度比较用 matches! 表意，
-/// 避免 clippy len_zero 口径）
+/// Waits until the server has seen `want` VLESS request headers (matches! expresses the
+/// length comparison, avoiding the clippy len_zero lint)
 async fn wait_until_header_count(headers: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>, want: usize) {
     wait_until(|| matches!(headers.lock().expect("headers lock").len(), l if l >= want)).await;
 }
 
-/// 进程级 ring 安装（与 tls.rs 同法；测试 crate 不可见私有 helper，此处独立）
+/// Process-level ring install (same method as tls.rs; private helpers invisible to the test crate, so independent here)
 fn rillane_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INSTALL.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     rustls::crypto::CryptoProvider::get_default()
-        .expect("provider 已安装")
+        .expect("provider installed")
         .clone()
 }
 
-/// 单流 gRPC 处理：校验 POST /{svc}/Tun + te/content-type → 200 → 首条
-/// 消息按 VLESS 请求头捕获 → 回 2B 应答头（Version=0 + OptLen=0）→ 后续
-/// 消息逐条回显至 EOS、回 EOS 收尾。发送容错（取消面 RST 不炸任务）。
+/// Per-stream gRPC handling: verify POST /{svc}/Tun + te/content-type -> 200 -> the first
+/// message is captured as the VLESS request header -> reply with a 2B response header
+/// (Version=0 + OptLen=0) -> subsequent messages echoed one by one until EOS, reply EOS to
+/// finish. Send fault tolerance (a cancel-surface RST must not blow up the task).
 async fn vless_grpc_stream_task(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
@@ -138,7 +148,7 @@ async fn vless_grpc_stream_task(
         return;
     };
 
-    // 重组 gRPC 消息（5B 前缀：旗标 + BE 长度）
+    // Reassemble gRPC messages (5B prefix: flag + BE length)
     let mut body = req.into_body();
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
@@ -169,7 +179,7 @@ async fn vless_grpc_stream_task(
                 if first {
                     first = false;
                     headers.lock().expect("headers lock").push(m);
-                    // VLESS 应答头 Version(0) + OptLen(0)，回 5B 前缀帧
+                    // VLESS response header Version(0) + OptLen(0), replied in a 5B-prefixed frame
                     let mut f = Vec::with_capacity(7);
                     f.push(0u8);
                     f.extend_from_slice(&2u32.to_be_bytes());
@@ -178,7 +188,7 @@ async fn vless_grpc_stream_task(
                         return;
                     }
                 } else if !m.is_empty() {
-                    // 数据消息回显（回 5B 前缀帧）
+                    // Data message echo (replied in a 5B-prefixed frame)
                     let mut f = Vec::with_capacity(5 + m.len());
                     f.push(0u8);
                     f.extend_from_slice(&(m.len() as u32).to_be_bytes());
@@ -191,11 +201,13 @@ async fn vless_grpc_stream_task(
     let _ = stream.send_data(bytes::Bytes::new(), true);
 }
 
-/// mock VLESS-gRPC TLS 服务端：TLS accept → h2 握手（连接驱动驻留 accept
-/// 循环——await 流体期间无人推进连接将双向挂死）→ per-stream 独立回显。
-/// `close_after_first` = 首流回毕即断 TCP（stale 面；断前限时驱动落盘
-/// 流尾帧——直接 drop 会吞掉缓冲帧）。返回（地址，accept 计数，流计数，
-/// VLESS 请求头捕获，见到的路径）。
+/// Mock VLESS-gRPC TLS server: TLS accept -> h2 handshake (connection driver resident in the
+/// accept loop — if nobody advances the connection while awaiting stream progress, both sides
+/// hang) -> per-stream independent echo.
+/// `close_after_first` = close the TCP connection right after the first flow finishes (stale
+/// surface; before closing, drive with a deadline to flush the stream-tail frames — a bare
+/// drop swallows buffered frames). Returns (address, accept count, stream count,
+/// captured VLESS request headers, seen path).
 #[allow(clippy::type_complexity)]
 async fn spawn_vless_gun_tls_server(
     close_after_first: bool,
@@ -207,25 +219,25 @@ async fn spawn_vless_gun_tls_server(
     Arc<std::sync::Mutex<String>>,
 ) {
     let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen self-sign");
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
-    let key =
-        rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+            .expect("cert PEM parse");
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .expect("private key read");
 
     let provider = rillane_tls_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol versions");
     let config = Arc::new(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配"),
+            .expect("server cert assembly"),
     );
     let acceptor = TlsAcceptor::from(config);
 
@@ -261,8 +273,9 @@ async fn spawn_vless_gun_tls_server(
                     let Ok((req, respond)) = req else {
                         return;
                     };
-                    // per-stream 独立回显（连接驱动须留在本任务：await 流体
-                    // 期间若无人推进连接，socket 不再被读、双向挂死）
+                    // per-stream independent echo (the connection driver must stay in this task:
+                    // if nobody advances the connection while awaiting stream progress, the socket
+                    // is no longer read and both sides hang)
                     let mut echo = tokio::spawn(vless_grpc_stream_task(
                         req,
                         respond,
@@ -271,9 +284,11 @@ async fn spawn_vless_gun_tls_server(
                         Arc::clone(&path_conn),
                     ));
                     if close_after_first {
-                        // 首流回毕即断（stale 面）：驱动与回显并行；回毕限时
-                        // 驱动落盘流尾帧再收束（直接 drop 吞缓冲帧，客户端
-                        // 将永等流尾），客户端迟于此重连才命中 stale 面
+                        // Close right after the first flow finishes (stale surface): drive and echo
+                        // in parallel; after the flow finishes, drive with a deadline to flush the
+                        // stream-tail frames before closing (a bare drop swallows buffered frames
+                        // and the client would wait forever for the stream tail); the client only
+                        // hits the stale surface if it reconnects after this
                         loop {
                             tokio::select! {
                                 _ = &mut echo => break,
@@ -295,8 +310,8 @@ async fn spawn_vless_gun_tls_server(
     (addr, accepts, streams, headers, path_slot)
 }
 
-/// 构造 network=grpc 池面连接器（gun 复用生产路径；grpc_reuse 缺省 =
-/// 单连接全复用）
+/// Builds a network=grpc pooled connector (gun reuse production path; grpc_reuse default =
+/// single connection fully reused)
 fn gun_connector(
     addr: std::net::SocketAddr,
     pool: Arc<TransportPool>,
@@ -326,8 +341,9 @@ fn gun_connector(
     )
 }
 
-/// 复用主面：两流恰 1 次 TCP accept + 每流字节级 echo + 路径断言 + VLESS
-/// 请求头语义 + 池记账（复用面只池拨一次，不还池）
+/// Reuse main surface: two flows exactly 1 TCP accept + byte-exact echo per flow + path
+/// assertion + VLESS request-header semantics + pool accounting (the reuse surface dials
+/// through the pool once, never returned)
 #[tokio::test]
 async fn vless_grpc_gun_pooled_two_flows_share_single_tcp_connection() {
     let (addr, accepts, streams, headers, path_slot) = spawn_vless_gun_tls_server(false).await;
@@ -335,58 +351,73 @@ async fn vless_grpc_gun_pooled_two_flows_share_single_tcp_connection() {
     let pool = TransportPool::new(gun_policy(), Some(factory.clone()));
     let connector = Arc::new(gun_connector(addr, pool.clone(), factory.clone(), None));
 
-    // 流 1：池借出 + gun 新拨（唯一 TCP accept）
+    // Flow 1: pool checkout + gun fresh dial (the only TCP accept)
     let (flow, client) = make_flow("www.example.com", 443);
     let connector_for_flow = Arc::clone(&connector);
     let handle = tokio::spawn(async move { connector_for_flow.forward(flow).await });
     let p1 = b"gun-flow-one";
     let r1 = roundtrip_and_finish(client, handle, p1).await;
-    assert_eq!(r1.upstream, p1.len() as u64, "流 1 上行计数");
-    assert_eq!(r1.downstream, p1.len() as u64, "流 1 下行计数");
+    assert_eq!(r1.upstream, p1.len() as u64, "flow 1 upstream count");
+    assert_eq!(r1.downstream, p1.len() as u64, "flow 1 downstream count");
     wait_until_header_count(&headers, 1).await;
-    assert_eq!(accepts.load(Ordering::SeqCst), 1, "首流新拨恰一次 accept");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "first flow fresh-dials exactly one accept"
+    );
     assert_eq!(
         path_slot.lock().expect("path lock").as_str(),
         "/gun-svc/Tun",
-        "gRPC 隧道路径 = /service/Tun"
+        "gRPC tunnel path = /service/Tun"
     );
 
-    // 流 2：gun 复用现役 h2 连接——无新 accept、无池借出
+    // Flow 2: gun reuses the active h2 connection — no new accept, no pool checkout
     let (flow, client) = make_flow("www.example.com", 443);
     let connector_for_flow = Arc::clone(&connector);
     let handle = tokio::spawn(async move { connector_for_flow.forward(flow).await });
     let p2 = b"gun-flow-two-longer-payload-echo";
     let r2 = roundtrip_and_finish(client, handle, p2).await;
-    assert_eq!(r2.upstream, p2.len() as u64, "流 2 上行计数");
-    assert_eq!(r2.downstream, p2.len() as u64, "流 2 下行计数");
+    assert_eq!(r2.upstream, p2.len() as u64, "flow 2 upstream count");
+    assert_eq!(r2.downstream, p2.len() as u64, "flow 2 downstream count");
     wait_until(|| streams.load(Ordering::SeqCst) >= 2).await;
-    assert_eq!(accepts.load(Ordering::SeqCst), 1, "次流复用单连接");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "second flow reuses the single connection"
+    );
 
-    // 池记账：gun 复用面只经池拨一次（租借随连接生命周期，不还池）
+    // Pool accounting: the gun reuse surface dials through the pool once (lease lives with the connection, never returned)
     let snap = pool.snapshot();
-    assert_eq!(snap.dials_foreground_ok, 1, "gun 面仅一次前台池拨");
-    assert_eq!(snap.acquires_miss, 1, "仅首流池 miss");
-    assert_eq!(snap.acquires_hit, 0, "流 2 未再借池（gun 复用）");
+    assert_eq!(
+        snap.dials_foreground_ok, 1,
+        "gun surface has exactly one foreground pool dial"
+    );
+    assert_eq!(snap.acquires_miss, 1, "pool miss on the first flow only");
+    assert_eq!(
+        snap.acquires_hit, 0,
+        "flow 2 does not check out the pool again (gun reuse)"
+    );
     assert_eq!(snap.acquires_stale_redial, 0);
 
-    // VLESS 请求头语义：两流首条消息均 ver=0 + uuid + addons 空 + cmd TCP
-    // + 端口 443（域寻址）
-    let uuid = uuid::Uuid::parse_str(UUID).expect("uuid 解析");
+    // VLESS request-header semantics: both flows' first messages are ver=0 + uuid + empty addons
+    // + cmd TCP + port 443 (domain addressing)
+    let uuid = uuid::Uuid::parse_str(UUID).expect("uuid parse");
     let hs = headers.lock().expect("headers lock");
-    assert_eq!(hs.len(), 2, "两流各一条 VLESS 请求头");
+    assert_eq!(hs.len(), 2, "one VLESS request header per flow");
     for m in hs.iter() {
-        assert!(m.len() >= 22, "请求头长度: {}", m.len());
+        assert!(m.len() >= 22, "request header length: {}", m.len());
         assert_eq!(m[0], 0, "ver=0");
         assert_eq!(&m[1..17], uuid.as_bytes(), "uuid");
-        assert_eq!(m[17], 0, "addons 空");
+        assert_eq!(m[17], 0, "empty addons");
         assert_eq!(m[18], 0x01, "cmd=TCP");
-        assert_eq!(&m[19..21], &443u16.to_be_bytes(), "端口 443");
-        assert_eq!(m[21], 0x02, "域寻址");
+        assert_eq!(&m[19..21], &443u16.to_be_bytes(), "port 443");
+        assert_eq!(m[21], 0x02, "domain addressing");
     }
 }
 
-/// stale 面：服务端首流回毕即断 → 次流复用面命中死连接 → 逐出 + 重拨
-/// 恰一次（accepts 2、池前台拨 2）
+/// Stale surface: server closes right after the first flow finishes -> the next flow's reuse
+/// surface hits the dead connection -> evict + redial exactly once (accepts 2, pool foreground
+/// dials 2)
 #[tokio::test]
 async fn vless_grpc_gun_stale_connection_evicted_and_redialed() {
     let (addr, accepts, streams, headers, _path) = spawn_vless_gun_tls_server(true).await;
@@ -402,10 +433,10 @@ async fn vless_grpc_gun_stale_connection_evicted_and_redialed() {
     assert_eq!(r1.upstream, p1.len() as u64);
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-    // 服务端断连落地（服务端断前驱动窗 100ms，此处过之再重连）
+    // Server disconnect lands (the server drives a 100ms window before closing; pass it here, then reconnect)
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    // 复用面命中死连接 → 逐出 + 重拨（accepts +1）
+    // Reuse surface hits the dead connection -> evict + redial (accepts +1)
     let (flow, client) = make_flow("www.example.com", 443);
     let connector_for_flow = Arc::clone(&connector);
     let handle = tokio::spawn(async move { connector_for_flow.forward(flow).await });
@@ -413,18 +444,28 @@ async fn vless_grpc_gun_stale_connection_evicted_and_redialed() {
     let r2 = roundtrip_and_finish(client, handle, p2).await;
     assert_eq!(r2.upstream, p2.len() as u64);
     wait_until(|| streams.load(Ordering::SeqCst) >= 2).await;
-    assert_eq!(accepts.load(Ordering::SeqCst), 2, "stale 逐出后恰重拨一次");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "exactly one redial after stale eviction"
+    );
     assert_eq!(headers.lock().expect("headers lock").len(), 2);
     let snap = pool.snapshot();
-    assert_eq!(snap.dials_foreground_ok, 2, "两次池前台拨号");
-    assert_eq!(snap.acquires_miss, 2, "重拨走池 miss 面");
-    assert_eq!(snap.acquires_hit, 0, "租借随连接生命周期，池无 idle 可还");
+    assert_eq!(snap.dials_foreground_ok, 2, "two foreground pool dials");
+    assert_eq!(
+        snap.acquires_miss, 2,
+        "redial goes through the pool miss surface"
+    );
+    assert_eq!(
+        snap.acquires_hit, 0,
+        "lease lives with the connection, no idle to return to the pool"
+    );
 }
 
-/// 取消面：中止现役流（abort + 半关）→ 流计数回落、共享连接存活 →
-/// 次流照常复用同一连接。`max_streams=1` 旋钮使「流 1 是否已释放」成为
-/// 可观测面：未释放 → 次流另开连接（accepts 2）；已释放 → 复用（accepts
-/// 恒 1）。
+/// Cancel surface: abort the active stream (abort + half-close) -> stream count drops, the
+/// shared connection survives -> the next flow reuses the same connection as usual. The
+/// `max_streams=1` knob makes "was stream 1 released" observable: not released -> the next
+/// flow opens another connection (accepts 2); released -> reuse (accepts stays 1).
 #[tokio::test]
 async fn vless_grpc_gun_cancel_midflow_releases_stream_and_keeps_connection() {
     let (addr, accepts, streams, headers, _path) = spawn_vless_gun_tls_server(false).await;
@@ -441,36 +482,42 @@ async fn vless_grpc_gun_cancel_midflow_releases_stream_and_keeps_connection() {
         }),
     ));
 
-    // 流 1：往返验证后中止转发任务并半关客户端——流收尾、连接保活
+    // Flow 1: after a verified roundtrip, abort the forward task and half-close the client —
+    // stream winds down, connection kept alive
     let (flow, client) = make_flow("www.example.com", 443);
     let mut client = client;
     let connector_for_flow = Arc::clone(&connector);
     let handle = tokio::spawn(async move { connector_for_flow.forward(flow).await });
     let p1 = b"cancelled-flow";
-    client.write_all(p1).await.expect("写入");
+    client.write_all(p1).await.expect("write");
     client.flush().await.expect("flush");
     let mut buf = vec![0u8; p1.len()];
-    client.read_exact(&mut buf).await.expect("读回");
-    assert_eq!(&buf, p1, "echo 往返");
+    client.read_exact(&mut buf).await.expect("read back");
+    assert_eq!(&buf, p1, "echo roundtrip");
     handle.abort();
-    // EOF → 上行任务收尾（EOS）→ 服务端 EOS → 下行收尾 → 流守卫落定
+    // EOF -> uplink task winds down (EOS) -> server EOS -> downlink winds down -> stream guard settles
     drop(client);
     wait_until_header_count(&headers, 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // 流 2：现役流已释放（max_streams=1 不触发另开连接）→ 同连接复用
+    // Flow 2: the active stream is already released (max_streams=1 does not trigger another
+    // connection) -> reuse on the same connection
     let (flow, client) = make_flow("www.example.com", 443);
     let connector_for_flow = Arc::clone(&connector);
     let handle = tokio::spawn(async move { connector_for_flow.forward(flow).await });
     let p2 = b"after-cancel";
     let r2 = roundtrip_and_finish(client, handle, p2).await;
-    assert_eq!(r2.upstream, p2.len() as u64, "流 2 上行计数");
-    assert_eq!(r2.downstream, p2.len() as u64, "流 2 下行计数");
+    assert_eq!(r2.upstream, p2.len() as u64, "flow 2 upstream count");
+    assert_eq!(r2.downstream, p2.len() as u64, "flow 2 downstream count");
     wait_until_header_count(&headers, 2).await;
-    assert_eq!(streams.load(Ordering::SeqCst), 2, "两流同连接");
+    assert_eq!(
+        streams.load(Ordering::SeqCst),
+        2,
+        "both flows on one connection"
+    );
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         1,
-        "取消不伤共享连接：流释放后 max_streams=1 仍复用（恒单 accept）"
+        "cancel does not harm the shared connection: max_streams=1 still reuses after stream release (always a single accept)"
     );
 }

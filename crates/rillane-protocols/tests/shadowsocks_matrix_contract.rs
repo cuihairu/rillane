@@ -1,17 +1,22 @@
-//! RIL-131 Shadowsocks 算法矩阵验收（真实对端，shadowsocks 1.25 双面回环）。
+//! RIL-131 Shadowsocks cipher matrix acceptance (real peer, shadowsocks 1.25 loopback on both sides).
 //!
-//! 算法矩阵 = 当前依赖编译面（Cargo.toml features：aead-cipher + aead-cipher-2022）：
-//! v1 AEAD：aes-128-gcm / aes-256-gcm / chacha20-ietf-poly1305
-//! SS2022：2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm / 2022-blake3-chacha20-poly1305
+//! Cipher matrix = the current dependency compile face (Cargo.toml features: aead-cipher +
+//! aead-cipher-2022):
+//! v1 AEAD: aes-128-gcm / aes-256-gcm / chacha20-ietf-poly1305
+//! SS2022: 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm / 2022-blake3-chacha20-poly1305
 //!
-//! 验收面：
-//! 成功——TCP 4KB 二进制经真实 ProxyListener 服务端往返 + FlowReport 统计；
-//!       UDP 经真实 ProxySocket 服务端往返，且返回地址取自 SS 协议头（旁路
-//!       语义归路由面，udp_egress.rs 已钉 R7 固定目标，此处钉协议头解码）；
-//! 失败——错密码对端解不开，回声不达（EOF/静默，绝不出回声字节）；
-//! 拒绝——none（解析成功但点名不放行）与未编译面（rc4-md5）构建期点名拒绝，
-//!       SS2022 password 形状（base64、精确密钥长）构建期校验；
-//! 取消/资源释放——客户端 abort 后服务端会话收束（started == ended）。
+//! Acceptance surfaces:
+//! Success - TCP 4KB binary roundtrips through a real ProxyListener server + FlowReport stats;
+//!       UDP roundtrips through a real ProxySocket server, with the reply address taken from the
+//!       SS protocol header (bypass semantics belong to the routing face; udp_egress.rs pins the
+//!       R7 fixed target, this pins protocol header decoding);
+//! Failure - a wrong password leaves the peer unable to decrypt, no echo arrives (EOF/silence,
+//!       never any echo bytes);
+//! Refusal - none (parses but is rejected by name) and non-compiled ciphers (rc4-md5) are refused
+//!       by name at construction; SS2022 password shape (base64, exact key length) is validated
+//!       at construction;
+//! Cancellation/resource release - after the client aborts, the server session closes
+//!       (started == ended).
 
 use std::{
     net::SocketAddr,
@@ -49,7 +54,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-/// 六算法矩阵（编译面全量：3 个 v1 AEAD + 3 个 SS2022）
+/// Six-cipher matrix (full compile face: 3 v1 AEAD + 3 SS2022)
 const MATRIX: &[&str] = &[
     "aes-128-gcm",
     "aes-256-gcm",
@@ -59,10 +64,10 @@ const MATRIX: &[&str] = &[
     "2022-blake3-chacha20-poly1305",
 ];
 
-/// SS2022 的 password 是 base64 密钥（长度与算法密钥长精确一致），随机生成；
-/// v1 AEAD 密码任意串
+/// SS2022 passwords are base64 keys (length exactly equal to the algorithm's key length),
+/// generated at random; v1 AEAD passwords are arbitrary strings
 fn password_for(method: &str) -> String {
-    let cipher: CipherKind = method.parse().expect("矩阵方法须可解析");
+    let cipher: CipherKind = method.parse().expect("matrix method must parse");
     if cipher.is_aead_2022() {
         let mut key = vec![0u8; cipher.key_len()];
         rand::thread_rng().fill_bytes(&mut key);
@@ -111,7 +116,7 @@ fn udp_ctx(host: &str, port: u16) -> FlowContext {
     }
 }
 
-/// 会话收束轮询（20ms 步进）
+/// Session close polling (20ms steps)
 async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < deadline {
@@ -123,7 +128,8 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     cond()
 }
 
-/// 纯 TCP 回声端（SS 服务端从协议头解析出目标后真实转发到此）
+/// Plain TCP echo endpoint (the SS server resolves the target from the protocol header and
+/// really forwards here)
 async fn spawn_plain_tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = listener.local_addr().unwrap();
@@ -150,7 +156,7 @@ async fn spawn_plain_tcp_echo() -> SocketAddr {
     addr
 }
 
-/// 纯 UDP 回声端
+/// Plain UDP echo endpoint
 async fn spawn_plain_udp_echo() -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp echo");
     let addr = socket.local_addr().unwrap();
@@ -168,13 +174,14 @@ async fn spawn_plain_udp_echo() -> SocketAddr {
     addr
 }
 
-/// 真实 SS TCP 服务端（crate ProxyListener 面）：accept → 显式 handshake →
-/// 按协议头连接目标 → 双向中继。started/ended 钉会话生命周期（资源释放面）。
+/// Real SS TCP server (crate ProxyListener face): accept -> explicit handshake ->
+/// connect to the target from the protocol header -> bidirectional relay.
+/// started/ended pin the session lifecycle (resource-release face).
 async fn spawn_ss_tcp_peer(
     method: &str,
     password: &str,
 ) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let cipher: CipherKind = method.parse().expect("矩阵方法须可解析");
+    let cipher: CipherKind = method.parse().expect("matrix method must parse");
     let bind_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let listener = ShadowTcpListener::bind_with_opts(&bind_addr, AcceptOpts::default())
         .await
@@ -196,7 +203,7 @@ async fn spawn_ss_tcp_peer(
             s2.fetch_add(1, Ordering::SeqCst);
             let e3 = e2.clone();
             tokio::spawn(async move {
-                // 中继限时兜底：即便半关传播异常也会收束会话
+                // Bounded relay: even if half-close propagation misbehaves, the session still closes
                 let _ = timeout(Duration::from_secs(10), async {
                     let target = match stream.handshake().await {
                         Ok(t) => t,
@@ -213,9 +220,10 @@ async fn spawn_ss_tcp_peer(
                     };
                     let (mut sr, mut sw) = tokio::io::split(stream);
                     let (mut mr, mut mw) = remote.split();
-                    // 任一向收束即结束会话（crate copy 工具在 EOF 只 flush 不
-                    // shutdown，排空向会悬到对端各自关闭；测试回声面无滞留数据，
-                    // 直接整面收束 = 及时资源释放）
+                    // Either direction closing ends the session (the crate copy helpers only flush
+                    // on EOF without shutdown, so the drain direction would hang until both peers
+                    // close; the test echo face has no lingering data, so closing the whole face
+                    // directly = timely resource release)
                     let _ = timeout(Duration::from_secs(5), async {
                         tokio::select! {
                             r = copy_from_encrypted(cipher, &mut sr, &mut mw) => {
@@ -236,11 +244,12 @@ async fn spawn_ss_tcp_peer(
     (addr, started, ended)
 }
 
-/// 真实 SS UDP 服务端（crate ProxySocket Server 面）：解包 → 连真实目标回声 →
-/// 按服务端语义回包。:0 绑定面 —— 已绑定的 tokio socket 直接包成 ShadowUdpSocket
-/// 喂 from_socket（ProxySocket::bind 会按 svr_cfg 再绑一次，:0 场景撞 AddrInUse）
+/// Real SS UDP server (crate ProxySocket Server face): unpack -> connect the real target echo ->
+/// reply per server semantics. The :0 binding face - an already-bound tokio socket is wrapped
+/// directly into ShadowUdpSocket and fed to from_socket (ProxySocket::bind would bind again per
+/// svr_cfg and hit AddrInUse in the :0 scenario)
 async fn spawn_ss_udp_peer(method: &str, password: &str) -> SocketAddr {
-    let cipher: CipherKind = method.parse().expect("矩阵方法须可解析");
+    let cipher: CipherKind = method.parse().expect("matrix method must parse");
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind ss udp");
     let addr = socket.local_addr().unwrap();
     let svr_cfg = ServerConfig::new(addr, password.to_string(), cipher).expect("server cfg");
@@ -287,7 +296,7 @@ fn deterministic(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 7 + 13) as u8).collect()
 }
 
-// ---------- 成功面：TCP 矩阵 + 统计 ----------
+// ---------- Success: TCP matrix + stats ----------
 
 #[tokio::test]
 async fn tcp_matrix_roundtrip_with_stats() {
@@ -304,7 +313,7 @@ async fn tcp_matrix_roundtrip_with_stats() {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("[{method}] 构建失败: {e:#}"));
+        .unwrap_or_else(|e| panic!("[{method}] build failed: {e:#}"));
 
         let (mut user, ingress) = tokio::io::duplex(64 * 1024);
         let flow = flow_of(tcp_flow_target("127.0.0.1", echo.port()), ingress);
@@ -313,41 +322,45 @@ async fn tcp_matrix_roundtrip_with_stats() {
         let payload = deterministic(4096);
         user.write_all(&payload)
             .await
-            .unwrap_or_else(|e| panic!("[{method}] 写失败: {e}"));
+            .unwrap_or_else(|e| panic!("[{method}] write failed: {e}"));
         let mut back = vec![0u8; payload.len()];
         timeout(Duration::from_secs(5), user.read_exact(&mut back))
             .await
-            .unwrap_or_else(|_| panic!("[{method}] 回声限时"))
-            .unwrap_or_else(|e| panic!("[{method}] 读失败: {e}"));
-        assert_eq!(back, payload, "[{method}] 回声须逐字节一致");
+            .unwrap_or_else(|_| panic!("[{method}] echo deadline exceeded"))
+            .unwrap_or_else(|e| panic!("[{method}] read failed: {e}"));
+        assert_eq!(back, payload, "[{method}] echo must match byte for byte");
 
-        // 自然收束：EOF 传播 → forward 返回 → 统计面成立
+        // Natural close: EOF propagates -> forward returns -> stats face holds
         drop(user);
         let report = timeout(Duration::from_secs(5), fwd)
             .await
-            .expect("[{method}] forward 收束限时")
-            .expect("任务不应 panic")
-            .unwrap_or_else(|e| panic!("[{method}] forward 失败: {e:#}"));
-        assert_eq!(report.upstream, payload.len() as u64, "[{method}] 上行统计");
+            .expect("[{method}] forward close deadline")
+            .expect("task should not panic")
+            .unwrap_or_else(|e| panic!("[{method}] forward failed: {e:#}"));
+        assert_eq!(
+            report.upstream,
+            payload.len() as u64,
+            "[{method}] uplink stats"
+        );
         assert_eq!(
             report.downstream,
             payload.len() as u64,
-            "[{method}] 下行统计"
+            "[{method}] downlink stats"
         );
 
-        // 资源释放：会话在服务端收束
+        // Resource release: the session closes on the server
         assert!(
             wait_for(
                 || ended.load(Ordering::SeqCst) >= started.load(Ordering::SeqCst),
                 Duration::from_secs(3)
             )
             .await,
-            "[{method}] 服务端会话须随客户端收束"
+            "[{method}] server session must close with the client"
         );
     }
 }
 
-// ---------- 成功面：UDP 矩阵 + 协议头地址 ----------
+// ---------- Success: UDP matrix + protocol header address ----------
 
 #[tokio::test]
 async fn udp_matrix_roundtrip_with_header_address() {
@@ -364,7 +377,7 @@ async fn udp_matrix_roundtrip_with_header_address() {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("[{method}] 构建失败: {e:#}"));
+        .unwrap_or_else(|e| panic!("[{method}] build failed: {e:#}"));
         let udp = ShadowsocksUdpConnector::from_connector(&conn);
 
         let relay = timeout(
@@ -372,8 +385,8 @@ async fn udp_matrix_roundtrip_with_header_address() {
             udp.associate(udp_ctx("127.0.0.1", echo.port()), &decision()),
         )
         .await
-        .expect("[{method}] associate 限时")
-        .unwrap_or_else(|e| panic!("[{method}] associate 失败: {e:#}"));
+        .expect("[{method}] associate deadline")
+        .unwrap_or_else(|e| panic!("[{method}] associate failed: {e:#}"));
 
         let payload = deterministic(1200);
         timeout(
@@ -388,29 +401,45 @@ async fn udp_matrix_roundtrip_with_header_address() {
             ),
         )
         .await
-        .expect("[{method}] send 限时")
-        .unwrap_or_else(|e| panic!("[{method}] send 失败: {e:#}"));
+        .expect("[{method}] send deadline")
+        .unwrap_or_else(|e| panic!("[{method}] send failed: {e:#}"));
 
         let mut buf = vec![0u8; 65536];
         let (ft, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
             .await
-            .expect("[{method}] recv 限时")
-            .unwrap_or_else(|e| panic!("[{method}] recv 失败: {e:#}"));
-        assert_eq!(n, payload.len(), "[{method}] UDP 载荷长度");
-        assert_eq!(&buf[..n], &payload, "[{method}] UDP 载荷须逐字节一致");
-        // 地址语义：返回地址取自 SS 协议头（服务端解码面），而非关联参数缓存
-        assert_eq!(ft.host, "127.0.0.1", "[{method}] 协议头地址 host");
-        assert_eq!(ft.port, echo.port(), "[{method}] 协议头地址 port");
-        assert_eq!(ft.proto, TargetProto::Udp, "[{method}] 协议头地址 proto");
+            .expect("[{method}] recv deadline")
+            .unwrap_or_else(|e| panic!("[{method}] recv failed: {e:#}"));
+        assert_eq!(n, payload.len(), "[{method}] UDP payload length");
+        assert_eq!(
+            &buf[..n],
+            &payload,
+            "[{method}] UDP payload must match byte for byte"
+        );
+        // Address semantics: the reply address comes from the SS protocol header (server decode
+        // face), not from cached association parameters
+        assert_eq!(
+            ft.host, "127.0.0.1",
+            "[{method}] protocol header address host"
+        );
+        assert_eq!(
+            ft.port,
+            echo.port(),
+            "[{method}] protocol header address port"
+        );
+        assert_eq!(
+            ft.proto,
+            TargetProto::Udp,
+            "[{method}] protocol header address proto"
+        );
     }
 }
 
-// ---------- 失败面：错密码 ----------
+// ---------- Failure: wrong password ----------
 
 #[tokio::test]
 async fn wrong_password_yields_no_echo() {
     let echo = spawn_plain_tcp_echo().await;
-    // 服务端/客户端密码不同构：对端解不开请求，回声不达
+    // Server/client passwords differ: the peer cannot decrypt the request, no echo arrives
     let (ss_addr, _started, _ended) = spawn_ss_tcp_peer("aes-256-gcm", "server-secret").await;
     let conn = ShadowsocksConnector::new(
         ss_addr.ip().to_string(),
@@ -420,26 +449,28 @@ async fn wrong_password_yields_no_echo() {
         None,
         None,
     )
-    .expect("错密码仍是合法形状，构建须成功");
+    .expect("a wrong password is still a valid shape, construction must succeed");
 
     let (mut user, ingress) = tokio::io::duplex(64 * 1024);
     let flow = flow_of(tcp_flow_target("127.0.0.1", echo.port()), ingress);
     let _fwd = tokio::spawn(async move { conn.forward(flow).await });
 
     let payload = deterministic(1024);
-    user.write_all(&payload).await.expect("写失败");
+    user.write_all(&payload).await.expect("write failed");
     let mut back = vec![0u8; payload.len()];
     let outcome = timeout(Duration::from_secs(3), user.read_exact(&mut back)).await;
     match outcome {
-        // 服务端解密失败后关闭（EOF）或保持静默（限时）——两者都算"回声不达"
+        // The server closes after decrypt failure (EOF) or stays silent (deadline) - both count as
+        // "no echo arriving"
         Err(_) | Ok(Err(_)) => {}
-        Ok(Ok(_)) => panic!("错密码绝不能收到回声字节"),
+        Ok(Ok(_)) => panic!("a wrong password must never receive echo bytes"),
     }
 }
 
-// ---------- 拒绝面：不支持组合构建期点名拒绝 ----------
+// ---------- Refusal: unsupported combinations refused by name at construction ----------
 
-/// 构建须失败的组合，返回点名错误（ShadowsocksConnector 非 Debug，不走 expect_err）
+/// Combinations that must fail to build, returning the named error (ShadowsocksConnector is not
+/// Debug, so expect_err is not available)
 fn must_refuse(method: &str, password: &str) -> anyhow::Error {
     match ShadowsocksConnector::new(
         "127.0.0.1".into(),
@@ -449,54 +480,54 @@ fn must_refuse(method: &str, password: &str) -> anyhow::Error {
         None,
         None,
     ) {
-        Ok(_) => panic!("[{method}] 该组合必须拒绝"),
+        Ok(_) => panic!("[{method}] this combination must be refused"),
         Err(e) => e,
     }
 }
 
 #[tokio::test]
 async fn unsupported_combinations_refused_by_name() {
-    // NONE 解析成功但点名不放行（无加密不进数据面）
+    // NONE parses but is refused by name (no encryption never enters the data face)
     let err = must_refuse("none", "pw");
     assert!(
         format!("{err:#}").contains("no encryption"),
-        "NONE 拒绝语义: {err:#}"
+        "NONE refusal semantics: {err:#}"
     );
 
-    // rc4-md5 属 stream 面（本仓未编译）→ 解析失败点名
+    // rc4-md5 belongs to the stream face (not compiled in this repo) -> parse fails with a name
     let err = must_refuse("rc4-md5", "pw");
     assert!(
         format!("{err:#}").contains("unsupported cipher method"),
-        "未编译面拒绝语义: {err:#}"
+        "non-compiled-face refusal semantics: {err:#}"
     );
 }
 
 #[tokio::test]
 async fn ss2022_password_shape_validated_at_construction() {
-    // 长度不足（aes-128 须 16 字节）
+    // Too short (aes-128 needs 16 bytes)
     let short = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 4]);
     let err = must_refuse("2022-blake3-aes-128-gcm", &short);
     assert!(
         format!("{err:#}").contains("key length must be 16"),
-        "短密钥拒绝语义: {err:#}"
+        "short key refusal semantics: {err:#}"
     );
 
-    // 长度不匹配（aes-256 须 32 字节，给了 16）
+    // Length mismatch (aes-256 needs 32 bytes, got 16)
     let half = base64::engine::general_purpose::STANDARD.encode([7u8; 16]);
     let err = must_refuse("2022-blake3-aes-256-gcm", &half);
     assert!(
         format!("{err:#}").contains("key length must be 32"),
-        "错长密钥拒绝语义: {err:#}"
+        "wrong-length key refusal semantics: {err:#}"
     );
 
-    // 非 base64
+    // Not base64
     let err = must_refuse("2022-blake3-chacha20-poly1305", "not-base64-password!!");
     assert!(
         format!("{err:#}").contains("base64"),
-        "非 base64 拒绝语义: {err:#}"
+        "non-base64 refusal semantics: {err:#}"
     );
 
-    // 正确形状放行（32 字节 chacha20）
+    // Correct shape is accepted (32-byte chacha20)
     let ok = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
     assert!(
         ShadowsocksConnector::new(
@@ -508,11 +539,11 @@ async fn ss2022_password_shape_validated_at_construction() {
             None,
         )
         .is_ok(),
-        "正确形状须放行"
+        "the correct shape must be accepted"
     );
 }
 
-// ---------- 取消/资源释放面 ----------
+// ---------- Cancellation/resource release ----------
 
 #[tokio::test]
 async fn cancel_aborts_client_and_releases_server_session() {
@@ -535,29 +566,32 @@ async fn cancel_aborts_client_and_releases_server_session() {
     let flow = flow_of(tcp_flow_target("127.0.0.1", echo.port()), ingress);
     let fwd = tokio::spawn(async move { conn.forward(flow).await });
 
-    // 会话活性：写入并收到回声
+    // Session liveness: write and receive the echo
     let payload = deterministic(1024);
-    user.write_all(&payload).await.expect("写失败");
+    user.write_all(&payload).await.expect("write failed");
     let mut back = vec![0u8; payload.len()];
     timeout(Duration::from_secs(5), user.read_exact(&mut back))
         .await
-        .expect("回声限时")
-        .expect("读失败");
-    assert_eq!(back, payload, "取消前会话须已建立");
+        .expect("echo deadline exceeded")
+        .expect("read failed");
+    assert_eq!(
+        back, payload,
+        "the session must be established before cancellation"
+    );
 
-    // 中途取消：abort → 全链资源随 drop 收束
+    // Cancel mid-stream: abort -> full-chain resources close on drop
     fwd.abort();
     let cancelled = matches!(fwd.await, Err(e) if e.is_cancelled());
-    assert!(cancelled, "forward 任务须被取消");
+    assert!(cancelled, "the forward task must be cancelled");
 
-    // 服务端会话收束（started == ended）
+    // Server session closes (started == ended)
     assert!(
         wait_for(
             || ended.load(Ordering::SeqCst) >= started.load(Ordering::SeqCst),
             Duration::from_secs(3),
         )
         .await,
-        "取消后服务端会话须收束（started={} ended={}）",
+        "server session must close after cancellation (started={} ended={})",
         started.load(Ordering::SeqCst),
         ended.load(Ordering::SeqCst)
     );

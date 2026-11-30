@@ -1,20 +1,21 @@
-//! Tailcat 出口连接器契约测试（RIL-127）。
+//! Tailcat egress connector contract tests (RIL-127).
 //!
-//! 两层（与 tailscale_contract 同构）：
-//! - **CI 可跑**（不触网）：UDP 目标具名拒绝（forward 在触达载具 Client
-//!   前判负）+ tc 地址建期具名拒绝（载具 validate_address 离线校验，触网
-//!   前判负，错误不回显地址内容）+ 身份私钥建期具名拒绝。这几条不建立
-//!   任何 WireGuard/DERP 会话。
-//! - **`#[ignore]` 真机对端**（本地手动验收，CI 不跑）：官方 tailscale/
-//!   tailcat Go 服务端（BSD-3-Clause）+ 本机回显监听，本仓
-//!   `TailcatConnector` 经 DERP 中继注册并对服务端伺服端口拨 TCP 回显
-//!   roundtrip。环境变量（缺失即明确失败）：
-//!   - `RIL_TAILCAT_ADDRESS`：Go 服务端打印的 `tc` 紧凑地址
-//!   - `RIL_TAILCAT_PORT`：Go 服务端伺服的回显端口（服务端经
-//!     `tailcat serve <port>` 伺服，按流转发至本机 localhost:port）
-//!   - `RIL_TAILCAT_PRIVATE_KEY`（可选）：节点身份私钥；缺省临时身份
+//! Two layers (isomorphic to tailscale_contract):
+//! - **CI-runnable** (no network): named refusal of UDP targets (forward judges failure before reaching
+//!   the carrier Client) + tc address named refusal at construction (carrier validate_address offline
+//!   check, judged before touching the network; the error does not echo the address contents) +
+//!   identity private key named refusal at construction. None of these establish any
+//!   WireGuard/DERP session.
+//! - **`#[ignore]` real-machine peer** (local manual acceptance, not run in CI): official tailscale/
+//!   tailcat Go server (BSD-3-Clause) + local echo listener; this repo's
+//!   `TailcatConnector` registers via DERP relay and dials the server's served port for a TCP echo
+//!   roundtrip. Environment variables (missing = explicit failure):
+//!   - `RIL_TAILCAT_ADDRESS`: the `tc` compact address printed by the Go server
+//!   - `RIL_TAILCAT_PORT`: the echo port served by the Go server (the server serves via
+//!     `tailcat serve <port>`, forwarding per flow to local localhost:port)
+//!   - `RIL_TAILCAT_PRIVATE_KEY` (optional): node identity private key; default is an ephemeral identity
 //!
-//! 搭建步骤见 docs/protocol-backends.md#tailcat 真机对端小节。
+//! Setup steps: see the docs/protocol-backends.md#tailcat real-machine peer section.
 
 use rillane_core::{EgressConnector, Flow, FlowId, FlowTarget, TargetProto};
 use rillane_protocols::TailcatConnector;
@@ -22,12 +23,12 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
-/// 进程级 rustls 提供者（fork 版要求显式 install_default）。
+/// Process-level rustls provider (the fork requires explicit install_default).
 fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// 合法形态的 tc 地址（结构与载具单测同构：CBOR {p,i,k} base64url-nopad）。
+/// A well-formed tc address (same structure as the carrier unit tests: CBOR {p,i,k} base64url-nopad).
 fn valid_address() -> String {
     use base64::Engine;
     let mut bytes = Vec::new();
@@ -80,12 +81,13 @@ fn udp_flow(port: u16) -> Flow {
     }
 }
 
-/// UDP 应用面判负：forward 在触达载具 Client 前具名拒绝（catalog udp=false
-/// 口径）。合法形态地址保证拒绝发生在地址校验之后、网络之前。
+/// UDP application-face failure: forward refuses by name before reaching the carrier Client
+/// (catalog udp=false posture). A well-formed address ensures the refusal happens after address validation
+/// but before networking.
 #[tokio::test]
 async fn udp_target_is_named_refused() {
     install_tls_provider();
-    let c = TailcatConnector::new(valid_address(), None, false, None).expect("连接器");
+    let c = TailcatConnector::new(valid_address(), None, false, None).expect("connector");
     let flow = udp_flow(8080);
     let err = c.forward(flow).await.unwrap_err().to_string();
     assert!(
@@ -94,8 +96,9 @@ async fn udp_target_is_named_refused() {
     );
 }
 
-/// tc 地址建期具名拒绝：非法地址在构造期失败（载具 validate_address 离线
-/// 校验），不建会话、不触网；错误不回显地址内容（地址含凭证）。
+/// tc address named refusal at construction: invalid addresses fail at construction (carrier
+/// validate_address offline check), no session built, no network touched; the error does not echo
+/// address contents (the address carries credentials).
 #[tokio::test]
 async fn bad_address_is_named_at_construction() {
     install_tls_provider();
@@ -106,13 +109,13 @@ async fn bad_address_is_named_at_construction() {
             .to_string();
         assert!(
             err.contains("server_address") || err.contains("tc address is invalid"),
-            "建期具名拒绝（{bad:?}）：{err}"
+            "named refusal at construction ({bad:?}): {err}"
         );
     }
 }
 
-/// 身份私钥建期具名拒绝：非法私钥构造期失败（载具语义：导入失败绝不
-/// 静默换新钥），不生成任何身份。
+/// Identity private key named refusal at construction: invalid keys fail at construction (carrier
+/// semantics: import failure never silently switches to a fresh key), no identity generated.
 #[tokio::test]
 async fn bad_private_key_is_named_at_construction() {
     install_tls_provider();
@@ -128,29 +131,29 @@ async fn bad_private_key_is_named_at_construction() {
     }
 }
 
-/// 真机对端：官方 tailscale/tailcat Go 服务端（tc 地址 + 伺服回显端口），
-/// 本仓 TailcatConnector 经 DERP 注册并对服务端伺服端口拨 TCP 回显
-/// roundtrip。本地手动验收用（CI 不跑：Go tailcat 进程 + tc 地址须预先
-/// 就绪）。
+/// Real-machine peer: official tailscale/tailcat Go server (tc address + served echo port),
+/// this repo's TailcatConnector registers via DERP and dials the server's served port for a TCP echo
+/// roundtrip. For local manual acceptance only (not run in CI: the Go tailcat process + tc address
+/// must be ready in advance).
 #[tokio::test]
-#[ignore = "真机对端（官方 Go tailcat serve + tc 地址），本地手动验收用"]
+#[ignore = "real-machine peer (official Go tailcat serve + tc address), for local manual acceptance"]
 async fn real_peer_tailcat_roundtrip() {
     install_tls_provider();
     let address = std::env::var("RIL_TAILCAT_ADDRESS")
-        .expect("RIL_TAILCAT_ADDRESS 缺失：Go tailcat serve 后导出 tc 地址");
+        .expect("RIL_TAILCAT_ADDRESS missing: export the tc address after Go tailcat serve");
     let port: u16 = std::env::var("RIL_TAILCAT_PORT")
-        .expect("RIL_TAILCAT_PORT 缺失：Go tailcat serve 伺服端口")
+        .expect("RIL_TAILCAT_PORT missing: the echo port served by Go tailcat serve")
         .parse()
-        .expect("RIL_TAILCAT_PORT 须为端口号");
+        .expect("RIL_TAILCAT_PORT must be a port number");
     let private_key = std::env::var("RIL_TAILCAT_PRIVATE_KEY").ok();
 
-    let connector = TailcatConnector::new(address, private_key, false, None).expect("连接器");
+    let connector = TailcatConnector::new(address, private_key, false, None).expect("connector");
 
-    // 回显服务跑在本机 127.0.0.1（Go tailcat serve 按流转发至本机
-    // localhost:port——与 tailscaled userland-proxy 同口径）。
+    // Echo service runs on local 127.0.0.1 (Go tailcat serve forwards per flow to local
+    // localhost:port — same posture as the tailscaled userland proxy).
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
-        .expect("本机回显监听（Go 服务端伺服端口）");
+        .expect("local echo listener (Go server served port)");
     let echo_task = tokio::spawn(async move {
         let Ok((mut stream, _addr)) = listener.accept().await else {
             return;
@@ -175,19 +178,19 @@ async fn real_peer_tailcat_roundtrip() {
     let mut buf = vec![0u8; msg.len()];
     let n = timeout(Duration::from_secs(60), client.read_exact(&mut buf))
         .await
-        .expect("回显超时")
-        .expect("读回显");
-    assert_eq!(&buf[..n], msg, "真实对端应回显");
+        .expect("echo timeout")
+        .expect("read echo");
+    assert_eq!(&buf[..n], msg, "real peer should echo");
     echo_task.abort();
     drop(client);
     let report = timeout(Duration::from_secs(5), task)
         .await
-        .expect("forward 超时")
-        .expect("forward 错误")
-        .expect("forward 失败");
+        .expect("forward timeout")
+        .expect("forward error")
+        .expect("forward failed");
     assert!(
         report.upstream >= msg.len() as u64,
-        "upstream 计入：{:?}",
+        "upstream accounted: {:?}",
         report
     );
 }

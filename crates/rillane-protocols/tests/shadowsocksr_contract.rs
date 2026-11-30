@@ -1,16 +1,17 @@
-//! RIL-115 ShadowsocksR 合同验收（真实对端 ssr-native C 服务端回环）。
+//! RIL-115 ShadowsocksR contract acceptance (real peer ssr-native C server loopback).
 //!
-//! 对端是 ShadowsocksR-Native（GPL）C 服务端二进制，不在仓内——测试以
-//! `SSR_PEER_BIN`（缺省 `/home/cui/ssrrefs/ssrnative/build-debug/src/ssr-server`）指向该对端；
-//! 对端缺失时本测试整体跳过（外部进程不属仓内可复现面，真值由
-//! protocol-backends.md#shadowsocksr 记录）。对端仅作验收对端，非本仓
-//! 承载代码，授权语义归上游 README（见协议评估留证）。
+//! The peer is a ShadowsocksR-Native (GPL) C server binary, not in the repo — the test points to it via
+//! `SSR_PEER_BIN` (default `/home/cui/ssrrefs/ssrnative/build-debug/src/ssr-server`);
+//! when the peer is missing the whole test is skipped (external processes are outside the repo's
+//! reproducible face; the truth value is recorded in protocol-backends.md#shadowsocksr). The peer only
+//! serves as the acceptance counterpart, not as code carried by this repo; licensing semantics belong
+//! to the upstream README (see protocol evaluation evidence).
 //!
-//! 验收面：
-//! 成功——TCP 4KB 二进制经真实 ssr-server 服务端往返（protocol
-//!       auth_aes128_md5、obfs plain）；
-//! 失败——错密码对端解不开，回声不达；
-//! 构建——method/protocol/obfs 未交付名构建期点名拒绝。
+//! Acceptance faces:
+//! success — TCP 4KB binary roundtrip through the real ssr-server (protocol
+//!       auth_aes128_md5, obfs plain);
+//! failure — wrong password: peer cannot decrypt, echo does not arrive;
+//! build — method/protocol/obfs undelivered names are named and rejected at build time.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -22,10 +23,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-/// 对端二进制路径（可被环境变量覆盖）。
-/// 缺省取 Debug 构建——ssr-native 的 Release 构建在本席被 `-O3` 误编译，
-/// `init_obfs` 段启动即崩溃（SIGSEGV，随机源指针损坏），Debug 构建正常
-/// 启动监听（2026-11-23 实机核验），故 Debug 为可用验收对端。
+/// Peer binary path (overridable via env var).
+/// Defaults to the Debug build — ssr-native's Release build is miscompiled by `-O3` on this seat,
+/// crashing at startup in `init_obfs` (SIGSEGV, corrupted random source pointer); the Debug build
+/// starts and listens normally (verified on real hardware 2026-11-23), so Debug is the usable
+/// acceptance peer.
 fn peer_bin() -> String {
     std::env::var("SSR_PEER_BIN")
         .unwrap_or_else(|_| "/home/cui/ssrrefs/ssrnative/build-debug/src/ssr-server".into())
@@ -48,7 +50,7 @@ fn tcp_flow_target(host: &str, port: u16) -> rillane_core::FlowTarget {
     }
 }
 
-/// 纯 TCP 回声端（ssr-server 从 SSR 协议头解析目标后真实转发到此）
+/// Plain TCP echo end (ssr-server parses the target from the SSR protocol header and really forwards here)
 async fn spawn_plain_tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = listener.local_addr().unwrap();
@@ -79,7 +81,7 @@ fn deterministic(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 7 + 13) as u8).collect()
 }
 
-/// 申请一个空闲端口（绑定后立即释放，供 ssr-server 配置绑定）
+/// Grab a free port (bind then release immediately, for the ssr-server config to bind)
 async fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .await
@@ -89,8 +91,9 @@ async fn free_port() -> u16 {
         .port()
 }
 
-/// 启动真实 ssr-server 对端（后台子进程），等待端口就绪
-/// 返回 (子进程, 对端日志文件)——失败面诊断用（ssr-native 把拒绝原因写 stderr）
+/// Start the real ssr-server peer (background child process), wait for the port to be ready
+/// Return (child process, peer log file path) — for failure diagnosis (ssr-native writes refusal
+/// reasons to stderr)
 async fn spawn_ssr_peer(
     port: u16,
     method: &str,
@@ -100,7 +103,7 @@ async fn spawn_ssr_peer(
 ) -> (tokio::process::Child, std::path::PathBuf) {
     let bin = peer_bin();
     let dir = tempfile_dir();
-    // 并行测试共用临时目录，config/log 均按端口命名避免互写
+    // Parallel tests share the temp dir; config/log are named by port to avoid cross-writes
     let cfg_path = dir.join(format!("ssr-server-{port}.json"));
     let log_path = dir.join(format!("peer-{port}.log"));
     let cfg = format!(
@@ -132,9 +135,9 @@ async fn spawn_ssr_peer(
         .stderr(log_err)
         .kill_on_drop(true)
         .spawn()
-        .unwrap_or_else(|e| panic!("启动对端 {bin}: {e}"));
+        .unwrap_or_else(|e| panic!("start peer {bin}: {e}"));
 
-    // 端口就绪轮询（子进程启动 + 绑定窗口）
+    // Poll port readiness (child startup + bind window)
     let mut ready = false;
     for _ in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -146,32 +149,32 @@ async fn spawn_ssr_peer(
     if !ready {
         let _ = child.kill().await;
         panic!(
-            "ssr-server 端口 {port} 未就绪（对端日志）：{}",
+            "ssr-server port {port} not ready (peer log): {}",
             peer_log_text(&log_path)
         );
     }
     (child, log_path)
 }
 
-/// 读对端日志（诊断面；失败时把 ssr-native 的拒绝原因透出）
+/// Read the peer log (diagnostic face; surfaces ssr-native's refusal reason on failure)
 fn peer_log_text(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// 临时目录（config.json 配置文件落点）
+/// Temp dir (landing spot for config.json)
 fn tempfile_dir() -> std::path::PathBuf {
     let base = std::env::temp_dir().join(format!("ssr-interop-{}", std::process::id()));
     std::fs::create_dir_all(&base).expect("tmp dir");
     base
 }
 
-// ---------- 成功面：TCP 往返 ----------
+// ---------- Success face: TCP roundtrip ----------
 
 #[tokio::test]
 async fn tcp_roundtrip_against_native_peer() {
     let bin = peer_bin();
     if !std::path::Path::new(&bin).exists() {
-        eprintln!("[skip] ssr 对端缺失（{bin}）——外部进程不在仓内，验收留 protocol-backends.md");
+        eprintln!("[skip] ssr peer missing ({bin}) — external process not in repo, acceptance recorded in protocol-backends.md");
         return;
     }
 
@@ -193,35 +196,38 @@ async fn tcp_roundtrip_against_native_peer() {
         None,
         None,
     )
-    .expect("connector 构建");
+    .expect("build connector");
 
     let (mut user, ingress) = tokio::io::duplex(64 * 1024);
     let flow = flow_of(tcp_flow_target("127.0.0.1", echo.port()), ingress);
     let _fwd = tokio::spawn(async move { conn.forward(flow).await });
 
     let payload = deterministic(4096);
-    user.write_all(&payload).await.expect("客户端写入");
+    user.write_all(&payload).await.expect("client write");
     let mut back = vec![0u8; payload.len()];
     let got = timeout(Duration::from_secs(5), user.read_exact(&mut back)).await;
     if got.is_err() || !matches!(got, Ok(Ok(_))) {
         panic!(
-            "客户端回读失败（对端日志）：{got:?}；{}",
+            "client read-back failed (peer log): {got:?}; {}",
             peer_log_text(&log_path)
         );
     }
-    assert_eq!(back, payload, "经真实 ssr-server 往回声字节须逐字节相等");
+    assert_eq!(
+        back, payload,
+        "echo bytes via real ssr-server must be byte-identical"
+    );
 
     let _ = peer.kill().await;
     let _ = peer.wait().await;
 }
 
-// ---------- 失败面：错密码回声不达 ----------
+// ---------- Failure face: wrong password, echo does not arrive ----------
 
 #[tokio::test]
 async fn wrong_password_yields_no_echo() {
     let bin = peer_bin();
     if !std::path::Path::new(&bin).exists() {
-        eprintln!("[skip] ssr 对端缺失（{bin}）");
+        eprintln!("[skip] ssr peer missing ({bin})");
         return;
     }
 
@@ -236,7 +242,7 @@ async fn wrong_password_yields_no_echo() {
     )
     .await;
 
-    // 客户端侧密码与对端不一致 → 对端解不开，回声不达
+    // Client password differs from the peer → peer cannot decrypt, echo does not arrive
     let conn = ShadowsocksrConnector::new(
         "127.0.0.1".to_string(),
         port,
@@ -247,7 +253,7 @@ async fn wrong_password_yields_no_echo() {
         None,
         None,
     )
-    .expect("connector 构建");
+    .expect("build connector");
 
     let (mut user, ingress) = tokio::io::duplex(64 * 1024);
     let flow = flow_of(tcp_flow_target("127.0.0.1", echo.port()), ingress);
@@ -257,13 +263,13 @@ async fn wrong_password_yields_no_echo() {
     let _ = user.write_all(&payload).await;
     let mut back = vec![0u8; payload.len()];
     let got = timeout(Duration::from_secs(3), user.read_exact(&mut back)).await;
-    // 回声不得达：读侧超时或对端终止（EOF/IO 错）皆为预期；
-    // 只有完整读到回声字节才算失败。
+    // Echo must not arrive: read timeout or peer termination (EOF/IO error) are expected;
+    // only a complete read of echo bytes counts as failure.
     match got {
-        Err(_) => {}     // 读超时
-        Ok(Err(_)) => {} // 对端拒绝后终止连接（对端日志可见拒绝原因）
+        Err(_) => {}     // read timeout
+        Ok(Err(_)) => {} // peer terminated after refusal (refusal reason visible in the peer log)
         Ok(Ok(_)) => panic!(
-            "错密码回声不得达（读到回声字节；对端日志：{}）",
+            "wrong password must not deliver echo (echo bytes read; peer log: {})",
             peer_log_text(&log_path)
         ),
     }
@@ -272,7 +278,7 @@ async fn wrong_password_yields_no_echo() {
     let _ = peer.wait().await;
 }
 
-// ---------- 构建面：未交付名点名拒绝 ----------
+// ---------- Build face: undelivered names named and rejected ----------
 
 #[test]
 fn connector_rejects_unsupported_names() {
@@ -288,12 +294,12 @@ fn connector_rejects_unsupported_names() {
             None,
         )
     };
-    let err =
-        ok("chacha20-ietf-poly1305", "auth_aes128_sha1", "plain").expect_err("未交付加密法须拒绝");
+    let err = ok("chacha20-ietf-poly1305", "auth_aes128_sha1", "plain")
+        .expect_err("undelivered cipher must be refused");
     assert!(err.to_string().contains("chacha20-ietf-poly1305"), "{err}");
-    let err = ok("aes-128-ctr", "origin", "plain").expect_err("origin 须拒绝");
+    let err = ok("aes-128-ctr", "origin", "plain").expect_err("origin must be refused");
     assert!(err.to_string().contains("origin"), "{err}");
-    let err =
-        ok("aes-128-ctr", "auth_aes128_sha1", "tls1.2_ticket_auth").expect_err("未交付混淆须拒绝");
+    let err = ok("aes-128-ctr", "auth_aes128_sha1", "tls1.2_ticket_auth")
+        .expect_err("undelivered obfuscation must be refused");
     assert!(err.to_string().contains("tls1.2_ticket_auth"), "{err}");
 }

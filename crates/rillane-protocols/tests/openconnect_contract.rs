@@ -1,21 +1,22 @@
-//! RIL-121 OpenConnect（CSTP）出口面验收。
+//! RIL-121 OpenConnect (CSTP) egress surface acceptance.
 //!
-//! 镜像对端 = 进程内 rustls TLS 服务端（与客户端同载具：rcgen 自签 +
-//! rustls + tokio-rustls），实现两步 webvpn 表单认证 + `CONNECT
-//! /CSCOSSLC/tunnel` 控制路径；数据面 = CSTP 帧流（`STF\x01`+be16 len+
-//! type+0x00，DATA 载荷 = 原始 IP 包）骑一个用户态 smoltcp 监听栈
-//! （镜像侧回环——客户端栈与镜像栈经 CSTP DATA 帧互换 IP 包，镜像监听
-//! 端口并原样回显）。线格式钉定自 OpenConnect 源码
-//! （cstp.c/auth.c/openconnect-internal.h，见 docs/protocol-backends.md
-//! #openconnect）。
+//! Mirror peer = an in-process rustls TLS server (same vehicle as the client: rcgen self-sign +
+//! rustls + tokio-rustls), implementing the two-step webvpn form auth + the `CONNECT
+//! /CSCOSSLC/tunnel` control path; the data plane = a CSTP frame stream (`STF\x01`+be16 len+
+//! type+0x00, DATA payload = raw IP packets) riding a userspace smoltcp listening stack
+//! (loopback on the mirror side — client stack and mirror stack exchange IP packets via CSTP
+//! DATA frames, the mirror listens on a port and echoes verbatim). Wire format pinned from
+//! the OpenConnect source (cstp.c/auth.c/openconnect-internal.h, see docs/protocol-backends.md
+//! #openconnect).
 //!
-//! 验收面：成功（镜像栈与客户端栈握手 + 回显 + 统计可观测 + 会话共享——
-//! 两条流共一条隧道）、失败（错密码具名——镜像不授 webvpn cookie）、
-//! 取消（流中途丢弃 → forward 收束）、平台旁路（UDP 应用面具名拒绝）。
+//! Acceptance surface: success (mirror stack and client stack handshake + echo + stats
+//! observable + session sharing — two flows over one tunnel), failure (wrong password named
+//! — mirror grants no webvpn cookie), cancel (stream dropped mid-flight -> forward closes),
+//! platform bypass (UDP application plane named refusal).
 //!
-//! 真机交叉面：本席 apt ocserv 1.3.0 真实对端（/home/cui/ocpeer，
-//! 127.0.0.1:4433）见 `real_peer_*` 测试（`#[ignore]`，本地手动验收用
-//! ——sudo 服务，CI 不跑）。
+//! Real-peer cross surface: this seat's apt ocserv 1.3.0 real peer (/home/cui/ocpeer,
+//! 127.0.0.1:4433) is exercised by the `real_peer_*` tests (`#[ignore]`, for local manual
+//! acceptance — sudo service, not run on CI).
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -38,7 +39,7 @@ use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
-// ---------------- 测试脚手架 ----------------
+// ---------------- Test scaffolding ----------------
 
 fn rillane_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -47,23 +48,23 @@ fn rillane_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn tls_acceptor() -> TlsAcceptor {
     let certified: CertifiedKey =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen self-sign");
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
         rustls::pki_types::CertificateDer::pem_slice_iter(certified.cert.pem().as_bytes())
             .collect::<Result<_, _>>()
-            .expect("证书 PEM 解析");
+            .expect("cert PEM parse");
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
         certified.key_pair.serialize_pem().as_bytes(),
     )
-    .expect("私钥读取");
+    .expect("private key read");
     let builder = rustls::ServerConfig::builder_with_provider(rillane_tls_provider())
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol versions");
     TlsAcceptor::from(Arc::new(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配"),
+            .expect("server cert assembly"),
     ))
 }
 
@@ -106,9 +107,9 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     cond()
 }
 
-// ---------------- 镜像侧（rustls TLS + CSTP 控制 + smoltcp 监听栈） ----------------
+// ---------------- Mirror side (rustls TLS + CSTP control + smoltcp listening stack) ----------------
 
-/// 镜像监听栈 phy（与客户端栈同构：rx/tx 包队列）。
+/// Mirror listening-stack phy (same shape as the client stack: rx/tx packet queues).
 struct MirrorPhy {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
@@ -185,11 +186,11 @@ struct MirrorInner {
 
 struct MirrorStack {
     inner: StdMutex<MirrorInner>,
-    /// 已建立连接（监听句柄离 Listen 一次）
+    /// Connection established (listener handle leaves Listen once)
     established: AtomicBool,
-    /// 回显字节（监听连接收 + 原样写回）
+    /// Echoed bytes (received on the listening connection + written back verbatim)
     echo_bytes: AtomicU64,
-    /// 连接已关闭（对端 FIN/RST 收敛）
+    /// Connection closed (peer FIN/RST converged)
     closed: AtomicBool,
 }
 
@@ -214,7 +215,9 @@ impl MirrorStack {
             SocketBuffer::new(vec![0u8; buf_size]),
         );
         listener_sock.set_nagle_enabled(false);
-        listener_sock.listen(listen_port).expect("镜像监听端口");
+        listener_sock
+            .listen(listen_port)
+            .expect("mirror listen port");
         let mut sockets = SocketSet::new(vec![]);
         let listener = sockets.add(listener_sock);
         Self {
@@ -237,10 +240,10 @@ impl MirrorStack {
         self.inner.lock().unwrap().device.rx.push_back(pkt);
     }
 
-    /// poll + 监听移交 + 回显 + 出包。
+    /// poll + listener handoff + echo + outbound packets.
     fn drive(&self) -> Vec<Vec<u8>> {
         let mut inner = self.inner.lock().unwrap();
-        // 解构：iface/device/sockets 独立可变借位（E0499 规避）
+        // Destructure: iface/device/sockets get independent mutable borrows (E0499 workaround)
         let MirrorInner {
             iface,
             device,
@@ -252,12 +255,12 @@ impl MirrorStack {
         } = &mut *inner;
         iface.poll(SmolInstant::now(), device, sockets);
 
-        // 监听句柄离 Listen → 归属连接（一次）
+        // Listener handle left Listen -> becomes the connection (once)
         let l_state = sockets.get::<tcp::Socket>(*listener).state();
         if l_state != State::Listen && conn.is_none() {
             *conn = Some(*listener);
             self.established.store(true, Ordering::Release);
-            // 补位监听（同端口）
+            // Replacement listener (same port)
             let mut s = tcp::Socket::new(
                 SocketBuffer::new(vec![0u8; *buf_size]),
                 SocketBuffer::new(vec![0u8; *buf_size]),
@@ -267,7 +270,7 @@ impl MirrorStack {
             *listener = sockets.add(s);
         }
 
-        // 已建立连接：收数据 → 回显；对端 FIN → 回关（FIN 回发）
+        // Established connection: receive data -> echo; peer FIN -> close back (FIN sent back)
         if let Some(c) = *conn {
             let s = sockets.get_mut::<tcp::Socket>(c);
             let mut buf = vec![0u8; 2048];
@@ -295,7 +298,7 @@ impl MirrorStack {
             }
             if remote_eof || !s.is_open() {
                 if s.is_open() {
-                    s.close(); // 回关：FIN 入发送缓冲，下轮 poll 出段
+                    s.close(); // close back: FIN enters the send buffer, flushed as segments on the next poll
                 }
                 *conn = None;
                 self.closed.store(true, Ordering::Release);
@@ -310,7 +313,7 @@ impl MirrorStack {
     }
 }
 
-/// 读一个 HTTP 请求（首行 + 头 + Content-Length 体），返回 (method, path, headers, body)。
+/// Reads one HTTP request (first line + headers + Content-Length body), returns (method, path, headers, body).
 async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<(String, String, Vec<(String, String)>, Vec<u8>)> {
@@ -319,7 +322,7 @@ async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
     loop {
         let n = reader.read(&mut byte).await?;
         if n == 0 {
-            bail!("对端提前关连接");
+            bail!("peer closed the connection early");
         }
         if byte[0] == b'\n' {
             break;
@@ -328,7 +331,7 @@ async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
             line.push(byte[0]);
         }
         if line.len() > 16384 {
-            bail!("请求行超限");
+            bail!("request line over limit");
         }
     }
     let first = String::from_utf8(line)?;
@@ -342,7 +345,7 @@ async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
         loop {
             let n = reader.read(&mut byte).await?;
             if n == 0 {
-                bail!("对端提前关连接（头）");
+                bail!("peer closed the connection early (headers)");
             }
             if byte[0] == b'\n' {
                 break;
@@ -376,7 +379,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// 读一个 CSTP 帧（跨读边界缓冲），返回 (type, payload)；None = EOF。
+/// Reads one CSTP frame (buffered across read boundaries), returns (type, payload); None = EOF.
 async fn read_cstp_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     pending: &mut Vec<u8>,
@@ -390,7 +393,9 @@ async fn read_cstp_frame<R: tokio::io::AsyncRead + Unpin>(
         pending.push(byte[0]);
     }
     if &pending[0..4] != b"STF\x01" || pending[7] != 0x00 {
-        return Err(std::io::Error::other("镜像收到非法 CSTP 头"));
+        return Err(std::io::Error::other(
+            "mirror received an illegal CSTP header",
+        ));
     }
     let len = u16::from_be_bytes([pending[4], pending[5]]) as usize;
     while pending.len() < 8 + len {
@@ -407,7 +412,7 @@ async fn read_cstp_frame<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some((pkt_type, payload)))
 }
 
-/// 编 CSTP 帧（镜像侧）。
+/// Encodes a CSTP frame (mirror side).
 fn cstp_encode(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(b"STF\x01");
@@ -418,7 +423,7 @@ fn cstp_encode(pkt_type: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 发 HTTP 响应（Content-Length 由 body 实长计算——手数必错）。
+/// Sends an HTTP response (Content-Length computed from the real body length — hand counting is always wrong).
 async fn write_http_response(
     stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     status_line: &str,
@@ -435,24 +440,24 @@ async fn write_http_response(
     stream.flush().await
 }
 
-/// 镜像观测状态（连接计数 + 隧道收束）。
+/// Mirror observability state (connection count + tunnel close).
 struct MirrorState {
-    /// 错误密码时镜像不授 webvpn cookie（认证失败面）
+    /// With a wrong password the mirror grants no webvpn cookie (auth-failure surface)
     deny_password: bool,
-    /// 连接计数（观测会话共享：成功面恰 3 条 TLS 连接）
+    /// Connection count (session-sharing observability: exactly 3 TLS connections on the success surface)
     connects: AtomicU64,
-    /// 隧道断连（DISCONN/TERM_SERVER/EOF）
+    /// Tunnel disconnected (DISCONN/TERM_SERVER/EOF)
     tunnel_down: AtomicBool,
 }
 
-/// 启动镜像对端：绑定随机端口，返回 (地址, 状态)。
+/// Starts the mirror peer: binds a random port, returns (address, state).
 async fn spawn_mirror(
     deny_password: bool,
     stack: Arc<MirrorStack>,
 ) -> (SocketAddr, Arc<MirrorState>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("绑定镜像端口");
+        .expect("bind mirror port");
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(MirrorState {
         deny_password,
@@ -484,7 +489,7 @@ async fn spawn_mirror(
     (addr, state)
 }
 
-/// 每连接分派：POST /auth（username 或 password）→ 步认证；CONNECT → CSTP 循环。
+/// Per-connection dispatch: POST /auth (username or password) -> step auth; CONNECT -> CSTP loop.
 async fn serve_conn(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     state: Arc<MirrorState>,
@@ -513,7 +518,7 @@ async fn serve_conn(
         } else if body_str.starts_with("password=") {
             let cookie = header(&headers, "cookie").unwrap_or("");
             if state.deny_password || !cookie.contains("webvpncontext=ctx-123") {
-                // 认证失败面：不授 webvpn cookie（type 非 complete）
+                // Auth-failure surface: no webvpn cookie granted (type not complete)
                 let _ = write_http_response(
                     &mut stream,
                     "HTTP/1.1 200 OK",
@@ -546,8 +551,8 @@ async fn serve_conn(
             let _ = write_http_response(&mut stream, "HTTP/1.1 403 Forbidden", &[], "").await;
             return;
         }
-        // 200 CONNECTED + X-CSTP-* 头（地址/掩码/DNS/MTU）；此连接即隧道
-        // （Content-Length: 0、无 Connection: close——保持开流读 CSTP 帧）
+        // 200 CONNECTED + X-CSTP-* headers (address/netmask/DNS/MTU); this connection is the
+        // tunnel (Content-Length: 0, no Connection: close — keep the stream open to read CSTP frames)
         let _ = write_http_response(
             &mut stream,
             "HTTP/1.1 200 CONNECTED",
@@ -561,7 +566,7 @@ async fn serve_conn(
         )
         .await;
 
-        // CSTP 数据循环：DATA 入镜像栈 → poll → 出包编 DATA 帧回发
+        // CSTP data loop: DATA into the mirror stack -> poll -> outbound packets encoded as DATA frames and sent back
         let mut pending = Vec::new();
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -570,7 +575,7 @@ async fn serve_conn(
                     match f {
                         Ok(Some((0, pkt))) => stack.ingest(pkt),
                         Ok(Some((3, payload))) => {
-                            // DPD_OUT → KEEPALIVE 回
+                            // DPD_OUT -> KEEPALIVE back
                             if let Ok(kp) = cstp_encode(7, &payload) {
                                 let _ = stream.write_all(&kp).await;
                             }
@@ -602,9 +607,9 @@ async fn serve_conn(
     let _ = write_http_response(&mut stream, "HTTP/1.1 404 Not Found", &[], "").await;
 }
 
-// ---------------- 验收测试 ----------------
+// ---------------- Acceptance tests ----------------
 
-/// 成功 + 统计 + 会话共享：两条 TCP 流经同一镜像隧道回显，FlowReport 可观测。
+/// Success + stats + session sharing: two TCP flows echo through the same mirror tunnel, FlowReport observable.
 #[tokio::test]
 async fn mirror_success_roundtrip_and_stats() {
     let echo_port = 18080;
@@ -618,12 +623,12 @@ async fn mirror_success_roundtrip_and_stats() {
             "demo".into(),
             "demo".into(),
             None,
-            true, // skip_cert_verify（自签镜像）
+            true, // skip_cert_verify (self-signed mirror)
         )
-        .expect("连接器"),
+        .expect("connector"),
     );
 
-    // 流 1：回显 roundtrip
+    // Flow 1: echo roundtrip
     let (flow, mut client) = tcp_flow("10.200.0.50", echo_port);
     let task = tokio::spawn({
         let c = connector.clone();
@@ -634,29 +639,29 @@ async fn mirror_success_roundtrip_and_stats() {
     let mut buf = vec![0u8; msg.len()];
     let n = timeout(Duration::from_secs(15), client.read_exact(&mut buf))
         .await
-        .expect("回显超时")
-        .expect("读回显");
+        .expect("echo timeout")
+        .expect("echo read");
     assert_eq!(n, msg.len());
-    assert_eq!(&buf, msg, "镜像应原样回显");
+    assert_eq!(&buf, msg, "mirror must echo verbatim");
     drop(client);
 
     let report = timeout(Duration::from_secs(5), task)
         .await
-        .expect("forward 超时")
-        .expect("forward 错误")
-        .expect("forward 失败");
+        .expect("forward timeout")
+        .expect("forward error")
+        .expect("forward failure");
     assert!(
         report.upstream >= msg.len() as u64,
-        "upstream 应计入回显字节：{:?}",
+        "upstream must account for echoed bytes: {:?}",
         report
     );
     assert!(
         report.downstream >= msg.len() as u64,
-        "downstream 应计入回显字节：{:?}",
+        "downstream must account for echoed bytes: {:?}",
         report
     );
 
-    // 会话共享：第二条流复用同一隧道（不再认证——connect 数仍为 3）
+    // Session sharing: the second flow reuses the same tunnel (no re-auth — connect count stays 3)
     let (flow2, mut client2) = tcp_flow("10.200.0.50", echo_port);
     let task2 = tokio::spawn({
         let c = connector.clone();
@@ -667,10 +672,10 @@ async fn mirror_success_roundtrip_and_stats() {
     let mut buf2 = vec![0u8; msg2.len()];
     let n2 = timeout(Duration::from_secs(15), client2.read_exact(&mut buf2))
         .await
-        .expect("回显2超时")
-        .expect("读回显2");
+        .expect("echo2 timeout")
+        .expect("echo2 read");
     assert_eq!(n2, msg2.len());
-    assert_eq!(&buf2, msg2, "第二流应回显");
+    assert_eq!(&buf2, msg2, "second flow must echo");
     drop(client2);
     let _ = timeout(Duration::from_secs(5), task2).await;
 
@@ -680,18 +685,21 @@ async fn mirror_success_roundtrip_and_stats() {
             Duration::from_secs(5)
         )
         .await,
-        "会话共享：两流共用一条隧道，TLS 连接数应为 3（用户/密码/CONNECT），实为 {}",
+        "session sharing: both flows share one tunnel, TLS connection count must be 3 (user/password/CONNECT), got {}",
         state.connects.load(Ordering::Relaxed)
     );
     assert!(
         stack.echo_bytes.load(Ordering::Relaxed) >= (msg.len() + msg2.len()) as u64,
-        "镜像应回显两流字节：{}",
+        "mirror must echo both flows' bytes: {}",
         stack.echo_bytes.load(Ordering::Relaxed)
     );
-    assert!(stack.established.load(Ordering::Relaxed), "镜像应建立连接");
+    assert!(
+        stack.established.load(Ordering::Relaxed),
+        "mirror must establish the connection"
+    );
 }
 
-/// 认证失败（错密码）：镜像不授 webvpn cookie → 具名错误。
+/// Auth failure (wrong password): mirror grants no webvpn cookie -> named error.
 #[tokio::test]
 async fn mirror_bad_password_is_named() {
     let echo_port = 18081;
@@ -705,17 +713,17 @@ async fn mirror_bad_password_is_named() {
         None,
         true,
     )
-    .expect("连接器");
+    .expect("connector");
     let (flow, _client) = tcp_flow("10.200.0.50", echo_port);
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("not authenticated") || msg.contains("webvpn"),
-        "认证失败应具名（未认证通过/webvpn cookie）：{msg}"
+        "auth failure must be named (not authenticated/webvpn cookie): {msg}"
     );
 }
 
-/// 平台旁路：UDP 应用面具名拒绝（不建会话）。
+/// Platform bypass: UDP application plane named refusal (no session established).
 #[tokio::test]
 async fn mirror_udp_flow_is_named_refused() {
     let echo_port = 18082;
@@ -729,22 +737,22 @@ async fn mirror_udp_flow_is_named_refused() {
         None,
         true,
     )
-    .expect("连接器");
+    .expect("connector");
     let flow = udp_flow("10.200.0.50", echo_port);
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("TCP application plane") || msg.contains("UDP"),
-        "UDP 应具名拒绝：{msg}"
+        "UDP must be named-refused: {msg}"
     );
     assert_eq!(
         state.connects.load(Ordering::Relaxed),
         0,
-        "UDP 拒绝应在会话建立前：不触达镜像"
+        "UDP refusal must precede session establishment: mirror never touched"
     );
 }
 
-/// 取消：流中途丢弃 → forward 收束（不挂死）。
+/// Cancel: flow dropped mid-flight -> forward closes (no hang).
 #[tokio::test]
 async fn mirror_cancel_drops_flow() {
     let echo_port = 18083;
@@ -758,22 +766,25 @@ async fn mirror_cancel_drops_flow() {
         None,
         true,
     )
-    .expect("连接器");
+    .expect("connector");
 
     let (flow, mut client) = tcp_flow("10.200.0.50", echo_port);
     let task = tokio::spawn(async move { connector.forward(flow).await });
     let _ = client.write_all(b"cancel-mid-flight").await;
     drop(client);
-    // forward 应结束（EOF 传播），不挂死
+    // forward must finish (EOF propagation), no hang
     let result = timeout(Duration::from_secs(10), task).await;
-    assert!(result.is_ok(), "流取消后 forward 应在超时前收束");
+    assert!(
+        result.is_ok(),
+        "forward must close before the timeout after flow cancel"
+    );
     assert!(
         wait_for(
             || stack.established.load(Ordering::Relaxed),
             Duration::from_secs(5)
         )
         .await,
-        "取消前镜像应已建立连接"
+        "mirror must have established the connection before cancel"
     );
     assert!(
         wait_for(
@@ -781,20 +792,22 @@ async fn mirror_cancel_drops_flow() {
             Duration::from_secs(5)
         )
         .await,
-        "取消后镜像应观测到连接收束"
+        "mirror must observe the connection closing after cancel"
     );
 }
 
-// ---------------- 真机对端（本地 apt ocserv，sudo 服务） ----------------
+// ---------------- Real peer (local apt ocserv, sudo service) ----------------
 
-/// 真机对端：本地 ocserv 1.3.0（/home/cui/ocpeer，127.0.0.1:4433，
-/// demo/demo）。本地手动验收用（CI 不跑：sudo 服务 + 本席专属）。
+/// Real peer: local ocserv 1.3.0 (/home/cui/ocpeer, 127.0.0.1:4433,
+/// demo/demo). For local manual acceptance (not run on CI: sudo service +
+/// this seat only).
 ///
-/// 判定：认证 + CONNECT + 隧道拨号均越过（目标 10.200.0.99:9 无主机，
-/// 失败点为连接建立而非认证）——即 error 含「目标连接建立失败」，
-/// 且不含「未认证」。
+/// Verdict: auth + CONNECT + tunnel dial all get through (target
+/// 10.200.0.99:9 has no host, the failure point is connection establishment
+/// rather than auth) — i.e. the error contains "failed to establish the
+/// target connection" and does not contain "not authenticated".
 #[tokio::test]
-#[ignore = "真机对端（本席 sudo ocserv /home/cui/ocpeer），本地手动验收用"]
+#[ignore = "real peer (this seat's sudo ocserv /home/cui/ocpeer), for local manual acceptance"]
 async fn real_peer_openconnect_reaches_tunnel() {
     let connector = OpenConnectConnector::new(
         "127.0.0.1".into(),
@@ -804,13 +817,13 @@ async fn real_peer_openconnect_reaches_tunnel() {
         Some("localhost".into()),
         true,
     )
-    .expect("连接器");
+    .expect("connector");
     let (flow, _client) = tcp_flow("10.200.0.99", 9);
     let err = connector.forward(flow).await.unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("failed to establish the target connection")
             && !msg.contains("not authenticated"),
-        "真机对端应越过认证（失败点为连接建立而非认证）：{msg}"
+        "real peer should get past auth (failure point is connection establishment, not auth): {msg}"
     );
 }

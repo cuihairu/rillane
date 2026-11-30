@@ -1,25 +1,28 @@
-//! RIL-120 MASQUE 出口面验收（RFC 9298 CONNECT-UDP + RFC 9114 §4.4 CONNECT）
+//! RIL-120 MASQUE egress acceptance (RFC 9298 CONNECT-UDP + RFC 9114 §4.4 CONNECT)
 //!
-//! 镜像对端 = 进程内 h3 服务端（与客户端同载具 h3 0.0.8 + h3-quinn 0.0.10 +
-//! quinn，仓内既有依赖零新增），两面分别验收：
-//! - UDP 面：Extended CONNECT（`:protocol=connect-udp`）协商头逐字段 +
-//!   URI 模板展开目标逐字段（平台旁路面：目标由路径承载，客户端不解析
-//!   DNS——目标用 `.invalid` 保留域与 IPv6 字面量即证）+ QUIC DATAGRAM 帧
-//!   载荷 `varint(qsid) ++ varint(ctx=0) ++ UDP 字节` 线格式（镜像记录帧
-//!   解码结果并原样回发，qsid/ctx 逐字节保真）。
-//! - TCP 面：CONNECT（无 `:protocol`）→ 2xx 后请求流即纯字节隧道；镜像按
-//!   `:authority` 真实拨号 TCP 回声端双向中继（CONNECT 语义）。h3 0.0.8
-//!   载具怪癖（Pseudo::request 对 CONNECT 强制注入缺省 `:scheme=https`/
-//!   `:path=/`）由本镜像同载具互验钉定。
+//! Mirror peer = in-process h3 server (same carrier as the client: h3 0.0.8 +
+//! h3-quinn 0.0.10 + quinn, zero new in-repo dependencies), with both faces verified separately:
+//! - UDP face: Extended CONNECT (`:protocol=connect-udp`) negotiation headers field by field +
+//!   URI-template-expanded target field by field (platform bypass: the target rides in the
+//!   path, the client does not resolve DNS - proven with a `.invalid` reserved domain and an
+//!   IPv6 literal) + QUIC DATAGRAM frame payload wire format
+//!   `varint(qsid) ++ varint(ctx=0) ++ UDP bytes` (the mirror records the decoded frame and
+//!   echoes it verbatim, preserving qsid/ctx byte for byte).
+//! - TCP face: CONNECT (no `:protocol`) -> after 2xx the request stream is a plain byte
+//!   tunnel; the mirror dials the TCP echo endpoint named by `:authority` and relays in both
+//!   directions (CONNECT semantics). The h3 0.0.8 carrier quirk (Pseudo::request forcibly
+//!   injects default `:scheme=https` / `:path=/` for CONNECT) is pinned by cross-checking with
+//!   the same carrier in the mirror.
 //!
-//! 验收面：成功（协商头/路径/载荷逐字节 + 统计可观测）、失败（4xx 具名 +
-//!   状态码点名；capsule-protocol 异值具名；对端未声明 QUIC 数据报具名）、
-//!   拒发（异目标/超限载荷具名）、取消/资源释放（relay drop / 流中途取消 →
-//!   对端 QUIC 连接收束计数）。
+//! Acceptance surface: success (negotiation headers/path/payload byte-for-byte + observable
+//! stats), failure (4xx named with status code; named capsule-protocol mismatch; named peer
+//! without QUIC datagram support), refusal to send (named mismatched target / oversized
+//! payload), cancellation/resource release (relay drop / mid-stream cancellation -> peer
+//! QUIC connection close count).
 //!
-//! 真机交叉面：本地构建的 quic-go/masque-go v0.6.0 cmd/proxy（MIT）见
-//! docs/protocol-backends.md#masque；TCP 面真机边界（masque-go proxy 只
-//! 注册 URI 模板路径 handler，无通用 CONNECT handler）同留证。
+//! Real-peer cross-check: locally built quic-go/masque-go v0.6.0 cmd/proxy (MIT), see
+//! docs/protocol-backends.md#masque; the real-peer TCP boundary (masque-go proxy only
+//! registers a URI-template path handler, no generic CONNECT handler) is documented too.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,10 +41,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-/// 镜像对端 h3 请求流（resolve_request 返回型）
+/// Mirror peer h3 request stream (resolve_request return type)
 type H3ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-/// 条件轮询（20ms 步进；对端观测计数异步到站）
+/// Conditional polling (20ms steps; peer observation counters arrive asynchronously)
 async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < deadline {
@@ -53,7 +56,7 @@ async fn wait_for(cond: impl Fn() -> bool, limit: Duration) -> bool {
     cond()
 }
 
-// ---------- 测试脚手架（flow/ctx/connector） ----------
+// ---------- Test scaffolding (flow/ctx/connector) ----------
 
 fn udp_ctx(host: &str, port: u16) -> FlowContext {
     FlowContext {
@@ -82,15 +85,15 @@ fn tcp_flow(host: &str, port: u16) -> (Flow, tokio::io::DuplexStream) {
     (flow, client)
 }
 
-/// 节点配置 = 镜像对端地址 + 自签证书 → skip_cert_verify；缺省 URI 模板
+/// Node config = mirror peer address + self-signed cert -> skip_cert_verify; default URI template
 fn udp_connector_of(server: SocketAddr) -> MasqueUdpConnector {
     MasqueUdpConnector::new(server.ip().to_string(), server.port(), None, true, None)
-        .expect("UDP 连接器构建")
+        .expect("UDP connector construction")
 }
 
 fn tcp_connector_of(server: SocketAddr) -> MasqueConnector {
     MasqueConnector::new(server.ip().to_string(), server.port(), None, true, None)
-        .expect("TCP 连接器构建")
+        .expect("TCP connector construction")
 }
 
 fn decision() -> RouteDecision {
@@ -101,24 +104,24 @@ fn deterministic(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 13 + 7) as u8).collect()
 }
 
-// ---------- 镜像对端（h3 服务端，两面同进程承载） ----------
+// ---------- Mirror peer (h3 server, both faces in one process) ----------
 
-/// 镜像观测：请求协商面逐字段
+/// Mirror observation: request negotiation surface, field by field
 #[derive(Clone, Debug)]
 struct Seen {
     method: String,
     authority: String,
     path: String,
     scheme: String,
-    /// `:protocol` 伪头（Extended CONNECT；TCP 面恒 None——RFC 9114 §4.4）
+    /// `:protocol` pseudo-header (Extended CONNECT; always None on the TCP face - RFC 9114 §4.4)
     protocol: Option<String>,
-    /// capsule-protocol 请求头（UDP 面必发 ?1，RFC 9297 §3.2）
+    /// capsule-protocol request header (?1 required on the UDP face, RFC 9297 §3.2)
     capsule: Option<String>,
-    /// 从 URI 路径解析出的 CONNECT-UDP 目标（平台旁路面：路径承载目标）
+    /// CONNECT-UDP target parsed from the URI path (platform bypass: the target rides in the path)
     target: Option<FlowTarget>,
 }
 
-/// 镜像观测：首帧 H3 数据报线格式（RFC 9297 §2.2 定界头解码）
+/// Mirror observation: first H3 datagram wire format (RFC 9297 §2.2 delimiter header decoded)
 #[derive(Clone, Debug)]
 struct WireFrame {
     qsid: u64,
@@ -130,9 +133,9 @@ struct WireFrame {
 #[derive(Default)]
 struct MirrorStats {
     connections: AtomicU64,
-    /// 连接收束（客户端 drop / relay drop → QUIC 连接关闭 → 服务端可观）
+    /// Connection closes (client drop / relay drop -> QUIC connection closed -> observable server-side)
     closed: AtomicU64,
-    /// 收到的 H3 数据报帧计数
+    /// Count of H3 datagram frames received
     datagram_frames: AtomicU64,
 }
 
@@ -143,23 +146,23 @@ struct Mirror {
     stats: Arc<MirrorStats>,
 }
 
-/// 镜像行为开关
+/// Mirror behavior switches
 struct MirrorCfg {
-    /// CONNECT-UDP / CONNECT 应答状态（2xx = 关联/隧道成功）
+    /// CONNECT-UDP / CONNECT response status (2xx = association/tunnel success)
     reply_status: u16,
-    /// CONNECT-UDP 响应 capsule-protocol 头值（"?1" = RFC 9297 §3.2 合规；
-    /// 异值测客户端具名拒绝面）
+    /// CONNECT-UDP response capsule-protocol header value ("?1" = RFC 9297 §3.2 compliant;
+    /// a different value tests the client's named rejection surface)
     capsule_value: &'static str,
-    /// 对端是否声明 QUIC 数据报（false = datagram_receive_buffer_size
-    /// None → 不发 max_datagram_frame_size 传输参数，模拟不支持 UDP
-    /// 中继的对端——客户端 max_datagram_size() 即 None）
+    /// Whether the peer advertises QUIC datagrams (false = datagram_receive_buffer_size
+    /// None -> no max_datagram_frame_size transport parameter, simulating a peer that cannot
+    /// relay UDP - the client's max_datagram_size() is then None)
     datagrams: bool,
 }
 
 async fn spawn_mirror(cfg: MirrorCfg) -> Mirror {
     let CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-            .expect("自签证书");
+            .expect("self-signed cert");
     let cert_der = cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
@@ -168,10 +171,10 @@ async fn spawn_mirror(cfg: MirrorCfg) -> Mirror {
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("协议版本")
+    .expect("protocol versions")
     .with_no_client_auth()
     .with_single_cert(vec![cert_der], key_der)
-    .expect("证书装配");
+    .expect("certificate assembly");
     server_crypto.alpn_protocols = vec![b"h3".to_vec()];
 
     let mut quinn_server = quinn::ServerConfig::with_crypto(Arc::new(
@@ -219,8 +222,9 @@ async fn spawn_mirror(cfg: MirrorCfg) -> Mirror {
     }
 }
 
-/// 逐连接服务：解析首个请求 → 按 `:protocol` 分面应答 → UDP 面跑数据报
-/// 回发、TCP 面真实拨号中继 → 连接收束计数（资源释放观测面）
+/// Per-connection service: resolve the first request -> respond by `:protocol` face -> run the
+/// UDP datagram echo or the TCP real-dial relay -> count connection closes (resource-release
+/// observation surface)
 async fn serve_mirror(
     conn: quinn::Connection,
     reply_status: u16,
@@ -229,7 +233,7 @@ async fn serve_mirror(
     wire: Arc<Mutex<Option<WireFrame>>>,
     stats: Arc<MirrorStats>,
 ) {
-    // 服务端须双开 extended_connect/datagram（否则 h3 拒 :protocol 面）
+    // The server must enable extended_connect/datagram together (otherwise h3 rejects the :protocol face)
     let mut builder = h3::server::builder();
     builder.enable_extended_connect(true);
     builder.enable_datagram(true);
@@ -250,7 +254,7 @@ async fn serve_mirror(
     let is_udp = req.extensions().get::<h3::ext::Protocol>().copied()
         == Some(h3::ext::Protocol::CONNECT_UDP);
     let success = http::StatusCode::from_u16(reply_status)
-        .expect("状态码")
+        .expect("status code")
         .is_success();
 
     let resp = mirror_response(
@@ -267,29 +271,31 @@ async fn serve_mirror(
     if !success {
         let _ = stream.finish().await;
     } else if is_udp {
-        // 数据报面：帧线格式记录 + 原样回发（qsid/ctx 逐字节保真——代理按
-        // qsid 查套接字回包同形）
+        // Datagram face: record frame wire format + echo verbatim (qsid/ctx preserved byte for
+        // byte - the proxy looks up the socket by qsid and replies with the same shape)
         let dtask = tokio::spawn(datagram_echo(conn.clone(), wire, stats.clone()));
-        // CONNECT-UDP 请求体为空——等客户端收束（关流/关连接）
+        // CONNECT-UDP request body is empty - wait for the client to finish (stream/connection close)
         while let Ok(Some(_)) = stream.recv_data().await {}
         dtask.abort();
         let _ = stream.finish().await;
     } else {
-        // TCP 面：CONNECT 语义——按 :authority 真实拨号 + 双向中继
+        // TCP face: CONNECT semantics - real dial by :authority + bidirectional relay
         let authority = s.authority.clone();
         let _ = tokio::spawn(pump_tcp(stream, authority)).await;
     }
 
-    // 保持面：h3 服务端连接保活至客户端侧收束——h3 连接 Drop 会先关控制流
-    // （客户端可先看到 H3_NO_ERROR 连接关闭而丢响应，失败面尤甚；hysteria2
-    // 镜像同法）。后续请求按 404 收束，连接收束计数随之落定。
+    // Keep-alive face: keep the h3 server connection alive until the client side finishes - dropping
+    // the h3 connection closes the control stream first (the client would see the H3_NO_ERROR
+    // connection close before the response, especially on failure faces; same technique as the
+    // hysteria2 mirror). Later requests end with 404, and the connection-close count settles
+    // accordingly.
     let keep = tokio::spawn(async move {
         while let Ok(Some(resolver)) = h3.accept().await {
             if let Ok((_, mut stream)) = resolver.resolve_request().await {
                 let resp = http::Response::builder()
                     .status(http::StatusCode::NOT_FOUND)
                     .body(())
-                    .expect("响应体");
+                    .expect("response body");
                 if stream.send_response(resp).await.is_ok() {
                     let _ = stream.finish().await;
                 }
@@ -303,15 +309,15 @@ async fn serve_mirror(
 
 fn mirror_response(status: u16, capsule_value: Option<&str>) -> http::Response<()> {
     let mut builder =
-        http::Response::builder().status(http::StatusCode::from_u16(status).expect("状态码"));
+        http::Response::builder().status(http::StatusCode::from_u16(status).expect("status code"));
     if let Some(v) = capsule_value {
         builder = builder.header("capsule-protocol", v);
     }
-    builder.body(()).expect("响应体")
+    builder.body(()).expect("response body")
 }
 
-/// 请求协商面逐字段记录（方法/authority/路径/scheme/:protocol/capsule/
-/// 路径目标）
+/// Record the request negotiation surface field by field (method/authority/path/scheme/
+/// :protocol/capsule/path target)
 fn record_seen(req: &http::Request<()>) -> Seen {
     let uri = req.uri();
     let path = uri.path().to_string();
@@ -336,8 +342,9 @@ fn record_seen(req: &http::Request<()>) -> Seen {
     }
 }
 
-/// URI 路径尾两段 = {target_host}/{target_port}（缺省模板；host 段百分号
-/// 解码——客户端 RFC 6570 simple 展开的逆运算，即平台旁路面留证）
+/// The last two URI path segments = {target_host}/{target_port} (default template; the host
+/// segment is percent-decoded - the inverse of the client's RFC 6570 simple expansion, i.e.
+/// evidence of the platform bypass surface)
 fn parse_udp_target(path: &str) -> Option<FlowTarget> {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
@@ -369,7 +376,7 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// 数据报回发面：解码首帧留证 + 全帧原样回发
+/// Datagram echo face: decode and record the first frame + echo all frames verbatim
 async fn datagram_echo(
     conn: quinn::Connection,
     wire: Arc<Mutex<Option<WireFrame>>>,
@@ -397,14 +404,15 @@ async fn datagram_echo(
     }
 }
 
-/// RFC 9297 §2.2 帧载荷定界：varint(qsid) ++ varint(ctx) ++ 载荷
+/// RFC 9297 §2.2 frame payload delimiting: varint(qsid) ++ varint(ctx) ++ payload
 fn split_h3_datagram(buf: &[u8]) -> Option<(u64, u64, &[u8])> {
     let (a, n1) = varint(buf)?;
     let (b, n2) = varint(&buf[n1..])?;
     Some((a, b, &buf[n1 + n2..]))
 }
 
-/// QUIC varint（RFC 9000 §16；测试本地独立实现——与被测代码互为印证）
+/// QUIC varint (RFC 9000 §16; an independent local implementation in the test - cross-checking
+/// the code under test)
 fn varint(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
     match first >> 6 {
@@ -420,8 +428,9 @@ fn varint(buf: &[u8]) -> Option<(u64, usize)> {
     }
 }
 
-/// TCP 面中继：h3 请求流 ↔ 目标 TCP 套接字双向搬运（拆分半流 + io::split
-/// 使两向借用不相交；h3 无 poll 写面 → 手写 select 汇合）
+/// TCP face relay: move data both ways between the h3 request stream and the target TCP socket
+/// (split half-streams + io::split keep the two directional borrows disjoint; h3 has no poll
+/// write surface -> hand-rolled select to join both directions)
 async fn pump_tcp(stream: H3ServerStream, authority: String) -> (u64, u64) {
     let Ok(tcp) = TcpStream::connect(&authority).await else {
         return (0, 0);
@@ -430,7 +439,7 @@ async fn pump_tcp(stream: H3ServerStream, authority: String) -> (u64, u64) {
     let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
 
     let up = async move {
-        // 目标 → 客户端（读 TCP → h3 发送半流；EOF → finish 即客户端可观 FIN）
+        // Target -> client (read TCP -> h3 send half; EOF -> finish, which the client sees as FIN)
         let mut send_half = send_half;
         let mut total = 0u64;
         let mut buf = vec![0u8; 8192];
@@ -453,7 +462,7 @@ async fn pump_tcp(stream: H3ServerStream, authority: String) -> (u64, u64) {
         total
     };
     let down = async move {
-        // 客户端 → 目标（h3 接收半流 → 写 TCP；EOF → shutdown 收束目标侧）
+        // Client -> target (h3 recv half -> write TCP; EOF -> shutdown closes the target side)
         let mut recv_half = recv_half;
         let mut total = 0u64;
         while let Ok(Some(mut chunk)) = recv_half.recv_data().await {
@@ -492,7 +501,7 @@ async fn pump_tcp(stream: H3ServerStream, authority: String) -> (u64, u64) {
     (up_total, down_total)
 }
 
-/// 纯 TCP 回声端（镜像按 CONNECT :authority 真实拨号到此）
+/// Plain TCP echo endpoint (the mirror really dials here by CONNECT :authority)
 async fn spawn_tcp_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = listener.local_addr().unwrap();
@@ -520,12 +529,13 @@ async fn spawn_tcp_echo() -> SocketAddr {
     addr
 }
 
-// ---------- UDP 成功面 ----------
+// ---------- UDP success face ----------
 
 #[tokio::test]
 async fn udp_roundtrip_negotiation_path_and_stats() {
-    // 平台旁路面：目标 = 保留域（不可解析）——客户端若试图 DNS 解析目标
-    // 即失败；目标仅由 URI 模板展开承载（RFC 9298 §3.1）
+    // Platform bypass surface: target = reserved domain (unresolvable) - the test fails if the
+    // client ever tries to DNS-resolve the target; the target is carried only by URI template
+    // expansion (RFC 9298 §3.1)
     let mirror = spawn_mirror(MirrorCfg {
         reply_status: 200,
         capsule_value: "?1",
@@ -540,92 +550,101 @@ async fn udp_roundtrip_negotiation_path_and_stats() {
         udp.connect_relay(udp_ctx(target_host, 53), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timeout")
+    .expect("association failed");
 
-    // 协商面：Extended CONNECT 逐字段（:protocol / capsule-protocol 请求头）
+    // Negotiation surface: Extended CONNECT field by field (:protocol / capsule-protocol headers)
     assert!(
         wait_for(
             || mirror.stats.connections.load(Ordering::SeqCst) >= 1,
             Duration::from_secs(3)
         )
         .await,
-        "镜像须收到连接"
+        "mirror must receive the connection"
     );
     let seen = mirror.seen.lock().await.clone();
-    let s = seen.first().expect("镜像须收到请求");
+    let s = seen.first().expect("mirror must receive the request");
     assert_eq!(s.method, "CONNECT", ":method");
     assert_eq!(s.protocol.as_deref(), Some("connect-udp"), ":protocol");
-    assert_eq!(s.capsule.as_deref(), Some("?1"), "capsule-protocol 请求头");
+    assert_eq!(
+        s.capsule.as_deref(),
+        Some("?1"),
+        "capsule-protocol request header"
+    );
     assert_eq!(
         s.authority,
         format!("{}:{}", mirror.addr.ip(), mirror.addr.port()),
-        ":authority = 节点地址"
+        ":authority = node address"
     );
-    // 路径承载目标（缺省模板 .well-known/masque/udp/{host}/{port}/）
+    // The path carries the target (default template .well-known/masque/udp/{host}/{port}/)
     assert!(
         s.path.ends_with("/masque-target.invalid/53/"),
-        "路径须承载原样目标: {}",
+        "path must carry the verbatim target: {}",
         s.path
     );
     assert_target(
-        s.target.as_ref().expect("路径目标解析"),
+        s.target.as_ref().expect("path target parsed"),
         target_host,
         53,
-        "路径目标逐字段（平台旁路）",
+        "path target field by field (platform bypass)",
     );
 
-    // 数据面：单帧载荷逐字节往返 + 线格式留证
+    // Data face: single-frame payload round trip byte for byte + wire format evidence
     let payload = deterministic(1000);
     relay
         .send_to(&relay_target(target_host, 53), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
     let mut buf = vec![0u8; 65536];
     let (ft, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .expect("recv 失败");
-    assert_eq!(n, payload.len(), "载荷长度");
-    assert_eq!(&buf[..n], &payload, "载荷须逐字节一致");
-    assert_eq!(ft.host, target_host, "回包源 host = 固定目标");
-    assert_eq!(ft.port, 53, "回包源 port = 固定目标");
-    assert_eq!(ft.proto, TargetProto::Udp, "回包源 proto");
+        .expect("recv timeout")
+        .expect("recv failed");
+    assert_eq!(n, payload.len(), "payload length");
+    assert_eq!(&buf[..n], &payload, "payload must match byte for byte");
+    assert_eq!(ft.host, target_host, "echo source host = fixed target");
+    assert_eq!(ft.port, 53, "echo source port = fixed target");
+    assert_eq!(ft.proto, TargetProto::Udp, "echo source proto");
 
-    // 线格式：首帧定界头（ctx=0 即 UDP 载荷；qsid/ctx 各占最小 varint 档）
+    // Wire format: first frame delimiter header (ctx=0 = UDP payload; qsid/ctx each take the
+    // minimum varint slot)
     let wire = mirror
         .wire
         .lock()
         .await
         .clone()
-        .expect("镜像须收到数据报帧");
-    assert_eq!(wire.ctx, 0, "Context ID 须为 0（RFC 9297 §2.2）");
+        .expect("mirror must receive a datagram frame");
+    assert_eq!(wire.ctx, 0, "Context ID must be 0 (RFC 9297 §2.2)");
     assert_eq!(
         wire.qsid, 0,
-        "Quarter Stream ID = 首条客户端双向流（raw 0）>> 2"
+        "Quarter Stream ID = first client bidi stream (raw 0) >> 2"
     );
     assert_eq!(
         wire.frame_len,
         payload.len() + 2,
-        "帧 = varint(qsid) + varint(ctx) + 载荷（各 1 字节档）"
+        "frame = varint(qsid) + varint(ctx) + payload (each 1-byte slot)"
     );
-    assert_eq!(wire.payload_len, payload.len(), "载荷长度（线上）");
+    assert_eq!(
+        wire.payload_len,
+        payload.len(),
+        "payload length (on the wire)"
+    );
 
-    // 统计面
+    // Stats surface
     assert_eq!(
         relay.stats().datagrams_sent.load(Ordering::SeqCst),
         1,
-        "上行计数"
+        "upstream count"
     );
     assert_eq!(
         relay.stats().datagrams_recv.load(Ordering::SeqCst),
         1,
-        "下行计数"
+        "downstream count"
     );
     assert_eq!(
         relay.stats().datagrams_dropped.load(Ordering::SeqCst),
         0,
-        "零丢弃"
+        "zero drops"
     );
 }
 
@@ -637,14 +656,14 @@ fn relay_target(host: &str, port: u16) -> FlowTarget {
     }
 }
 
-/// 目标逐字段断言（FlowTarget 未派生 PartialEq——按字段比）
+/// Assert the target field by field (FlowTarget does not derive PartialEq - compare fields)
 fn assert_target(target: &FlowTarget, host: &str, port: u16, what: &str) {
     assert_eq!(target.host, host, "{what}: host");
     assert_eq!(target.port, port, "{what}: port");
     assert_eq!(target.proto, TargetProto::Udp, "{what}: proto");
 }
 
-/// IPv6 字面量目标：RFC 6570 simple 展开（冒号百分号编码）承载于路径
+/// IPv6 literal target: carried in the path via RFC 6570 simple expansion (colons percent-encoded)
 #[tokio::test]
 async fn udp_ipv6_target_percent_encoded_in_path() {
     let mirror = spawn_mirror(MirrorCfg {
@@ -660,38 +679,39 @@ async fn udp_ipv6_target_percent_encoded_in_path() {
         udp.connect_relay(udp_ctx("2001:db8::42", 443), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timeout")
+    .expect("association failed");
 
     let seen = mirror.seen.lock().await.clone();
-    let s = seen.first().expect("镜像须收到请求");
+    let s = seen.first().expect("mirror must receive the request");
     assert!(
         s.path.ends_with("/2001%3Adb8%3A%3A42/443/"),
-        "IPv6 冒号须百分号编码: {}",
+        "IPv6 colons must be percent-encoded: {}",
         s.path
     );
-    // 镜像解码后与关联目标逐字段一致（客户端编码 ↔ 代理解码互证）
+    // After mirror decoding, the associated target matches field by field (client encoding <->
+    // proxy decoding cross-check)
     assert_target(
-        s.target.as_ref().expect("路径目标"),
+        s.target.as_ref().expect("path target"),
         "2001:db8::42",
         443,
-        "IPv6 路径目标",
+        "IPv6 path target",
     );
 
     let payload = b"v6-payload".to_vec();
     relay
         .send_to(&relay_target("2001:db8::42", 443), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
     let mut buf = vec![0u8; 65536];
     let (_, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .expect("recv 失败");
-    assert_eq!(&buf[..n], &payload, "载荷须逐字节一致");
+        .expect("recv timeout")
+        .expect("recv failed");
+    assert_eq!(&buf[..n], &payload, "payload must match byte for byte");
 }
 
-// ---------- UDP 失败面 ----------
+// ---------- UDP failure face ----------
 
 #[tokio::test]
 async fn udp_proxy_rejection_is_named() {
@@ -708,15 +728,15 @@ async fn udp_proxy_rejection_is_named() {
         udp.connect_relay(udp_ctx("127.0.0.1", 9), &decision()),
     )
     .await
-    .expect("关联限时")
+    .expect("association timeout")
     {
         Err(e) => e,
-        Ok(_) => panic!("代理拒绝（403）必须失败"),
+        Ok(_) => panic!("proxy rejection (403) must fail"),
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("rejected by proxy") && rendered.contains("403"),
-        "拒绝须点名状态码: {rendered}"
+        "rejection must name the status code: {rendered}"
     );
 }
 
@@ -735,15 +755,15 @@ async fn udp_capsule_protocol_mismatch_is_named() {
         udp.connect_relay(udp_ctx("127.0.0.1", 9), &decision()),
     )
     .await
-    .expect("关联限时")
+    .expect("association timeout")
     {
         Err(e) => e,
-        Ok(_) => panic!("capsule-protocol 异值必须失败"),
+        Ok(_) => panic!("capsule-protocol mismatch must fail"),
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("capsule-protocol"),
-        "capsule-protocol 异值须点名拒绝: {rendered}"
+        "capsule-protocol mismatch must be named in the rejection: {rendered}"
     );
 }
 
@@ -762,19 +782,19 @@ async fn udp_peer_without_datagrams_is_named() {
         udp.connect_relay(udp_ctx("127.0.0.1", 9), &decision()),
     )
     .await
-    .expect("关联限时")
+    .expect("association timeout")
     {
         Err(e) => e,
-        Ok(_) => panic!("对端无 QUIC 数据报声明必须失败"),
+        Ok(_) => panic!("peer without QUIC datagram advertisement must fail"),
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("does not support QUIC datagrams"),
-        "不支持组合须点名拒绝: {rendered}"
+        "unsupported combination must be named in the rejection: {rendered}"
     );
 }
 
-// ---------- UDP 拒发面（异目标 / 超限载荷） ----------
+// ---------- UDP send-refusal face (mismatched target / oversized payload) ----------
 
 #[tokio::test]
 async fn udp_mismatched_target_and_oversized_are_named() {
@@ -791,32 +811,33 @@ async fn udp_mismatched_target_and_oversized_are_named() {
         udp.connect_relay(udp_ctx("127.0.0.1", 9), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timeout")
+    .expect("association failed");
 
-    // 异目标：CONNECT-UDP 套接字绑定单一目标
+    // Mismatched target: a CONNECT-UDP socket is bound to a single target
     let err = relay
         .send_to(&relay_target("127.0.0.2", 9), b"x")
         .await
-        .expect_err("异目标必须拒绝");
+        .expect_err("mismatched target must be rejected");
     assert!(
         format!("{err:#}").contains("target mismatch"),
-        "异目标须点名拒绝: {err:#}"
+        "mismatched target must be named in the rejection: {err:#}"
     );
 
-    // 超限载荷（> 对端 max_datagram_size；RFC 9297 §2.1 客户端不得发超限帧）
+    // Oversized payload (> peer max_datagram_size; RFC 9297 §2.1 clients must not send
+    // oversized frames)
     let oversized = deterministic(65500);
     let err = relay
         .send_to(&relay_target("127.0.0.1", 9), &oversized)
         .await
-        .expect_err("超限载荷必须拒绝");
+        .expect_err("oversized payload must be rejected");
     assert!(
         format!("{err:#}").contains("exceeds limit"),
-        "超限载荷须点名拒绝: {err:#}"
+        "oversized payload must be named in the rejection: {err:#}"
     );
 }
 
-// ---------- UDP 取消/资源释放面 ----------
+// ---------- UDP cancellation/resource-release face ----------
 
 #[tokio::test]
 async fn udp_cancel_drops_relay_and_releases_peer_connection() {
@@ -833,23 +854,27 @@ async fn udp_cancel_drops_relay_and_releases_peer_connection() {
         udp.connect_relay(udp_ctx("127.0.0.1", 9), &decision()),
     )
     .await
-    .expect("关联限时")
-    .expect("关联失败");
+    .expect("association timeout")
+    .expect("association failed");
 
-    // 会话活性：往返一包
+    // Session liveness: one packet round trip
     let payload = deterministic(256);
     relay
         .send_to(&relay_target("127.0.0.1", 9), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
     let mut buf = vec![0u8; 65536];
     let (_, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .expect("recv 失败");
-    assert_eq!(n, payload.len(), "取消前会话须已建立");
+        .expect("recv timeout")
+        .expect("recv failed");
+    assert_eq!(
+        n,
+        payload.len(),
+        "session must be established before cancellation"
+    );
 
-    // 取消：drop relay → QUIC 连接关闭 → 对端可观收束（closed 计数）
+    // Cancellation: drop relay -> QUIC connection closes -> peer observes the close (closed count)
     drop(relay);
     assert!(
         wait_for(
@@ -857,12 +882,12 @@ async fn udp_cancel_drops_relay_and_releases_peer_connection() {
             Duration::from_secs(3)
         )
         .await,
-        "取消后对端连接须收束（closed={}）",
+        "peer connection must close after cancellation (closed={})",
         mirror.stats.closed.load(Ordering::SeqCst)
     );
 }
 
-// ---------- TCP 成功面 ----------
+// ---------- TCP success face ----------
 
 #[tokio::test]
 async fn tcp_connect_tunnel_roundtrip() {
@@ -879,54 +904,54 @@ async fn tcp_connect_tunnel_roundtrip() {
     let connector = Arc::new(connector);
     let task = tokio::spawn(async move { connector.forward(flow).await });
 
-    // 上行 → 镜像 CONNECT :authority 真实拨号回声端 → 下行回包
+    // Upstream -> mirror really dials the echo endpoint by CONNECT :authority -> downstream echo
     let payload = b"masque-tcp-face-120".to_vec();
-    client.write_all(&payload).await.expect("客户端写入");
+    client.write_all(&payload).await.expect("client write");
     let mut buf = vec![0u8; 4096];
     let n = timeout(Duration::from_secs(5), client.read(&mut buf))
         .await
-        .expect("回声限时")
-        .expect("回声读取失败");
-    assert_eq!(&buf[..n], &payload, "隧道回声须逐字节一致");
+        .expect("echo timeout")
+        .expect("echo read failed");
+    assert_eq!(&buf[..n], &payload, "tunnel echo must match byte for byte");
 
-    // 协商面：CONNECT 无 :protocol（RFC 9114 §4.4）+ :authority = 目标；
-    // h3 0.0.8 载具怪癖钉定（对 CONNECT 强制注入缺省 :scheme/:path）
+    // Negotiation surface: CONNECT without :protocol (RFC 9114 §4.4) + :authority = target;
+    // h3 0.0.8 carrier quirk pinned (default :scheme/:path forcibly injected for CONNECT)
     let seen = mirror.seen.lock().await.clone();
-    let s = seen.first().expect("镜像须收到请求");
+    let s = seen.first().expect("mirror must receive the request");
     assert_eq!(s.method, "CONNECT", ":method");
     assert!(
         s.protocol.is_none(),
-        "TCP 面不得携 :protocol（got {:?}）",
+        "TCP face must not carry :protocol (got {:?})",
         s.protocol
     );
     assert_eq!(
         s.authority,
         format!("{}:{}", echo.ip(), echo.port()),
-        ":authority = 目标地址"
+        ":authority = target address"
     );
-    assert_eq!(s.scheme, "https", "载具怪癖：缺省 :scheme");
-    assert_eq!(s.path, "/", "载具怪癖：缺省 :path");
+    assert_eq!(s.scheme, "https", "carrier quirk: default :scheme");
+    assert_eq!(s.path, "/", "carrier quirk: default :path");
 
-    // 收束：客户端半关 → 上行 EOF → 隧道半关传播 → FlowReport
-    client.shutdown().await.expect("客户端半关");
+    // Finish: client half-close -> upstream EOF -> tunnel half-close propagates -> FlowReport
+    client.shutdown().await.expect("client half-close");
     let report = timeout(Duration::from_secs(5), task)
         .await
-        .expect("forward 限时")
-        .expect("join 失败")
-        .expect("forward 失败");
+        .expect("forward timeout")
+        .expect("join failed")
+        .expect("forward failed");
     assert!(
         report.upstream >= payload.len() as u64,
-        "上行计数（got {}）",
+        "upstream count (got {})",
         report.upstream
     );
     assert!(
         report.downstream >= payload.len() as u64,
-        "下行计数（got {}）",
+        "downstream count (got {})",
         report.downstream
     );
 }
 
-// ---------- TCP 失败面 ----------
+// ---------- TCP failure face ----------
 
 #[tokio::test]
 async fn tcp_proxy_rejection_is_named() {
@@ -942,19 +967,19 @@ async fn tcp_proxy_rejection_is_named() {
     let (flow, _client) = tcp_flow(&echo.ip().to_string(), echo.port());
     let err = match timeout(Duration::from_secs(10), connector.forward(flow))
         .await
-        .expect("forward 限时")
+        .expect("forward timeout")
     {
         Err(e) => e,
-        Ok(_) => panic!("代理拒绝（407）必须失败"),
+        Ok(_) => panic!("proxy rejection (407) must fail"),
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("rejected by proxy") && rendered.contains("407"),
-        "拒绝须点名状态码: {rendered}"
+        "rejection must name the status code: {rendered}"
     );
 }
 
-// ---------- TCP 取消/资源释放面 ----------
+// ---------- TCP cancellation/resource-release face ----------
 
 #[tokio::test]
 async fn tcp_cancel_aborts_and_releases_peer_connection() {
@@ -969,15 +994,16 @@ async fn tcp_cancel_aborts_and_releases_peer_connection() {
 
     let (flow, mut client) = tcp_flow(&echo.ip().to_string(), echo.port());
     let task = tokio::spawn(async move { connector.forward(flow).await });
-    // 会话活性：一往一复
-    client.write_all(b"before-cancel").await.expect("写入");
+    // Session liveness: one round trip
+    client.write_all(b"before-cancel").await.expect("write");
     let mut buf = vec![0u8; 1024];
     let _ = timeout(Duration::from_secs(5), client.read(&mut buf))
         .await
-        .expect("回声限时")
-        .expect("回声读取失败");
+        .expect("echo timeout")
+        .expect("echo read failed");
 
-    // 中途取消：abort forward（流/连接句柄随任务取消 Drop）→ 对端可观收束
+    // Mid-stream cancellation: abort forward (stream/connection handles are dropped with the
+    // task) -> peer observes the close
     task.abort();
     drop(client);
     assert!(
@@ -986,18 +1012,18 @@ async fn tcp_cancel_aborts_and_releases_peer_connection() {
             Duration::from_secs(3)
         )
         .await,
-        "取消后对端连接须收束（closed={}）",
+        "peer connection must close after cancellation (closed={})",
         mirror.stats.closed.load(Ordering::SeqCst)
     );
 }
 
-// ---------- 真机对端（quic-go/masque-go v0.6.0 cmd/proxy，MIT） ----------
+// ---------- Real peer (quic-go/masque-go v0.6.0 cmd/proxy, MIT) ----------
 //
-// 缺省跳过（对端二进制在本机固定路径，CI 无此物）；显式运行：
-// cargo test -p rillane-protocols --test masque_contract -- --ignored real_peer。
-// 留证 docs/protocol-backends.md#masque。
+// Skipped by default (the peer binary lives at a fixed local path, absent in CI); run explicitly:
+// cargo test -p rillane-protocols --test masque_contract -- --ignored real_peer.
+// Evidence: docs/protocol-backends.md#masque.
 
-/// 代理进程句柄（析构即杀，防泄漏）
+/// Proxy process handle (kills on drop to prevent leaks)
 struct ProxyProcess {
     child: std::process::Child,
 }
@@ -1008,7 +1034,7 @@ impl Drop for ProxyProcess {
     }
 }
 
-/// 纯 UDP 回声端（真机代理按路径目标转发到此）
+/// Plain UDP echo endpoint (the real proxy forwards here by path target)
 async fn spawn_plain_udp_echo() -> SocketAddr {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
@@ -1028,30 +1054,31 @@ async fn spawn_plain_udp_echo() -> SocketAddr {
     addr
 }
 
-/// 真机 UDP 面往返：masque-go proxy（Go 实现）按 RFC 9298 转发到本地 UDP
-/// 回声端，载荷逐字节一致——线格式跨实现互证。
+/// Real-peer UDP round trip: masque-go proxy (Go implementation) forwards per RFC 9298 to the
+/// local UDP echo endpoint, payload byte-for-byte identical - cross-implementation wire format
+/// evidence.
 #[tokio::test]
-#[ignore = "真机对端（/home/cui/masquepeer/masque-proxy），本地手动验收用"]
+#[ignore = "real peer (/home/cui/masquepeer/masque-proxy), for manual local acceptance"]
 async fn real_peer_masque_proxy_udp_roundtrip() {
     let binary = std::env::var("MASQUE_PROXY_BIN")
         .unwrap_or_else(|_| "/home/cui/masquepeer/masque-proxy".into());
     if !std::path::Path::new(&binary).exists() {
-        eprintln!("skip: 真机对端不在 {binary}");
+        eprintln!("skip: real peer not at {binary}");
         return;
     }
 
-    // 自签证书 → 临时 PEM（masque-proxy -c/-k）
+    // Self-signed cert -> temporary PEM files (masque-proxy -c/-k)
     let tmp = std::env::temp_dir().join(format!("rillane-masque-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).expect("临时目录");
+    std::fs::create_dir_all(&tmp).expect("temp directory");
     let CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-            .expect("自签证书");
+            .expect("self-signed cert");
     let cert_path = tmp.join("cert.pem");
     let key_path = tmp.join("key.pem");
-    std::fs::write(&cert_path, cert.pem()).expect("证书写入");
-    std::fs::write(&key_path, key_pair.serialize_pem()).expect("私钥写入");
+    std::fs::write(&cert_path, cert.pem()).expect("cert write");
+    std::fs::write(&key_path, key_pair.serialize_pem()).expect("private key write");
 
-    // 选空闲 UDP 端口（先占后放）
+    // Pick a free UDP port (bind then release)
     let proxy_port = {
         let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         s.local_addr().unwrap().port()
@@ -1060,8 +1087,8 @@ async fn real_peer_masque_proxy_udp_roundtrip() {
         "https://127.0.0.1:{proxy_port}/.well-known/masque/udp/{{target_host}}/{{target_port}}/"
     );
     let log_path = tmp.join("proxy.log");
-    let log = std::fs::File::create(&log_path).expect("日志文件");
-    let log_err = log.try_clone().expect("日志 dup");
+    let log = std::fs::File::create(&log_path).expect("log file");
+    let log_err = log.try_clone().expect("log dup");
     let child = std::process::Command::new(&binary)
         .arg("-b")
         .arg(format!("127.0.0.1:{proxy_port}"))
@@ -1074,37 +1101,45 @@ async fn real_peer_masque_proxy_udp_roundtrip() {
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(log_err))
         .spawn()
-        .expect("masque-proxy 启动");
+        .expect("masque-proxy start");
     let _proxy = ProxyProcess { child };
     let log_of = || std::fs::read_to_string(&log_path).unwrap_or_default();
 
-    // 等代理就绪（QUIC/UDP 端口绑定）
+    // Wait for the proxy to be ready (QUIC/UDP port bound)
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     let echo = spawn_plain_udp_echo().await;
     let udp = MasqueUdpConnector::new("127.0.0.1".into(), proxy_port, None, true, None)
-        .expect("UDP 连接器");
+        .expect("UDP connector");
     let relay = timeout(
         Duration::from_secs(10),
         udp.connect_relay(udp_ctx(&echo.ip().to_string(), echo.port()), &decision()),
     )
     .await
-    .expect("关联限时")
-    .unwrap_or_else(|e| panic!("关联失败: {e:#}\n对端日志: {}", log_of()));
+    .expect("association timeout")
+    .unwrap_or_else(|e| panic!("association failed: {e:#}\npeer log: {}", log_of()));
 
     let payload = deterministic(64);
     relay
         .send_to(&relay_target(&echo.ip().to_string(), echo.port()), &payload)
         .await
-        .expect("send 失败");
+        .expect("send failed");
     let mut buf = vec![0u8; 65536];
     let (ft, n) = timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
         .await
-        .expect("recv 限时")
-        .unwrap_or_else(|e| panic!("recv 失败: {e:#}\n对端日志: {}", log_of()));
-    assert_eq!(n, payload.len(), "载荷长度");
-    assert_eq!(&buf[..n], &payload, "真机载荷须逐字节一致");
-    assert_eq!(ft.host, echo.ip().to_string(), "回包源 host = 固定目标");
-    assert_eq!(ft.port, echo.port(), "回包源 port = 固定目标");
+        .expect("recv timeout")
+        .unwrap_or_else(|e| panic!("recv failed: {e:#}\npeer log: {}", log_of()));
+    assert_eq!(n, payload.len(), "payload length");
+    assert_eq!(
+        &buf[..n],
+        &payload,
+        "real-peer payload must match byte for byte"
+    );
+    assert_eq!(
+        ft.host,
+        echo.ip().to_string(),
+        "echo source host = fixed target"
+    );
+    assert_eq!(ft.port, echo.port(), "echo source port = fixed target");
     drop(relay);
 }

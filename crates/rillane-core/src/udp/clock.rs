@@ -1,12 +1,13 @@
-//! 时钟注入：单调 epoch 秒（A1——进程单调时钟，免 NTP 跳变）。
-//! `MockClock` 供超时类单测确定性拨秒（api 文档 §6）。
+//! Clock injection: monotonic epoch seconds (A1 - process monotonic clock, immune to NTP jumps).
+//! `MockClock` lets timeout unit tests tick seconds deterministically (api docs §6).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub trait Clock: Send + Sync + std::fmt::Debug {
-    /// 进程单调时钟的秒值（表启动基点无关紧要，仅差值有意义）
+    /// Seconds of the process monotonic clock (the table start baseline does not
+    /// matter; only deltas are meaningful)
     fn now_epoch(&self) -> u64;
 }
 
@@ -40,7 +41,7 @@ impl Clock for RealClock {
     }
 }
 
-/// 可拨动的测试时钟（pub 供其他 crate 的集成测试复用）。
+/// Seekable test clock (pub so integration tests in other crates can reuse it).
 #[derive(Debug, Default)]
 pub struct MockClock {
     now: AtomicU64,

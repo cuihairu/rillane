@@ -1,22 +1,22 @@
-//! Tailscale 出口连接器契约测试（RIL-123）。
+//! Tailscale egress connector contract tests (RIL-123).
 //!
-//! 两层（与 openvpn_contract 同构）：
-//! - **CI 可跑**（不触达载具控制面）：UDP 目标具名拒绝（forward 在触达
-//!   Device 前判负）+ 控制面 URL 建期具名拒绝。这两条不建立任何 tailnet
-//!   会话、不落身份文件。
-//! - **`#[ignore]` 真机对端**（本地手动验收，CI 不跑）：自托管 headscale
-//!   协调面 + 官方 tailscaled Go 客户端作 tailnet 对端，本仓
-//!   `TailscaleConnector` 以 preauth key 入网并对对端拨 TCP 回显 roundtrip。
-//!   环境变量（缺失即明确失败）：
-//!   - `RIL_TS_CONTROL_URL`：headscale 协调面（缺省 `http://127.0.0.1:8080`）
-//!   - `RIL_TS_AUTH_KEY`：rillane 节点入网 preauth key（headscale
-//!     `preauthkeys create`）
-//!   - `RIL_TS_PEER`：对端主机名或 tailnet IP（tailscaled 对端节点；
-//!     hostname 经 `peer_by_name`，IP 字面量直用）
-//!   - `RIL_TS_KEY_FILE`：rillane 节点身份持久文件（缺省
-//!     `/home/cui/tsrs_acceptance/keys.json`，须在持久盘）
+//! Two layers (isomorphic to openvpn_contract):
+//! - **CI-runnable** (does not reach the carrier control plane): named refusal of UDP targets (forward
+//!   judges failure before reaching Device) + control-plane URL named refusal at construction. Neither
+//!   establishes any tailnet session nor writes identity files.
+//! - **`#[ignore]` real-machine peer** (local manual acceptance, not run in CI): self-hosted headscale
+//!   coordination plane + official tailscaled Go client as the tailnet peer; this repo's
+//!   `TailscaleConnector` joins the tailnet with a preauth key and dials the peer for a TCP echo
+//!   roundtrip. Environment variables (missing = explicit failure):
+//!   - `RIL_TS_CONTROL_URL`: headscale coordination plane (default `http://127.0.0.1:8080`)
+//!   - `RIL_TS_AUTH_KEY`: preauth key for the rillane node to join (headscale
+//!     `preauthkeys create`)
+//!   - `RIL_TS_PEER`: peer hostname or tailnet IP (tailscaled peer node;
+//!     hostname via `peer_by_name`, IP literal used directly)
+//!   - `RIL_TS_KEY_FILE`: persistent identity file for the rillane node (default
+//!     `/home/cui/tsrs_acceptance/keys.json`, must be on persistent disk)
 //!
-//! 搭建步骤见 docs/protocol-backends.md#tailscale 真机对端小节。
+//! Setup steps: see the docs/protocol-backends.md#tailscale real-machine peer section.
 
 use rillane_core::{EgressConnector, Flow, FlowId, FlowTarget, TargetProto};
 use rillane_protocols::TailscaleConnector;
@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
-/// 进程级 rustls 提供者（fork 版要求显式 install_default）。
+/// Process-level rustls provider (the fork requires explicit install_default).
 fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -37,7 +37,7 @@ fn connector() -> TailscaleConnector {
         true,
         "/tmp/tsrs_contract_keys.json".into(),
     )
-    .expect("连接器")
+    .expect("connector")
 }
 
 fn tcp_flow(host: &str, port: u16) -> (Flow, tokio::io::DuplexStream) {
@@ -68,7 +68,7 @@ fn udp_flow(host: &str, port: u16) -> Flow {
     }
 }
 
-/// UDP 应用面判负：forward 在触达 Device 前具名拒绝（catalog udp=false 口径）。
+/// UDP application-face failure: forward refuses by name before reaching Device (catalog udp=false posture).
 #[tokio::test]
 async fn udp_target_is_named_refused() {
     install_tls_provider();
@@ -81,8 +81,8 @@ async fn udp_target_is_named_refused() {
     );
 }
 
-/// 控制面 URL 建期具名拒绝：非法 URL 在构造期失败，不落身份文件、不触达
-/// 载具。
+/// Control-plane URL named refusal at construction: invalid URLs fail at construction, no identity file
+/// written, carrier not reached.
 #[tokio::test]
 async fn bad_control_url_is_named_at_construction() {
     install_tls_provider();
@@ -102,19 +102,20 @@ async fn bad_control_url_is_named_at_construction() {
     );
 }
 
-/// 真机对端：自托管 headscale 协调面 + 官方 tailscaled Go 客户端（tailnet
-/// 对端），本仓 TailscaleConnector 以 preauth key 入网并对对端拨 TCP 回显
-/// roundtrip。本地手动验收用（CI 不跑：headscale/tailscaled 进程 + 对端
-/// preauth key 须预先就绪）。
+/// Real-machine peer: self-hosted headscale coordination plane + official tailscaled Go client (tailnet
+/// peer); this repo's TailscaleConnector joins with a preauth key and dials the peer for a TCP echo
+/// roundtrip. For local manual acceptance only (not run in CI: headscale/tailscaled processes + peer
+/// preauth key must be ready in advance).
 #[tokio::test]
-#[ignore = "真机对端（headscale + tailscaled + preauth key），本地手动验收用"]
+#[ignore = "real-machine peer (headscale + tailscaled + preauth key), for local manual acceptance"]
 async fn real_peer_tailnet_roundtrip() {
     install_tls_provider();
     let control_url =
         std::env::var("RIL_TS_CONTROL_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
     let auth_key = std::env::var("RIL_TS_AUTH_KEY")
-        .expect("RIL_TS_AUTH_KEY 缺失：headscale preauthkeys create 后导出");
-    let peer = std::env::var("RIL_TS_PEER").expect("RIL_TS_PEER 缺失：对端主机名或 tailnet IP");
+        .expect("RIL_TS_AUTH_KEY missing: export after headscale preauthkeys create");
+    let peer =
+        std::env::var("RIL_TS_PEER").expect("RIL_TS_PEER missing: peer hostname or tailnet IP");
     let key_file = std::env::var("RIL_TS_KEY_FILE")
         .unwrap_or_else(|_| "/home/cui/tsrs_acceptance/keys.json".to_string());
 
@@ -125,13 +126,13 @@ async fn real_peer_tailnet_roundtrip() {
         true,
         key_file,
     )
-    .expect("连接器");
+    .expect("connector");
 
-    // 回显服务跑在本机 127.0.0.1（tailscaled 用户态代理把 tailnet
-    // IP:PORT 转发到 localhost:PORT——对端节点须 --userland-proxy 缺省）。
+    // Echo service runs on local 127.0.0.1 (the tailscaled userland proxy forwards tailnet
+    // IP:PORT to localhost:PORT — the peer node must keep --userland-proxy at its default).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("本机回显监听");
+        .expect("local echo listener");
     let echo_port = listener.local_addr().unwrap().port();
     let echo_task = tokio::spawn(async move {
         let Ok((mut stream, _addr)) = listener.accept().await else {
@@ -157,19 +158,19 @@ async fn real_peer_tailnet_roundtrip() {
     let mut buf = vec![0u8; msg.len()];
     let n = timeout(Duration::from_secs(60), client.read_exact(&mut buf))
         .await
-        .expect("回显超时")
-        .expect("读回显");
-    assert_eq!(&buf[..n], msg, "真实对端应回显");
+        .expect("echo timeout")
+        .expect("read echo");
+    assert_eq!(&buf[..n], msg, "real peer should echo");
     echo_task.abort();
     drop(client);
     let report = timeout(Duration::from_secs(5), task)
         .await
-        .expect("forward 超时")
-        .expect("forward 错误")
-        .expect("forward 失败");
+        .expect("forward timeout")
+        .expect("forward error")
+        .expect("forward failed");
     assert!(
         report.upstream >= msg.len() as u64,
-        "upstream 计入：{:?}",
+        "upstream accounted: {:?}",
         report
     );
 }

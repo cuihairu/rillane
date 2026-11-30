@@ -1,8 +1,10 @@
-//! SOCKS5 出站 UDP ASSOCIATE 真实对端契约（RIL-132）：对端是按 RFC 1928
-//! 线格式完整实现的服务器（方法协商 / RFC 1929 认证子协商 / UDP
-//! ASSOCIATE / §7 数据报中继）——不是打桩 mock。验收：成功往返（IP 与
-//! 域名目标、文本与二进制载荷）、失败（应答错误码点名）、取消（放弃等
-//! 待不炸流）、资源释放（控制信道 EOF 对端可见）、来源验证与分片丢弃。
+//! SOCKS5 outbound UDP ASSOCIATE real-peer contract (RIL-132): the peer is a
+//! fully wire-format-compliant RFC 1928 server (method negotiation / RFC 1929
+//! auth sub-negotiation / UDP ASSOCIATE / section 7 datagram relay) - not a
+//! stub mock. Acceptance: success roundtrips (IP and domain targets, text and
+//! binary payloads), failure (error reply code named), cancellation (abandoning
+//! the wait without tearing down the flow), resource release (control-channel
+//! EOF peer-visible), source verification and fragment dropping.
 
 use std::time::Duration;
 
@@ -13,32 +15,34 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 
-/// 对端模式（每测一种——同一 wire 面，行为由模式决定）
+/// Peer modes (one per test - same wire plane, behavior determined by mode)
 #[derive(Clone)]
 enum PeerMode {
-    /// 正常中继：客户端数据报载荷 → 本地 UDP 回显 socket → §7 帧头封回
+    /// Normal relay: client datagram payload -> local UDP echo socket -> wrapped in a section 7 header
     Echo,
-    /// ASSOCIATE 请求回指定错误码
+    /// Reply to the ASSOCIATE request with the specified error code
     RejectAssociate(u8),
-    /// 要求 RFC 1929 认证并校验凭据
+    /// Require RFC 1929 authentication and verify credentials
     RequireAuth { user: String, pass: String },
-    /// 中继首条合法数据报后：注入一条陌生来源数据报 + 一条 FRAG=1 分片
-    /// （客户端应只下传合法回显——来源验证与分片丢弃的可观测证明）
+    /// After relaying the first legitimate datagram: inject a foreign-source
+    /// datagram plus a FRAG=1 fragment (the client should deliver only the
+    /// legitimate echo - observable proof of source verification and fragment dropping)
     InjectNoise,
-    /// BND.ADDR 应答 0.0.0.0（未指定）——客户端按 RFC 1928 §7 取控制信道
-    /// 落地地址（RIL-154 同面收口验证面）
+    /// BND.ADDR replies 0.0.0.0 (unspecified) - the client takes the
+    /// control-channel landing address per RFC 1928 section 7 (RIL-154 same-plane closure verification)
     EchoUnspecifiedBnd,
-    /// BND.ADDR 应答域名 "localhost"——客户端按控制信道地址族优先解析
-    /// （RIL-154 同面收口验证面）
+    /// BND.ADDR replies with the domain "localhost" - the client prefers the
+    /// control-channel address family during resolution (RIL-154 same-plane closure verification)
     EchoDomainBnd,
 }
 
-/// 生成真实对端：返回代理地址与控制信道 EOF 监视（资源释放面）。
-/// 接受循环并发处理控制连接——真实服务器语义：同一节点可多次 ASSOCIATE，
-/// 后续连接不会悬死在 backlog。
+/// Spawn a real peer: returns the proxy address and a control-channel EOF
+/// watcher (resource release plane). The accept loop handles control connections
+/// concurrently - real server semantics: a node can ASSOCIATE many times and
+/// later connections won't hang in the backlog.
 async fn spawn_peer(mode: PeerMode) -> (std::net::SocketAddr, watch::Receiver<bool>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("对端监听");
-    let addr = listener.local_addr().expect("对端地址");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("peer bind");
+    let addr = listener.local_addr().expect("peer address");
     let (eof_tx, eof_rx) = watch::channel(false);
     tokio::spawn(async move {
         loop {
@@ -51,66 +55,80 @@ async fn spawn_peer(mode: PeerMode) -> (std::net::SocketAddr, watch::Receiver<bo
     (addr, eof_rx)
 }
 
-/// 单条控制连接：方法协商（RFC 1928 §3）→ RFC 1929 认证子协商 →
-/// UDP ASSOCIATE（§6）→ BND 应答 → 控制信道 EOF 监视 + §7 数据报中继
+/// One control connection: method negotiation (RFC 1928 section 3) -> RFC 1929
+/// auth sub-negotiation -> UDP ASSOCIATE (section 6) -> BND reply ->
+/// control-channel EOF watch + section 7 datagram relay
 async fn handle_control(mut control: TcpStream, mode: PeerMode, eof_tx: watch::Sender<bool>) {
-    // 方法协商（RFC 1928 §3）
+    // Method negotiation (RFC 1928 section 3)
     let mut head = [0u8; 2];
-    control.read_exact(&mut head).await.expect("方法请求");
-    assert_eq!(head[0], 0x05, "版本必须为 5");
+    control.read_exact(&mut head).await.expect("method request");
+    assert_eq!(head[0], 0x05, "version must be 5");
     let mut methods = vec![0u8; head[1] as usize];
-    control.read_exact(&mut methods).await.expect("方法列表");
+    control.read_exact(&mut methods).await.expect("method list");
     let want = if matches!(mode, PeerMode::RequireAuth { .. }) {
         0x02u8
     } else {
         0x00u8
     };
     let chosen = if methods.contains(&want) { want } else { 0xFF };
-    control.write_all(&[0x05, chosen]).await.expect("方法应答");
+    control
+        .write_all(&[0x05, chosen])
+        .await
+        .expect("method reply");
     if chosen == 0xFF {
         return;
     }
-    // RFC 1929 认证子协商（请求 = VER ULEN UNAME PLEN PASSWD）
+    // RFC 1929 auth sub-negotiation (request = VER ULEN UNAME PLEN PASSWD)
     if chosen == 0x02 {
         let mut ver_ulen = [0u8; 2];
-        control.read_exact(&mut ver_ulen).await.expect("认证请求头");
-        assert_eq!(ver_ulen[0], 0x01, "RFC 1929 版本必须为 1");
+        control
+            .read_exact(&mut ver_ulen)
+            .await
+            .expect("auth request header");
+        assert_eq!(ver_ulen[0], 0x01, "RFC 1929 version must be 1");
         let mut user = vec![0u8; ver_ulen[1] as usize];
-        control.read_exact(&mut user).await.expect("用户名");
+        control.read_exact(&mut user).await.expect("username");
         let mut plen = [0u8; 1];
-        control.read_exact(&mut plen).await.expect("密码长度");
+        control
+            .read_exact(&mut plen)
+            .await
+            .expect("password length");
         let mut pass = vec![0u8; plen[0] as usize];
-        control.read_exact(&mut pass).await.expect("密码");
+        control.read_exact(&mut pass).await.expect("password");
         let PeerMode::RequireAuth { user: u, pass: p } = &mode else {
-            panic!("认证模式不匹配");
+            panic!("auth mode mismatch");
         };
         let ok = user == u.as_bytes() && pass == p.as_bytes();
         control
             .write_all(&[0x01, if ok { 0x00 } else { 0x01 }])
             .await
-            .expect("认证应答");
+            .expect("auth reply");
         if !ok {
             return;
         }
     }
-    // ASSOCIATE 请求（§6）：VER CMD RSV ATYP——ATYP 在 req 内，跳过其地址体
+    // ASSOCIATE request (section 6): VER CMD RSV ATYP - ATYP is inside req; skip its address body
     let mut req = [0u8; 4];
-    control.read_exact(&mut req).await.expect("ASSOCIATE 请求");
+    control
+        .read_exact(&mut req)
+        .await
+        .expect("ASSOCIATE request");
     skip_endpoint(&mut control, req[3]).await;
     if let PeerMode::RejectAssociate(code) = mode {
         control
             .write_all(&[0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await
-            .expect("错误应答");
+            .expect("error reply");
         tokio::time::sleep(Duration::from_millis(200)).await;
         return;
     }
-    // 绑定中继 socket，按模式应答 BND.ADDR（端口同一）：
-    //   默认 → 127.0.0.1（显式 IP）；EchoUnspecifiedBnd → 0.0.0.0（未指定，
-    //   客户端取控制信道落地地址）；EchoDomainBnd → "localhost"（域名，
-    //   客户端按控制信道地址族优先解析）
-    let relay = UdpSocket::bind("127.0.0.1:0").await.expect("中继绑定");
-    let rport = relay.local_addr().expect("中继端口").port();
+    // Bind the relay socket, reply BND.ADDR per mode (port is the same):
+    //   default -> 127.0.0.1 (explicit IP); EchoUnspecifiedBnd -> 0.0.0.0
+    //   (unspecified, the client takes the control-channel landing address);
+    //   EchoDomainBnd -> "localhost" (domain, the client prefers the
+    //   control-channel address family during resolution)
+    let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay bind");
+    let rport = relay.local_addr().expect("relay port").port();
     match &mode {
         PeerMode::EchoUnspecifiedBnd => {
             control
@@ -122,7 +140,7 @@ async fn handle_control(mut control: TcpStream, mode: PeerMode, eof_tx: watch::S
             control
                 .write_all(&[0x05, 0x00, 0x00, 0x03])
                 .await
-                .expect("BND 头");
+                .expect("BND header");
             control.write_all(&[9u8]).await.expect("BND.LEN");
             control.write_all(b"localhost").await.expect("BND.ADDR");
         }
@@ -138,7 +156,7 @@ async fn handle_control(mut control: TcpStream, mode: PeerMode, eof_tx: watch::S
         .await
         .expect("BND.PORT");
 
-    // 控制信道 EOF 监视：连接关闭（relay drop）→ 对端可见
+    // Control-channel EOF watch: connection closed (relay drop) -> peer-visible
     let (mut ro, _) = control.into_split();
     tokio::spawn(async move {
         let mut b = [0u8; 64];
@@ -148,46 +166,51 @@ async fn handle_control(mut control: TcpStream, mode: PeerMode, eof_tx: watch::S
                 Ok(_) => {}
             }
         }
-        eof_tx.send(true).expect("EOF 通知");
+        eof_tx.send(true).expect("EOF notification");
     });
 
     relay_loop(relay, matches!(mode, PeerMode::InjectNoise)).await;
 }
 
-/// 跳过请求中的 DST.ADDR/DST.PORT（ATYP 已随请求头读入；测试对端不校验
-/// 请求目标，只按地址类型跳过地址体）
+/// Skip the DST.ADDR/DST.PORT in the request (ATYP was already read with the
+/// request header; the test peer doesn't validate the request target, it just
+/// skips the address body by address type)
 async fn skip_endpoint(control: &mut TcpStream, atyp: u8) {
     let n = match atyp {
         0x01 => 4,
         0x04 => 16,
         0x03 => {
             let mut l = [0u8; 1];
-            control.read_exact(&mut l).await.expect("域名长度");
+            control.read_exact(&mut l).await.expect("domain length");
             l[0] as usize
         }
-        other => panic!("请求地址类型不支持: {other:#04x}"),
+        other => panic!("unsupported request address type: {other:#04x}"),
     };
-    let mut rest = vec![0u8; n + 2]; // 地址 + PORT
-    control.read_exact(&mut rest).await.expect("请求地址体");
+    let mut rest = vec![0u8; n + 2]; // address + PORT
+    control
+        .read_exact(&mut rest)
+        .await
+        .expect("request address body");
 }
 
-/// 中继循环：客户端数据报 → 本地回显 socket → §7 封回客户端。
-/// 测试对端把一切目标转本地回显（真实对端的「目标路由」在回环内等价）；
-/// 解析帧头以核验客户端组帧真实（RSV/FRAG/ATYP 变体）。noise 模式在
-/// 中继首报后注入噪声。
+/// Relay loop: client datagram -> local echo socket -> wrapped in a section 7
+/// header back to the client. The test peer redirects every target to the local
+/// echo (a real peer's "target routing" is loopback-equivalent here); the
+/// header is parsed to verify the client's framing is real (RSV/FRAG/ATYP
+/// variants). Noise mode injects noise after the first relayed datagram.
 async fn relay_loop(relay: UdpSocket, noise: bool) {
-    let echo = UdpSocket::bind("127.0.0.1:0").await.expect("回显绑定");
-    let echo_addr = echo.local_addr().expect("回显地址");
-    let noise_sock = UdpSocket::bind("127.0.0.1:0").await.expect("噪声绑定");
+    let echo = UdpSocket::bind("127.0.0.1:0").await.expect("echo bind");
+    let echo_addr = echo.local_addr().expect("echo address");
+    let noise_sock = UdpSocket::bind("127.0.0.1:0").await.expect("noise bind");
     let mut injected = false;
     let mut buf = [0u8; 65536];
     loop {
         let Ok((n, client)) = relay.recv_from(&mut buf).await else {
             break;
         };
-        // 解析 §7 帧头并核验客户端组帧
+        // Parse the section 7 header and verify the client's framing
         let payload_at = parse_client_header(&buf[..n]);
-        // 转发载荷到回显 socket，收回显后封 §7 帧头回客户端
+        // Forward the payload to the echo socket, then wrap the echo in a section 7 header back to the client
         echo.send_to(&buf[payload_at..n], echo_addr).await.ok();
         let mut ebuf = [0u8; 65536];
         let Ok((en, _)) = echo.recv_from(&mut ebuf).await else {
@@ -200,9 +223,9 @@ async fn relay_loop(relay: UdpSocket, noise: bool) {
 
         if noise && !injected {
             injected = true;
-            // 陌生来源：另一 socket 直接发往客户端源地址（应被来源验证丢弃）
+            // Foreign source: another socket sends directly to the client's source address (must be dropped by source verification)
             noise_sock.send_to(&[0xde, 0xad], client).await.ok();
-            // 分片：FRAG=1 的中继来源帧（应被分片丢弃，不重组不下传）
+            // Fragment: a relay-source frame with FRAG=1 (must be dropped by the fragment rule - no reassembly, no delivery)
             let mut frag = vec![0x00, 0x00, 0x01, 0x01, 127, 0, 0, 1];
             frag.extend_from_slice(&echo_addr.port().to_be_bytes());
             frag.extend_from_slice(b"fragment-part");
@@ -211,16 +234,16 @@ async fn relay_loop(relay: UdpSocket, noise: bool) {
     }
 }
 
-/// 解析客户端帧头，返回载荷起点（核验 RSV=0、FRAG=0 与 ATYP 编码）
+/// Parse the client header, return the payload offset (verify RSV=0, FRAG=0, and ATYP encoding)
 fn parse_client_header(buf: &[u8]) -> usize {
-    assert!(buf.len() >= 4, "帧头过短");
+    assert!(buf.len() >= 4, "header too short");
     assert!(
         buf[0] == 0x00 && buf[1] == 0x00,
-        "RSV 必须为 0（实际 {:02x} {:02x}）",
+        "RSV must be 0 (got {:02x} {:02x})",
         buf[0],
         buf[1]
     );
-    assert_eq!(buf[2], 0x00, "客户端上行必须 FRAG=0");
+    assert_eq!(buf[2], 0x00, "client upstream must have FRAG=0");
     match buf[3] {
         0x01 => 3 + 1 + 4 + 2,
         0x04 => 3 + 1 + 16 + 2,
@@ -228,7 +251,7 @@ fn parse_client_header(buf: &[u8]) -> usize {
             let len = buf[4] as usize;
             3 + 1 + 1 + len + 2
         }
-        other => panic!("客户端地址类型不支持: {other:#04x}"),
+        other => panic!("unsupported client address type: {other:#04x}"),
     }
 }
 
@@ -257,22 +280,24 @@ fn flow_ctx(host: &str, port: u16) -> FlowContext {
     }
 }
 
-/// 粘滞决策占位：连接器按最终节点选承载但不读决策内容（与 SS relay 同）
+/// Sticky decision placeholder: the connector picks the bearer by final node
+/// but doesn't read the decision contents (same as SS relay)
 fn decision() -> RouteDecision {
     RouteDecision::direct("socks5-udp-test".into())
 }
 
-/// IP 目标与域名目标各一轮：文本与二进制载荷真实往返（成功 + 载荷完整）
+/// One round each for IP target and domain target: real text and binary payload
+/// roundtrips (success + payload integrity)
 #[tokio::test]
 async fn udp_associate_roundtrip_ip_and_domain_targets() {
     let (addr, _eof) = spawn_peer(PeerMode::Echo).await;
     let connector = connector(addr, None, None);
 
-    // IP 目标（ATYP=1 上行）
+    // IP target (ATYP=1 upstream)
     let relay = connector
         .associate(flow_ctx("10.0.0.1", 53), &decision())
         .await
-        .expect("关联成功");
+        .expect("associate succeeded");
     relay
         .send_to(
             &FlowTarget {
@@ -283,17 +308,20 @@ async fn udp_associate_roundtrip_ip_and_domain_targets() {
             b"query-example",
         )
         .await
-        .expect("上行");
+        .expect("upstream");
     let mut buf = [0u8; 2048];
     let (target, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
         .await
-        .expect("下行限时")
-        .expect("下行成功");
-    assert_eq!(&buf[..n], b"query-example", "文本载荷完整往返");
-    assert_eq!(target.host, "127.0.0.1", "回显源地址随下行带回");
+        .expect("downstream in time")
+        .expect("downstream succeeded");
+    assert_eq!(&buf[..n], b"query-example", "text payload full roundtrip");
+    assert_eq!(
+        target.host, "127.0.0.1",
+        "echo source address carried back downstream"
+    );
     assert_eq!(target.proto, TargetProto::Udp);
 
-    // 域名目标（ATYP=3 上行）+ 二进制载荷
+    // Domain target (ATYP=3 upstream) + binary payload
     relay
         .send_to(
             &FlowTarget {
@@ -304,18 +332,25 @@ async fn udp_associate_roundtrip_ip_and_domain_targets() {
             &[0u8, 1, 255, 128, 42],
         )
         .await
-        .expect("域名目标上行");
+        .expect("domain target upstream");
     let (_target, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
         .await
-        .expect("下行限时")
-        .expect("下行成功");
-    assert_eq!(&buf[..n], &[0u8, 1, 255, 128, 42], "二进制载荷完整往返");
+        .expect("downstream in time")
+        .expect("downstream succeeded");
+    assert_eq!(
+        &buf[..n],
+        &[0u8, 1, 255, 128, 42],
+        "binary payload full roundtrip"
+    );
 }
 
-/// RIL-154 同面收口：BND 未指定 → 客户端按 RFC 1928 §7 取控制信道落地
-/// 地址。代理以域名（localhost，双栈解析）配置：hosts `::1 localhost` 布局
-/// 下解析 ::1 在前也不得选中（旧代码取首址 → 数据报投 ::1 黑洞超时），
-/// 干净布局与无 IPv6 机器同样通过（确定性不依赖 hosts 排布）。
+/// RIL-154 same-plane closure: BND unspecified -> the client takes the
+/// control-channel landing address per RFC 1928 section 7. The proxy is
+/// configured by domain ("localhost", dual-stack resolution): even when hosts
+/// resolves `::1 localhost` with ::1 first it must not be picked (the old code
+/// took the first address -> datagrams sent to ::1 black-holed into a timeout);
+/// clean layouts and IPv6-less machines pass equally (deterministic, not
+/// dependent on hosts ordering).
 #[tokio::test]
 async fn unspecified_bnd_uses_control_channel_family() {
     let (addr, _eof) = spawn_peer(PeerMode::EchoUnspecifiedBnd).await;
@@ -328,7 +363,7 @@ async fn unspecified_bnd_uses_control_channel_family() {
     let relay = connector
         .associate(flow_ctx("10.0.0.1", 53), &decision())
         .await
-        .expect("关联成功");
+        .expect("associate succeeded");
     relay
         .send_to(
             &FlowTarget {
@@ -339,18 +374,23 @@ async fn unspecified_bnd_uses_control_channel_family() {
             b"bnd-unspecified",
         )
         .await
-        .expect("上行");
+        .expect("upstream");
     let mut buf = [0u8; 2048];
     let (target, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
         .await
-        .expect("下行限时（中继地址不可达即黑洞超时）")
-        .expect("下行成功");
-    assert_eq!(&buf[..n], b"bnd-unspecified", "载荷完整往返");
-    assert_eq!(target.host, "127.0.0.1", "回显源地址随下行带回");
+        .expect("downstream in time (an unreachable relay address black-holes into a timeout)")
+        .expect("downstream succeeded");
+    assert_eq!(&buf[..n], b"bnd-unspecified", "payload full roundtrip");
+    assert_eq!(
+        target.host, "127.0.0.1",
+        "echo source address carried back downstream"
+    );
 }
 
-/// RIL-154 同面收口：BND 为域名 → 客户端按控制信道地址族优先解析
-/// （可达族已证实），无同族落回首址；往返不受解析序影响。
+/// RIL-154 same-plane closure: BND is a domain -> the client prefers the
+/// control-channel address family during resolution (the reachable family is
+/// proven), falling back to the first address when no same-family address
+/// exists; the roundtrip is unaffected by resolution order.
 #[tokio::test]
 async fn domain_bnd_prefers_control_channel_family() {
     let (addr, _eof) = spawn_peer(PeerMode::EchoDomainBnd).await;
@@ -358,7 +398,7 @@ async fn domain_bnd_prefers_control_channel_family() {
     let relay = connector
         .associate(flow_ctx("10.0.0.1", 53), &decision())
         .await
-        .expect("关联成功");
+        .expect("associate succeeded");
     relay
         .send_to(
             &FlowTarget {
@@ -369,17 +409,21 @@ async fn domain_bnd_prefers_control_channel_family() {
             b"bnd-domain",
         )
         .await
-        .expect("上行");
+        .expect("upstream");
     let mut buf = [0u8; 2048];
     let (target, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
         .await
-        .expect("下行限时")
-        .expect("下行成功");
-    assert_eq!(&buf[..n], b"bnd-domain", "载荷完整往返");
-    assert_eq!(target.host, "127.0.0.1", "回显源地址随下行带回");
+        .expect("downstream in time")
+        .expect("downstream succeeded");
+    assert_eq!(&buf[..n], b"bnd-domain", "payload full roundtrip");
+    assert_eq!(
+        target.host, "127.0.0.1",
+        "echo source address carried back downstream"
+    );
 }
 
-/// ASSOCIATE 被拒：错误码透传（失败面——不伪装成功不静默重试）
+/// ASSOCIATE refused: the error code is passed through (failure plane - no
+/// fake success, no silent retry)
 #[tokio::test]
 async fn associate_error_reply_names_code() {
     let (addr, _eof) = spawn_peer(PeerMode::RejectAssociate(0x01)).await;
@@ -388,13 +432,14 @@ async fn associate_error_reply_names_code() {
         .associate(flow_ctx("10.0.0.1", 53), &decision())
         .await
     else {
-        panic!("被拒须失败");
+        panic!("refusal must fail");
     };
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("0x01"), "错误码点名: {rendered}");
+    assert!(rendered.contains("0x01"), "error code named: {rendered}");
 }
 
-/// 认证子协商：凭据正确放行并往返；凭据错误被对端拒（status 0x01 透传）
+/// Auth sub-negotiation: correct credentials pass and roundtrip; wrong
+/// credentials are refused by the peer (status 0x01 passed through)
 #[tokio::test]
 async fn auth_negotiation_verified_with_peer() {
     let (addr, _eof) = spawn_peer(PeerMode::RequireAuth {
@@ -403,12 +448,12 @@ async fn auth_negotiation_verified_with_peer() {
     })
     .await;
 
-    // 正确凭据：方法协商选 0x02 → 子协商通过 → 往返成功
+    // Correct credentials: method negotiation picks 0x02 -> sub-negotiation passes -> roundtrip succeeds
     let ok = connector(addr, Some("u1"), Some("p1"));
     let relay = ok
         .associate(flow_ctx("10.0.0.2", 53), &decision())
         .await
-        .expect("凭据正确应关联成功");
+        .expect("correct credentials should associate successfully");
     relay
         .send_to(
             &FlowTarget {
@@ -419,27 +464,28 @@ async fn auth_negotiation_verified_with_peer() {
             b"authed",
         )
         .await
-        .expect("上行");
+        .expect("upstream");
     let mut buf = [0u8; 256];
     let (_, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
         .await
-        .expect("下行限时")
-        .expect("下行成功");
+        .expect("downstream in time")
+        .expect("downstream succeeded");
     assert_eq!(&buf[..n], b"authed");
 
-    // 错误凭据：对端回 status 0x01 → 连接器点名失败
+    // Wrong credentials: the peer replies status 0x01 -> the connector fails with the code named
     let bad = connector(addr, Some("u1"), Some("wrong"));
     let Err(err) = bad.associate(flow_ctx("10.0.0.2", 53), &decision()).await else {
-        panic!("凭据错误须失败");
+        panic!("wrong credentials must fail");
     };
     assert!(
         format!("{err:#}").contains("0x01"),
-        "认证失败码透传: {err:#}"
+        "auth failure code passed through: {err:#}"
     );
 }
 
-/// 来源验证与分片丢弃：陌生来源数据报与 FRAG=1 分片都不下传——客户端
-/// 只收到合法回显（可观测证明：下一次 recv 返回的是回显而非噪声字节）
+/// Source verification and fragment dropping: neither the foreign-source
+/// datagram nor the FRAG=1 fragment is delivered - the client receives only the
+/// legitimate echo (observable proof: the next recv returns the echo, not noise bytes)
 #[tokio::test]
 async fn foreign_source_and_fragment_are_dropped() {
     let (addr, _eof) = spawn_peer(PeerMode::InjectNoise).await;
@@ -447,7 +493,7 @@ async fn foreign_source_and_fragment_are_dropped() {
     let relay = connector
         .associate(flow_ctx("10.0.0.3", 53), &decision())
         .await
-        .expect("关联成功");
+        .expect("associate succeeded");
     relay
         .send_to(
             &FlowTarget {
@@ -458,21 +504,21 @@ async fn foreign_source_and_fragment_are_dropped() {
             b"legit-payload",
         )
         .await
-        .expect("上行");
+        .expect("upstream");
     let mut buf = [0u8; 2048];
     let (_, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
         .await
-        .expect("下行限时")
-        .expect("下行成功");
+        .expect("downstream in time")
+        .expect("downstream succeeded");
     assert_eq!(
         &buf[..n],
         b"legit-payload",
-        "陌生来源与分片被丢弃，只有合法回显下传"
+        "foreign source and fragment dropped; only the legitimate echo is delivered"
     );
 }
 
-/// 资源释放：relay drop → 控制信道关闭（对端 EOF 可见——ASSOCIATE 生命周期
-/// 绑定控制流，RFC 1928 §7）
+/// Resource release: relay drop -> control channel closed (peer-visible EOF -
+/// the ASSOCIATE lifetime is bound to the control flow, RFC 1928 section 7)
 #[tokio::test]
 async fn relay_drop_releases_control_channel() {
     let (addr, mut eof) = spawn_peer(PeerMode::Echo).await;
@@ -480,22 +526,29 @@ async fn relay_drop_releases_control_channel() {
     let relay = connector
         .associate(flow_ctx("10.0.0.4", 53), &decision())
         .await
-        .expect("关联成功");
-    assert!(!*eof.borrow_and_update(), "关联期间控制流在");
+        .expect("associate succeeded");
+    assert!(
+        !*eof.borrow_and_update(),
+        "control flow alive during association"
+    );
     drop(relay);
     tokio::time::timeout(Duration::from_secs(2), eof.changed())
         .await
-        .expect("EOF 限时")
-        .expect("EOF 通知");
-    assert!(*eof.borrow(), "对端观测到控制信道关闭（资源已释放）");
+        .expect("EOF in time")
+        .expect("EOF notification");
+    assert!(
+        *eof.borrow(),
+        "peer observed the control channel close (resources released)"
+    );
 }
 
-/// 不可达代理：连接失败即失败并点名代理地址（失败面——不在拨号期挂死）
+/// Unreachable proxy: connection failure fails and names the proxy address
+/// (failure plane - no hanging during dialing)
 #[tokio::test]
 async fn unreachable_proxy_fails_with_context() {
-    // 占一个端口再释放——得到一个当前无人监听的回环端口
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("占端口");
-    let addr = l.local_addr().expect("端口");
+    // Occupy a port, then release it - yields a loopback port currently unlistened
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("port occupy");
+    let addr = l.local_addr().expect("port");
     drop(l);
     let connector = Socks5UdpConnector::from_connector(&rillane_protocols::Socks5Connector::new(
         "127.0.0.1".into(),
@@ -507,11 +560,11 @@ async fn unreachable_proxy_fails_with_context() {
         .associate(flow_ctx("10.0.0.5", 53), &decision())
         .await
     else {
-        panic!("不可达代理须失败");
+        panic!("unreachable proxy must fail");
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("control connection failed"),
-        "失败面点名: {rendered}"
+        "failure named: {rendered}"
     );
 }
