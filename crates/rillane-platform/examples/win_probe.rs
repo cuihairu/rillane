@@ -1,28 +1,38 @@
-//! RIL-033 Windows 数据面真机探针（imac 实跑；交叉编译 x86_64-pc-
-//! windows-gnu，wintun.dll 0.14.1 与 exe 同目录部署）。
+//! RIL-033 Windows data-plane real-machine probe (run on imac; cross-
+//! compiled to x86_64-pc-windows-gnu, wintun.dll 0.14.1 deployed next to
+//! the exe).
 //!
-//! 验收序列（todo RIL-033 验收原文逐项）：
-//! - P0 快照：route print -4/-6 + netsh（含 v6 出口身份组合面）
-//! - P1 会话：wintun.dll 加载、驱动版本、适配器创建、LUID/If 索引、
-//!   开环
-//! - P2 真实流进共享内核：系统 ping.exe（外部真应用）打捕获网段 →
-//!   用户态环收 ICMP 请求 + 元数据断言；请求→回复字节手术回注 →
-//!   ping 打印 Reply（下行注入被内核消费）；进程内 UDP socket 同段
-//!   发送 → 环内捕获数据报原文
-//! - P2b 真实 HTTP 客户端流：Windows 内置 curl.exe 连捕获网段 80 口 →
-//!   用户态封环收真实 TCP 段并自完成三次握手 + 200 应答（真校验和）→
-//!   curl 退出码 200 = 整事务经共享内核闭合
-//! - P3 DNS/代理拨号不循环：bind 物理口 IP 的 UDP/TCP 出站（escape
-//!   原语）真查询公网解析器 → 应答可读 / TCP 源地址=物理口
-//! - P4 失败可补偿：WinRouteTransaction prepare 好步+坏步 → apply 失败
-//!   → 自动逆序补偿 → 路由不存在 → rollback 幂等
-//! - P5 清理：路由/适配器撤净幂等
+//! Acceptance sequence (each item verbatim from the RIL-033 todo):
+//! - P0 snapshot: route print -4/-6 + netsh (incl. v6 egress identity
+//!   composition)
+//! - P1 session: wintun.dll load, driver version, adapter creation,
+//!   LUID/If index, open ring
+//! - P2 real traffic into the shared kernel: system ping.exe (an external
+//!   real app) hits the capture subnet → userspace ring receives the
+//!   ICMP request + metadata assertions; request→reply byte surgery
+//!   re-injected → ping prints Reply (the downlink injection is consumed
+//!   by the kernel); an in-process UDP socket sends to the same subnet →
+//!   the datagram's verbatim bytes are captured in the ring
+//! - P2b real HTTP client traffic: Windows' built-in curl.exe connects to
+//!   the capture subnet port 80 → the userspace ring receives the real
+//!   TCP segment and self-completes the three-way handshake + a 200
+//!   response (real checksum) → curl exit code 200 = the whole transaction
+//!   closed through the shared kernel
+//! - P3 DNS/proxy dialing does not loop: UDP/TCP egress bound to the
+//!   physical NIC IP (escape primitive) really queries a public resolver
+//!   → answer readable / TCP source address = physical NIC
+//! - P4 failures are compensable: WinRouteTransaction prepares a good
+//!   step + a bad step → apply fails → automatic reverse compensation →
+//!   the route is absent → rollback idempotent
+//! - P5 cleanup: route/adapter removed idempotently
 //!
-//! 运行：管理员 PowerShell `ril033_probe.exe`；输出 PROBE 行供证据
-//! 文档引用；退出码 0 = 全部通过。
+//! Run: administrator PowerShell `ril033_probe.exe`; PROBE lines are
+//! cited by the evidence doc; exit code 0 = all passed.
 ///
-/// 非 Windows 席：探针无运行面（`--all-targets` 仍要求 crate 有 main；
-/// 运行期验收面仅 Windows 真机，见 win_tun 模块头选型注记）。
+/// Non-Windows seat: the probe has no run surface (`--all-targets` still
+/// requires the crate to have a main; the runtime acceptance surface is
+/// real Windows machines only, see the win_tun module header selection
+/// note).
 #[cfg(not(windows))]
 fn main() {}
 
@@ -69,13 +79,13 @@ mod probe {
         );
         sections()
             .lock()
-            .expect("汇总锁")
+            .expect("summary lock")
             .push((section.to_string(), ok));
         let _ = std::io::stdout().flush();
     }
 
-    /// 段结果汇总（OVERALL 由它派生——任何段 FAIL 都必须让 OVERALL FAIL，
-    /// 不得只打印不记账）
+    /// Section result summary (OVERALL derives from it — any FAIL section
+    /// must make OVERALL FAIL, never print without recording)
     fn sections() -> &'static SecMutex<Vec<(String, bool)>> {
         static S: std::sync::OnceLock<SecMutex<Vec<(String, bool)>>> = std::sync::OnceLock::new();
         S.get_or_init(|| SecMutex::new(Vec::new()))
@@ -103,9 +113,12 @@ mod probe {
             .map(|i| i.if_index)
     }
 
-    /// 幂等清理：捕获网段路由 + 适配器静态地址逐项撤（不存在=已净）。
-    /// 路由按目的+掩码撤而**不依赖适配器仍在**——CloseAdapter 后适配器名已
-    /// 消失，按名查 If 索引会漏删路由（泄漏面）。
+    /// Idempotent cleanup: capture subnet route + adapter static address
+    /// removed item by item (absent = already clean). The route is
+    /// removed by destination+mask and **does not depend on the adapter
+    /// still existing** — after CloseAdapter the adapter name is gone, so
+    /// looking up the If index by name would miss the route (leak
+    /// surface).
     fn cleanup_quiet() {
         let _ = run(&["route", "delete", CAPTURE_NET, "mask", CAPTURE_MASK]);
         let _ = run(&[
@@ -123,7 +136,7 @@ mod probe {
         let diag_mode = std::env::args().any(|a| a == "diag");
         let result = if diag_mode { diag() } else { probe() };
         cleanup_quiet();
-        let guard = sections().lock().expect("汇总锁");
+        let guard = sections().lock().expect("summary lock");
         let failed: Vec<String> = guard
             .iter()
             .filter(|(_, ok)| !*ok)
@@ -141,9 +154,11 @@ mod probe {
         }
     }
 
-    /// 真机诊断面（RIL-033 迭代用）：wintun 失败只给 NULL，真相在
-    /// LastError + 驱动版本 + netsh 口径 If 索引——三者并排才能定位
-    /// 「环 API 可用但适配器未真正上线」这类分层故障。
+    /// Real-machine diagnostic surface (used during RIL-033 iteration):
+    /// a wintun failure only gives NULL; the truth is in LastError +
+    /// driver version + netsh-criterion If index — only side by side can
+    /// layered faults like "ring API usable but the adapter never really
+    /// came up" be located.
     fn diag() -> Result<(), String> {
         let api =
             Arc::new(WintunApi::load("wintun.dll").map_err(|e| format!("load wintun.dll: {e}"))?);
@@ -194,7 +209,7 @@ mod probe {
     }
 
     fn probe() -> Result<(), String> {
-        // ---------------- P0 快照（v4/v6 组合面） ----------------
+        // ---------------- P0 snapshot (v4/v6 composition) ----------------
         let route4 = run(&["route", "print", "-4"]).map_err(|e| format!("P0 route print: {e}"))?;
         let primary = parse_route_print_ipv4(&route4).first().map(|r| r.interface);
         let v6_routes = parse_route_print_ipv6(
@@ -212,7 +227,7 @@ mod probe {
         };
         let escape_ip: IpAddr = snap
             .escape_bind_ip()
-            .ok_or_else(|| "P0 无默认路由——无从取物理口 bind IP".to_string())?;
+            .ok_or_else(|| "P0 no default route — no physical NIC bind IP available".to_string())?;
         say(
             "P0-SNAPSHOT",
             true,
@@ -224,13 +239,15 @@ mod probe {
             ),
         );
 
-        // ---------------- P1 会话 ----------------
+        // ---------------- P1 session ----------------
         let api = Arc::new(
             WintunApi::load("wintun.dll").map_err(|e| format!("P1 load wintun.dll: {e}"))?,
         );
-        // 驱动版本在 LoadLibrary 后读为 0：wintun 的驱动版本全局在首次
-        // StartSession 才装载填充（真机实证 0x00000000 + LastError=2）——
-        // 这里只认 DLL 加载本身，版本在 P1-DRIVER 段（会话开后）复核。
+        // The driver version reads 0 after LoadLibrary: wintun's global
+        // driver version is only loaded/filled at the first StartSession
+        // (proven on the real machine: 0x00000000 + LastError=2) — accept
+        // only the DLL load itself here; the version is re-checked in the
+        // P1-DRIVER section (after the session opens).
         say(
             "P1-LOAD",
             true,
@@ -241,9 +258,11 @@ mod probe {
         );
         let device = WintunDevice::create(&api, ADAPTER, TUNNEL_TYPE)
             .map_err(|e| format!("P1 create: {e}"))?;
-        // If 索引以 OS 权威口径（netsh）为准，LUID 低 24 位作回退——
-        // 真机实证新建 Wintun 适配器 LUID 的 If 索引位可为 0，route add
-        // 报「指定的接口不存在」（见 win_net::adapter_if_index 注记）。
+        // The If index follows the OS-authoritative criterion (netsh),
+        // with the LUID's low 24 bits as fallback — proven on the real
+        // machine that a freshly created Wintun adapter's LUID If index
+        // bits can be 0 and route add reports "The specified interface
+        // does not exist" (see the win_net::adapter_if_index note).
         let luid_if_index = device.if_index();
         let if_index = adapter_if_index(ADAPTER).unwrap_or(luid_if_index);
         let set_addr = run(&[
@@ -255,7 +274,7 @@ mod probe {
             &format!("name={ADAPTER}"),
             "source=static",
             &format!("addr={ADAPTER_IP}"),
-            "mask=255.255.255.255", // /32：L3 点对点（RIL-032 wgprobe 同形——不给内核连通子网，无 ARP 歧义）
+            "mask=255.255.255.255", // /32: L3 point-to-point (same shape as the RIL-032 wgprobe — no connected subnet handed to the kernel, no ARP ambiguity)
         ]);
         say(
             "P1-ADAPTER",
@@ -270,17 +289,18 @@ mod probe {
             .start_session(0x40000)
             .map_err(|e| format!("P1 start session: {e}"))?;
         let mut port = WinTunCapturePort::new(session);
-        // 会话开后复核驱动版本——此时 wintun 已装载驱动，版本应非 0
+        // Re-check the driver version after the session opens — wintun has
+        // loaded the driver by now, the version should be non-zero
         let version_after_session = api.running_driver_version();
         say(
             "P1-DRIVER",
             version_after_session != 0,
             &format!(
-                "running_driver_version=0x{version_after_session:08X} (0.14 = 0x00140000 风格编码)"
+                "running_driver_version=0x{version_after_session:08X} (0.14 = 0x00140000-style encoding)"
             ),
         );
 
-        // ---------------- P2 路由 + 真实流进共享内核 ----------------
+        // ---------------- P2 route + real traffic into the shared kernel ----------------
         let step = WinAppliedStep::RouteAdded {
             destination: CAPTURE_NET.to_string(),
             mask: CAPTURE_MASK.to_string(),
@@ -295,7 +315,8 @@ mod probe {
             &format!("capture route up: {CAPTURE_NET}/{CAPTURE_MASK} if {if_index}"),
         );
 
-        // 真实外部应用：ping.exe（内核 TCP/ICMP 栈产出——非探针伪造）
+        // Real external application: ping.exe (produced by the kernel
+        // TCP/ICMP stack — not fabricated by the probe)
         let mut ping = Command::new("ping")
             .args(["-n", "2", "-w", "1500", PROBE_TARGET])
             .stdout(Stdio::piped())
@@ -347,11 +368,11 @@ mod probe {
             ),
         );
 
-        // ---------------- P2b 真实 HTTP 客户端流进共享内核 ----------------
+        // ---------------- P2b real HTTP client traffic into the shared kernel ----------------
         let http = real_http_flow(&mut port);
         say("P2b-REALHTTP", http.ok, &http.detail);
 
-        // ---------------- P3 DNS/代理拨号不循环 ----------------
+        // ---------------- P3 DNS/proxy dialing does not loop ----------------
         let dns_query = dns_query_bytes("example.com");
         let esc = bind_escape_udp(escape_ip).map_err(|e| format!("P3 bind udp: {e}"))?;
         let target: SocketAddr = DNS_UPSTREAM.parse().unwrap();
@@ -392,15 +413,16 @@ mod probe {
             &format!("connect_escape_tcp({escape_ip}) {tcp_detail}"),
         );
 
-        // ---------------- P4 失败可补偿 ----------------
+        // ---------------- P4 failures are compensable ----------------
         let good = win_step_payload(&step);
         let bad_step = WinAppliedStep::RouteAdded {
             destination: "198.51.101.0".to_string(),
             mask: CAPTURE_MASK.to_string(),
             gateway: ADAPTER_IP.to_string(),
             metric: 5,
-            // 真机实证的被拒输入：接口 0 不存在（route.exe 把 300.300.0.0
-            // 逐字节模 256 后静默建路——不能当坏步）
+            // Real-machine proven rejected input: interface 0 does not
+            // exist (route.exe takes 300.300.0.0 byte-by-byte mod 256 and
+            // silently builds the route — cannot be used as the bad step)
             interface_index: 0,
         };
         let mut txn = WinRouteTransaction::new(win_step_executor());
@@ -424,9 +446,9 @@ mod probe {
             ),
         );
 
-        // ---------------- P5 清理 ----------------
+        // ---------------- P5 cleanup ----------------
         drop(port); // EndSession
-        drop(device); // CloseAdapter → 适配器删除
+        drop(device); // CloseAdapter → adapter deleted
         std::thread::sleep(Duration::from_millis(500));
         cleanup_quiet();
         std::thread::sleep(Duration::from_millis(300));
@@ -439,10 +461,14 @@ mod probe {
         Ok(())
     }
 
-    /// P2b 真实 HTTP 客户端流：Windows 内置 curl.exe（真实 TCP/IP + HTTP 栈，
-    /// 非探针伪造）经捕获路由进入 Wintun 封环；探针在用户态完成三次握手与
-    /// 200 应答（build_tcp_packet 真校验和）——证「真实应用流进入共享内核
-    /// 并可由数据面服务」。返回码 200 = 全事务经封环闭合。
+    /// P2b real HTTP client traffic: Windows' built-in curl.exe (real
+    /// TCP/IP + HTTP stack, not fabricated by the probe) enters the Wintun
+    /// capture ring via the capture route; the probe completes the
+    /// three-way handshake and the 200 response in userspace
+    /// (build_tcp_packet with real checksums) — proving "real application
+    /// traffic enters the shared kernel and can be served by the data
+    /// plane". Return code 200 = the whole transaction closed through the
+    /// capture ring.
     struct HttpFlowResult {
         ok: bool,
         detail: String,
@@ -544,9 +570,11 @@ mod probe {
                             resp_port,
                             seg.sport,
                             OUR_SEQ.wrapping_add(1),
-                            // ack 认领本段已收字节——照抄 seg.ack_seq（SYN-ACK
-                            // 确认点）会 ack 到客户端未发送的序号，Windows 按
-                            // RFC 5961 丢弃我方段（真机实证 curl 000）
+                            // The ack claims this segment's received bytes —
+                            // copying seg.ack_seq (the SYN-ACK confirmation
+                            // point) would ack a sequence number the client
+                            // never sent, and Windows drops our segment per
+                            // RFC 5961 (proven on the real machine: curl 000)
                             seg.seq.wrapping_add(seg.payload.len() as u32),
                             TcpFlags::PSH_ACK,
                             &full_response,
@@ -578,7 +606,8 @@ mod probe {
         }
     }
 
-    /// route print -4 文本里是否存在捕获网段路由行（目的+掩码双列匹配）
+    /// Whether a capture subnet route row exists in the route print -4
+    /// text (destination+mask dual-column match)
     fn capture_route_present(text: &str) -> bool {
         text.lines().any(|l| {
             let cols: Vec<&str> = l.split_whitespace().collect();
@@ -586,16 +615,17 @@ mod probe {
         })
     }
 
-    /// ICMP echo request → echo reply 字节手术：type 8→0、IP 源目互换、
-    /// IP/ICMP 校验和重算（ipcodec::internet_checksum）。非 echo request
-    /// 返回 None 不硬造。
+    /// ICMP echo request → echo reply byte surgery: type 8→0, IP source/
+    /// destination swap, IP/ICMP checksums recomputed
+    /// (ipcodec::internet_checksum). Non-echo-request returns None — no
+    /// fabrication.
     fn icmp_echo_reply(request: &[u8]) -> Option<Vec<u8>> {
         if request.len() < 28 || (request[0] >> 4) != 4 {
             return None;
         }
         let ihl = (request[0] & 0x0f) as usize * 4;
         if request.len() < ihl + 8 || request[ihl] != 8 {
-            return None; // 不是 echo request
+            return None; // not an echo request
         }
         let mut reply = request.to_vec();
         reply[ihl] = 0; // echo reply
@@ -605,7 +635,7 @@ mod probe {
         let csum = internet_checksum(icmp);
         icmp[2] = (csum >> 8) as u8;
         icmp[3] = csum as u8;
-        // IP 头：源目互换 + 头校验和重算
+        // IP header: source/destination swap + header checksum recomputed
         let (src, dst) = (reply[12..20].to_vec(), reply[16..20].to_vec());
         reply[12..16].copy_from_slice(&dst[0..4]);
         reply[16..20].copy_from_slice(&src[0..4]);
@@ -617,7 +647,7 @@ mod probe {
         Some(reply)
     }
 
-    /// 最小 DNS A 查询（id=0 RD=1，qname 按标签编码）
+    /// Minimal DNS A query (id=0 RD=1, qname label-encoded)
     fn dns_query_bytes(name: &str) -> Vec<u8> {
         let mut q = vec![0u8, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         for label in name.split('.') {

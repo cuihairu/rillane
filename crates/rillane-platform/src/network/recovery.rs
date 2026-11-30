@@ -1,38 +1,42 @@
-//! 生命周期恢复（RIL-031，OS 中立面；RIL-035 Windows 面复用同一
-//! journal）：崩溃日志（持久化 JSONL）+ 重启修复 + 网络切换恢复动作
-//! 映射。journal 本体与事件→动作映射 OS 中立（ ungated）；三个执行
-//! 入口（recover/journaling_executor/handle_network_event）按平台解析
-//! 器与缺失谓词分叉，Linux 形状条目级门控在内核，Windows 形状在
-//! [`super::win_recovery`]（复用本模块 journal 类型与
-//! [`plan_for_event`]）。
+//! Lifecycle recovery (RIL-031, OS-neutral plane; the RIL-035 Windows plane reuses the same
+//! journal): crash journal (persisted JSONL) + reboot repair + network-switch recovery action
+//! mapping. The journal itself and the event -> action mapping are OS-neutral (ungated); the
+//! three exec entries (recover/journaling_executor/handle_network_event) fork per platform on
+//! parser and missing-target predicate: the Linux shape is item-level gated here, the Windows
+//! shape lives in [`super::win_recovery`] (reusing this module's journal types and
+//! [`plan_for_event`]).
 //!
-//! 与 RIL-018 内存态 [`SideEffectJournal`](crate::network::SideEffectJournal)
-//! 的分工：那份是单次运行内的变更账（优雅停机时进程内回滚——runtime
-//! stop 已有 TUN teardown 路由回滚/DNS 停服）；本模块管的是**崩溃后**
-//! 的残局——进程死了内存账就没了，所以落盘：
+//! Division of labor vs the RIL-018 in-memory [`SideEffectJournal`](crate::network::SideEffectJournal):
+//! that one is the change ledger within a single run (in-process rollback on graceful shutdown --
+//! runtime stop already has TUN teardown route rollback/DNS service stop); this module handles
+//! the **post-crash** leftovers -- once the process dies the in-memory ledger is gone, hence the
+//! disk persistence:
 //!
-//! - **记账**：[`journaling_executor`] 包装路由执行器——**执行成功才
-//!   记账**（失败不产生系统变更，无需 undo）；载荷用 RIL-029 的
-//!   `step_payload` 形状（「计划=执行」同源，无第二构造路径），恢复
-//!   时解析回 `AppliedStep` 走 `undo_argv`。形状族之外的 argv 执行
-//!   成功但不记账（审计 warn 点名——记账面只覆盖 RIL-029 形状族）。
-//! - **恢复**：[`recover`] 逆序撤销（最新先撤），目标不存在 = 已撤销
-//!   （幂等，同 takeover `is_missing` 文本口径）；失败逐条上报不吞、
-//!   其余条目继续；`FileSnapshot` 条目当前内容 ≠ 备份才写回（相等 =
-//!   已恢复，幂等跳过不碰 mtime）；收尾清账——**重复启动无残留**
-//!   （第二次 recover 零待办零动作）。
-//! - **切换**：[`handle_network_event`] 把 RIL-029 [`NetworkEvent`]
-//!   映射为恢复动作：出口恢复/默认路由变化 → 路由条目幂等重放
-//!   （EEXIST 按已存在成功）；连通丢失/DNS 变化 → 不动系统态
-//!   （DNS hijack 的跟随归 DNS 服务面，此处撤掉只会制造震荡——审计
-//!   如实记 `none`）。崩溃路径的 DNS 恢复由 `FileSnapshot` 承担：
-//!   resolv.conf 停在 hijack 态而监听器已死时，启动恢复写回接管前
-//!   原文。
-//! - **审计**：每笔撤销/恢复/坏账跳过都走 `tracing`（target
-//!   `rillane::recovery`）——异常退出日志面。
+//! - **Journaling**: [`journaling_executor`] wraps the route executor -- **journals only on
+//!   successful execution** (a failure produces no system change, no undo needed); the payload
+//!   uses the RIL-029 `step_payload` shape ("plan = execution" from the same source, no second
+//!   construction path); on recovery it is parsed back into `AppliedStep` and undone via
+//!   `undo_argv`. argv outside the shape family executes successfully but is not journaled
+//!   (audit warn names it -- the journaling plane only covers the RIL-029 shape family).
+//! - **Recovery**: [`recover`] undoes in reverse order (newest first); a missing target counts
+//!   as already undone (idempotent, same wording as takeover `is_missing`); failures are
+//!   reported item by item without swallowing and the remaining entries continue; a
+//!   `FileSnapshot` entry is written back only when the current content != the backup (equal =
+//!   already restored, idempotent skip that does not touch mtime); the ledger is cleared at the
+//!   end -- **repeated starts leave no residue** (the second recover has zero pending items and
+//!   zero actions).
+//! - **Switching**: [`handle_network_event`] maps an RIL-029 [`NetworkEvent`] to a recovery
+//!   action: egress restored/default route changed -> idempotent replay of route entries
+//!   (EEXIST counts as already-present success); connectivity lost/DNS changed -> leave the
+//!   system state alone (following DNS hijack changes belongs to the DNS service plane; undoing
+//!   them here would only cause churn -- the audit honestly records `none`). DNS recovery on the
+//!   crash path is carried by `FileSnapshot`: when resolv.conf is stuck in the hijack state and
+//!   the listener is dead, startup recovery writes back the pre-takeover original.
+//! - **Audit**: every undo/restore/corrupt-line skip goes through `tracing` (target
+//!   `rillane::recovery`) -- the abnormal-exit log plane.
 //!
-//! 测试面：日志路径与执行器全部可注入（临时目录 + 记录式闭包），
-//! 真实 `ip` 不在测试路径上。
+//! Test surface: journal path and executors are all injectable (temp dir + recording closures);
+//! the real `ip` binary is not on the test path.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,26 +46,27 @@ use tracing::warn;
 
 use crate::network::NetworkEvent;
 
-// Linux 执行入口的平台依赖（解析器/谓词/执行器类型）——条目级门控，
-// 模块本体 OS 中立（RIL-035 Windows 面在 win_recovery.rs 复用 journal）
+// Platform dependencies of the Linux exec entries (parser/predicates/executor types) --
+// item-level gated; the module body is OS-neutral (the RIL-035 Windows plane reuses the journal
+// in win_recovery.rs)
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use crate::network::{parse_step_payload, StepExecutor};
 
-/// 审计日志 target（异常退出/恢复动作全部走这里，可按 target 过滤）。
+/// Audit log target (abnormal exits/recovery actions all go here; filterable by target).
 pub const AUDIT_TARGET: &str = "rillane::recovery";
 
-/// 崩溃日志条目（JSONL 逐行一条）。
+/// Crash journal entry (one per JSONL line).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JournalEntry {
-    /// 路由步骤：`payload` 是 RIL-029 AppliedStep 的 argv 空格序列；
-    /// 恢复时解析回步骤取 `undo_argv` 逆序执行。
+    /// Route step: `payload` is the space-joined argv sequence of an RIL-029 AppliedStep;
+    /// on recovery it is parsed back into a step and its `undo_argv` is executed in reverse.
     RouteStep { seq: u64, payload: String },
-    /// 文件快照：接管某系统文件（如 resolv.conf）前的原文全文；
-    /// 恢复时当前内容 ≠ 备份才写回。
+    /// File snapshot: the full original of a system file (e.g. resolv.conf) taken before
+    /// takeover; on recovery it is written back only when the current content != the backup.
     FileSnapshot {
         seq: u64,
         path: String,
@@ -69,47 +74,49 @@ pub enum JournalEntry {
     },
 }
 
-/// 恢复报告（逐条诚实，不吞错）。
+/// Recovery report (honest per item, no swallowed errors).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {
-    /// 已撤销步骤（undo argv 空格串）
+    /// Undone steps (undo argv space-joined strings)
     pub undone: Vec<String>,
-    /// 目标本就不存在 = 已撤销（幂等）
+    /// Target was already absent = counted as undone (idempotent)
     pub already_gone: Vec<String>,
-    /// 撤销失败（`"<argv>: <错误>"`）——继续处理其余条目
+    /// Undo failures (`"<argv>: <error>"`) -- remaining entries continue to be processed
     pub failed: Vec<String>,
-    /// 写回的文件快照数
+    /// Number of file snapshots written back
     pub snapshots_restored: usize,
-    /// 内容已等于备份而跳过的快照数（幂等）
+    /// Number of snapshots skipped because content already equals the backup (idempotent)
     pub snapshots_skipped: usize,
-    /// 跳过的坏账行数（审计可见，不当静默丢失）
+    /// Number of corrupt ledger lines skipped (visible to audit, not silently dropped)
     pub corrupt_lines_skipped: u32,
 }
 
-/// 待办快照：条目 + 坏账行数。
+/// Pending snapshot: entries + corrupt line count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalSnapshot {
     pub entries: Vec<JournalEntry>,
     pub corrupt_lines: u32,
 }
 
-/// 持久化崩溃日志（JSONL；路径注入，真实部署放 /var/lib/rillane 下）。
+/// Persisted crash journal (JSONL; path injected, real deployments put it under
+/// /var/lib/rillane).
 pub struct CrashJournal {
     path: PathBuf,
 }
 
 impl CrashJournal {
-    /// 打开（不创建——首笔记账时才落盘）。
+    /// Opens (does not create -- the file appears when the first entry is journaled).
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
 
-    /// 日志文件路径（测试重开同一文件用）。
+    /// Journal file path (used to reopen the same file in tests).
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 读待办：逐行解析，坏行跳过并计数（审计见 [`AUDIT_TARGET`]）。
+    /// Reads pending items: parses line by line, skips and counts corrupt lines
+    /// (audit at [`AUDIT_TARGET`]).
     pub fn pending(&self) -> JournalSnapshot {
         let mut entries = Vec::new();
         let mut corrupt = 0;
@@ -131,7 +138,7 @@ impl CrashJournal {
                         target: AUDIT_TARGET,
                         line = line.get(..80).unwrap_or(line),
                         error = %e,
-                        "崩溃日志坏行跳过（不当静默丢失）"
+                        "skipping corrupt crash-journal line (not silently dropped)"
                     );
                 }
             }
@@ -142,7 +149,7 @@ impl CrashJournal {
         }
     }
 
-    /// 追加一条（缺父目录则建）；返回序号。
+    /// Appends one entry (creates missing parent dirs); returns the sequence number.
     pub fn append(&self, entry: JournalEntry) -> io::Result<u64> {
         let seq = self.next_seq();
         let mut line_entry = entry;
@@ -161,12 +168,12 @@ impl CrashJournal {
         writeln!(
             f,
             "{}",
-            serde_json::to_string(&line_entry).expect("条目可序列化")
+            serde_json::to_string(&line_entry).expect("entry must serialize")
         )?;
         Ok(seq)
     }
 
-    /// 记一笔路由步骤（apply 载荷）。
+    /// Journals one route step (apply payload).
     pub fn append_route_step(&self, payload: &str) -> io::Result<u64> {
         self.append(JournalEntry::RouteStep {
             seq: 0,
@@ -174,7 +181,7 @@ impl CrashJournal {
         })
     }
 
-    /// 记一笔文件快照（原文全文）。
+    /// Journals one file snapshot (full original).
     pub fn append_file_snapshot(&self, path: &str, backup: &str) -> io::Result<u64> {
         self.append(JournalEntry::FileSnapshot {
             seq: 0,
@@ -183,19 +190,20 @@ impl CrashJournal {
         })
     }
 
-    /// 清账（优雅停机/恢复收尾）：截断为空。
+    /// Clears the ledger (graceful shutdown/recovery wrap-up): truncates to empty.
     pub fn clear(&self) -> io::Result<()> {
         std::fs::write(&self.path, b"")
     }
 
-    /// 只保留给定条目（恢复收尾：失败条目留账重试，成功条目清掉）。
+    /// Keeps only the given entries (recovery wrap-up: failed entries stay for retry, succeeded
+    /// entries are cleared).
     pub fn retain(&self, keep: &[JournalEntry]) -> io::Result<()> {
         if keep.is_empty() {
             return self.clear();
         }
         let mut body = String::new();
         for e in keep {
-            body.push_str(&serde_json::to_string(e).expect("条目可序列化"));
+            body.push_str(&serde_json::to_string(e).expect("entry must serialize"));
             body.push('\n');
         }
         if let Some(parent) = self.path.parent() {
@@ -204,7 +212,7 @@ impl CrashJournal {
         std::fs::write(&self.path, body)
     }
 
-    /// 下一序号 = 现有条目最大序号 + 1。
+    /// Next sequence number = max existing entry sequence + 1.
     fn next_seq(&self) -> u64 {
         self.pending()
             .entries
@@ -219,8 +227,8 @@ impl CrashJournal {
     }
 }
 
-/// `io::Error` 是否「目标不存在」（同 takeover is_missing 文本口径：
-/// ip 输出 "No such..." / "Cannot find device"）。
+/// Whether the `io::Error` means "target does not exist" (same wording as takeover is_missing:
+/// ip output "No such..." / "Cannot find device").
 #[cfg(target_os = "linux")]
 fn is_missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
@@ -228,15 +236,16 @@ fn is_missing(e: &io::Error) -> bool {
         || e.to_string().contains("Cannot find device")
 }
 
-/// `io::Error` 是否「目标已存在」（同 takeover is_eexist 文本口径）。
+/// Whether the `io::Error` means "target already exists" (same wording as takeover is_eexist).
 #[cfg(target_os = "linux")]
 fn is_eexist(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::AlreadyExists || e.to_string().contains("File exists")
 }
 
-/// 重启修复：逆序撤销全部待办（最新先撤），收尾清账。
-/// 单条失败不吞不中断——失败进 `failed` 且**留账**（下次启动重试），
-/// 成功条目清掉；全部成功则账清零（重复启动无残留）。
+/// Reboot repair: undoes all pending items in reverse order (newest first), clearing the ledger
+/// at the end. A single failure is neither swallowed nor fatal -- failures go into `failed` and
+/// **stay journaled** (retried on the next start), succeeded entries are cleared; if all
+/// succeed the ledger is emptied (repeated starts leave no residue).
 #[cfg(target_os = "linux")]
 pub fn recover(journal: &CrashJournal, exec: &StepExecutor) -> io::Result<RecoveryReport> {
     let snapshot = journal.pending();
@@ -251,22 +260,24 @@ pub fn recover(journal: &CrashJournal, exec: &StepExecutor) -> io::Result<Recove
                 let step = match parse_step_payload(payload) {
                     Ok(s) => s,
                     Err(e) => {
-                        report.failed.push(format!("{payload}: 载荷不可解析: {e}"));
+                        report
+                            .failed
+                            .push(format!("{payload}: unparseable payload: {e}"));
                         continue;
                     }
                 };
                 let undo = step.undo_argv();
                 match exec(&undo) {
                     Ok(()) => {
-                        tracing::info!(target: AUDIT_TARGET, argv = %undo.join(" "), "崩溃残留已撤销");
+                        tracing::info!(target: AUDIT_TARGET, argv = %undo.join(" "), "crash residue undone");
                         report.undone.push(undo.join(" "));
                     }
                     Err(e) if is_missing(&e) => {
-                        tracing::info!(target: AUDIT_TARGET, argv = %undo.join(" "), "目标不存在视为已撤销");
+                        tracing::info!(target: AUDIT_TARGET, argv = %undo.join(" "), "target absent, counted as undone");
                         report.already_gone.push(undo.join(" "));
                     }
                     Err(e) => {
-                        tracing::warn!(target: AUDIT_TARGET, argv = %undo.join(" "), error = %e, "撤销失败");
+                        tracing::warn!(target: AUDIT_TARGET, argv = %undo.join(" "), error = %e, "undo failed");
                         report.failed.push(format!("{}: {e}", undo.join(" ")));
                         failed_entries.push(entry.clone());
                     }
@@ -275,22 +286,24 @@ pub fn recover(journal: &CrashJournal, exec: &StepExecutor) -> io::Result<Recove
             JournalEntry::FileSnapshot { path, backup, .. } => {
                 match std::fs::read_to_string(path) {
                     Ok(current) if current == *backup => {
-                        // 内容已等于备份：已恢复态，幂等跳过（不碰 mtime）
+                        // Content already equals the backup: already-restored state, idempotent
+                        // skip (does not touch mtime)
                         report.snapshots_skipped += 1;
                     }
                     _ => {
                         if let Some(parent) = Path::new(path).parent() {
                             if std::fs::create_dir_all(parent).is_ok() {
-                                // 父目录缺失按需重建；写失败仍如实上报
+                                // Rebuild missing parent dirs on demand; write failures are still
+                                // reported honestly
                             }
                         }
                         match std::fs::write(path, backup) {
                             Ok(()) => {
-                                tracing::info!(target: AUDIT_TARGET, path, "系统文件写回接管前原文");
+                                tracing::info!(target: AUDIT_TARGET, path, "system file restored to pre-takeover original");
                                 report.snapshots_restored += 1;
                             }
                             Err(e) => {
-                                tracing::warn!(target: AUDIT_TARGET, path, error = %e, "文件恢复失败");
+                                tracing::warn!(target: AUDIT_TARGET, path, error = %e, "file restore failed");
                                 report.failed.push(format!("{path}: {e}"));
                                 failed_entries.push(entry.clone());
                             }
@@ -300,15 +313,17 @@ pub fn recover(journal: &CrashJournal, exec: &StepExecutor) -> io::Result<Recove
             }
         }
     }
-    // 失败条目留账（下次启动重试），成功条目清掉；全部成功 = 清零
+    // Failed entries stay journaled (retried on the next start), succeeded entries are cleared;
+    // all succeeded = ledger emptied
     journal.retain(&failed_entries)?;
     Ok(report)
 }
 
-/// 记账执行器：包装真实路由执行器——**执行成功才记账**（undo 载荷
-/// 解析自 apply 载荷，无第二构造路径）；形状族之外的 argv 执行成功但
-/// 不记账（审计 warn 点名）；记账写盘失败不影响已成功的系统变更
-/// （warn 上报）。
+/// Journaling executor: wraps the real route executor -- **journals only on successful
+/// execution** (the undo payload is derived from the apply payload, no second construction
+/// path); argv outside the shape family executes successfully but is not journaled (audit warn
+/// names it); a journaling write failure does not affect an already-applied system change
+/// (reported via warn).
 #[cfg(target_os = "linux")]
 pub fn journaling_executor(journal: Arc<CrashJournal>, inner: StepExecutor) -> StepExecutor {
     Arc::new(move |argv: &[String]| {
@@ -321,7 +336,7 @@ pub fn journaling_executor(journal: Arc<CrashJournal>, inner: StepExecutor) -> S
                         target: AUDIT_TARGET,
                         payload = %payload,
                         error = %e,
-                        "崩溃日志写盘失败（系统变更已生效，恢复面缺这一笔）"
+                        "failed to write crash journal (system change already applied; the recovery plane is missing this entry)"
                     );
                 }
             }
@@ -330,7 +345,7 @@ pub fn journaling_executor(journal: Arc<CrashJournal>, inner: StepExecutor) -> S
                     target: AUDIT_TARGET,
                     payload = %payload,
                     error = %e,
-                    "载荷形状族外：执行成功但不入崩溃日志（无 undo 构造路径）"
+                    "payload outside shape family: executed successfully but not journaled (no undo construction path)"
                 );
             }
         }
@@ -338,17 +353,19 @@ pub fn journaling_executor(journal: Arc<CrashJournal>, inner: StepExecutor) -> S
     })
 }
 
-/// 网络切换恢复动作。
+/// Network-switch recovery action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkRecoveryAction {
-    /// 路由条目幂等重放（apply argv；EEXIST 按已存在成功）
+    /// Idempotent replay of route entries (apply argv; EEXIST counts as already-present success)
     ReassertRoutes,
-    /// 不动系统态（DNS hijack 跟随归 DNS 服务面；审计记 none）
+    /// Leave the system state alone (following DNS hijack changes belongs to the DNS service
+    /// plane; audit records none)
     None,
 }
 
-/// 事件 → 动作映射：出口恢复/默认路由切换（有新出口）→ 路由重放；
-/// 其余（出口全丢、DNS 变化）→ 不动——撤掉只会制造震荡。
+/// Event -> action mapping: egress restored/default route switch (a new egress exists) -> route
+/// replay; everything else (egress fully lost, DNS changed) -> do nothing -- undoing would only
+/// cause churn.
 pub fn plan_for_event(event: &NetworkEvent) -> NetworkRecoveryAction {
     match event {
         NetworkEvent::DefaultRouteChanged { interface: Some(_) }
@@ -359,9 +376,9 @@ pub fn plan_for_event(event: &NetworkEvent) -> NetworkRecoveryAction {
     }
 }
 
-/// 处理一次网络事件：按映射执行恢复动作并返回审计名
-/// （`"reassert_routes"` / `"none"`）。路由重放：EEXIST = 已在位
-/// （成功）；其余失败逐条 warn（不中断后续条目）。
+/// Handles one network event: executes the recovery action per the mapping and returns the
+/// audit name (`"reassert_routes"` / `"none"`). Route replay: EEXIST = already present
+/// (success); other failures warn per item (do not interrupt subsequent entries).
 #[cfg(target_os = "linux")]
 pub fn handle_network_event(
     journal: &CrashJournal,
@@ -370,7 +387,7 @@ pub fn handle_network_event(
 ) -> &'static str {
     match plan_for_event(event) {
         NetworkRecoveryAction::None => {
-            tracing::info!(target: AUDIT_TARGET, event = "none", "事件无需恢复动作");
+            tracing::info!(target: AUDIT_TARGET, event = "none", "event requires no recovery action");
             "none"
         }
         NetworkRecoveryAction::ReassertRoutes => {
@@ -384,7 +401,7 @@ pub fn handle_network_event(
                                 target: AUDIT_TARGET,
                                 payload = %payload,
                                 error = %e,
-                                "重放跳过：载荷不可解析"
+                                "replay skipped: unparseable payload"
                             );
                             continue;
                         }
@@ -392,17 +409,17 @@ pub fn handle_network_event(
                     let argv = step.argv();
                     match exec(&argv) {
                         Ok(()) => {
-                            tracing::info!(target: AUDIT_TARGET, argv = %argv.join(" "), "路由条目重放成功");
+                            tracing::info!(target: AUDIT_TARGET, argv = %argv.join(" "), "route entry replayed");
                         }
                         Err(e) if is_eexist(&e) => {
-                            tracing::info!(target: AUDIT_TARGET, argv = %argv.join(" "), "路由条目已在位（EEXIST 按成功）");
+                            tracing::info!(target: AUDIT_TARGET, argv = %argv.join(" "), "route entry already present (EEXIST counts as success)");
                         }
                         Err(e) => {
                             tracing::warn!(
                                 target: AUDIT_TARGET,
                                 argv = %argv.join(" "),
                                 error = %e,
-                                "路由重放失败（继续其余条目）"
+                                "route replay failed (continuing with remaining entries)"
                             );
                         }
                     }
@@ -413,7 +430,7 @@ pub fn handle_network_event(
     }
 }
 
-// —— 单测：临时日志 + 注入执行器，真实 ip 不在测试路径上 ——
+// -- Unit tests: temp journal + injected executors; the real ip binary is not on the test path --
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -421,7 +438,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// 两条合法 RIL-029 形状载荷（fwmark rule / escape route）。
+    /// Two valid RIL-029 shape payloads (fwmark rule / escape route).
     const STEP_A: &str = "ip rule add fwmark 24180 table 518";
     const STEP_B: &str = "ip route replace default wg-ril table 518";
 
@@ -478,7 +495,7 @@ mod tests {
                 payload: STEP_A.into()
             }
         );
-        // 跨实例重开（模拟重启）后持久账仍在
+        // The persisted ledger survives reopening across instances (simulating a reboot)
         let reopened = CrashJournal::open(journal.path());
         assert_eq!(reopened.pending(), snap);
     }
@@ -487,7 +504,8 @@ mod tests {
     fn corrupt_lines_skipped_and_counted() {
         let (dir, journal) = temp_journal("corrupt");
         journal.append_route_step(STEP_A).unwrap();
-        // 中途断电写半行 / 手工损坏——坏行跳过并计数，不当静默丢失
+        // Power loss mid-write leaves a half line / manual corruption -- corrupt lines
+        // are skipped and counted, not silently dropped
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -507,11 +525,11 @@ mod tests {
         journal.append_route_step(STEP_B).unwrap();
         let (exec, log) = recording();
         let report = recover(&journal, &exec).unwrap();
-        // 最新先撤
+        // Newest undone first
         assert_eq!(*log.lock().unwrap(), vec![undo_of(STEP_B), undo_of(STEP_A)]);
         assert_eq!(report.undone.len(), 2);
         assert!(report.failed.is_empty());
-        // 收尾清账：待办归零
+        // Wrap-up clears the ledger: pending drops to zero
         assert!(journal.pending().entries.is_empty());
     }
 
@@ -529,7 +547,7 @@ mod tests {
         assert_eq!(
             report.already_gone,
             vec![undo_of(STEP_A)],
-            "目标不存在 = 已撤销（幂等），不算失败"
+            "absent target = already undone (idempotent), not a failure"
         );
         assert!(report.failed.is_empty());
         assert!(journal.pending().entries.is_empty());
@@ -540,7 +558,8 @@ mod tests {
         let (_dir, journal) = temp_journal("retry");
         journal.append_route_step(STEP_A).unwrap();
         journal.append_route_step(STEP_B).unwrap();
-        // 第一条 undo 永久失败，第二条成功——失败不吞不中断
+        // The first undo fails permanently, the second succeeds -- failures are not swallowed
+        // and do not interrupt
         let exec: StepExecutor = Arc::new(|argv: &[String]| {
             if argv.first().map(|s| s.as_str()) == Some("ip")
                 && argv.get(1).map(|s| s.as_str()) == Some("rule")
@@ -553,7 +572,8 @@ mod tests {
         let report = recover(&journal, &exec).unwrap();
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.undone.len(), 1);
-        // 失败条目留账，下次启动重试（不静默丢弃残局）
+        // Failed entries stay journaled for retry on the next start (leftovers are not
+        // silently dropped)
         let leftover = journal.pending();
         assert_eq!(leftover.entries.len(), 1);
         assert_eq!(
@@ -563,7 +583,7 @@ mod tests {
                 payload: STEP_A.into()
             }
         );
-        // 重试成功后账清零
+        // After a successful retry the ledger is emptied
         let (exec2, _log2) = recording();
         let report2 = recover(&journal, &exec2).unwrap();
         assert_eq!(report2.undone.len(), 1);
@@ -574,7 +594,7 @@ mod tests {
     fn snapshot_restored_when_differs_and_skipped_when_equal() {
         let (dir, journal) = temp_journal("snapshot");
         let resolv = dir.join("resolv.conf");
-        std::fs::write(&resolv, "nameserver 10.66.66.66\n").unwrap(); // hijack 态
+        std::fs::write(&resolv, "nameserver 10.66.66.66\n").unwrap(); // hijacked state
         let original = "nameserver 192.168.5.1\n";
         journal
             .append_file_snapshot(resolv.to_str().unwrap(), original)
@@ -583,7 +603,7 @@ mod tests {
         let report = recover(&journal, &exec).unwrap();
         assert_eq!(report.snapshots_restored, 1);
         assert_eq!(std::fs::read_to_string(&resolv).unwrap(), original);
-        // 内容已等于备份：幂等跳过不误写
+        // Content already equals the backup: idempotent skip, no spurious rewrite
         journal
             .append_file_snapshot(resolv.to_str().unwrap(), original)
             .unwrap();
@@ -606,7 +626,7 @@ mod tests {
         let (exec, _log) = recording();
         recover(&journal, &exec).unwrap();
         assert!(journal.pending().entries.is_empty());
-        // 第二次启动（重复启动无残留）：零待办零动作
+        // Second start (repeated starts leave no residue): zero pending, zero actions
         let report2 = recover(&journal, &exec).unwrap();
         assert_eq!(report2, RecoveryReport::default());
     }
@@ -614,7 +634,7 @@ mod tests {
     #[test]
     fn journaling_executor_records_only_on_success() {
         let (_dir, journal) = temp_journal("journaling");
-        // 成功 → 记 undo 账
+        // Success -> journal the undo entry
         let ok_exec: StepExecutor = Arc::new(|_: &[String]| Ok(()));
         let j = Arc::new(CrashJournal::open(journal.path()));
         let wrapped = journaling_executor(j.clone(), ok_exec);
@@ -628,18 +648,23 @@ mod tests {
                 payload: STEP_A.into()
             }]
         );
-        // 失败 → 不记账（失败不产生系统变更）
+        // Failure -> no journaling (a failure produces no system change)
         let fail_exec: StepExecutor = Arc::new(|_: &[String]| Err(err("boom")));
         let wrapped2 = journaling_executor(j.clone(), fail_exec);
         let argv_b: Vec<String> = STEP_B.split_whitespace().map(String::from).collect();
         assert!(wrapped2(&argv_b).is_err());
-        assert_eq!(j.pending().entries.len(), 1, "失败不入账");
-        // 形状族外：执行成功但不入账（无 undo 构造路径，审计 warn）
+        assert_eq!(j.pending().entries.len(), 1, "failures are not journaled");
+        // Outside the shape family: executes successfully but is not journaled (no undo
+        // construction path, audit warn)
         let ok_exec2: StepExecutor = Arc::new(|_: &[String]| Ok(()));
         let wrapped3 = journaling_executor(j.clone(), ok_exec2);
         let foreign: Vec<String> = ["rm", "-rf", "/"].iter().map(|s| s.to_string()).collect();
         wrapped3(&foreign).unwrap();
-        assert_eq!(j.pending().entries.len(), 1, "形状族外不入账");
+        assert_eq!(
+            j.pending().entries.len(),
+            1,
+            "outside shape family is not journaled"
+        );
     }
 
     #[test]
@@ -654,7 +679,8 @@ mod tests {
             }),
             NetworkRecoveryAction::ReassertRoutes
         );
-        // 出口全丢 / DNS 变化：不动系统态（hijack 跟随归 DNS 服务面）
+        // Egress fully lost / DNS changed: leave the system state alone (hijack following
+        // belongs to the DNS service plane)
         assert_eq!(
             plan_for_event(&NetworkEvent::ConnectivityLost),
             NetworkRecoveryAction::None
@@ -674,7 +700,7 @@ mod tests {
         let (_dir, journal) = temp_journal("reassert");
         journal.append_route_step(STEP_A).unwrap();
         journal.append_route_step(STEP_B).unwrap();
-        // EEXIST 口径：已在位按成功，不报错不中断
+        // EEXIST wording: already-present counts as success, no error, no interruption
         let log = Arc::new(Mutex::new(Vec::new()));
         let l = log.clone();
         let exec: StepExecutor = Arc::new(move |argv: &[String]| {
@@ -689,11 +715,11 @@ mod tests {
         });
         let action = handle_network_event(&journal, &exec, &NetworkEvent::ConnectivityRestored);
         assert_eq!(action, "reassert_routes");
-        // apply argv 重放（非 undo）
+        // Apply argv is replayed (not undo)
         let applied = log.lock().unwrap().clone();
         assert!(applied.contains(&parse_step_payload(STEP_A).unwrap().argv().join(" ")));
         assert!(applied.contains(&parse_step_payload(STEP_B).unwrap().argv().join(" ")));
-        // 真失败也不 panic、不中断（继续其余条目）
+        // A real failure neither panics nor interrupts (remaining entries continue)
         let fail_exec: StepExecutor = Arc::new(|_: &[String]| Err(err("no permission")));
         let action2 = handle_network_event(
             &journal,
@@ -714,14 +740,15 @@ mod tests {
         assert_eq!(
             reopened.append_route_step(STEP_B).unwrap(),
             2,
-            "重开后序号继续递增"
+            "sequence keeps increasing after reopen"
         );
     }
 
     #[test]
     fn snapshot_write_failure_retains_entry() {
         let (dir, journal) = temp_journal("snapfail");
-        // 目标目录是个文件——写回必失败，条目留账
+        // The target directory is a file -- the write-back must fail and the entry stays
+        // journaled
         let blocker = dir.join("blocked.conf");
         std::fs::write(&blocker, "x").unwrap();
         let target = blocker.join("resolv.conf");
@@ -731,6 +758,10 @@ mod tests {
         let (exec, _log) = recording();
         let report = recover(&journal, &exec).unwrap();
         assert_eq!(report.failed.len(), 1);
-        assert_eq!(journal.pending().entries.len(), 1, "失败条目留账");
+        assert_eq!(
+            journal.pending().entries.len(),
+            1,
+            "failed entry stays journaled"
+        );
     }
 }

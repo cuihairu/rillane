@@ -1,18 +1,23 @@
-//! 本机身份契约（RIL-005）：OwnerResolver、Known/Unknown/Unsupported 三
-//! 态、查询截止时间与 unknown 策略。三桌面（Windows/macOS/Linux）身份用
-//! PID + 启动身份/连接键 + 可执行路径组合验证——不能只缓存 PID；其余
-//! 平台不强制提供 PID（`OwnerResolution::Unsupported`），也不得伪造。
+//! Local process identity contract (RIL-005): OwnerResolver, the
+//! Known/Unknown/Unsupported three states, query deadlines and the unknown policy.
+//! The three desktops (Windows/macOS/Linux) verify identity with PID + start
+//! identity/connection key + executable path combined -- never cache PID alone; other
+//! platforms are not required to provide PID (`OwnerResolution::Unsupported`) and must
+//! not fabricate it.
 //!
-//! 硬边界（RIL-005 验收）：
-//! - 首包查询走预算与截止时间（`deadline`）；超时/权限不足返回
-//!   `Unknown(reason)`，绝不无限等；
-//! - `Unknown` ≠ `Unsupported`：前者「有能力但本次没查到」，后者「平台
-//!   根本无该能力」——下游必须可区分；
-//! - 失败不能静默直连：`UnknownOwnerPolicy` 只有显式枚举（拒绝/指定回
-//!   退组/用户显式直连），不存在「隐式直连」变体；依赖进程身份的配置
-//!   必须声明其一（RIL-015/016 在配置面强制）。
+//! Hard boundaries (RIL-005 acceptance):
+//! - first-packet queries run on a budget and deadline (`deadline`); timeout/insufficient
+//!   permission returns `Unknown(reason)`, never waiting forever;
+//! - `Unknown` != `Unsupported`: the former is "capable but not found this time", the
+//!   latter is "the platform has no such capability at all" -- downstream must be able
+//!   to distinguish them;
+//! - failure must not silently go direct: `UnknownOwnerPolicy` is an explicit enum only
+//!   (reject / named fallback group / user-explicit direct); no "implicit direct" variant
+//!   exists; configs depending on process identity must declare one (enforced at the
+//!   config face by RIL-015/016).
 //!
-//! Linux /proc 真实实现归 RIL-030；契约测试用内存 mock 钉语义。
+//! The real Linux /proc implementation belongs to RIL-030; contract tests pin semantics
+//! with the in-memory mock.
 
 use std::{
     collections::HashMap,
@@ -22,20 +27,21 @@ use std::{
 
 use super::ports::TransportProtocol;
 
-/// 连接键（RIL-005）：定位一条本机流以查询归属。四元组与传输协议共同
-/// 唯一；同源多连接（同目标两进程）靠 local 侧端口区分。
+/// Connection key (RIL-005): locates one local flow for owner queries. The 4-tuple and
+/// transport protocol together are unique; same-origin multiple connections (two
+/// processes to one target) are distinguished by the local-side port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionKey {
-    /// 传输协议
+    /// Transport protocol
     pub transport: TransportProtocol,
-    /// 本地侧地址（发起连接的本机 socket）
+    /// Local-side address (the local socket that initiated the connection)
     pub local: SocketAddr,
-    /// 远端地址（流的目标）
+    /// Remote address (the flow's target)
     pub remote: SocketAddr,
 }
 
 impl ConnectionKey {
-    /// 构造连接键
+    /// Construct a connection key
     pub fn new(transport: TransportProtocol, local: SocketAddr, remote: SocketAddr) -> Self {
         Self {
             transport,
@@ -45,116 +51,127 @@ impl ConnectionKey {
     }
 }
 
-/// 进程身份（RIL-005）：PID + 启动身份组合——PID 复用靠
-/// `started_at_unix_ms` 防护，不能只信 PID。名称/路径分开建模：Linux
-/// comm 截断（15 字符）不得冒充完整可执行名（`comm_truncated` 如实标注）。
+/// Process identity (RIL-005): PID + start identity combined -- PID reuse is guarded by
+/// `started_at_unix_ms`, never trust PID alone. Name/path are modeled separately: a
+/// Linux comm truncation (15 characters) must not masquerade as the full executable
+/// name (`comm_truncated` honestly flagged).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
-    /// 进程 ID
+    /// Process ID
     pub pid: u32,
-    /// 进程启动时间（Unix 毫秒；PID 复用防护。None = 平台未提供）
+    /// Process start time (Unix ms; PID-reuse guard. None = platform did not provide)
     pub started_at_unix_ms: Option<u64>,
-    /// 完整可执行路径（None = 不可得，不以短名冒充）
+    /// Full executable path (None = unavailable, no short-name masquerading)
     pub executable_path: Option<String>,
-    /// 短名/comm（可能被截断）
+    /// Short name/comm (may be truncated)
     pub process_name: Option<String>,
-    /// comm/短名是否被平台截断
+    /// Whether the comm/short name was truncated by the platform
     pub comm_truncated: bool,
-    /// 用户 ID
+    /// User ID
     pub user_id: Option<u32>,
 }
 
 impl ProcessIdentity {
-    /// 同一进程判定（验收「PID 启动身份可验证」）：PID 相同**且**启动
-    /// 身份一致。启动时间两侧都缺失时按「不可验证」处理——返回 false，
-    /// 不猜：调用方须按 Unknown 策略兜底。路径/用户变化（exec、提权）
-    /// 不改变进程身份，由调用方按需另行比较。
+    /// Same-process decision (acceptance "PID start identity verifiable"): same PID
+    /// **and** consistent start identity. When start time is missing on both sides,
+    /// treat as "unverifiable" -- return false, no guessing: the caller must fall back
+    /// per the Unknown policy. Path/user changes (exec, privilege escalation) do not
+    /// change process identity; the caller compares those separately as needed.
     pub fn same_process(&self, other: &Self) -> bool {
         if self.pid != other.pid {
             return false;
         }
         match (self.started_at_unix_ms, other.started_at_unix_ms) {
             (Some(a), Some(b)) => a == b,
-            // 启动身份缺失即不可验证，不判同（宁可重查，不误归因）
+            // Missing start identity is unverifiable, not judged same (prefer re-query over misattribution)
             _ => false,
         }
     }
 }
 
-/// Unknown 细分原因：有能力但本次没查到——各原因下游可分别诊断/上报。
+/// Unknown reason breakdown: capable but not found this time -- downstream can
+/// diagnose/report each reason separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownReason {
-    /// 查询截止时间已过（预算口径，不无限等）
+    /// Query deadline passed (budget scheme, no waiting forever)
     DeadlineExceeded,
-    /// 权限不足（如 /proc 读受限、未授权）
+    /// Insufficient permission (e.g. /proc read restricted, unauthorized)
     PermissionDenied,
-    /// 连接不存在（已关闭/尚未建立/非本机连接）
+    /// Connection does not exist (closed/not yet established/not a local connection)
     NotFound,
-    /// 首包预算耗尽（每流查询次数上限）
+    /// First-packet budget exhausted (per-flow query count cap)
     BudgetExhausted,
 }
 
-/// 归属解析结果（RIL-005）：三态显式分离。
+/// Owner resolution result (RIL-005): three explicitly separated states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerResolution {
-    /// 查到归属：携带可验证身份（PID + 启动身份 + 路径/用户）
+    /// Owner found: carries a verifiable identity (PID + start identity + path/user)
     Known(ProcessIdentity),
-    /// 有能力但本次没查到：携带原因（按 unknown 策略处理）
+    /// Capable but not found this time: carries the reason (handled per the unknown policy)
     Unknown(UnknownReason),
-    /// 平台根本无本机归因能力（三桌面之外）：不提供也不伪造 PID
+    /// The platform has no local attribution capability at all (outside the three
+    /// desktops): no PID provided and none fabricated
     Unsupported,
 }
 
-/// 平台本机归因能力（配置校验期探测用；运行期三态由
-/// [`OwnerResolution`] 承载）。
+/// Platform local attribution capability (probed at config-validation time; the runtime
+/// three states are carried by [`OwnerResolution`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerCapability {
-    /// 支持本机归因（三桌面）
+    /// Local attribution supported (three desktops)
     Supported,
-    /// 该平台不提供本机归因（不强制；进程规则配置须显式处理）
+    /// This platform provides no local attribution (not mandatory; process-rule configs
+    /// must handle it explicitly)
     NotAvailableOnPlatform,
 }
 
-/// 本机归属解析器（RIL-005）：按连接键解析流的本机进程身份。
-/// `deadline` 是绝对截止时间——实现必须在截止前返回，超时返回
-/// `Unknown(DeadlineExceeded)`；平台无能力实现 `capability()` 返回
-/// `NotAvailableOnPlatform` 且 `resolve` 返回 `Unsupported`。
+/// Local owner resolver (RIL-005): resolves the local process identity of a flow by
+/// connection key. `deadline` is an absolute cutoff -- implementations must return
+/// before it, on timeout `Unknown(DeadlineExceeded)`; a platform without capability
+/// returns `NotAvailableOnPlatform` from `capability()` and `Unsupported` from `resolve`.
 pub trait OwnerResolver: Send + Sync {
-    /// 能力声明（配置校验期）
+    /// Capability declaration (config-validation time)
     fn capability(&self) -> OwnerCapability;
 
-    /// 解析一条连接的本机归属
+    /// Resolve the local owner of one connection
     fn resolve(&self, key: &ConnectionKey, deadline: Instant) -> OwnerResolution;
 }
 
-/// unknown 策略（RIL-005）：依赖进程身份的规则在身份不可得
-/// （`Unknown`/`Unsupported`）时的显式行为。**不存在隐式直连变体**——
-/// 直连只能是用户显式声明（`ExplicitDirect`），验收「失败不能静默直连」。
+/// Unknown policy (RIL-005): explicit behavior for process-identity-dependent rules when
+/// identity is unavailable (`Unknown`/`Unsupported`). **No implicit-direct variant
+/// exists** -- direct can only be user-declared (`ExplicitDirect`), acceptance "failure
+/// must not silently go direct".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownOwnerPolicy {
-    /// 拒绝（安全失败）：按 REJECT 处理该流
+    /// Reject (fail-safe): handle the flow as REJECT
     Reject,
-    /// 回退到显式命名的策略组（不得是匿名/隐式目标）
+    /// Fall back to an explicitly named policy group (never an anonymous/implicit target)
     FallbackGroup(String),
-    /// 用户显式选择直连（诊断按显式决策记录，不与静默直连混淆）
+    /// User explicitly chose direct (diagnostics record it as an explicit decision,
+    /// not confused with silent direct)
     ExplicitDirect,
 }
 
 impl UnknownOwnerPolicy {
-    /// 策略的可解释口径（诊断/Explain 用；穷尽 match 保证新增变体必接线）
+    /// Explainable form of the policy (diagnostics/Explain; exhaustive match guarantees
+    /// new variants are wired in)
     pub fn describe(&self) -> String {
         match self {
-            UnknownOwnerPolicy::Reject => "身份未知 → 拒绝".to_string(),
+            UnknownOwnerPolicy::Reject => "identity unknown -> reject".to_string(),
             UnknownOwnerPolicy::FallbackGroup(group) => {
-                format!("身份未知 → 回退组 {group}")
+                format!("identity unknown -> fallback group {group}")
             }
-            UnknownOwnerPolicy::ExplicitDirect => "身份未知 → 显式直连（用户声明）".to_string(),
+            UnknownOwnerPolicy::ExplicitDirect => {
+                "identity unknown -> explicit direct (user declared)".to_string()
+            }
         }
     }
 }
 
-/// 内存 mock 解析器（契约测试用）：按连接键查表；`fake_now` 驱动截止
-/// 时间判定（不真实睡眠）；`capability()` 可配置以覆盖 Unsupported 路径。
+/// In-memory mock resolver (for contract tests): table lookup by connection key;
+/// `fake_now` drives deadline decisions (no real sleeping); `capability()` is
+/// configurable to cover the Unsupported path.
 pub struct InMemoryOwnerResolver {
     known: HashMap<ConnectionKey, ProcessIdentity>,
     permission_denied: Vec<ConnectionKey>,
@@ -163,7 +180,7 @@ pub struct InMemoryOwnerResolver {
 }
 
 impl InMemoryOwnerResolver {
-    /// 空 mock（Supported、无已知身份）
+    /// Empty mock (Supported, no known identities)
     pub fn new() -> Self {
         Self {
             known: HashMap::new(),
@@ -173,25 +190,25 @@ impl InMemoryOwnerResolver {
         }
     }
 
-    /// 登记一条已知归属
+    /// Register a known owner
     pub fn with_owner(mut self, key: ConnectionKey, identity: ProcessIdentity) -> Self {
         self.known.insert(key, identity);
         self
     }
 
-    /// 标记某连接查询必返权限不足
+    /// Mark a connection whose queries always return permission denied
     pub fn with_permission_denied(mut self, key: ConnectionKey) -> Self {
         self.permission_denied.push(key);
         self
     }
 
-    /// 配置平台能力
+    /// Configure the platform capability
     pub fn with_capability(mut self, capability: OwnerCapability) -> Self {
         self.capability = capability;
         self
     }
 
-    /// 推进 mock 时钟
+    /// Advance the mock clock
     pub fn advance_now(&mut self, delta: Duration) {
         self.fake_now += delta;
     }
@@ -210,7 +227,7 @@ impl OwnerResolver for InMemoryOwnerResolver {
 
     fn resolve(&self, key: &ConnectionKey, deadline: Instant) -> OwnerResolution {
         if self.capability == OwnerCapability::NotAvailableOnPlatform {
-            // 平台无能力：Unsupported，绝不伪造身份
+            // Platform has no capability: Unsupported, never fabricate identity
             return OwnerResolution::Unsupported;
         }
         if deadline <= self.fake_now {
@@ -251,20 +268,24 @@ mod tests {
 
     #[test]
     fn pid_reuse_detected_by_start_identity() {
-        // 验收：PID 启动身份/连接键可验证——同 PID 不同启动时间 = 不同进程
+        // Acceptance: PID start identity/connection key verifiable -- same PID, different
+        // start time = different process
         let a = identity(42, Some(1_700_000_000_000));
         let b = identity(42, Some(1_700_000_000_000));
         let reused = identity(42, Some(1_700_050_000_000));
-        assert!(a.same_process(&b), "同 PID 同启动时间 = 同一进程");
+        assert!(
+            a.same_process(&b),
+            "same PID + same start time = same process"
+        );
         assert!(
             !a.same_process(&reused),
-            "PID 复用必须被启动身份识别，不能误归因"
+            "PID reuse must be caught by start identity, no misattribution"
         );
-        // 启动身份缺失 = 不可验证，不猜
+        // Missing start identity = unverifiable, no guessing
         let no_start = identity(42, None);
         assert!(!a.same_process(&no_start));
 
-        // 连接键：同目标两连接靠 local 端口区分
+        // Connection key: two connections to the same target distinguished by local port
         assert_ne!(key(40000), key(40001));
         assert_eq!(key(40000), key(40000));
     }
@@ -274,7 +295,7 @@ mod tests {
         let resolver = InMemoryOwnerResolver::new().with_owner(key(40000), identity(7, Some(1)));
         let k = key(40000);
 
-        // Known：身份可验证（PID + 启动时间 + 路径/用户齐备）
+        // Known: identity verifiable (PID + start time + path/user complete)
         let known = resolver.resolve(&k, Instant::now() + Duration::from_secs(1));
         assert!(matches!(known, OwnerResolution::Known(_)));
         let OwnerResolution::Known(id) = known else {
@@ -283,11 +304,12 @@ mod tests {
         assert_eq!(id.pid, 7);
         assert_eq!(id.started_at_unix_ms, Some(1));
 
-        // Unknown(NotFound)：连接不在表内
+        // Unknown(NotFound): connection not in the table
         let missing = resolver.resolve(&key(40002), Instant::now() + Duration::from_secs(1));
         assert_eq!(missing, OwnerResolution::Unknown(UnknownReason::NotFound));
 
-        // Unsupported：平台无能力 ≠ Unknown，不伪造 PID（三桌面外不强制）
+        // Unsupported: platform without capability != Unknown, no PID fabrication
+        // (not mandatory outside the three desktops)
         let bare =
             InMemoryOwnerResolver::new().with_capability(OwnerCapability::NotAvailableOnPlatform);
         let unsupported = bare.resolve(&k, Instant::now() + Duration::from_secs(1));
@@ -301,7 +323,7 @@ mod tests {
 
     #[test]
     fn deadline_bounds_every_query() {
-        // 截止时间已过：立即 DeadlineExceeded，不无限等
+        // Deadline passed: immediately DeadlineExceeded, no waiting forever
         let mut resolver =
             InMemoryOwnerResolver::new().with_owner(key(40000), identity(7, Some(1)));
         let k = key(40000);
@@ -314,7 +336,7 @@ mod tests {
         assert_eq!(
             resolver.resolve(&k, deadline),
             OwnerResolution::Unknown(UnknownReason::DeadlineExceeded),
-            "过截止时间的查询不再成功"
+            "queries past the deadline no longer succeed"
         );
     }
 
@@ -327,8 +349,8 @@ mod tests {
             OwnerResolution::Unknown(UnknownReason::PermissionDenied)
         );
 
-        // 验收「失败不能静默直连」：策略穷尽匹配，无隐式直连变体；
-        // 直连只能是显式声明
+        // Acceptance "failure must not silently go direct": policies exhaustively match, no
+        // implicit-direct variant; direct can only be explicitly declared
         for policy in [
             UnknownOwnerPolicy::Reject,
             UnknownOwnerPolicy::FallbackGroup("game-default".into()),
@@ -336,9 +358,10 @@ mod tests {
         ] {
             let described = policy.describe();
             assert!(!described.is_empty());
-            // 每个变体都给出显式去向；「显式直连」字样只在用户声明变体出现
+            // Each variant gives an explicit destination; the "explicit direct" phrase
+            // appears only in the user-declared variant
             assert_eq!(
-                described.contains("显式直连"),
+                described.contains("explicit direct"),
                 policy == UnknownOwnerPolicy::ExplicitDirect
             );
         }

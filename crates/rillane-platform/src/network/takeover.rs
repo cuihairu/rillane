@@ -1,34 +1,46 @@
-//! Linux 接管端口迁移（RIL-029）：把 RIL-004 的四个平台端口契约
-//! （CapturePort / SocketBypass / NetworkEvents / RouteTransaction）落
-//! 到 Linux 现有机制上——**复用**现有 TUN 数据面（tun.rs
-//! TunProvider + linux.rs AppliedStep 逃逸表），不另起第二套实现。
+//! Linux takeover port migration (RIL-029): lands the four platform port
+//! contracts from RIL-004 (CapturePort / SocketBypass / NetworkEvents /
+//! RouteTransaction) onto existing Linux mechanisms - **reusing** the
+//! existing TUN dataplane (tun.rs TunProvider + linux.rs AppliedStep escape
+//! table) rather than starting a second implementation.
 //!
-//! 边界（验收口径）：
-//! - **双栈捕获**：[`parse_packet_meta`] 解析 IPv4/IPv6 L3 整包为中立
-//!   三元组（TCP/UDP/ICMP；QUIC 走 UDP 载荷原样过、DNS 走 UDP 端口
-//!   53 载荷原样过——分类面不拆传输层头，端口只保真传递）；扩展头
-//!   IPv6 按下一头号如实记 `Other(nh)`，不猜语义；
-//! - **MTU 守卫**：超 TunConfig MTU 的包不进捕获面（计数可见，不当
-//!   零不当坏——内核本不应发出，出现即配置漂移信号）；
-//! - **无自代理环**：[`LinuxSocketBypass`] 把本进程出站 socket 打
-//!   SO_MARK（与 net_mark/linux.rs 同值 `0x5E45`），带 mark 包查
-//!   linux.rs 逃逸表（fwmark rule + escape 默认路由，已有实现）出物理
-//!   网卡——代理自身流量不回灌 TUN；权限不足显式报错不静默降级；
-//! - **多网卡回归**：[`NetSnapshot`] 记**全部**默认路由出口序列
-//!   （`ip route show default` 逐行 dev），主出口切换/全丢/恢复的
-//!   事件映射确定（Change / Lost+None / Restored 对成对出现，一次
-//!   迁移一事件，不下游双反应）；DNS 变化独立事件；
-//! - **事务补偿**：[`LinuxRouteTransaction`] 载荷 = AppliedStep argv
-//!   空格序列（「计划 = 执行」同源——payload 解析回 AppliedStep，无
-//!   第二构造路径）；prepare 只解析零系统改动；apply 逐步执行、失败
-//!   逆序补偿本事务已应用步（EEXIST 按幂等成功——仅 fwmark rule）；
-//!   rollback 逆序撤销、目标不存在视为已撤销（幂等）、重复回滚
-//!   无操作。
+//! Boundaries (acceptance criteria):
+//! - **Dual-stack capture**: [`parse_packet_meta`] parses IPv4/IPv6 L3 whole
+//!   packets into neutral triples (TCP/UDP/ICMP; QUIC passes through as a UDP
+//!   payload verbatim, DNS passes through as a UDP port 53 payload verbatim -
+//!   the classification face does not split transport headers, ports are
+//!   conveyed faithfully); IPv6 extension headers record the next header
+//!   number faithfully as `Other(nh)`, never guessing semantics;
+//! - **MTU guard**: packets larger than the TunConfig MTU do not enter the
+//!   capture face (counted and visible, neither zeroed nor treated as bad -
+//!   the kernel should not emit them, so their appearance signals config
+//!   drift);
+//! - **No self-proxy loop**: [`LinuxSocketBypass`] marks this process's
+//!   outbound sockets with SO_MARK (same value `0x5E45` as net_mark/linux.rs);
+//!   marked packets consult the linux.rs escape table (fwmark rule + escape
+//!   default route, already implemented) to exit via the physical NIC - the
+//!   proxy's own traffic is not fed back into the TUN; insufficient privilege
+//!   errors out explicitly, never silently degrading;
+//! - **Multi-NIC regression**: [`NetSnapshot`] records the **full** sequence
+//!   of default-route exits (`ip route show default`, per-line dev); event
+//!   mapping for primary-exit change / total loss / recovery is deterministic
+//!   (Change / Lost+None / Restored appear as pairs, one migration one event,
+//!   no downstream double reaction); DNS changes are an independent event;
+//! - **Transactional compensation**: [`LinuxRouteTransaction`] payload =
+//!   AppliedStep argv space sequence ("plan = execute" from one source -
+//!   payload parses back to AppliedStep, no second construction path); prepare
+//!   only parses, zero system changes; apply executes step by step and on
+//!   failure compensates in reverse order the steps this transaction already
+//!   applied (EEXIST counts as success only for the fwmark rule); rollback
+//!   undoes in reverse order, treating missing targets as already undone
+//!   (idempotent), and repeated rollback is a no-op.
 //!
-//! 接线边界：TUN 包泵 [`pump_tun`] 由 runtime 在接管启动时挂
-//! TunProvider.read_packet → 通道；[`read_net_snapshot`] 轮询挂周期
-//! 任务；`ip_step_executor` 真执行器挂事务应用。内核无时钟无 IO 面
-//! 之外的决策全部确定性可测（执行器可注入）。
+//! Wiring boundaries: the TUN packet pump [`pump_tun`] is hooked by the
+//! runtime at takeover start from TunProvider.read_packet -> channel;
+//! [`read_net_snapshot`] hooks polling into a periodic task; the real
+//! `ip_step_executor` hooks into transaction application. All decisions
+//! outside the kernel's clock-free, IO-free face are deterministically
+//! testable (the executor is injectable).
 
 use std::collections::VecDeque;
 use std::io;
@@ -49,30 +61,36 @@ use crate::network::ports::{
 };
 use crate::network::tun::TunProvider;
 
-/// 接管逃逸 fwmark（与 linux.rs 逃逸表 / net_mark egress 同值——同一
-/// 个环豁免机制，不引入第二 mark 语义）
+/// Takeover escape fwmark (same value as the linux.rs escape table / net_mark
+/// egress - one loop-exemption mechanism, no second mark semantics)
 pub const TAKEOVER_FWMARK: u32 = 0x5E45;
 
-/// 从 L3 整包解析 IP 三元组（双栈）——纯编解码已归 [`crate::network::
-/// ipcodec`]（OS-free；Windows win_tun 数据面同用，RIL-033 机批次搬移
-/// 至编解码模块），此处保留同径重导出以兼容既有调用面。
+/// Parses an IP triple from an L3 whole packet (dual stack) - pure codec has
+/// moved to [`crate::network::ipcodec`] (OS-free; the Windows win_tun
+/// dataplane uses it too, relocated by the RIL-033 machine batch to the codec
+/// module); this same-path re-export is kept for compatibility with existing
+/// call sites.
 pub use crate::network::ipcodec::parse_packet_meta;
 
-/// 捕获端口用量（MTU 守卫与解析失败的可见计数——不当零不当坏）
+/// Capture port usage (visible counts for MTU-guard skips and parse failures
+/// - neither zeroed nor treated as bad)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TakeoverPortStats {
-    /// 已捕获进契约面的包数
+    /// Packets captured into the contract face
     pub captured: u64,
-    /// 超 MTU 跳过数（内核不应发出——出现即 MTU 配置漂移信号）
+    /// Skips over MTU (the kernel should not emit these - their appearance
+    /// signals MTU config drift)
     pub skipped_oversize: u64,
-    /// 解析失败跳过数（坏包显式计数）
+    /// Skips due to parse failure (bad packets counted explicitly)
     pub parse_errors: u64,
 }
 
-/// Linux TUN 捕获端口（RIL-004 CapturePort 实现）：复用现有 TUN 数据
-/// 面——runtime 把 `TunProvider::read_packet` 经 [`pump_tun`] 泵进通道，
-/// 本端口在同步面按就绪语义取用（无包 `WouldBlock`，不自旋阻塞）；
-/// 端口关闭（通道断）→ `Ok(None)`。MTU 守卫与坏包跳过均计数可见。
+/// Linux TUN capture port (RIL-004 CapturePort implementation): reuses the
+/// existing TUN dataplane - the runtime pumps `TunProvider::read_packet` into
+/// a channel via [`pump_tun`], and this port consumes it synchronously with
+/// readiness semantics (no packet = `WouldBlock`, no spin-blocking); port
+/// closed (channel disconnected) -> `Ok(None)`. MTU-guard and bad-packet
+/// skips are both counted visibly.
 pub struct LinuxTakeoverPort {
     rx: Receiver<Vec<u8>>,
     mtu: u16,
@@ -81,7 +99,7 @@ pub struct LinuxTakeoverPort {
 }
 
 impl LinuxTakeoverPort {
-    /// 从包通道构造（mtu 取 TunConfig.mtu）
+    /// Builds from a packet channel (mtu from TunConfig.mtu)
     pub fn new(rx: Receiver<Vec<u8>>, mtu: u16) -> Self {
         Self {
             rx,
@@ -91,7 +109,7 @@ impl LinuxTakeoverPort {
         }
     }
 
-    /// 捕获用量
+    /// Capture usage
     pub fn stats(&self) -> TakeoverPortStats {
         self.stats
     }
@@ -124,7 +142,7 @@ impl CapturePort for LinuxTakeoverPort {
                     }
                 }
                 Err(TryRecvError::Empty) => {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "无就绪包"));
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "no packet ready"));
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.open = false;
@@ -135,9 +153,10 @@ impl CapturePort for LinuxTakeoverPort {
     }
 }
 
-/// TUN 包泵：现有 TunProvider 数据面 → 捕获通道（复用现有 TUN 的对接
-/// 点；runtime 在接管启动时 spawn）。接收端关闭即正常收尾返回已转发数；
-/// 读包错误原样上抛（ dataplane 错误不许吞）。
+/// TUN packet pump: existing TunProvider dataplane -> capture channel (the
+/// existing TUN integration point; the runtime spawns it at takeover start).
+/// Receiver closed = clean finish returning the forwarded count; packet read
+/// errors propagate as-is (dataplane errors must not be swallowed).
 pub async fn pump_tun(
     provider: &mut dyn TunProvider,
     tx: std::sync::mpsc::Sender<Vec<u8>>,
@@ -152,23 +171,27 @@ pub async fn pump_tun(
     }
 }
 
-/// Linux 出站旁路（RIL-004 SocketBypass 实现）：对句柄指向的 socket
-/// 设 SO_MARK = 逃逸 mark。带 mark 的出站包查 linux.rs 逃逸表（fwmark
-/// rule + escape 默认路由）走物理网卡——本进程代理/DNS 流量不回灌
-/// TUN（无自代理环的机制面）。setsockopt 天然幂等：重复标记同一
-/// socket 无状态变化。句柄必须是合法 fd（契约层不透明，适配器解释）。
+/// Linux outbound bypass (RIL-004 SocketBypass implementation): sets
+/// SO_MARK = escape mark on the socket the handle points at. Marked outbound
+/// packets consult the linux.rs escape table (fwmark rule + escape default
+/// route) and exit via the physical NIC - this process's proxy/DNS traffic is
+/// not fed back into the TUN (the mechanism face of the no-self-proxy-loop
+/// rule). setsockopt is naturally idempotent: re-marking the same socket
+/// changes no state. The handle must be a valid fd (the contract layer is
+/// opaque; the adapter interprets it).
 #[derive(Debug, Clone)]
 pub struct LinuxSocketBypass {
     mark: u32,
 }
 
 impl LinuxSocketBypass {
-    /// 自定义 mark（与逃逸表 fwmark rule 对齐时用）
+    /// Custom mark (use when aligning with the escape table's fwmark rule)
     pub fn new(mark: u32) -> Self {
         Self { mark }
     }
 
-    /// 默认 mark（TAKEOVER_FWMARK，对齐 linux.rs/net_mark 同一逃逸面）
+    /// Default mark (TAKEOVER_FWMARK, aligned with the same escape face as
+    /// linux.rs/net_mark)
     pub fn with_default() -> Self {
         Self::new(TAKEOVER_FWMARK)
     }
@@ -176,12 +199,13 @@ impl LinuxSocketBypass {
 
 impl SocketBypass for LinuxSocketBypass {
     fn bypass(&self, socket: SocketHandle) -> Result<()> {
-        let fd = i32::try_from(socket.as_u64()).context("SocketHandle 不是合法 fd 口径")?;
-        // 不取得所有权：包装只为 setsockopt，标记完不关闭调用方的 fd
+        let fd = i32::try_from(socket.as_u64()).context("SocketHandle is not a valid fd value")?;
+        // No ownership taken: the wrapper exists only for setsockopt; the
+        // caller's fd is not closed after marking
         let sock = ManuallyDrop::new(unsafe { socket2::Socket::from_raw_fd(fd) });
         sock.set_mark(self.mark).with_context(|| {
             format!(
-                "SO_MARK {} 设置失败（需 CAP_NET_ADMIN；无权限时接管旁路面不可用）",
+                "SO_MARK {} set failed (needs CAP_NET_ADMIN; without the privilege the takeover bypass face is unavailable)",
                 self.mark
             )
         })?;
@@ -189,7 +213,7 @@ impl SocketBypass for LinuxSocketBypass {
     }
 }
 
-/// 读回 socket 的 SO_MARK（测试/诊断用）
+/// Reads back a socket's SO_MARK (for tests/diagnostics)
 pub fn read_so_mark(fd: i32) -> io::Result<u32> {
     let mut mark: u32 = 0;
     let mut len = std::mem::size_of::<u32>() as libc::socklen_t;
@@ -208,32 +232,33 @@ pub fn read_so_mark(fd: i32) -> io::Result<u32> {
     Ok(mark)
 }
 
-/// 网络快照：全部默认路由出口序列（多网卡回归面：主出口 = 首条）+
-/// 系统解析器序。两次快照的差分 = 网络事件。
+/// Network snapshot: the full default-route exit sequence (multi-NIC
+/// regression face: primary exit = first entry) + the system resolver order.
+/// Diffing two snapshots = network events.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NetSnapshot {
-    /// 默认路由出口接口名序（`ip route show default` 逐行 dev；
-    /// 空 = 无默认路由）
+    /// Default-route exit interface names in order (`ip route show default`,
+    /// per-line dev; empty = no default route)
     pub default_ifaces: Vec<String>,
-    /// 系统解析器地址序（resolv.conf nameserver 行序）
+    /// System resolver addresses in order (resolv.conf nameserver line order)
     pub dns_servers: Vec<IpAddr>,
 }
 
 impl NetSnapshot {
-    /// 主出口接口（首条默认路由；None = 无默认路由）
+    /// Primary exit interface (first default route; None = no default route)
     pub fn primary_iface(&self) -> Option<&String> {
         self.default_ifaces.first()
     }
 
-    /// 差分 → 网络事件（self = 新，prev = 旧）。映射确定：
-    /// - 主出口变换（Some a → Some b，a≠b）：`DefaultRouteChanged{Some b}`
-    /// - 主出口丢失（Some → None）：`DefaultRouteChanged{None}` +
-    ///   `ConnectivityLost`（成对——一次迁移一事件）
-    /// - 主出口恢复（None → Some b）：`DefaultRouteChanged{Some b}` +
+    /// Diff -> network events (self = new, prev = old). Deterministic mapping:
+    /// - Primary exit changes (Some a -> Some b, a!=b): `DefaultRouteChanged{Some b}`
+    /// - Primary exit lost (Some -> None): `DefaultRouteChanged{None}` +
+    ///   `ConnectivityLost` (paired - one migration one event)
+    /// - Primary exit restored (None -> Some b): `DefaultRouteChanged{Some b}` +
     ///   `ConnectivityRestored`
-    /// - 解析器序变化：`SystemDnsChanged`（独立事件）
+    /// - Resolver order changed: `SystemDnsChanged` (independent event)
     ///
-    /// 路由事件在前、DNS 事件在后。
+    /// Route events first, DNS events last.
     pub fn diff_events(&self, prev: &Self) -> Vec<NetworkEvent> {
         let mut events = Vec::new();
         let new_primary = self.primary_iface();
@@ -260,8 +285,9 @@ impl NetSnapshot {
     }
 }
 
-/// 解析 `ip route show default` 输出：逐行 `default ... dev <iface>` →
-/// 接口名序（多网卡多默认路由按输出序保真；非 default 行忽略）。
+/// Parses `ip route show default` output: per-line `default ... dev <iface>`
+/// -> interface name sequence (multiple NICs / multiple default routes kept
+/// faithful in output order; non-default lines ignored).
 pub fn parse_default_ifaces(route_show: &str) -> Vec<String> {
     route_show
         .lines()
@@ -282,8 +308,9 @@ pub fn parse_default_ifaces(route_show: &str) -> Vec<String> {
         .collect()
 }
 
-/// 解析 resolv.conf：`nameserver <addr>` 行序（注释/空行/其它指令忽略；
-/// 解析失败的行跳过不猜）。
+/// Parses resolv.conf: `nameserver <addr>` line order (comments / blank
+/// lines / other directives ignored; unparseable lines are skipped, not
+/// guessed).
 pub fn parse_resolv_nameservers(text: &str) -> Vec<IpAddr> {
     text.lines()
         .filter_map(|line| {
@@ -299,13 +326,14 @@ pub fn parse_resolv_nameservers(text: &str) -> Vec<IpAddr> {
         .collect()
 }
 
-/// 读真机网络快照（`ip route show default` + `/etc/resolv.conf`）。
-/// `ip` 执行失败上抛；resolv 缺失按无解析器处理（不猜）。
+/// Reads a live-machine network snapshot (`ip route show default` +
+/// `/etc/resolv.conf`). `ip` execution failure propagates; a missing resolv
+/// file is treated as no resolvers (no guessing).
 pub fn read_net_snapshot() -> Result<NetSnapshot> {
     let out = Command::new("ip")
         .args(["route", "show", "default"])
         .output()
-        .context("ip route show default 执行失败")?;
+        .context("ip route show default execution failed")?;
     let text = String::from_utf8_lossy(&out.stdout);
     let dns_servers = std::fs::read_to_string("/etc/resolv.conf")
         .map(|t| parse_resolv_nameservers(&t))
@@ -316,16 +344,18 @@ pub fn read_net_snapshot() -> Result<NetSnapshot> {
     })
 }
 
-/// Linux 网络事件源（RIL-004 NetworkEvents 实现）：周期 [`refresh`]
-/// 快照差分入缓冲，`recv` 按序吐出（None = 暂无事件；流不关闭——
-/// 轮询面持续在）。
+/// Linux network event source (RIL-004 NetworkEvents implementation):
+/// periodic [`refresh`] diffs snapshots into the buffer; `recv` drains in
+/// order (None = no events right now; the stream never closes - the polling
+/// face stays alive).
 pub struct LinuxNetworkEvents {
     buf: VecDeque<NetworkEvent>,
     last: NetSnapshot,
 }
 
 impl LinuxNetworkEvents {
-    /// 以初始快照构造（首个周期起差分）
+    /// Builds with an initial snapshot (diffing starts from the first
+    /// period)
     pub fn new(initial: NetSnapshot) -> Self {
         Self {
             buf: VecDeque::new(),
@@ -333,7 +363,8 @@ impl LinuxNetworkEvents {
         }
     }
 
-    /// 周期刷新：差分新快照并入缓冲，返回本次新增事件数
+    /// Periodic refresh: diffs the new snapshot into the buffer, returning
+    /// the number of newly added events
     pub fn refresh(&mut self, next: NetSnapshot) -> usize {
         let events = next.diff_events(&self.last);
         let count = events.len();
@@ -344,7 +375,7 @@ impl LinuxNetworkEvents {
         count
     }
 
-    /// 最近一次快照（可观测）
+    /// Most recent snapshot (observable)
     pub fn last_snapshot(&self) -> &NetSnapshot {
         &self.last
     }
@@ -356,20 +387,22 @@ impl NetworkEvents for LinuxNetworkEvents {
     }
 }
 
-/// 步骤执行器（事务可注入面；真实现见 [`ip_step_executor`]）
+/// Step executor (the transaction's injectable face; the real implementation
+/// is [`ip_step_executor`])
 pub type StepExecutor = Arc<dyn Fn(&[String]) -> io::Result<()> + Send + Sync>;
 
-/// AppliedStep → 变更载荷（argv 空格序列——「计划 = 执行」同源，无
-/// 第二构造路径；argv 各项无内嵌空格）
+/// AppliedStep -> change payload (argv space sequence - "plan = execute"
+/// from one source, no second construction path; no argv item embeds spaces)
 pub fn step_payload(step: &AppliedStep) -> String {
     step.argv().join(" ")
 }
 
-/// 变更载荷 → AppliedStep（形状不符显式拒绝——prepare 系统零改动的
-/// 前提是载荷先可解释）
+/// Change payload -> AppliedStep (shape mismatch is refused explicitly -
+/// prepare's zero-system-change guarantee presupposes the payload is
+/// interpretable first)
 pub fn parse_step_payload(payload: &str) -> Result<AppliedStep> {
     let argv: Vec<&str> = payload.split_whitespace().collect();
-    let bad = || anyhow::anyhow!("未知变更载荷: {payload}");
+    let bad = || anyhow::anyhow!("unknown change payload: {payload}");
     Ok(match argv.as_slice() {
         ["ip", "addr", "replace", cidr, "dev", iface] => AppliedStep::AddrReplaced {
             cidr: (*cidr).to_string(),
@@ -401,19 +434,23 @@ fn is_eexist(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::AlreadyExists || e.to_string().contains("File exists")
 }
 
-/// 撤销幂等口径：目标不存在（路由/地址/规则已不在、设备已无）视为
-/// 已撤销——rollback 幂等的机制面
+/// Undo idempotency criterion: a missing target (route/address/rule already
+/// gone, device gone) counts as already undone - the mechanism face of
+/// rollback idempotency
 fn is_missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
         || e.to_string().contains("No such")
         || e.to_string().contains("Cannot find device")
 }
 
-/// Linux 路由事务（RIL-004 RouteTransaction 实现）：复用 linux.rs
-/// AppliedStep 的 argv/undo_argv 机器。prepare 只解析载荷零系统改动；
-/// apply 逐步执行、失败逆序补偿本事务已应用步（fwmark rule 的 EEXIST
-/// 按幂等成功）；rollback 逆序撤销、目标不存在视为已撤销、重复回滚
-/// 无操作。执行器可注入（测试确定性；真实现 shell-out `ip`）。
+/// Linux route transaction (RIL-004 RouteTransaction implementation):
+/// reuses linux.rs AppliedStep's argv/undo_argv machinery. prepare only
+/// parses payloads, zero system changes; apply executes step by step and on
+/// failure compensates in reverse order the steps this transaction already
+/// applied (EEXIST on the fwmark rule counts as idempotent success);
+/// rollback undoes in reverse order, treating missing targets as already
+/// undone, and repeated rollback is a no-op. The executor is injectable
+/// (test determinism; the real implementation shells out to `ip`).
 pub struct LinuxRouteTransaction {
     exec: StepExecutor,
     staged: Vec<AppliedStep>,
@@ -422,7 +459,7 @@ pub struct LinuxRouteTransaction {
 }
 
 impl LinuxRouteTransaction {
-    /// 注入执行器构造
+    /// Builds with an injected executor
     pub fn new(exec: StepExecutor) -> Self {
         Self {
             exec,
@@ -432,13 +469,14 @@ impl LinuxRouteTransaction {
         }
     }
 
-    /// 真执行器：shell-out argv[0]（载荷解析保证只有 `ip` 面），非零
-    /// 退出码带 stderr 文本（is_eexist/is_missing 的口径在文本上判定）
+    /// Real executor: shells out to argv[0] (payload parsing guarantees only
+    /// the `ip` face), nonzero exit code carries the stderr text
+    /// (is_eexist/is_missing judge on that text)
     pub fn ip_step_executor() -> StepExecutor {
         Arc::new(|argv: &[String]| {
             let (prog, rest) = argv
                 .split_first()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "空 argv"))?;
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
             let out = Command::new(prog).args(rest).output()?;
             if out.status.success() {
                 return Ok(());
@@ -448,13 +486,13 @@ impl LinuxRouteTransaction {
         })
     }
 
-    /// 已应用步骤（测试/对账观察面）
+    /// Applied steps (test / reconciliation observation face)
     pub fn applied(&self) -> &[AppliedStep] {
         &self.applied
     }
 
-    /// 逆序撤销一批步骤；目标不存在视为已撤销。返回 (已撤销数, 未消化
-    /// 失败)。
+    /// Undoes a batch of steps in reverse order; missing targets count as
+    /// already undone. Returns (undone count, unconsumed failures).
     fn undo_all(&self, steps: &[AppliedStep]) -> (usize, Vec<String>) {
         let mut undone = 0usize;
         let mut failures = Vec::new();
@@ -476,13 +514,13 @@ impl LinuxRouteTransaction {
 impl RouteTransaction for LinuxRouteTransaction {
     fn prepare(&mut self, changes: Vec<SystemChange>) -> Result<()> {
         if self.closed {
-            anyhow::bail!("事务已回滚关闭");
+            anyhow::bail!("transaction already closed by rollback");
         }
         let mut staged = Vec::with_capacity(changes.len());
         for change in &changes {
             staged.push(
                 parse_step_payload(&change.payload)
-                    .with_context(|| format!("变更载荷解析失败 id={}", change.id))?,
+                    .with_context(|| format!("change payload parse failed id={}", change.id))?,
             );
         }
         self.staged = staged;
@@ -491,7 +529,7 @@ impl RouteTransaction for LinuxRouteTransaction {
 
     fn apply(&mut self) -> Result<()> {
         if self.closed {
-            anyhow::bail!("事务已回滚关闭");
+            anyhow::bail!("transaction already closed by rollback");
         }
         let steps = std::mem::take(&mut self.staged);
         let mut executed = Vec::new();
@@ -501,7 +539,7 @@ impl RouteTransaction for LinuxRouteTransaction {
                 Err(e) if step.eexist_ok() && is_eexist(&e) => executed.push(step.clone()),
                 Err(e) => {
                     let (undone, _) = self.undo_all(&executed);
-                    anyhow::bail!("步骤 {step} 应用失败: {e}；已逆序补偿回滚 {undone} 步");
+                    anyhow::bail!("step {step} apply failed: {e}; compensated {undone} steps in reverse order");
                 }
             }
         }
@@ -511,7 +549,7 @@ impl RouteTransaction for LinuxRouteTransaction {
 
     fn rollback(&mut self) -> Result<()> {
         if self.closed {
-            return Ok(()); // 幂等：重复回滚无操作
+            return Ok(()); // idempotent: repeated rollback is a no-op
         }
         let applied = std::mem::take(&mut self.applied);
         self.staged.clear();
@@ -520,7 +558,7 @@ impl RouteTransaction for LinuxRouteTransaction {
         if failures.is_empty() {
             Ok(())
         } else {
-            anyhow::bail!("撤销未完全消化: {:?}", failures)
+            anyhow::bail!("undo not fully consumed: {:?}", failures)
         }
     }
 }
@@ -533,7 +571,8 @@ mod tests {
     use crate::network::ports::IpProtocol;
     use std::net::Ipv6Addr;
 
-    // ---- 包构造助手（测试用，不进生产面）----
+    // ---- Packet construction helpers (tests only, not in the production
+    // face) ----
 
     fn v4_header(proto: u8, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
         let mut p = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, proto, 0, 0];
@@ -565,10 +604,12 @@ mod tests {
         p
     }
 
-    // ---- 验收①：TCP/UDP/QUIC/DNS 双栈捕获分类 ----
+    // ---- Acceptance 1: dual-stack capture classification for
+    // TCP/UDP/QUIC/DNS ----
 
-    /// 双栈分类：v4 TCP、v4 UDP（DNS 53 / QUIC 443 载荷原样）、v6 TCP、
-    /// ICMP/ICMPv6、未知协议 Other、坏包拒绝
+    /// Dual-stack classification: v4 TCP, v4 UDP (DNS 53 / QUIC 443 payload
+    /// verbatim), v6 TCP, ICMP/ICMPv6, unknown protocol Other, bad packets
+    /// rejected
     #[test]
     fn parse_packet_meta_dual_stack_classifies_protocols() {
         // v4 TCP
@@ -577,14 +618,16 @@ mod tests {
         assert_eq!(meta.dst, IpAddr::from([1, 1, 1, 1]));
         assert_eq!(meta.protocol, IpProtocol::Tcp);
 
-        // DNS：UDP dport 53，载荷含 DNS 报文头（原样过——端口面不拆传输层）
+        // DNS: UDP dport 53, payload contains a DNS message header (passes
+        // verbatim - the port face does not split the transport layer)
         let dns_query = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let dns_pkt = v4_udp([10, 0, 0, 2], [8, 8, 8, 8], 40000, 53, &dns_query);
         let meta = parse_packet_meta(&dns_pkt).expect("dns udp");
         assert_eq!(meta.protocol, IpProtocol::Udp);
         assert_eq!(meta.dst, IpAddr::from([8, 8, 8, 8]));
 
-        // QUIC：UDP dport 443 长载荷（IHL 弹性头长路径同时覆盖）
+        // QUIC: long payload on UDP dport 443 (also covers the flexible
+        // IHL-header-length path)
         let quic = vec![0xc0u8; 64];
         let quic_pkt = v4_udp([10, 0, 0, 2], [93, 184, 216, 34], 50000, 443, &quic);
         let meta = parse_packet_meta(&quic_pkt).expect("quic udp");
@@ -594,7 +637,7 @@ mod tests {
         let meta = parse_packet_meta(&v4_header(1, [10, 0, 0, 2], [10, 0, 0, 1])).expect("icmp");
         assert_eq!(meta.protocol, IpProtocol::Icmp);
 
-        // v6 TCP + ICMPv6(58) → Icmp + 未知协议 Other
+        // v6 TCP + ICMPv6(58) -> Icmp + unknown protocol Other
         let mut v6src = [0u8; 16];
         v6src[..4].copy_from_slice(&[0xfd, 0x00, 0, 1]);
         let mut v6dst = [0u8; 16];
@@ -605,68 +648,79 @@ mod tests {
         let meta = parse_packet_meta(&v6_header(58, v6src, v6dst)).expect("icmpv6");
         assert_eq!(meta.protocol, IpProtocol::Icmp);
         let meta = parse_packet_meta(&v6_header(0, v6src, v6dst)).expect("hop-by-hop");
-        assert_eq!(meta.protocol, IpProtocol::Other(0), "扩展头如实记号不猜");
+        assert_eq!(
+            meta.protocol,
+            IpProtocol::Other(0),
+            "extension headers recorded faithfully, no guessing"
+        );
 
-        // 坏包拒绝：空 / 未知版本 / 截断
+        // Bad packets rejected: empty / unknown version / truncated
         assert!(parse_packet_meta(&[]).is_err());
         assert!(parse_packet_meta(&[0x70, 0, 0]).is_err());
         assert!(parse_packet_meta(&v4_header(6, [1, 2, 3, 4], [5, 6, 7, 8])[..12]).is_err());
     }
 
-    // ---- 验收④：MTU 守卫 + 捕获端口通道语义 ----
+    // ---- Acceptance 4: MTU guard + capture port channel semantics ----
 
-    /// MTU 守卫：超 MTU 跳过计数可见；通道就绪/WouldBlock/关闭语义
+    /// MTU guard: over-MTU skips counted visibly; channel
+    /// ready/WouldBlock/closed semantics
     #[test]
     fn takeover_port_mtu_guard_and_channel_semantics() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mtu = 1500u16;
         let mut port = LinuxTakeoverPort::new(rx, mtu);
 
-        // 无包 → WouldBlock（就绪语义，不自旋阻塞）
-        let err = port.recv().expect_err("空通道应 WouldBlock");
+        // No packet -> WouldBlock (readiness semantics, no spin-blocking)
+        let err = port.recv().expect_err("empty channel must WouldBlock");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
-        // 正常包（DNS）→ 捕获，载荷逐字节保真
+        // Normal packet (DNS) -> captured, payload byte-faithful
         let dns_pkt = v4_udp([10, 0, 0, 2], [8, 8, 8, 8], 40000, 53, &[1, 2, 3]);
-        tx.send(dns_pkt.clone()).expect("发送");
-        let Some(CapturedInput::Packet(p)) = port.recv().expect("捕获") else {
-            panic!("应是包输入");
+        tx.send(dns_pkt.clone()).expect("send");
+        let Some(CapturedInput::Packet(p)) = port.recv().expect("capture") else {
+            panic!("must be packet input");
         };
-        assert_eq!(p.packet, dns_pkt, "载荷逐字节保真");
+        assert_eq!(p.packet, dns_pkt, "payload byte-faithful");
         assert_eq!(p.meta.protocol, IpProtocol::Udp);
 
-        // 超 MTU → 跳过计数（不当零不当坏）
+        // Over MTU -> skip counted (neither zeroed nor treated as bad)
         let oversize = vec![0x45u8; (mtu as usize + 1) + 20];
-        tx.send(oversize).expect("发送");
-        // 同通道再放一个好包：recv 跳过超限包后应给好包（守卫不吞好流量）
+        tx.send(oversize).expect("send");
+        // Put a good packet on the same channel: recv must hand out the good
+        // one after skipping the oversize one (the guard must not swallow
+        // good traffic)
         let good = v4_header(6, [1, 2, 3, 4], [5, 6, 7, 8]);
-        tx.send(good.clone()).expect("发送");
-        let Some(CapturedInput::Packet(p)) = port.recv().expect("跳过超限后捕获好包")
+        tx.send(good.clone()).expect("send");
+        let Some(CapturedInput::Packet(p)) = port
+            .recv()
+            .expect("capture good packet after skipping oversize")
         else {
-            panic!("应是包输入");
+            panic!("must be packet input");
         };
         assert_eq!(p.meta.protocol, IpProtocol::Tcp);
         assert_eq!(port.stats().skipped_oversize, 1);
 
-        // 坏包 → parse_errors 计数，好流量不受连累
-        tx.send(vec![0x70, 0, 0]).expect("发送");
-        tx.send(good).expect("发送");
-        let Some(CapturedInput::Packet(_)) = port.recv().expect("坏包跳过后捕获") else {
-            panic!("应是包输入");
+        // Bad packet -> parse_errors count, good traffic unaffected
+        tx.send(vec![0x70, 0, 0]).expect("send");
+        tx.send(good).expect("send");
+        let Some(CapturedInput::Packet(_)) = port.recv().expect("capture after bad-packet skip")
+        else {
+            panic!("must be packet input");
         };
         assert_eq!(port.stats().parse_errors, 1);
 
-        // 关闭 → Ok(None)（端口关闭语义）
+        // Closed -> Ok(None) (port-closed semantics)
         drop(tx);
-        assert_eq!(port.recv().expect("关闭"), None);
-        assert_eq!(port.recv().expect("重复关闭"), None);
+        assert_eq!(port.recv().expect("closed"), None);
+        assert_eq!(port.recv().expect("repeated close"), None);
         let stats = port.stats();
         assert_eq!(stats.captured, 3);
         assert_eq!(stats.skipped_oversize, 1);
         assert_eq!(stats.parse_errors, 1);
     }
 
-    /// 泵：现有 TunProvider 数据面 → 通道转发；接收端关闭正常收尾
+    /// Pump: existing TunProvider dataplane -> channel forwarding; receiver
+    /// closed = clean finish
     #[tokio::test]
     async fn pump_tun_forwards_packets_until_receiver_closes() {
         #[derive(Debug)]
@@ -742,27 +796,35 @@ mod tests {
             ]),
             cfg: crate::network::tun::TunConfig::new(),
         };
-        // 前两个包转发进通道；第三个读失败 → 泵上抛（数据面错误不吞）
-        let err = pump_tun(&mut tun, tx).await.expect_err("EOF 应上抛");
+        // First two packets forwarded into the channel; the third read fails
+        // -> the pump propagates (dataplane errors not swallowed)
+        let err = pump_tun(&mut tun, tx)
+            .await
+            .expect_err("EOF must propagate");
         assert!(err.to_string().contains("EOF"));
         drop(rx);
 
-        // 接收端已关：泵在转发前发现通道关闭 → 正常收尾返回 0
+        // Receiver already closed: the pump notices the closed channel before
+        // forwarding -> clean finish returning 0
         let (tx2, rx2) = std::sync::mpsc::channel();
         drop(rx2);
         let mut tun = MockTun {
             queue: VecDeque::from(vec![vec![0x45u8; 20]]),
             cfg: crate::network::tun::TunConfig::new(),
         };
-        let sent = pump_tun(&mut tun, tx2).await.expect("接收端关闭应正常收尾");
+        let sent = pump_tun(&mut tun, tx2)
+            .await
+            .expect("closed receiver should finish cleanly");
         assert_eq!(sent, 0);
     }
 
-    // ---- 验收⑤：无自代理环（SO_MARK 旁路面）----
+    // ---- Acceptance 5: no self-proxy loop (SO_MARK bypass face) ----
 
-    /// SO_MARK 旁路：root 下真打 mark 并读回校验（幂等重复标记）；非
-    /// root 下显式报错点名 CAP_NET_ADMIN（不静默降级）。句柄 fd 不被
-    /// 关闭（测试末尾自行 close 验证所有权边界）。
+    /// SO_MARK bypass: as root, really sets the mark and verifies by reading
+    /// back (repeated marking is idempotent); unprivileged, errors out
+    /// explicitly naming CAP_NET_ADMIN (no silent degradation). The handle fd
+    /// is not closed (the test closes it itself at the end to prove the
+    /// ownership boundary).
     #[test]
     fn socket_bypass_sets_mark_live() {
         let bypass = LinuxSocketBypass::with_default();
@@ -771,37 +833,44 @@ mod tests {
             socket2::Type::DGRAM,
             Some(socket2::Protocol::UDP),
         )
-        .expect("建探针 socket");
+        .expect("probe socket");
         let fd = sock.into_raw_fd();
         let handle = SocketHandle::new(fd as u64);
 
         let result = bypass.bypass(handle);
         if unsafe { libc::geteuid() } == 0 {
-            result.expect("root 下应设上 mark");
+            result.expect("mark should be set as root");
             assert_eq!(
-                read_so_mark(fd).expect("读回 SO_MARK"),
+                read_so_mark(fd).expect("read back SO_MARK"),
                 TAKEOVER_FWMARK,
-                "mark 与逃逸表同值"
+                "mark same value as the escape table"
             );
-            // 幂等：重复标记无副作用
-            bypass.bypass(handle).expect("重复标记幂等");
-            assert_eq!(read_so_mark(fd).expect("读回"), TAKEOVER_FWMARK);
+            // Idempotent: repeated marking has no side effects
+            bypass
+                .bypass(handle)
+                .expect("repeated marking is idempotent");
+            assert_eq!(read_so_mark(fd).expect("read back"), TAKEOVER_FWMARK);
         } else {
-            let err = result.expect_err("无权限应显式报错");
+            let err = result.expect_err("missing privilege should error explicitly");
             assert!(
                 err.to_string().contains("CAP_NET_ADMIN"),
-                "错误应点名权限: {err}"
+                "error must name the privilege: {err}"
             );
         }
-        // 所有权边界：适配器不关闭调用方 fd——句柄 fd 仍归调用方，close
-        // 成功即证（若适配器误关，这里 close 会命中已回收 fd）
+        // Ownership boundary: the adapter does not close the caller's fd - the
+        // handle fd still belongs to the caller, proven by close succeeding
+        // (if the adapter had closed it, this close would hit a reclaimed fd)
         let rc = unsafe { libc::close(fd) };
-        assert_eq!(rc, 0, "fd 应仍属调用方（未被适配器关闭）");
+        assert_eq!(
+            rc, 0,
+            "fd should still belong to the caller (not closed by the adapter)"
+        );
     }
 
-    // ---- 验收⑥：多网卡快照解析与事件差分 ----
+    // ---- Acceptance 6: multi-NIC snapshot parsing and event diffing ----
 
-    /// 多网卡解析：双默认路由按输出序保真；resolv 注释/去重/坏行跳过
+    /// Multi-NIC parsing: two default routes kept faithful in output order;
+    /// resolv comments / dedup / bad lines skipped
     #[test]
     fn snapshot_parsers_handle_multi_nic_and_resolv_noise() {
         let routes = "\
@@ -812,12 +881,15 @@ default via 10.8.0.1 dev wg-mlt metric 200
         assert_eq!(
             parse_default_ifaces(routes),
             vec!["ens18".to_string(), "wg-mlt".to_string()],
-            "多网卡多默认路由按序保真，主出口 = 首条"
+            "multi-NIC multiple default routes kept in order, primary exit = first entry"
         );
-        assert!(parse_default_ifaces("").is_empty(), "无默认路由 = 空");
+        assert!(
+            parse_default_ifaces("").is_empty(),
+            "no default route = empty"
+        );
         assert!(
             parse_default_ifaces("10.0.0.0/8 dev eth0\n").is_empty(),
-            "非 default 行忽略"
+            "non-default lines ignored"
         );
 
         let resolv = "\
@@ -836,12 +908,12 @@ nameserver not-an-ip
                 IpAddr::from([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x53]),
                 IpAddr::from([10, 0, 0, 1]),
             ],
-            "注释/坏行跳过、IPv6 解析、重复保真（差分按序比较）"
+            "comments/bad lines skipped, IPv6 parsed, duplicates kept (diff compares in order)"
         );
     }
 
-    /// 事件差分确定映射：主出口切换/丢失/恢复成对出现、DNS 独立、
-    /// 无变化零事件
+    /// Event diff deterministic mapping: primary-exit change/loss/recovery in
+    /// pairs, DNS independent, no change = zero events
     #[test]
     fn snapshot_diff_emits_network_events_deterministically() {
         let on_ens18 = NetSnapshot {
@@ -861,14 +933,14 @@ nameserver not-an-ip
             dns_servers: vec![IpAddr::from([8, 8, 8, 8])],
         };
 
-        // 多网卡切换：ens18 主 → wg-mlt 主
+        // Multi-NIC switch: ens18 primary -> wg-mlt primary
         assert_eq!(
             on_wg.diff_events(&on_ens18),
             vec![NetworkEvent::DefaultRouteChanged {
                 interface: Some("wg-mlt".into())
             }]
         );
-        // 全丢：DefaultRouteChanged{None} + ConnectivityLost 成对
+        // Total loss: DefaultRouteChanged{None} + ConnectivityLost paired
         assert_eq!(
             offline.diff_events(&on_wg),
             vec![
@@ -876,7 +948,7 @@ nameserver not-an-ip
                 NetworkEvent::ConnectivityLost
             ]
         );
-        // 恢复：DefaultRouteChanged + ConnectivityRestored 成对
+        // Recovery: DefaultRouteChanged + ConnectivityRestored paired
         assert_eq!(
             on_wg.diff_events(&offline),
             vec![
@@ -886,23 +958,23 @@ nameserver not-an-ip
                 NetworkEvent::ConnectivityRestored
             ]
         );
-        // 同网卡无变化：零事件（DNS 同序）
+        // Same NIC, no change: zero events (DNS same order)
         assert!(on_wg.diff_events(&on_wg).is_empty());
-        // DNS 变化独立事件
+        // DNS change is an independent event
         assert_eq!(
             dns_moved.diff_events(&on_wg),
             vec![NetworkEvent::SystemDnsChanged]
         );
     }
 
-    /// 事件端口：refresh 差分入缓冲、recv 按序吐出
+    /// Event port: refresh diffs into the buffer, recv drains in order
     #[test]
     fn network_events_port_buffers_and_drains() {
         let mut port = LinuxNetworkEvents::new(NetSnapshot {
             default_ifaces: vec!["ens18".into()],
             dns_servers: vec![IpAddr::from([10, 0, 0, 1])],
         });
-        assert!(port.recv().is_none(), "无变化无事件");
+        assert!(port.recv().is_none(), "no change, no event");
 
         port.refresh(NetSnapshot {
             default_ifaces: vec![],
@@ -932,19 +1004,20 @@ nameserver not-an-ip
         );
     }
 
-    /// 真机快照：能读、字段良构（不断言具体值——多环境可跑）
+    /// Live snapshot: readable, fields well-formed (no concrete-value
+    /// assertions - runs in many environments)
     #[test]
     fn live_snapshot_reads_real_state() {
-        let snap = read_net_snapshot().expect("真机快照可读");
+        let snap = read_net_snapshot().expect("live snapshot readable");
         for iface in &snap.default_ifaces {
-            assert!(!iface.is_empty(), "接口名非空");
+            assert!(!iface.is_empty(), "interface name not empty");
         }
         for dns in &snap.dns_servers {
             assert!(!dns.to_string().is_empty());
         }
     }
 
-    // ---- 验收⑦：事务 prepare/apply/补偿/回滚 ----
+    // ---- Acceptance 7: transaction prepare/apply/compensation/rollback ----
 
     fn takeover_changes() -> Vec<SystemChange> {
         vec![
@@ -976,74 +1049,88 @@ nameserver not-an-ip
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log2 = log.clone();
         let exec: StepExecutor = Arc::new(move |argv: &[String]| {
-            log2.lock().expect("锁").push(argv.join(" "));
+            log2.lock().expect("lock").push(argv.join(" "));
             Ok(())
         });
         (exec, log)
     }
 
-    /// prepare：载荷解析回 AppliedStep（计划=执行同源）；坏载荷零系统
-    /// 改动且不污染后续正常 prepare
+    /// prepare: payload parses back to AppliedStep (plan=execute from the
+    /// same source); a bad payload makes zero system changes and does not
+    /// pollute a later normal prepare
     #[test]
     fn transaction_prepare_parses_and_rejects_bad_payload() {
         let (exec, log) = recording_executor();
         let mut tx = LinuxRouteTransaction::new(exec);
 
-        tx.prepare(takeover_changes()).expect("正常 prepare");
-        assert!(tx.applied().is_empty(), "prepare 系统零改动");
-        assert!(log.lock().expect("锁").is_empty(), "prepare 不执行任何命令");
+        tx.prepare(takeover_changes()).expect("normal prepare");
+        assert!(tx.applied().is_empty(), "prepare makes zero system changes");
+        assert!(
+            log.lock().expect("lock").is_empty(),
+            "prepare runs no commands"
+        );
 
         let err = tx
             .prepare(vec![SystemChange::new("bad", "rm -rf /")])
-            .expect_err("未知载荷应拒");
+            .expect_err("unknown payload should be rejected");
         let chain = format!("{err:#}");
-        assert!(chain.contains("未知变更载荷"), "错误链含根因: {chain}");
-        assert!(chain.contains("id=bad"), "错误链含幂等键: {chain}");
+        assert!(
+            chain.contains("unknown change payload"),
+            "error chain contains the root cause: {chain}"
+        );
+        assert!(
+            chain.contains("id=bad"),
+            "error chain contains the idempotency key: {chain}"
+        );
         assert!(tx.applied().is_empty());
 
-        // 数字字段坏 → 拒绝
+        // Bad numeric field -> rejected
         let bad_metric = "ip route replace 10.0.0.0/24 dev tun0 metric abc";
         tx.prepare(vec![SystemChange::new("m", bad_metric)])
-            .expect_err("坏 metric 应拒");
+            .expect_err("bad metric should be rejected");
 
-        // 坏 prepare 不污染：正常 prepare 照常可用（最后一次为准）
-        tx.prepare(takeover_changes()).expect("恢复 prepare");
-        assert!(log.lock().expect("锁").is_empty());
+        // A bad prepare does not pollute: normal prepare still works (last
+        // one wins)
+        tx.prepare(takeover_changes()).expect("restore prepare");
+        assert!(log.lock().expect("lock").is_empty());
     }
 
-    /// apply：全部成功入账；失败逆序补偿本事务已应用步；fwmark rule
-    /// EEXIST 按幂等成功
+    /// apply: all successes committed; on failure, compensate in reverse order
+    /// the steps this transaction already applied; fwmark rule EEXIST counts
+    /// as idempotent success
     #[test]
     fn transaction_apply_compensates_on_failure() {
-        // 全成功
+        // All succeed
         let (exec, log) = recording_executor();
         let mut tx = LinuxRouteTransaction::new(exec);
         tx.prepare(takeover_changes()).expect("prepare");
         tx.apply().expect("apply");
         assert_eq!(tx.applied().len(), 3);
-        let calls = log.lock().expect("锁");
+        let calls = log.lock().expect("lock");
         assert_eq!(calls.len(), 3);
         assert!(calls[0].starts_with("ip link set dev tun0 up"));
         assert!(calls[1].starts_with("ip route replace 10.66.0.0/24 dev tun0 metric 0"));
         assert!(calls[2].starts_with("ip rule add fwmark 24133 table 100"));
         drop(calls);
 
-        // rollback 逆序撤销（fwmark del → route del → link down）
+        // rollback undoes in reverse order (fwmark del -> route del ->
+        // link down)
         tx.rollback().expect("rollback");
-        let calls = log.lock().expect("锁")[3..].to_vec();
+        let calls = log.lock().expect("lock")[3..].to_vec();
         assert_eq!(calls.len(), 3);
         assert!(
             calls[0].starts_with("ip rule del fwmark 24133 table 100"),
-            "逆序: {calls:?}"
+            "reverse order: {calls:?}"
         );
         assert!(calls[1].starts_with("ip route del 10.66.0.0/24 dev tun0"));
         assert!(calls[2].starts_with("ip link set tun0 down"));
         drop(calls);
-        // 幂等：重复回滚无操作
-        tx.rollback().expect("重复回滚幂等");
-        assert_eq!(log.lock().expect("锁").len(), 6);
+        // Idempotent: repeated rollback is a no-op
+        tx.rollback().expect("repeated rollback is idempotent");
+        assert_eq!(log.lock().expect("lock").len(), 6);
 
-        // 中途失败：第 2 步挂 → 第 1 步逆序补偿
+        // Mid-way failure: step 2 fails -> step 1 compensated in reverse
+        // order
         let fail_route = move |argv: &[String]| -> io::Result<()> {
             if argv.len() > 3 && argv[3] == "10.66.0.0/24" && argv[1] == "route" {
                 return Err(io::Error::other(
@@ -1054,15 +1141,18 @@ nameserver not-an-ip
         };
         let mut tx = LinuxRouteTransaction::new(Arc::new(fail_route));
         tx.prepare(takeover_changes()).expect("prepare");
-        let err = tx.apply().expect_err("第 2 步失败应报");
+        let err = tx.apply().expect_err("step 2 failure should be reported");
         assert!(
             err.to_string().contains("RouteReplaced"),
-            "报错点名步骤: {err}"
+            "error names the step: {err}"
         );
-        assert!(err.to_string().contains("1 步"), "报错携带补偿数: {err}");
-        assert!(tx.applied().is_empty(), "失败步骤不入账");
+        assert!(
+            err.to_string().contains("1 step"),
+            "error carries the compensation count: {err}"
+        );
+        assert!(tx.applied().is_empty(), "failed step is not committed");
 
-        // fwmark rule EEXIST 幂等成功
+        // fwmark rule EEXIST counts as idempotent success
         let eexist_fwmark = move |argv: &[String]| -> io::Result<()> {
             if argv.len() > 2 && argv[1] == "rule" {
                 return Err(io::Error::new(
@@ -1074,15 +1164,16 @@ nameserver not-an-ip
         };
         let mut tx = LinuxRouteTransaction::new(Arc::new(eexist_fwmark));
         tx.prepare(takeover_changes()).expect("prepare");
-        tx.apply().expect("EEXIST 按 fwmark 幂等成功");
+        tx.apply().expect("EEXIST is idempotent fwmark success");
         assert_eq!(tx.applied().len(), 3);
     }
 
-    /// rollback 幂等口径：目标不存在视为已撤销；撤销真失败显式报错
+    /// rollback idempotency criterion: missing targets count as already
+    /// undone; a real undo failure is reported explicitly
     #[test]
     fn transaction_rollback_tolerates_missing_but_reports_failures() {
-        // undo（argv 带 del/down）遇 NotFound → 容忍（幂等撤销）；apply
-        // 面（replace/add/up）照常成功
+        // undo (argv with del/down) hitting NotFound -> tolerated (idempotent
+        // undo); the apply face (replace/add/up) succeeds as usual
         let del_missing = move |argv: &[String]| -> io::Result<()> {
             let is_undo = argv.iter().any(|a| a == "del" || a == "down");
             if is_undo {
@@ -1095,11 +1186,13 @@ nameserver not-an-ip
         };
         let mut tx = LinuxRouteTransaction::new(Arc::new(del_missing));
         tx.prepare(takeover_changes()).expect("prepare");
-        tx.apply().expect("apply 全成功");
-        tx.rollback().expect("目标不存在视为已撤销");
-        tx.rollback().expect("重复回滚无操作");
+        tx.apply().expect("apply all succeed");
+        tx.rollback()
+            .expect("missing targets count as already undone");
+        tx.rollback().expect("repeated rollback is a no-op");
 
-        // undo 真失败（如权限）→ rollback 报错点名；apply 面不受影响
+        // undo really failing (e.g. privilege) -> rollback errors naming the
+        // cause; the apply face is unaffected
         let undo_fails = move |argv: &[String]| -> io::Result<()> {
             if argv.iter().any(|a| a == "down") {
                 return Err(io::Error::other("Operation not permitted"));
@@ -1109,28 +1202,32 @@ nameserver not-an-ip
         let mut tx = LinuxRouteTransaction::new(Arc::new(undo_fails));
         tx.prepare(takeover_changes()).expect("prepare");
         tx.apply().expect("apply");
-        let err = tx.rollback().expect_err("撤销真失败应报");
+        let err = tx
+            .rollback()
+            .expect_err("a real undo failure should be reported");
         assert!(
             err.to_string().contains("LinkUp"),
-            "报错点名失败步骤: {err}"
+            "error names the failing step: {err}"
         );
     }
 
-    /// 端到端：捕获端口接事件端口独立可用（端口迁移完成面——契约四口
-    /// 全部有 Linux 实现且可独立 mock/替换）
+    /// End to end: capture port and event port independently usable (the
+    /// completed port-migration face - all four contract ports have Linux
+    /// implementations and can be independently mocked/replaced)
     #[test]
     fn all_four_ports_have_linux_implementations() {
         // CapturePort
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(v4_udp([10, 0, 0, 2], [8, 8, 8, 8], 40000, 53, &[1, 2, 3]))
-            .expect("发送");
+            .expect("send");
         let mut port = LinuxTakeoverPort::new(rx, 1500);
         assert!(matches!(
-            port.recv().expect("捕获"),
+            port.recv().expect("capture"),
             Some(CapturedInput::Packet(_))
         ));
 
-        // SocketBypass（构造面；真打 mark 在上面 live 测）
+        // SocketBypass (construction face; the real marking is covered by the
+        // live test above)
         let _bypass = LinuxSocketBypass::with_default();
 
         // NetworkEvents
@@ -1141,7 +1238,7 @@ nameserver not-an-ip
                 dns_servers: Vec::new(),
             }),
             2,
-            "从无到有：DefaultRouteChanged + ConnectivityRestored"
+            "from nothing to something: DefaultRouteChanged + ConnectivityRestored"
         );
         assert!(events.recv().is_some());
 

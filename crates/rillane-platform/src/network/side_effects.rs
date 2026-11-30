@@ -1,34 +1,38 @@
-//! 系统副作用计划/补偿契约（RIL-018）：路由/DNS/防火墙变更统一进变更
-//! 日志（journal）。每条记录带**所有权**——`PreExisting`（实例启动前
-//! 已存在的系统配置：只观察登记，永不撤销）与 `Owned`（本实例创建/
-//! 修改：可撤销，撤销动作显式携带）。撤销计划只包含本实例（同 owner）
-//! 的已应用条目并按逆序回放；所有撤销动作按幂等契约解释（目标不存在
-//! 视为已撤销；DNS 撤销是**还原先前内容**而非删除——已有系统配置不
-//! 被误删）。任一步 apply 失败时，执行方只需对已成功条目取
-//! [`SideEffectJournal::rollback_plan`] 逆序回放，失败步骤从未入日志。
+//! System side-effect plan/compensation contract (RIL-018): route/DNS/firewall changes all go
+//! into a change journal. Each record carries **ownership** -- `PreExisting` (system config
+//! that existed before this instance started: observed and registered only, never undone) and
+//! `Owned` (created/modified by this instance: undoable, with the undo action carried
+//! explicitly). A rollback plan contains only the applied entries of this instance (same owner)
+//! replayed in reverse; every undo action is interpreted under the idempotency contract (a
+//! missing target counts as already undone; DNS undo **restores the previous content** rather
+//! than deleting -- existing system config is never wrongly deleted). When any apply step
+//! fails, the executor only needs to take [`SideEffectJournal::rollback_plan`] over the
+//! succeeded entries and replay it in reverse; failed steps never enter the journal.
 //!
-//! 接线边界：本模块是纯契约（零 OS 调用、零进程执行）；Linux 侧 argv
-//! 构造与执行在 [`super::linux`]（TUN 逃逸面现有 `AppliedStep` 日志在
-//! RIL-019 配置发布协调器接线时收敛到本契约）。
+//! Wiring boundary: this module is a pure contract (zero OS calls, zero process execution);
+//! the Linux-side argv construction and execution lives in [`super::linux`] (the existing
+//! `AppliedStep` journal on the TUN escape plane converges to this contract when the RIL-019
+//! config publication coordinator is wired).
 
-/// 稳定原因码：试图撤销非本实例所有（他人 Owned 或 PreExisting）的条目。
+/// Stable reason code: attempted to undo an entry not owned by this instance (someone else's
+/// Owned or a PreExisting entry).
 pub const CODE_SIDE_EFFECT_FOREIGN: &str = "side_effect.foreign";
-/// 稳定原因码：日志中不存在该条目。
+/// Stable reason code: the entry does not exist in the journal.
 pub const CODE_SIDE_EFFECT_UNKNOWN: &str = "side_effect.unknown";
 
-/// 变更涉及的系统面（RIL-018）。`as_str()` 是机器口径，恒定。
+/// System plane involved in a change (RIL-018). `as_str()` is the machine-facing name, stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemArea {
-    /// 路由表
+    /// Routing table
     Route,
-    /// DNS 配置（resolv.conf 等）
+    /// DNS config (resolv.conf etc.)
     Dns,
-    /// 防火墙规则
+    /// Firewall rules
     Firewall,
 }
 
 impl SystemArea {
-    /// 机器口径（恒定字符串）
+    /// Machine-facing name (stable string)
     pub fn as_str(self) -> &'static str {
         match self {
             SystemArea::Route => "route",
@@ -38,92 +42,98 @@ impl SystemArea {
     }
 }
 
-/// 所有权（RIL-018 验收核心）：撤销只针对 `Owned` 且 owner 匹配的条目；
-/// `PreExisting` 是启动时观察登记的既有系统配置，永不撤销。
+/// Ownership (RIL-018 acceptance core): undo targets only `Owned` entries whose owner matches;
+/// `PreExisting` is existing system config observed and registered at startup, never undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
-    /// 本实例创建/修改——可由本实例撤销
+    /// Created/modified by this instance -- undoable by this instance
     Owned,
-    /// 实例启动前已存在——只登记审计，任何撤销路径都不得触碰
+    /// Existed before this instance started -- audit registration only; no undo path may ever
+    /// touch it
     PreExisting,
 }
 
-/// 撤销动作（RIL-018）：显式携带，不做"反推"。全部幂等——目标不存在
-/// 视为已撤销（ENOENT/EEXIST 容忍）；DNS 撤销还原先前内容而非删除。
+/// Undo action (RIL-018): carried explicitly, no "reverse inference". All idempotent -- a
+/// missing target counts as already undone (ENOENT/EEXIST tolerated); DNS undo restores the
+/// previous content rather than deleting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InverseChange {
-    /// 移除本实例添加的路由（幂等：路由不存在视为已撤销）
+    /// Remove a route added by this instance (idempotent: a missing route counts as already
+    /// undone)
     RemoveRoute {
-        /// 目的网段（CIDR）
+        /// Destination network (CIDR)
         destination: String,
-        /// 接口
+        /// Interface
         interface: String,
     },
-    /// 还原先前 DNS 配置内容（**还原而非删除**；None = 启用前无自定义
-    /// 配置，还原系统默认行为）
+    /// Restore the previous DNS config content (**restore, not delete**; None = no custom
+    /// config existed before enabling, restore system default behavior)
     RestoreDns {
-        /// 先前内容（启用前快照）
+        /// Previous content (snapshot taken before enabling)
         previous_content: Option<String>,
     },
-    /// 删除本实例添加的防火墙规则（幂等：规则不存在视为已撤销）
+    /// Delete a firewall rule added by this instance (idempotent: a missing rule counts as
+    /// already undone)
     DeleteFirewallRule {
-        /// 规则描述（执行方按其定位规则）
+        /// Rule description (the executor locates the rule by it)
         rule: String,
     },
-    /// 移除本实例添加的策略路由规则（fwmark → 表）
+    /// Remove a policy routing rule added by this instance (fwmark -> table)
     RemoveFwmarkRule {
-        /// 防火墙标记
+        /// Firewall mark
         mark: u32,
-        /// 策略路由表
+        /// Policy routing table
         table: u32,
     },
-    /// 恢复接口先前状态（本实例拉起的接口恢复 down；先前已 up 的接口
-    /// 不在此列——那类登记为 PreExisting）
+    /// Restore the previous link state (an interface brought up by this instance goes back
+    /// down; interfaces already up before are not covered here -- those are registered as
+    /// PreExisting)
     RestoreLinkState {
-        /// 接口名
+        /// Interface name
         interface: String,
     },
 }
 
-/// 副作用日志条目（RIL-018）：单调序号 + 系统面 + 所有权 + 人读描述 +
-/// 可选撤销动作（`PreExisting` 恒无撤销动作）。
+/// Side-effect journal entry (RIL-018): monotonic sequence + system plane + ownership +
+/// human-readable description + optional undo action (`PreExisting` never carries one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeEntry {
-    /// 日志内单调递增序号
+    /// Monotonically increasing sequence within the journal
     pub id: u64,
-    /// 系统面
+    /// System plane
     pub area: SystemArea,
-    /// 所有权
+    /// Ownership
     pub ownership: Ownership,
-    /// 所有者标识（Owned 条目为实例标识；PreExisting 条目为空串）
+    /// Owner identity (instance identity for Owned entries; empty string for PreExisting)
     pub owner: String,
-    /// 人读描述（如 `route 10.7.0.0/24 dev rillane0`）
+    /// Human-readable description (e.g. `route 10.7.0.0/24 dev rillane0`)
     pub description: String,
-    /// 撤销动作（仅 Owned 条目携带；PreExisting 恒 None）
+    /// Undo action (carried only by Owned entries; always None for PreExisting)
     pub inverse: Option<InverseChange>,
 }
 
-/// 副作用契约错误（RIL-018）：文案可演进，`code()` 恒定。
+/// Side-effect contract errors (RIL-018): wording may evolve, `code()` stays stable.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SideEffectError {
-    /// 试图撤销非本实例所有（他人 Owned 或 PreExisting）的条目
-    #[error("{CODE_SIDE_EFFECT_FOREIGN}: 条目 {id} 不属于当前实例（owner: {owner:?}），拒绝撤销")]
+    /// Attempted to undo an entry not owned by this instance (someone else's Owned or
+    /// PreExisting)
+    #[error("{CODE_SIDE_EFFECT_FOREIGN}: entry {id} does not belong to the current instance (owner: {owner:?}), refusing to undo")]
     ForeignEntry {
-        /// 条目序号
+        /// Entry sequence number
         id: u64,
-        /// 条目实际 owner（PreExisting 为空串）
+        /// The entry's actual owner (empty string for PreExisting)
         owner: String,
     },
-    /// 日志中不存在该条目
-    #[error("{CODE_SIDE_EFFECT_UNKNOWN}: 条目 {id} 不在变更日志中")]
+    /// The entry does not exist in the journal
+    #[error("{CODE_SIDE_EFFECT_UNKNOWN}: entry {id} is not in the change journal")]
     UnknownEntry {
-        /// 条目序号
+        /// Entry sequence number
         id: u64,
     },
 }
 
 impl SideEffectError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing name)
     pub fn code(&self) -> &'static str {
         match self {
             SideEffectError::ForeignEntry { .. } => CODE_SIDE_EFFECT_FOREIGN,
@@ -132,9 +142,10 @@ impl SideEffectError {
     }
 }
 
-/// 系统副作用变更日志（RIL-018）：apply 成功一步、记一步；失败步骤
-/// 从不入日志。撤销计划 = 本实例 Owned 条目逆序——任一步失败时回放
-/// 该计划即「只撤销本实例修改」；PreExisting 与他人条目从不出现。
+/// System side-effect change journal (RIL-018): one successfully applied step, one journaled
+/// entry; failed steps never enter the journal. The rollback plan = this instance's Owned
+/// entries in reverse -- replaying that plan when any step fails means "undo only this
+/// instance's modifications"; PreExisting and others' entries never appear.
 #[derive(Debug, Clone, Default)]
 pub struct SideEffectJournal {
     entries: Vec<ChangeEntry>,
@@ -142,12 +153,12 @@ pub struct SideEffectJournal {
 }
 
 impl SideEffectJournal {
-    /// 空日志
+    /// Empty journal
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 登记启动前已存在的系统配置（审计足迹，永不撤销）
+    /// Registers system config that existed before startup (audit footprint, never undone)
     pub fn record_pre_existing(&mut self, area: SystemArea, description: impl Into<String>) -> u64 {
         let id = self.take_id();
         self.entries.push(ChangeEntry {
@@ -161,7 +172,8 @@ impl SideEffectJournal {
         id
     }
 
-    /// 登记本实例已成功应用的变更（apply 成功后调用——失败步骤不入日志）
+    /// Registers a change this instance applied successfully (called after a successful apply
+    /// -- failed steps do not enter the journal)
     pub fn record_owned(
         &mut self,
         area: SystemArea,
@@ -181,29 +193,30 @@ impl SideEffectJournal {
         id
     }
 
-    /// 全部条目（含 PreExisting——审计可见）
+    /// All entries (including PreExisting -- visible to audit)
     pub fn entries(&self) -> &[ChangeEntry] {
         &self.entries
     }
 
-    /// 条目数
+    /// Entry count
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// 日志是否为空
+    /// Whether the journal is empty
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// 按序号查找条目
+    /// Looks up an entry by sequence number
     pub fn get(&self, id: u64) -> Option<&ChangeEntry> {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
-    /// 撤销计划：`owner` 实例的 Owned 条目**逆序**（后进先撤销——依赖
-    /// 顺序安全，如先删策略规则再删其指向的表路由）。PreExisting 与
-    /// 他人条目从不出现（验收「已有系统配置不被误删」）。
+    /// Rollback plan: the `owner` instance's Owned entries **in reverse** (last applied,
+    /// first undone -- safe for dependency order, e.g. delete a policy rule before deleting
+    /// the table route it points to). PreExisting and others' entries never appear
+    /// (acceptance: "existing system config is never wrongly deleted").
     pub fn rollback_plan(&self, owner: &str) -> Vec<InverseChange> {
         self.entries
             .iter()
@@ -213,8 +226,9 @@ impl SideEffectJournal {
             .collect()
     }
 
-    /// 单条撤销动作（幂等执行语义由执行方落实）：仅条目所有者本人
-    /// 可撤销；PreExisting 或他人条目返回 [`SideEffectError::ForeignEntry`]。
+    /// Single-entry undo action (idempotent execution semantics are the executor's
+    /// responsibility): only the entry's own owner may undo it; PreExisting or others' entries
+    /// return [`SideEffectError::ForeignEntry`].
     pub fn undo_entry(&self, id: u64, owner: &str) -> Result<InverseChange, SideEffectError> {
         let entry = self.get(id).ok_or(SideEffectError::UnknownEntry { id })?;
         if entry.ownership != Ownership::Owned || entry.owner != owner {
@@ -289,17 +303,20 @@ mod tests {
                 },
                 owned_route("10.7.0.0/24"),
             ],
-            "撤销计划 = Owned 逆序，PreExisting 不出现"
+            "rollback plan = Owned in reverse; PreExisting never appears"
         );
 
-        // 日志条目序号单调，PreExisting 无撤销动作
+        // Journal entry ids are monotonic; PreExisting has no undo action
         let ids: Vec<u64> = journal.entries().iter().map(|e| e.id).collect();
         let mut sorted = ids.clone();
         sorted.sort();
-        assert_eq!(ids, sorted, "序号单调");
+        assert_eq!(ids, sorted, "ids are monotonic");
         for entry in journal.entries() {
             if entry.ownership == Ownership::PreExisting {
-                assert!(entry.inverse.is_none(), "PreExisting 恒无撤销动作");
+                assert!(
+                    entry.inverse.is_none(),
+                    "PreExisting never has an undo action"
+                );
             }
         }
     }
@@ -311,17 +328,17 @@ mod tests {
 
         let err = journal
             .undo_entry(id, "instance-a")
-            .expect_err("PreExisting 拒绝撤销");
+            .expect_err("PreExisting refuses undo");
         assert_eq!(err.code(), CODE_SIDE_EFFECT_FOREIGN);
         match err {
             SideEffectError::ForeignEntry { owner, .. } => {
-                assert_eq!(owner, "", "PreExisting owner 为空串");
+                assert_eq!(owner, "", "PreExisting owner is the empty string");
             }
-            other => panic!("应为 ForeignEntry，实际 {other:?}"),
+            other => panic!("expected ForeignEntry, got {other:?}"),
         }
         assert!(
             journal.rollback_plan("instance-a").is_empty(),
-            "撤销计划不包含 PreExisting"
+            "rollback plan must not contain PreExisting"
         );
     }
 
@@ -344,15 +361,16 @@ mod tests {
             },
         );
 
-        // instance-a 的撤销计划不含 instance-b 的条目（验收：只撤销本实例修改）
+        // instance-a's rollback plan excludes instance-b's entries (acceptance: undo only this
+        // instance's modifications)
         let plan = journal.rollback_plan("instance-a");
         assert_eq!(plan, vec![owned_route("10.7.0.1/24")]);
 
-        // 越权撤销他人条目 → 稳定码拒绝
+        // Undoing someone else's entry out of scope -> refused with a stable code
         let err = journal.undo_entry(b_id, "instance-a").unwrap_err();
         assert_eq!(err.code(), CODE_SIDE_EFFECT_FOREIGN);
 
-        // 所有者本人可撤销
+        // The owner itself may undo
         let inverse = journal.undo_entry(b_id, "instance-b").unwrap();
         assert_eq!(
             inverse,
@@ -362,14 +380,14 @@ mod tests {
             }
         );
 
-        // 未知条目 → 稳定码
+        // Unknown entry -> stable code
         let err = journal.undo_entry(999, "instance-a").unwrap_err();
         assert_eq!(err.code(), CODE_SIDE_EFFECT_UNKNOWN);
     }
 
     #[test]
     fn failed_step_rolls_back_only_applied() {
-        // 模拟 apply 序列：step1 成功、step2 成功、step3 失败（从未入日志）
+        // Simulated apply sequence: step1 succeeds, step2 succeeds, step3 fails (never journaled)
         let mut journal = SideEffectJournal::new();
         journal.record_pre_existing(SystemArea::Route, "default via 192.168.1.1 dev eth0");
         let _step1 = journal.record_owned(
@@ -387,10 +405,10 @@ mod tests {
                 table: 518,
             },
         );
-        // step3 失败：不调用 record_owned——日志中无该步骤
-        assert_eq!(journal.len(), 3, "失败步骤不入日志");
+        // step3 failed: record_owned was not called -- the journal has no such step
+        assert_eq!(journal.len(), 3, "failed steps do not enter the journal");
 
-        // 失败后的回滚计划：只含已成功的本实例条目，逆序
+        // Rollback plan after the failure: only this instance's succeeded entries, in reverse
         let plan = journal.rollback_plan("instance-a");
         assert_eq!(
             plan,
@@ -401,13 +419,13 @@ mod tests {
                 },
                 owned_route("10.7.0.0/24"),
             ],
-            "任一步失败只撤销本实例已应用条目"
+            "any failing step undoes only this instance's applied entries"
         );
         assert!(
             !plan
                 .iter()
                 .any(|inverse| matches!(inverse, InverseChange::RestoreLinkState { .. })),
-            "未执行步骤的撤销动作不存在"
+            "no undo action exists for steps that never ran"
         );
     }
 
@@ -422,7 +440,7 @@ mod tests {
                 previous_content: Some("nameserver 192.168.1.1\n".to_string()),
             },
         );
-        // 启用前无自定义 DNS：还原为系统默认行为（None），而非删除文件
+        // No custom DNS before enabling: restore system default behavior (None), not delete the file
         journal.record_owned(
             SystemArea::Dns,
             "instance-a",
@@ -434,7 +452,7 @@ mod tests {
 
         let plan = journal.rollback_plan("instance-a");
         assert_eq!(plan.len(), 2);
-        // 撤销计划逆序：后记录的（previous_content: None）先撤销
+        // Rollback plan is reversed: the later-recorded entry (previous_content: None) undoes first
         assert!(matches!(
             &plan[0],
             InverseChange::RestoreDns {

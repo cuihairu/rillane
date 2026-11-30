@@ -1,17 +1,25 @@
-//! RIL-035 Windows 服务与退出恢复——真机验收探针。
+//! RIL-035 Windows service and exit recovery — real-machine acceptance
+//! probe.
 //!
-//! 两条模式（同一二进制，服务以 ImagePath 尾参 `svc` 启动）：
-//! - **`svc`**（SCM 启动路径，ImagePath=`"…\probe.exe" svc`）：服务主体
-//!   ——`recover_windows` 先行（崩溃残留先撤），随后按 `ServiceRun.args`
-//!   判定两态：带 `apply-route <dest> <mask> <gw> <metric> <ifidx>` →
-//!   记账式装路由；**SCM 崩溃自动重启不带参 → 纯恢复态**（这就是「服务
-//!   崩溃→SCM 重启→无参恢复」闭环）。
-//! - **默认**（管理员会话编排）：P0 净场 → P1 SCM 安装 → P2 Wintun 适配器
-//!   → P3 崩溃-恢复 → P4 停止-卸载 → P5 切网重放 → P6 驱动依赖 → P7 清理。
+//! Two modes (one binary, the service starts with the ImagePath trailing
+//! argument `svc`):
+//! - **`svc`** (SCM startup path, ImagePath=`"…\probe.exe" svc`): the
+//!   service body — `recover_windows` first (crash residue removed first),
+//!   then two states determined by `ServiceRun.args`: with
+//!   `apply-route <dest> <mask> <gw> <metric> <ifidx>` → journaled route
+//!   installation; **an SCM crash auto-restart passes no arguments → pure
+//!   recovery state** (this is the "service crash → SCM restart →
+//!   argument-less recovery" closed loop).
+//! - **Default** (administrator session orchestration): P0 clean baseline
+//!   → P1 SCM install → P2 Wintun adapter → P3 crash-recovery → P4
+//!   stop-uninstall → P5 network-switch replay → P6 driver dependency →
+//!   P7 cleanup.
 //!
-//! 真机纪律（同 RIL-033/034）：任何 FFI 面手写必真机验证；进程清除按
-//! PID 不用映像名（服务进程自身即 probe.exe，`taskkill /IM` 会误杀）；
-//! 路由/地址/适配器/服务全部幂等清理，不遗留。
+//! Real-machine discipline (same as RIL-033/034): any hand-written FFI
+//! surface must be verified on real hardware; kill processes by PID, not
+//! image name (the service process is itself probe.exe, `taskkill /IM`
+//! would kill the wrong process); routes/addresses/adapters/services are
+//! all cleaned up idempotently with no residue.
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports, unused_variables))]
 
@@ -19,7 +27,7 @@ fn main() {
     #[cfg(windows)]
     probe::main();
     #[cfg(not(windows))]
-    eprintln!("win_service_probe: 仅 Windows 目标可用（本平台无 SCM/Wintun 面）");
+    eprintln!("win_service_probe: Windows targets only (this platform has no SCM/Wintun surface)");
 }
 
 #[cfg(windows)]
@@ -45,7 +53,7 @@ mod probe {
     const SVC_LOG: &str = "C:\\ProgramData\\ril035\\svc.log";
     const ADAPTER: &str = "ril035-probe";
     const ADAPTER_IP: &str = "198.51.100.1";
-    const ADAPTER_MASK: &str = "255.255.255.255"; // /32 点对点（RIL-033 同形）
+    const ADAPTER_MASK: &str = "255.255.255.255"; // /32 point-to-point (same shape as RIL-033)
     const CAPTURE_NET: &str = "198.51.100.0";
     const CAPTURE_MASK: &str = "255.255.255.0";
     const ROUTE_METRIC: u32 = 9999;
@@ -60,7 +68,7 @@ mod probe {
         );
         sections()
             .lock()
-            .expect("汇总锁")
+            .expect("summary lock")
             .push((section.to_string(), ok));
         let _ = std::io::stdout().flush();
     }
@@ -125,8 +133,9 @@ mod probe {
         None
     }
 
-    /// route print -4 是否存在捕获网段路由行（目的+掩码双列匹配；
-    /// RIL-033 同口径——真机 route 表文本形状已实证）
+    /// Whether a capture subnet route row exists in route print -4
+    /// (destination+mask dual-column match; same criterion as RIL-033 —
+    /// the real-machine route table text shape is already verified)
     fn route_present() -> bool {
         let Ok(text) = run(&["route", "print", "-4"]) else {
             return false;
@@ -137,8 +146,9 @@ mod probe {
         })
     }
 
-    /// WintunDeleteDriverW（卸载适配器；wintun.dll 动态解析，缺失=静默
-    /// ——RIL-033 实证 CloseAdapter 即移除，此为硬崩残留的兜底面）
+    /// WintunDeleteDriverW (uninstall adapter; wintun.dll resolved
+    /// dynamically, missing = silent — RIL-033 proved CloseAdapter
+    /// removes it, this is the fallback for hard-crash residue)
     fn delete_wintun_adapter(name: &str) {
         use std::ffi::c_void;
         #[link(name = "kernel32")]
@@ -172,7 +182,7 @@ mod probe {
     }
 
     // ------------------------------------------------------------------
-    // 服务主体（svc 模式）
+    // Service body (svc mode)
     // ------------------------------------------------------------------
     fn svc_body() -> impl FnOnce(&ServiceRun) + Send {
         move |run: &ServiceRun| {
@@ -180,7 +190,8 @@ mod probe {
             slog(&format!("SVC START args={:?}", run.args));
             let journal = CrashJournal::open(JOURNAL_PATH);
             let exec = win_step_executor();
-            // 1) 恢复先行（两态通用：崩溃残留/上次未清先撤）
+            // 1) Recovery first (common to both states: remove crash
+            // residue / anything left over from last time)
             match recover_windows(&journal, &exec) {
                 Ok(r) => slog(&format!(
                     "SVC RECOVER undone={} already_gone={} failed={} snapshots_restored={} snapshots_skipped={}",
@@ -219,14 +230,15 @@ mod probe {
     }
 
     // ------------------------------------------------------------------
-    // 编排主序（默认模式）
+    // Orchestration main sequence (default mode)
     // ------------------------------------------------------------------
     fn orchestrator() -> Result<(), String> {
         let _ = std::fs::create_dir_all(DATA_DIR);
         let journal = CrashJournal::open(JOURNAL_PATH);
         let exec = win_step_executor();
 
-        // ---------- P0 基线净场（前次残留幂等清） ----------
+        // ---------- P0 clean baseline (previous residue removed
+        // idempotently) ----------
         if let Ok(scm) = ScmClient::open() {
             if let Ok(svc) = scm.open_service(SVC_NAME) {
                 let _ = svc.stop();
@@ -270,7 +282,8 @@ mod probe {
             ),
         );
 
-        // ---------- P1 SCM 安装（服务 + 崩溃自动重启动作） ----------
+        // ---------- P1 SCM install (service + crash auto-restart
+        // action) ----------
         let scm = ScmClient::open()?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let bin_path = format!("\"{}\" svc", exe.display());
@@ -286,7 +299,8 @@ mod probe {
             ),
         );
 
-        // ---------- P2 Wintun 适配器（隔离捕获面，不触真实网络） ----------
+        // ---------- P2 Wintun adapter (isolated capture surface, real
+        // network untouched) ----------
         let api = Arc::new(
             WintunApi::load(&format!("{}\\wintun.dll", exe_dir())).map_err(|e| e.to_string())?,
         );
@@ -306,9 +320,11 @@ mod probe {
         ]);
         let luid_if = device.if_index();
         let if_index = adapter_if_index(ADAPTER).unwrap_or(luid_if);
-        // 会话把适配器置 connected（on-link 网关可达→路由 active 可见）；
-        // 无会话时适配器 disconnected，route add 仍成功但 route print 不见
-        // （RIL-033 同口径：先会话后路由）。_session 持有至 P7 收尾。
+        // The session puts the adapter in connected state (on-link gateway
+        // reachable → the route is visibly active); without a session the
+        // adapter is disconnected, route add still succeeds but route
+        // print does not show it (same criterion as RIL-033: session
+        // first, then route). _session is held until P7 wraps up.
         let _session = device
             .start_session(0x40000)
             .map_err(|e| format!("P2 session: {e}"))?;
@@ -323,7 +339,7 @@ mod probe {
             ),
         );
 
-        // ---------- P3 服务崩溃 → SCM 自动重启 → 无参恢复 ----------
+        // ---------- P3 service crash → SCM auto restart → argument-less recovery ----------
         let ifs = if_index.to_string();
         svc.start(&[
             "apply-route",
@@ -338,20 +354,22 @@ mod probe {
                 .map(|s| s == SERVICE_RUNNING)
                 .unwrap_or(false)
         });
-        // RUNNING 先于 body 置位（SCM 常规：快报 RUNNING 再干活）→ 检查
-        // 路由须轮询，不瞬时断言（否则抢跑 body 的 route add）
+        // RUNNING is set before the body (standard SCM behavior: report
+        // RUNNING quickly, then work) → the route check must poll, not
+        // assert instantly (otherwise it races the body's route add)
         let route_up = poll_until(15, || route_present());
         let journaled = journal.pending().entries.len() == 1;
         let sp = svc.query_status_process()?;
         let svc_pid = sp.process_id;
-        // 崩溃：按 PID 杀（勿用 /IM——服务自身就是 probe.exe）
+        // Crash: kill by PID (not /IM — the service is itself probe.exe)
         let kill = run(&["taskkill", "/F", "/PID", &svc_pid.to_string()]);
         let restarted = poll_until(40, || {
             svc.query_status_process()
                 .map(|s| s.base.current_state == SERVICE_RUNNING && s.process_id != svc_pid)
                 .unwrap_or(false)
         });
-        // SCM 重启不带参 → 纯恢复 → 路由被撤销
+        // SCM restart with no arguments → pure recovery → the route is
+        // undone
         let recovered = poll_until(40, || !route_present());
         let log_text = std::fs::read_to_string(SVC_LOG).unwrap_or_default();
         let log_recover = log_text.contains("SVC RECOVER")
@@ -365,7 +383,8 @@ mod probe {
             ),
         );
 
-        // ---------- P4 停止 → 卸载（服务 + 路由 + 账本全清） ----------
+        // ---------- P4 stop → uninstall (service + route + ledger all
+        // cleared) ----------
         let stop = svc.stop();
         let stopped = poll_until(15, || {
             svc.query_state()
@@ -391,7 +410,7 @@ mod probe {
             ),
         );
 
-        // ---------- P5 切网：路由丢失 → 事件重放恢复 ----------
+        // ---------- P5 network switch: route loss → event replay recovery ----------
         let step = WinAppliedStep::RouteAdded {
             destination: CAPTURE_NET.into(),
             mask: CAPTURE_MASK.into(),
@@ -403,9 +422,9 @@ mod probe {
         journal
             .append_route_step(&step.argv().join(" "))
             .map_err(|e| e.to_string())?;
-        exec(&step.argv()).map_err(|e| e.to_string())?; // 在位
+        exec(&step.argv()).map_err(|e| e.to_string())?; // in place
         let up1 = poll_until(15, || route_present());
-        // 模拟切网丢路由（route delete）
+        // Simulate the network switch dropping the route (route delete)
         let _ = exec(&[
             "route".into(),
             "delete".into(),
@@ -416,7 +435,8 @@ mod probe {
             ifs.clone(),
         ]);
         let gone_after_loss = !route_present();
-        // 出口恢复事件 → 幂等重放（DNS 形状跳过语义由 OS-free 单测覆盖）
+        // Egress restored event → idempotent replay (the DNS-shape skip
+        // semantics are covered by the OS-free unit test)
         let action = handle_network_event_windows(
             &journal,
             &exec,
@@ -442,7 +462,8 @@ mod probe {
             ),
         );
 
-        // ---------- P6 驱动依赖（wintun 已装载 = 依赖在位） ----------
+        // ---------- P6 driver dependency (wintun loaded = dependency in
+        // place) ----------
         let ver = api.running_driver_version();
         let driver_ok = ver != 0;
         let wintun_svc = run(&["sc", "query", "wintun"]).is_ok();
@@ -450,11 +471,11 @@ mod probe {
             "P6-DRIVERS",
             driver_ok,
             &format!(
-                "running_driver_version=0x{ver:08X} (0.14 风格编码) sc_query_wintun={wintun_svc} signature=见 run.ps1 Get-AuthenticodeSignature"
+                "running_driver_version=0x{ver:08X} (0.14-style encoding) sc_query_wintun={wintun_svc} signature=see run.ps1 Get-AuthenticodeSignature"
             ),
         );
 
-        // ---------- P7 卸载清理（幂等、不遗留） ----------
+        // ---------- P7 uninstall cleanup (idempotent, no residue) ----------
         let _ = exec(&[
             "route".into(),
             "delete".into(),
@@ -471,8 +492,8 @@ mod probe {
             &format!("name={ADAPTER}"),
             &format!("addr={ADAPTER_IP}"),
         ]);
-        drop(_session); // EndSession（先断会话再关适配器，RIL-033 次序）
-        drop(device); // CloseAdapter → 适配器移除（RIL-033 实证）
+        drop(_session); // EndSession (end the session before closing the adapter, RIL-033 order)
+        drop(device); // CloseAdapter → adapter removed (proven in RIL-033)
         let adapter_gone = poll_until(15, || if_index_os().is_none());
         let _ = journal.clear();
         let p7_ok = adapter_gone && !route_present() && !service_exists_quiet();
@@ -494,19 +515,21 @@ mod probe {
         let is_svc = std::env::args().any(|a| a == "svc");
         if is_svc {
             match run_service(SVC_NAME, Box::new(svc_body())) {
-                Ok(()) => eprintln!("win_service_probe svc: dispatcher 正常返回（已停止）"),
+                Ok(()) => {
+                    eprintln!("win_service_probe svc: dispatcher returned normally (stopped)")
+                }
                 Err(e) => {
-                    eprintln!("win_service_probe svc: run_service 失败: {e}");
+                    eprintln!("win_service_probe svc: run_service failed: {e}");
                     std::process::exit(2);
                 }
             }
             return;
         }
         let result = orchestrator();
-        let s = sections().lock().expect("汇总锁");
+        let s = sections().lock().expect("summary lock");
         let all_ok = !s.is_empty() && s.iter().all(|(_, ok)| *ok);
         if let Err(e) = &result {
-            eprintln!("win_service_probe orchestrator 错误: {e}");
+            eprintln!("win_service_probe orchestrator error: {e}");
         }
         let detail = if all_ok {
             format!("all sections passed ({} sections)", s.len())

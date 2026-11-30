@@ -1,35 +1,42 @@
-//! Linux 本机身份真实实现（RIL-030）：/proc/net/{tcp,tcp6,udp,udp6}
-//! 四元组→inode，/proc/<pid>/fd socket 链接 inode→pid，
-//! /proc/<pid>/{stat,comm,exe,status} → [`ProcessIdentity`]。
+//! Linux local process identity real implementation (RIL-030): /proc/net/{tcp,tcp6,udp,udp6}
+//! 4-tuple -> inode, /proc/<pid>/fd socket link inode -> pid,
+//! /proc/<pid>/{stat,comm,exe,status} -> [`ProcessIdentity`].
 //!
-//! 边界（验收口径）：
-//! - **namespace 边界**：`/proc/net` 是按网络命名空间挂载的视图——
-//!   本解析器只见**当前 netns** 的 socket；其它 netns 的连接查不到，
-//!   如实返回 `Unknown(NotFound)`，不伪造。PID 命名空间同理：只扫描
-//!   可见的 pid 目录，看不到就查不到。
-//! - **权限边界**：`hidepid` 挂载或他人进程的 fd 目录不可列时记录
-//!   「权限盲区」——盲区落在本次查询路径上（fd 扫描没能穷尽全部
-//!   进程）且未命中时，返回 `Unknown(PermissionDenied)` 而**不是
-//!   NotFound**：分不清「不存在」和「看不见」时按看不见报，绝不
-//!   伪造身份。exe readlink 受 ptrace_scope 限制读不到时按契约给
-//!   `executable_path: None`（不以 comm 短名冒充完整路径），其余可
-//!   验证字段照常返回——`started_at`（stat+btime）是 Known 的硬性
-//!   要求，缺启动身份就不判 Known（PID 复用不误归因）。
-//! - **有界缓存**：[`ProcOwnerResolver`] 内置按 ConnectionKey 的
-//!   TTL+容量双界缓存（缺省 1s / 1024 条，满按最旧时间戳驱逐）。
-//!   缓存键是全量四元组+协议；过期即重查——端口被新进程复用后最迟
-//!   一个 TTL 内旧身份失效，不跨复用期误归因。
-//! - **截止时间**：解析入口、逐表文件、逐 pid 目录、身份读取前都查
-//!   `deadline`，超时立即 `Unknown(DeadlineExceeded)`，不无限等。
+//! Boundaries (acceptance scheme):
+//! - **namespace boundary**: `/proc/net` is a view mounted per network namespace --
+//!   this resolver only sees sockets in the **current netns**; connections in other
+//!   netns are unresolvable, honestly returning `Unknown(NotFound)`, never fabricated.
+//!   The same holds for the PID namespace: only visible pid directories are scanned,
+//!   what cannot be seen cannot be found.
+//! - **permission boundary**: when `hidepid` mounts or other users' fd directories are
+//!   unlistable, a "permission blind spot" is recorded -- if the blind spot falls on
+//!   this query's path (the fd scan could not enumerate all processes) and the lookup
+//!   misses, return `Unknown(PermissionDenied)` rather than **NotFound**: when
+//!   "does not exist" and "cannot see" are indistinguishable, report as invisible and
+//!   never fabricate identity. When exe readlink is blocked by ptrace_scope, the
+//!   contract gives `executable_path: None` (the short comm name does not masquerade
+//!   as the full path), while the other verifiable fields are returned as usual --
+//!   `started_at` (stat+btime) is a hard requirement for Known; without start identity
+//!   do not judge Known (PID reuse must not misattribute).
+//! - **bounded cache**: [`ProcOwnerResolver`] embeds a ConnectionKey-keyed cache
+//!   bounded by both TTL and capacity (default 1s / 1024 entries, oldest-stamp eviction
+//!   when full). The cache key is the full 4-tuple + protocol; expiry means re-query --
+//!   after a port is reused by a new process, the old identity becomes stale within at
+//!   most one TTL, no misattribution across reuse periods.
+//! - **deadline**: the resolve entry, per-table file, per-pid directory, and identity
+//!   read all check `deadline`; on timeout immediately `Unknown(DeadlineExceeded)`,
+//!   never wait forever.
 //!
-//! fork 共享 socket 说明：多进程共享同一 inode（fork 后未关）时，
-//! 归因到其中之一都是真 owner——本实现取扫描序首见者；不做跨进程
-//! 合谋判定（超出契约面）。未 connect 的 UDP 在表里只有一行通配
-//! 远端，多 socket 绑同一本地地址（SO_REUSEPORT）时取表序首行。
+//! fork-shared socket note: when multiple processes share one inode (not closed after
+//! fork), attributing to any of them is a true owner -- this implementation takes the
+//! first hit in scan order; no cross-process collusion detection (beyond the contract
+//! face). An unconnected UDP row has a wildcard remote; when multiple sockets bind the
+//! same local address (SO_REUSEPORT), the first row in table order wins.
 //!
-//! 测试面：`proc_root` 可注入（假 proc 树）、时钟可注入——全部验收
-//! 项（PID/端口复用、UDP、权限不足、comm 截断、同目标两进程）在假
-//! 树单测钉死；真机 /proc 集成测在 `tests/owner_linux_contract.rs`。
+//! Test face: `proc_root` is injectable (fake proc tree), the clock is injectable --
+//! every acceptance item (PID/port reuse, UDP, permission denied, comm truncation,
+//! two processes to one target) is pinned by fake-tree unit tests; real-machine /proc
+//! integration tests live in `tests/owner_linux_contract.rs`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -44,44 +51,44 @@ use crate::network::owner::{
 };
 use crate::network::ports::TransportProtocol;
 
-/// /proc stat 启动时间的时基：proc(5) 规定 utime/starttime 等
-/// 以 USER_HZ（用户态 ABI 固定 100）为单位，不随内核 HZ 配置变化。
+/// Time base for /proc stat start time: proc(5) specifies utime/starttime etc. are
+/// in USER_HZ units (userland ABI fixed at 100), independent of the kernel HZ setting.
 const USER_HZ: u64 = 100;
 
-/// 内核 comm 可见长度上限：TASK_COMM_LEN=16 含 NUL → 可见 15 字符。
+/// Kernel comm visible length limit: TASK_COMM_LEN=16 including NUL -> 15 visible characters.
 const COMM_MAX: usize = 15;
 
-/// 有界缓存条目：解析结果 + 写入时戳（注入时钟的 Unix 毫秒）。
+/// Bounded cache entry: resolution + write timestamp (Unix ms from the injected clock).
 #[derive(Clone)]
 struct CacheEntry {
     resolution: OwnerResolution,
     stamp_ms: u64,
 }
 
-/// Linux /proc 归属解析器（RIL-030）：实现 [`OwnerResolver`]。
+/// Linux /proc owner resolver (RIL-030): implements [`OwnerResolver`].
 pub struct ProcOwnerResolver {
-    /// /proc 根（真实机为 `/proc`；测试注入假树）
+    /// /proc root (real machine: `/proc`; tests inject a fake tree)
     proc_root: PathBuf,
-    /// 有界缓存：全量 ConnectionKey → 条目（TTL+容量双界）
+    /// Bounded cache: full ConnectionKey -> entry (TTL+capacity double bound)
     cache: Mutex<HashMap<ConnectionKey, CacheEntry>>,
-    /// 缓存条目有效期
+    /// Cache entry validity period
     cache_ttl: Duration,
-    /// 缓存最大条目数（满时按最旧 stamp 驱逐）
+    /// Cache max entries (evict oldest stamp when full)
     cache_capacity: usize,
-    /// fd 扫描权限盲区记录位：本轮扫描有读不到的 /proc/<pid>/fd
-    /// 目录时置位——未命中时 NotFound 升级为 PermissionDenied
+    /// fd-scan permission blind-spot flag: set when this scan hit an unreadable
+    /// /proc/<pid>/fd directory -- upgrades a miss from NotFound to PermissionDenied
     scan_blind: AtomicBool,
-    /// Unix 毫秒时钟（测试注入）
+    /// Unix ms clock (test-injected)
     now_unix_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl ProcOwnerResolver {
-    /// 真实机解析器：/proc + 1s TTL + 1024 条上限。
+    /// Real-machine resolver: /proc + 1s TTL + 1024-entry cap.
     pub fn new() -> Self {
         Self::with_paths(Path::new("/proc"))
     }
 
-    /// 指定 proc 根（测试注入假树）。
+    /// Use the given proc root (tests inject a fake tree).
     pub fn with_paths(proc_root: &Path) -> Self {
         Self {
             proc_root: proc_root.to_path_buf(),
@@ -98,25 +105,26 @@ impl ProcOwnerResolver {
         }
     }
 
-    /// 调整缓存界（TTL、容量；测试用）。
+    /// Adjust cache bounds (TTL, capacity; for tests).
     pub fn with_cache(mut self, ttl: Duration, capacity: usize) -> Self {
         self.cache_ttl = ttl;
         self.cache_capacity = capacity;
         self
     }
 
-    /// 注入时钟（测试用）。
+    /// Inject a clock (for tests).
     pub fn with_now(mut self, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.now_unix_ms = now;
         self
     }
 
-    /// 当前缓存条目数（测试观察有界性用）。
+    /// Current cache entry count (for tests to observe boundedness).
     pub fn cache_len(&self) -> usize {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
     }
 
-    /// 查缓存：新鲜才命中；过期顺手清除（延迟清扫，无独立 GC 任务）。
+    /// Cache lookup: only hits while fresh; purge expired entries opportunistically
+    /// (lazy sweep, no separate GC task).
     fn cache_get(&self, key: &ConnectionKey) -> Option<OwnerResolution> {
         let now_ms = (self.now_unix_ms)();
         let mut cache = self.cache.lock().ok()?;
@@ -130,7 +138,7 @@ impl ProcOwnerResolver {
         None
     }
 
-    /// 回填缓存；容量满驱逐最旧 stamp 条目再插入。
+    /// Fill the cache; evict the oldest-stamp entry when at capacity, then insert.
     fn cache_put(&self, key: ConnectionKey, resolution: OwnerResolution) {
         let Ok(mut cache) = self.cache.lock() else {
             return;
@@ -155,7 +163,8 @@ impl ProcOwnerResolver {
         );
     }
 
-    /// 无缓存解析：四元组→inode → pid → 身份，三段都受 deadline 约束。
+    /// Resolve without cache: 4-tuple -> inode -> pid -> identity, all three stages
+    /// bound by the deadline.
     fn resolve_uncached(&self, key: &ConnectionKey, deadline: Instant) -> OwnerResolution {
         let inode = match self.find_inode(key, deadline) {
             Ok(Some(inode)) => inode,
@@ -165,8 +174,9 @@ impl ProcOwnerResolver {
         let pid = match self.find_pid(inode, deadline) {
             Ok(Some(pid)) => pid,
             Ok(None) => {
-                // 表里有行但 fd 扫不到：要么正在关闭，要么扫描有权限
-                // 盲区——有盲区时如实报 PermissionDenied，不冒充 NotFound。
+                // The table has a row but the fd scan cannot find it: either closing,
+                // or the scan hit a permission blind spot -- report PermissionDenied
+                // honestly when a blind spot exists, not masquerading as NotFound.
                 if self.scan_blind.load(Ordering::Relaxed) {
                     return OwnerResolution::Unknown(UnknownReason::PermissionDenied);
                 }
@@ -179,8 +189,9 @@ impl ProcOwnerResolver {
             Err(IdentityError::Permission) => {
                 OwnerResolution::Unknown(UnknownReason::PermissionDenied)
             }
-            // pid 在 fd 命中与身份读取之间退出，或身份文件损坏——
-            // 按「本次没查到」处理，绝不返回无启动身份的 Known。
+            // pid exited between the fd hit and the identity read, or identity files
+            // corrupted -- treat as "not found this time", never return a Known without
+            // start identity.
             Err(IdentityError::Gone) | Err(IdentityError::Malformed) => {
                 OwnerResolution::Unknown(UnknownReason::NotFound)
             }
@@ -190,9 +201,10 @@ impl ProcOwnerResolver {
         }
     }
 
-    /// 四元组 → socket inode。查 tcp/tcp6/udp/udp6 四表；UDP 精确
-    /// 匹配失败回退「仅本地侧匹配」（未 connect 的 UDP 行远端是通配
-    /// 0.0.0.0:0，应用层键却带真实远端——不能因内核未记录远端就查无）。
+    /// 4-tuple -> socket inode. Queries the tcp/tcp6/udp/udp6 four tables; on UDP exact
+    /// match failure falls back to "local-side-only match" (an unconnected UDP row has a
+    /// wildcard 0.0.0.0:0 remote while the application key carries the real remote --
+    /// must not miss just because the kernel never recorded the remote).
     fn find_inode(&self, key: &ConnectionKey, deadline: Instant) -> Result<Option<u64>, ()> {
         let (tables, transport) = match key.transport {
             TransportProtocol::Tcp => (["tcp", "tcp6"], TransportProtocol::Tcp),
@@ -228,9 +240,10 @@ impl ProcOwnerResolver {
         Ok(udp_local_fallback)
     }
 
-    /// socket inode → pid：扫 /proc/<pid>/fd/*，readlink 出
-    /// `socket:[inode]` 即命中。fd 目录不可列（他人进程/hidepid）置
-    /// 权限盲区位——本次查询的可见性不再完备。
+    /// socket inode -> pid: scan /proc/<pid>/fd/*, hit when readlink yields
+    /// `socket:[inode]`. An unlistable fd directory (other users' processes/hidepid)
+    /// sets the permission blind-spot flag -- this query's visibility is no longer
+    /// complete.
     fn find_pid(&self, inode: u64, deadline: Instant) -> Result<Option<u32>, ()> {
         self.scan_blind.store(false, Ordering::Relaxed);
         let dirs = match fs::read_dir(&self.proc_root) {
@@ -246,10 +259,10 @@ impl ProcOwnerResolver {
                 continue;
             };
             let Ok(pid) = name.parse::<u32>() else {
-                continue; // 非数字目录（acpi/irq/…）不是进程
+                continue; // non-numeric directories (acpi/irq/...) are not processes
             };
             let Ok(fds) = fs::read_dir(dir.path().join("fd")) else {
-                // 权限盲区：这个 pid 可能持有目标 socket，但我们看不见
+                // Permission blind spot: this pid may hold the target socket, but we cannot see it
                 self.scan_blind.store(true, Ordering::Relaxed);
                 continue;
             };
@@ -267,21 +280,22 @@ impl ProcOwnerResolver {
         Ok(None)
     }
 
-    /// pid → 身份。stat+btime 是 Known 硬性要求（启动身份可验证）；
-    /// exe 读不到给 None（不冒充）；comm ≥15 字符标 comm_truncated。
+    /// pid -> identity. stat+btime is a hard requirement for Known (start identity
+    /// verifiable); unreadable exe gives None (no masquerading); comm >=15 chars is
+    /// flagged comm_truncated.
     fn identity_of(&self, pid: u32, deadline: Instant) -> Result<ProcessIdentity, IdentityError> {
         if Instant::now() >= deadline {
             return Err(IdentityError::Deadline);
         }
         let dir = self.proc_root.join(pid.to_string());
-        // 启动身份：stat 字段 22（starttime ticks）+ /proc/stat btime
+        // Start identity: stat field 22 (starttime ticks) + /proc/stat btime
         let stat_raw = fs::read_to_string(dir.join("stat")).map_err(map_identity_err)?;
         let start_ticks = parse_stat_starttime(&stat_raw).ok_or(IdentityError::Malformed)?;
         let btime_sec = self.boottime_unix_sec().ok_or(IdentityError::Malformed)?;
         let started_at_unix_ms = Some(btime_sec * 1000 + start_ticks * 1000 / USER_HZ);
 
-        // comm：/proc/<pid>/comm 优先，stat 括号字段兜底（同受 15 字符
-        // 内核上限约束，截断规则一致）
+        // comm: /proc/<pid>/comm first, stat parenthesized field fallback (both bound
+        // by the 15-character kernel limit, same truncation rule)
         let (comm, truncated) = match fs::read_to_string(dir.join("comm")) {
             Ok(raw) => {
                 let trimmed = raw.trim_end_matches('\n');
@@ -294,13 +308,13 @@ impl ProcOwnerResolver {
             }
         };
 
-        // 完整可执行路径：readlink /proc/<pid>/exe；读不到 = 不可得，
-        // 不以 comm 短名冒充（契约：None 是显式状态）
+        // Full executable path: readlink /proc/<pid>/exe; unreadable = unavailable,
+        // the short comm name does not masquerade (contract: None is an explicit state)
         let executable_path = fs::read_link(dir.join("exe"))
             .ok()
             .and_then(|p| p.into_string().ok());
 
-        // user_id：status Uid 行（真实 uid），读不到按不可得
+        // user_id: the status Uid line (real uid); unreadable counts as unavailable
         let user_id = fs::read_to_string(dir.join("status"))
             .ok()
             .and_then(|raw| parse_status_uid(&raw));
@@ -315,7 +329,7 @@ impl ProcOwnerResolver {
         })
     }
 
-    /// /proc/stat 的 btime（Unix 秒）；假树缺失/损坏返回 None。
+    /// /proc/stat btime (Unix seconds); returns None when missing/corrupt in a fake tree.
     fn boottime_unix_sec(&self) -> Option<u64> {
         let raw = fs::read_to_string(self.proc_root.join("stat")).ok()?;
         for line in raw.lines() {
@@ -339,7 +353,7 @@ impl OwnerResolver for ProcOwnerResolver {
     }
 
     fn resolve(&self, key: &ConnectionKey, deadline: Instant) -> OwnerResolution {
-        // 已过截止：不动缓存不动 IO，立即失败
+        // Past deadline: touch neither cache nor IO, fail immediately
         if Instant::now() >= deadline {
             return OwnerResolution::Unknown(UnknownReason::DeadlineExceeded);
         }
@@ -347,27 +361,28 @@ impl OwnerResolver for ProcOwnerResolver {
             return hit;
         }
         let resolution = self.resolve_uncached(key, deadline);
-        // 全部结果（含 Unknown）都进缓存：同一连接短窗内重复查询不重复
-        // 扫表；Unknown 受同一 TTL 界——连接建立/进程换手最迟 TTL 后
-        // 可查到新状态。
+        // All results (including Unknown) are cached: repeated queries for the same
+        // connection within a short window do not re-scan tables; Unknown is bound by
+        // the same TTL -- new state becomes visible at latest one TTL after the
+        // connection is established / the process changes hands.
         self.cache_put(*key, resolution.clone());
         resolution
     }
 }
 
-// —— 解析纯函数（无 IO，单测直钉字节级语义） ——
+// -- Parsing pure functions (no IO, tests pin byte-level semantics directly) --
 
-/// /proc/net 单行的中立形态。
+/// Neutral form of one /proc/net line.
 struct SockRow {
     local: SocketAddr,
     remote: SocketAddr,
     inode: u64,
 }
 
-/// 解析 /proc/net/{tcp,udp,…} 数据行：
-/// `sl: local_hex:port remote_hex:port st tx:rx tr:when retrnsmt uid timeout inode …`
-/// inode 是第 10 个空白分隔字段（索引 9）。协议由表文件名决定、调用方
-/// 传入（行本身不带）。
+/// Parse /proc/net/{tcp,udp,...} data lines:
+/// `sl: local_hex:port remote_hex:port st tx:rx tr:when retrnsmt uid timeout inode ...`
+/// inode is the 10th whitespace-separated field (index 9). The protocol is decided by
+/// the table filename and passed in by the caller (not present in the line itself).
 fn parse_sock_row(row: &str, transport: TransportProtocol) -> Option<SockRow> {
     let cols: Vec<&str> = row.split_whitespace().collect();
     if cols.len() < 10 {
@@ -378,7 +393,7 @@ fn parse_sock_row(row: &str, transport: TransportProtocol) -> Option<SockRow> {
     let inode = cols[9].parse().ok()?;
     let local = SocketAddr::new(hex_bytes_to_ip(local_hex)?, local_port);
     let remote = SocketAddr::new(hex_bytes_to_ip(remote_hex)?, remote_port);
-    let _ = transport; // 协议已由表名决定，行内无此字段
+    let _ = transport; // protocol decided by table name, absent from the line
     Some(SockRow {
         local,
         remote,
@@ -386,15 +401,15 @@ fn parse_sock_row(row: &str, transport: TransportProtocol) -> Option<SockRow> {
     })
 }
 
-/// `0100007F:D9B7` → (hex 主体, 十六进制端口)。
+/// `0100007F:D9B7` -> (hex body, hex port).
 fn split_hex_addr(field: &str) -> Option<(&str, u16)> {
     let (hex, port) = field.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
     Some((hex, port))
 }
 
-/// 小端十六进制串 → IP。IPv4 长度 8（一个 LE u32）；IPv6 长度 32
-/// （四个 LE u32 依序铺 bytes[0..16]）。其余长度一律 None。
+/// Little-endian hex string -> IP. IPv4 length 8 (one LE u32); IPv6 length 32
+/// (four LE u32s laid into bytes[0..16] in order). Any other length is None.
 fn hex_bytes_to_ip(hex: &str) -> Option<IpAddr> {
     match hex.len() {
         8 => {
@@ -415,16 +430,16 @@ fn hex_bytes_to_ip(hex: &str) -> Option<IpAddr> {
     }
 }
 
-/// /proc/<pid>/stat：首个 `(` 与最后一个 `)` 之间是 comm（可含空格/
-/// 括号）；`) ` 之后 state 是字段 3——starttime（字段 22）即 comm 后
-/// 第 20 个空白字段（0 基索引 19，含 state 本身）。
+/// /proc/<pid>/stat: between the first `(` and the last `)` is comm (may contain
+/// spaces/parentheses); after `) ` state is field 3 -- starttime (field 22) is the
+/// 20th whitespace field after comm (0-based index 19, counting state itself).
 fn parse_stat_starttime(stat: &str) -> Option<u64> {
     let close = stat.rfind(')')?;
     let mut after = stat[close + 1..].split_whitespace();
     after.nth(19)?.parse().ok()
 }
 
-/// stat 括号里的 comm（comm 文件读不到时的兜底）。
+/// comm from the stat parentheses (fallback when the comm file is unreadable).
 fn parse_stat_comm(stat: &str) -> Option<String> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -434,21 +449,21 @@ fn parse_stat_comm(stat: &str) -> Option<String> {
     Some(stat[open + 1..close].to_string())
 }
 
-/// /proc/<pid>/status 的 `Uid:\t<real>\t<effective>\t<saved>\t<fs>` → 真实 uid。
+/// /proc/<pid>/status `Uid:\t<real>\t<effective>\t<saved>\t<fs>` -> real uid.
 fn parse_status_uid(status: &str) -> Option<u32> {
     let line = status.lines().find(|l| l.starts_with("Uid:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// 身份读取失败的细分。
+/// Fine-grained identity read failures.
 enum IdentityError {
-    /// 目录/文件 EACCES（hidepid、他人进程）——权限不足不误归因
+    /// Directory/file EACCES (hidepid, other users' processes) -- permission issues never misattribute
     Permission,
-    /// ENOENT：进程已退出——按本次没查到
+    /// ENOENT: process already exited -- treated as not found this time
     Gone,
-    /// 文件在但内容解析不出——环境损坏，按本次没查到
+    /// File exists but content unparseable -- environment corruption, treated as not found this time
     Malformed,
-    /// 截止时间到
+    /// Deadline reached
     Deadline,
 }
 
@@ -460,14 +475,14 @@ fn map_identity_err(e: std::io::Error) -> IdentityError {
     }
 }
 
-// —— 假 proc 树单测（RIL-030 验收项全部在此钉死） ——
+// -- Fake proc tree unit tests (all RIL-030 acceptance items pinned here) --
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    /// 唯一临时假 proc 根。
+    /// Unique temporary fake proc root.
     fn fake_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ril030-{}-{}-{}",
@@ -487,8 +502,8 @@ mod tests {
         fs::write(path, content).unwrap();
     }
 
-    /// /proc/<pid>/stat 行：`)` 后 state(字段3) 起 19 个字段到
-    /// itrealvalue(字段21)，starttime 是字段 22。
+    /// /proc/<pid>/stat line: from state(field 3) after `)`, 19 fields up to
+    /// itrealvalue(field 21); starttime is field 22.
     fn stat_line(comm: &str, start_ticks: u64) -> String {
         format!("123 ({comm}) S {}{start_ticks} 0 0 0 0\n", "0 ".repeat(18))
     }
@@ -519,7 +534,7 @@ mod tests {
         );
     }
 
-    /// 表行：小端十六进制地址。
+    /// Table row: little-endian hex addresses.
     fn sock_row(local_hex_port: &str, remote_hex_port: &str, inode: u64) -> String {
         format!(
             "   0: {local_hex_port} {remote_hex_port} 01 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 ffff0000 100 0 0 10 0\n"
@@ -557,7 +572,7 @@ mod tests {
         )
     }
 
-    /// 固定毫秒时钟。
+    /// Fixed millisecond clock.
     fn fixed_clock(
         start_ms: u64,
     ) -> (
@@ -576,7 +591,7 @@ mod tests {
 
     #[test]
     fn hex_row_parsing_is_little_endian() {
-        // 0100007F 小端 u32 → 7F 00 00 01 → 127.0.0.1；端口十六进制直读
+        // 0100007F little-endian u32 -> 7F 00 00 01 -> 127.0.0.1; port read directly as hex
         let row = parse_sock_row(
             &sock_row("0100007F:D9B7", "01020304:01BB", 1)[..],
             TransportProtocol::Tcp,
@@ -586,7 +601,7 @@ mod tests {
         assert_eq!(row.remote, "4.3.2.1:443".parse::<SocketAddr>().unwrap());
         assert_eq!(row.inode, 1);
 
-        // IPv6：四组 LE u32 铺 16 字节——00000000000000000000000001000000 = ::1
+        // IPv6: four LE u32 groups laid into 16 bytes -- 00000000000000000000000001000000 = ::1
         let v6 = parse_sock_row(
             "   0: 00000000000000000000000001000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 99 1",
             TransportProtocol::Tcp,
@@ -595,7 +610,7 @@ mod tests {
         assert_eq!(v6.local, "[::1]:22".parse::<SocketAddr>().unwrap());
         assert_eq!(v6.inode, 99);
 
-        // 坏行：字段不足 / 非十六进制——None 不猜
+        // Bad rows: too few fields / non-hex -- None, no guessing
         assert!(parse_sock_row("  0: 0100007F 0A", TransportProtocol::Tcp).is_none());
         assert!(parse_sock_row(
             "xx: zz:00 zz:00 01 0 0 0 0 notanumber 1",
@@ -620,7 +635,7 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         );
         let OwnerResolution::Known(identity) = out else {
-            panic!("tcp 应查到 Known，实际 {out:?}");
+            panic!("tcp expected Known, got {out:?}");
         };
         assert_eq!(identity.pid, 4242);
         // btime*1000 + ticks*1000/USER_HZ = 1700000000000 + 500*10
@@ -639,7 +654,7 @@ mod tests {
     fn udp_unconnected_wildcard_remote_matches() {
         let root = fake_root("udp-wild");
         write_btime(&root, 1_700_000_000);
-        // 未 connect 的 UDP 行：远端通配 0.0.0.0:0
+        // Unconnected UDP row: wildcard remote 0.0.0.0:0
         write_net_table(
             &root,
             "udp",
@@ -647,13 +662,13 @@ mod tests {
         );
         write_proc_pid(&root, 999, &[77], 10, "quicgame", "/opt/games/quicgame");
         let resolver = ProcOwnerResolver::with_paths(&root);
-        // 应用层键带真实远端——回退仅本地匹配仍要查到
+        // Application-layer key carries a real remote -- local-only fallback must still resolve
         let out = resolver.resolve(
             &key_udp(5362, "8.8.8.8:53"),
             Instant::now() + Duration::from_secs(5),
         );
         let OwnerResolution::Known(identity) = out else {
-            panic!("UDP 通配远端应回退本地匹配，实际 {out:?}");
+            panic!("UDP wildcard remote should fall back to local-only match, got {out:?}");
         };
         assert_eq!(identity.pid, 999);
         let _ = fs::remove_dir_all(&root);
@@ -673,11 +688,11 @@ mod tests {
         let key = key_tcp(40001, "4.3.2.1:443");
         let deadline = Instant::now() + Duration::from_secs(5);
         let OwnerResolution::Known(first) = resolver.resolve(&key, deadline) else {
-            panic!("首轮应 Known");
+            panic!("first round expected Known");
         };
         assert_eq!(first.pid, 100);
 
-        // 端口被新进程复用：表换行、inode/pid/start 全换
+        // Port reused by a new process: table row swapped, inode/pid/start all changed
         write_net_table(
             &root,
             "tcp",
@@ -685,18 +700,21 @@ mod tests {
         );
         write_proc_pid(&root, 200, &[20], 900_000, "newgame", "/opt/new");
 
-        // TTL 内：缓存仍在服务窗——如实返回旧身份（有界缓存语义）
+        // Within TTL: cache still serves the window -- honestly return the old identity (bounded-cache semantics)
         let again = resolver.resolve(&key, deadline);
         assert_eq!(again, OwnerResolution::Known(first.clone()));
 
-        // 过 TTL：重查换新身份，绝不把旧进程冒充给复用后的端口
+        // Past TTL: re-query yields the new identity, never presenting the old process for the reused port
         clock.store(1_000_000 + 2_000, Ordering::Relaxed);
         let reused = resolver.resolve(&key, deadline);
         let OwnerResolution::Known(second) = reused else {
-            panic!("过期后应重查到新身份");
+            panic!("after expiry expected the new identity");
         };
         assert_eq!(second.pid, 200);
-        assert!(!first.same_process(&second), "端口复用必须换身份，不误归因");
+        assert!(
+            !first.same_process(&second),
+            "port reuse must yield a different identity, no misattribution"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -723,7 +741,7 @@ mod tests {
         }
         assert!(
             resolver.cache_len() <= 2,
-            "容量 2 的缓存绝不能涨到 {}",
+            "a capacity-2 cache must never grow to {}",
             resolver.cache_len()
         );
         let _ = fs::remove_dir_all(&root);
@@ -739,10 +757,10 @@ mod tests {
             &[sock_row("0100007F:9C42", "01020304:01BB", 30)],
         );
         write_proc_pid(&root, 300, &[30], 5, "hidden", "/opt/hidden");
-        // 属主进程的 fd 目录不可列（模拟 hidepid/他人进程盲区）
+        // The owning process's fd directory is unlistable (simulating hidepid/other-user blind spot)
         let fd_dir = root.join("300").join("fd");
         fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o000)).unwrap();
-        // 另一个可读但无关的进程，证明盲区不是全树不可读
+        // Another readable but unrelated process proves the blind spot is not a fully unreadable tree
         write_proc_pid(&root, 301, &[31], 5, "other", "/opt/other");
 
         let resolver = ProcOwnerResolver::with_paths(&root);
@@ -753,7 +771,7 @@ mod tests {
         assert_eq!(
             out,
             OwnerResolution::Unknown(UnknownReason::PermissionDenied),
-            "分不清「不存在」和「看不见」时报 PermissionDenied，不当 NotFound 也不伪造"
+            "when 'does not exist' and 'cannot see' are indistinguishable, report PermissionDenied -- not NotFound, never fabricated"
         );
         fs::set_permissions(&fd_dir, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -769,7 +787,7 @@ mod tests {
             &[sock_row("0100007F:9C43", "01020304:01BB", 40)],
         );
         write_proc_pid(&root, 400, &[40], 5, "game", "/opt/game");
-        // fd 可读、stat 不可读：启动身份拿不到 → 绝不返回无启动身份的 Known
+        // fd readable, stat unreadable: start identity unavailable -> never return a Known without start identity
         let stat = root.join("400").join("stat");
         fs::set_permissions(&stat, fs::Permissions::from_mode(0o000)).unwrap();
 
@@ -781,7 +799,7 @@ mod tests {
         assert_eq!(
             out,
             OwnerResolution::Unknown(UnknownReason::PermissionDenied),
-            "缺启动身份就不判 Known（PID 复用不误归因）"
+            "without start identity do not judge Known (PID reuse must not misattribute)"
         );
         fs::set_permissions(&stat, fs::Permissions::from_mode(0o644)).unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -796,7 +814,8 @@ mod tests {
             "tcp",
             &[sock_row("0100007F:9C44", "01020304:01BB", 50)],
         );
-        // 内核 comm 上限 15 可见字符：超长名被截断——短名不得冒充完整路径
+        // Kernel comm limit is 15 visible characters: an overlong name is truncated --
+        // the short name must not masquerade as the full path
         write_proc_pid(
             &root,
             500,
@@ -810,17 +829,20 @@ mod tests {
             &key_tcp(40004, "4.3.2.1:443"),
             Instant::now() + Duration::from_secs(5),
         ) else {
-            panic!("应 Known");
+            panic!("expected Known");
         };
         assert_eq!(identity.process_name.as_deref(), Some("superlonggameex"));
-        assert!(identity.comm_truncated, "15 字符 comm 必须如实标注截断");
+        assert!(
+            identity.comm_truncated,
+            "a 15-character comm must be honestly flagged as truncated"
+        );
         assert_eq!(
             identity.executable_path.as_deref(),
             Some("/usr/bin/superlonggameexec"),
-            "完整路径独立可得，不被短名冒充"
+            "the full path is independently available, not masqueraded by the short name"
         );
 
-        // 短名：不标截断
+        // Short name: not flagged truncated
         write_net_table(
             &root,
             "tcp",
@@ -831,7 +853,7 @@ mod tests {
             &key_tcp(40005, "4.3.2.1:443"),
             Instant::now() + Duration::from_secs(5),
         ) else {
-            panic!("应 Known");
+            panic!("expected Known");
         };
         assert!(!short.comm_truncated);
         let _ = fs::remove_dir_all(&root);
@@ -841,7 +863,7 @@ mod tests {
     fn same_target_two_processes_route_separately() {
         let root = fake_root("twoproc");
         write_btime(&root, 1_700_000_000);
-        // 同一目标、两个本地端口、两个进程——分别归因
+        // Same target, two local ports, two processes -- attributed separately
         write_net_table(
             &root,
             "tcp",
@@ -854,18 +876,21 @@ mod tests {
         write_proc_pid(&root, 601, &[61], 222, "gameb", "/opt/b");
         let resolver = ProcOwnerResolver::with_paths(&root);
         let deadline = Instant::now() + Duration::from_secs(5);
-        // 06070809 小端 → 9.8.7.6
+        // 06070809 little-endian -> 9.8.7.6
         let a = resolver.resolve(&key_tcp(40006, "9.8.7.6:443"), deadline);
         let b = resolver.resolve(&key_tcp(40007, "9.8.7.6:443"), deadline);
         let OwnerResolution::Known(ka) = a else {
-            panic!("a 应 Known")
+            panic!("a expected Known")
         };
         let OwnerResolution::Known(kb) = b else {
-            panic!("b 应 Known")
+            panic!("b expected Known")
         };
         assert_eq!(ka.pid, 600);
         assert_eq!(kb.pid, 601);
-        assert_ne!(ka, kb, "同目标两进程各自路由，不共享身份");
+        assert_ne!(
+            ka, kb,
+            "two processes to the same target route separately, no shared identity"
+        );
         assert!(!ka.same_process(&kb));
         let _ = fs::remove_dir_all(&root);
     }
@@ -879,7 +904,11 @@ mod tests {
             resolver.resolve(&key, past),
             OwnerResolution::Unknown(UnknownReason::DeadlineExceeded)
         );
-        assert_eq!(resolver.cache_len(), 0, "过截止的查询不落缓存不做 IO");
+        assert_eq!(
+            resolver.cache_len(),
+            0,
+            "queries past the deadline neither cache nor do IO"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

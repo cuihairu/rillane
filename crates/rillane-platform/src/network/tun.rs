@@ -1,9 +1,9 @@
-//! TUN/TAP 虚拟网卡抽象
+//! TUN/TAP virtual network interface abstraction
 //!
-//! 提供统一的 TUN/TAP 接口 API，支持：
-//! - TUN 模式 (Layer 3 IP 层)
-//! - TAP 模式 (Layer 2 以太网层)
-//! - 跨平台实现 (Linux, Windows, macOS, Android, iOS)
+//! A unified TUN/TAP interface API, supporting:
+//! - TUN mode (Layer 3 IP layer)
+//! - TAP mode (Layer 2 Ethernet layer)
+//! - Cross-platform implementations (Linux, Windows, macOS, Android, iOS)
 
 use std::{
     fmt,
@@ -16,30 +16,30 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-/// TUN/TAP 配置
+/// TUN/TAP configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunConfig {
-    /// 接口名称 (可选)
+    /// Interface name (optional)
     pub name: Option<String>,
-    /// MTU 大小
+    /// MTU size
     pub mtu: u16,
-    /// IPv4 地址
+    /// IPv4 address
     pub ipv4_addr: Option<Ipv4Addr>,
-    /// IPv4 子网掩码
+    /// IPv4 subnet mask
     pub ipv4_netmask: Option<Ipv4Addr>,
-    /// IPv4 网关
+    /// IPv4 gateway
     pub ipv4_gateway: Option<Ipv4Addr>,
-    /// IPv6 地址
+    /// IPv6 address
     pub ipv6_addr: Option<Ipv6Addr>,
-    /// IPv6 前缀长度
+    /// IPv6 prefix length
     pub ipv6_prefix_len: Option<u8>,
-    /// IPv6 网关
+    /// IPv6 gateway
     pub ipv6_gateway: Option<Ipv6Addr>,
-    /// DNS 服务器
+    /// DNS servers
     pub dns_servers: Vec<IpAddr>,
-    /// 是否启用路由
+    /// Whether routing is enabled
     pub enable_routing: bool,
-    /// 是否启用 DNS
+    /// Whether DNS is enabled
     pub enable_dns: bool,
 }
 
@@ -62,24 +62,24 @@ impl Default for TunConfig {
 }
 
 impl TunConfig {
-    /// 创建新的 TUN 配置
+    /// Create a new TUN configuration
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 设置接口名称
+    /// Set the interface name
     pub fn with_name<S: Into<String>>(mut self, name: S) -> Self {
         self.name = Some(name.into());
         self
     }
 
-    /// 设置 MTU
+    /// Set the MTU
     pub fn with_mtu(mut self, mtu: u16) -> Self {
         self.mtu = mtu;
         self
     }
 
-    /// 设置 IPv4 配置
+    /// Set the IPv4 configuration
     pub fn with_ipv4(mut self, addr: Ipv4Addr, netmask: Ipv4Addr, gateway: Ipv4Addr) -> Self {
         self.ipv4_addr = Some(addr);
         self.ipv4_netmask = Some(netmask);
@@ -87,7 +87,7 @@ impl TunConfig {
         self
     }
 
-    /// 设置 IPv6 配置
+    /// Set the IPv6 configuration
     pub fn with_ipv6(mut self, addr: Ipv6Addr, prefix_len: u8, gateway: Ipv6Addr) -> Self {
         self.ipv6_addr = Some(addr);
         self.ipv6_prefix_len = Some(prefix_len);
@@ -95,75 +95,78 @@ impl TunConfig {
         self
     }
 
-    /// 添加 DNS 服务器
+    /// Add DNS servers
     pub fn with_dns_servers(mut self, servers: Vec<IpAddr>) -> Self {
         self.dns_servers = servers;
         self
     }
 
-    /// 启用/禁用路由
+    /// Enable/disable routing
     pub fn with_routing(mut self, enable: bool) -> Self {
         self.enable_routing = enable;
         self
     }
 
-    /// 启用/禁用 DNS
+    /// Enable/disable DNS
     pub fn with_dns(mut self, enable: bool) -> Self {
         self.enable_dns = enable;
         self
     }
 
-    /// 验证配置
+    /// Validate the configuration
     pub fn validate(&self) -> Result<()> {
         if self.mtu < 68 {
-            return Err(anyhow::anyhow!("无效的 MTU: {}", self.mtu));
+            return Err(anyhow::anyhow!("invalid MTU: {}", self.mtu));
         }
 
         if let Some(prefix_len) = self.ipv6_prefix_len {
             if prefix_len > 128 {
-                return Err(anyhow::anyhow!("无效的 IPv6 前缀长度: {}", prefix_len));
+                return Err(anyhow::anyhow!(
+                    "invalid IPv6 prefix length: {}",
+                    prefix_len
+                ));
             }
         }
 
-        // 检查 IPv4 配置完整性
+        // Check IPv4 configuration completeness
         let ipv4_fields = [
             self.ipv4_addr.is_some(),
             self.ipv4_netmask.is_some(),
             self.ipv4_gateway.is_some(),
         ];
         if ipv4_fields.iter().any(|&f| f) && !ipv4_fields.iter().all(|&f| f) {
-            warn!(target: "rillane::tun", "IPv4 配置不完整");
+            warn!(target: "rillane::tun", "IPv4 configuration incomplete");
         }
 
-        // 检查 IPv6 配置完整性
+        // Check IPv6 configuration completeness
         let ipv6_fields = [
             self.ipv6_addr.is_some(),
             self.ipv6_prefix_len.is_some(),
             self.ipv6_gateway.is_some(),
         ];
         if ipv6_fields.iter().any(|&f| f) && !ipv6_fields.iter().all(|&f| f) {
-            warn!(target: "rillane::tun", "IPv6 配置不完整");
+            warn!(target: "rillane::tun", "IPv6 configuration incomplete");
         }
 
         Ok(())
     }
 }
 
-/// 网络包类型
+/// Network packet type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketType {
-    /// IPv4 包
+    /// IPv4 packet
     Ipv4,
-    /// IPv6 包
+    /// IPv6 packet
     Ipv6,
-    /// ARP 包 (仅 TAP 模式)
+    /// ARP packet (TAP mode only)
     Arp,
-    /// 未知类型
+    /// Unknown type
     Unknown,
 }
 
 impl PacketType {
-    /// 从以太网帧头解析包类型
+    /// Parse the packet type from an Ethernet frame header
     pub fn from_ethertype(ethertype: u16) -> Self {
         match ethertype {
             0x0800 => PacketType::Ipv4,
@@ -173,7 +176,7 @@ impl PacketType {
         }
     }
 
-    /// 获取以太网类型值
+    /// Get the Ethernet type value
     pub fn as_ethertype(&self) -> u16 {
         match self {
             PacketType::Ipv4 => 0x0800,
@@ -183,7 +186,7 @@ impl PacketType {
         }
     }
 
-    /// 从 IP 版本字段解析
+    /// Parse from the IP version field
     pub fn from_ip_version(version: u8) -> Self {
         match version {
             4 => PacketType::Ipv4,
@@ -193,29 +196,29 @@ impl PacketType {
     }
 }
 
-/// 网络包信息
+/// Network packet information
 #[derive(Debug, Clone)]
 pub struct PacketInfo {
-    /// 包类型
+    /// Packet type
     pub packet_type: PacketType,
-    /// 源 IP 地址
+    /// Source IP address
     pub src_ip: Option<IpAddr>,
-    /// 目标 IP 地址
+    /// Destination IP address
     pub dst_ip: Option<IpAddr>,
-    /// 源端口 (TCP/UDP)
+    /// Source port (TCP/UDP)
     pub src_port: Option<u16>,
-    /// 目标端口 (TCP/UDP)
+    /// Destination port (TCP/UDP)
     pub dst_port: Option<u16>,
-    /// 协议 (TCP, UDP, ICMP 等)
+    /// Protocol (TCP, UDP, ICMP, etc.)
     pub protocol: Option<u8>,
-    /// 包长度
+    /// Packet length
     pub length: usize,
-    /// 是否入站
+    /// Whether inbound
     pub inbound: bool,
 }
 
 impl PacketInfo {
-    /// 创建新的包信息
+    /// Create new packet info
     pub fn new(packet_type: PacketType, length: usize) -> Self {
         Self {
             packet_type,
@@ -229,7 +232,7 @@ impl PacketInfo {
         }
     }
 
-    /// 解析 IP 包头
+    /// Parse the IP header
     pub fn parse_ip_header(&mut self, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -239,24 +242,24 @@ impl PacketInfo {
         match version {
             4 => self.parse_ipv4_header(data)?,
             6 => self.parse_ipv6_header(data)?,
-            _ => return Err(anyhow::anyhow!("不支持的 IP 版本: {}", version)),
+            _ => return Err(anyhow::anyhow!("unsupported IP version: {}", version)),
         }
 
         Ok(())
     }
 
-    /// 解析 IPv4 包头
+    /// Parse the IPv4 header
     fn parse_ipv4_header(&mut self, data: &[u8]) -> Result<()> {
         if data.len() < 20 {
-            return Err(anyhow::anyhow!("IPv4 包头太短"));
+            return Err(anyhow::anyhow!("IPv4 header too short"));
         }
 
         let header_len = (data[0] & 0x0F) as usize * 4;
         if data.len() < header_len {
-            return Err(anyhow::anyhow!("IPv4 包头长度不完整"));
+            return Err(anyhow::anyhow!("IPv4 header length incomplete"));
         }
 
-        // 解析 IP 地址
+        // Parse IP addresses
         let src_ip = Ipv4Addr::new(data[12], data[13], data[14], data[15]);
         let dst_ip = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
 
@@ -264,7 +267,7 @@ impl PacketInfo {
         self.dst_ip = Some(IpAddr::V4(dst_ip));
         self.protocol = Some(data[9]);
 
-        // 解析端口 (TCP/UDP)
+        // Parse ports (TCP/UDP)
         if let Some(protocol) = self.protocol {
             if matches!(protocol, 6 /* TCP */ | 17 /* UDP */) && data.len() >= header_len + 4 {
                 self.src_port = Some(u16::from_be_bytes([data[header_len], data[header_len + 1]]));
@@ -278,13 +281,13 @@ impl PacketInfo {
         Ok(())
     }
 
-    /// 解析 IPv6 包头
+    /// Parse the IPv6 header
     fn parse_ipv6_header(&mut self, data: &[u8]) -> Result<()> {
         if data.len() < 40 {
-            return Err(anyhow::anyhow!("IPv6 包头太短"));
+            return Err(anyhow::anyhow!("IPv6 header too short"));
         }
 
-        // 解析 IPv6 地址 (16 字节)
+        // Parse IPv6 addresses (16 bytes)
         let mut src_bytes = [0u8; 16];
         let mut dst_bytes = [0u8; 16];
         src_bytes.copy_from_slice(&data[8..24]);
@@ -297,7 +300,7 @@ impl PacketInfo {
         self.dst_ip = Some(IpAddr::V6(dst_ip));
         self.protocol = Some(data[6]); // Next Header
 
-        // 简化的端口解析 (实际需要处理扩展头)
+        // Simplified port parsing (extension headers would really need handling)
         if let Some(protocol) = self.protocol {
             if matches!(protocol, 6 /* TCP */ | 17 /* UDP */) && data.len() >= 44 {
                 self.src_port = Some(u16::from_be_bytes([data[40], data[41]]));
@@ -308,121 +311,123 @@ impl PacketInfo {
         Ok(())
     }
 
-    /// 检查是否为 TCP 包
+    /// Check whether it is a TCP packet
     pub fn is_tcp(&self) -> bool {
         matches!(self.protocol, Some(6))
     }
 
-    /// 检查是否为 UDP 包
+    /// Check whether it is a UDP packet
     pub fn is_udp(&self) -> bool {
         matches!(self.protocol, Some(17))
     }
 
-    /// 检查是否为 ICMP 包
+    /// Check whether it is an ICMP packet
     pub fn is_icmp(&self) -> bool {
         matches!(self.protocol, Some(1)) || matches!(self.protocol, Some(58))
     }
 }
 
-/// TUN/TAP 接口统计
+/// TUN/TAP interface statistics
 #[derive(Debug, Clone, Default)]
 pub struct InterfaceStats {
-    /// 接收字节数
+    /// Bytes received
     pub bytes_received: u64,
-    /// 发送字节数
+    /// Bytes sent
     pub bytes_sent: u64,
-    /// 接收包数
+    /// Packets received
     pub packets_received: u64,
-    /// 发送包数
+    /// Packets sent
     pub packets_sent: u64,
-    /// 接收错误数
+    /// Receive errors
     pub receive_errors: u64,
-    /// 发送错误数
+    /// Send errors
     pub send_errors: u64,
-    /// 丢弃包数
+    /// Packets dropped
     pub packets_dropped: u64,
 }
 
-/// TUN/TAP 接口抽象
+/// TUN/TAP interface abstraction
 ///
-/// trait 15→14：`packet_stream`/`TunPacketStream`/`TunInterface` 占位假实现已删
-/// （tun-dataplane.md §1.2——「写成功」不可保留）；消费方统一走
-/// `read_packet`/`write_packet` 对。
+/// trait 15->14: the placeholder fake implementations `packet_stream`/`TunPacketStream`/`TunInterface`
+/// were deleted (tun-dataplane.md §1.2 -- "write success" cannot be kept); consumers
+/// uniformly go through the `read_packet`/`write_packet` pair.
 #[async_trait]
 pub trait TunProvider: Send + Sync + fmt::Debug {
-    /// 获取接口名称
+    /// Get the interface name
     fn name(&self) -> &str;
 
-    /// 获取接口配置
+    /// Get the interface configuration
     fn config(&self) -> &TunConfig;
 
-    /// 获取接口状态
+    /// Get the interface status
     fn is_up(&self) -> bool;
 
-    /// 获取 MTU
+    /// Get the MTU
     fn mtu(&self) -> u16;
 
-    /// 获取统计信息
+    /// Get statistics
     fn stats(&self) -> InterfaceStats;
 
-    /// 创建 TUN/TAP 接口
+    /// Create a TUN/TAP interface
     async fn create_interface(&mut self) -> Result<()>;
 
-    /// 销毁 TUN/TAP 接口
+    /// Destroy a TUN/TAP interface
     async fn destroy_interface(&mut self) -> Result<()>;
 
-    /// 启动接口
+    /// Bring up the interface
     async fn up_interface(&mut self) -> Result<()>;
 
-    /// 停止接口
+    /// Bring down the interface
     async fn down_interface(&mut self) -> Result<()>;
 
-    /// 配置 IP 地址
+    /// Configure the IP address
     async fn configure_ip(&mut self) -> Result<()>;
 
-    /// 配置路由
+    /// Configure routing
     async fn configure_routing(&mut self) -> Result<()>;
 
-    /// 配置 DNS
+    /// Configure DNS
     async fn configure_dns(&mut self) -> Result<()>;
 
-    /// 读取网络包
+    /// Read a network packet
     async fn read_packet(&mut self) -> Result<(Bytes, PacketInfo)>;
 
-    /// 写入网络包
+    /// Write a network packet
     async fn write_packet(&mut self, packet: Bytes) -> Result<()>;
 }
 
-/// 便捷函数：创建和配置 TUN 接口
+/// Convenience helper: create and configure a TUN interface
 ///
-/// 分派唯一事实源 = `network::create_tun_provider` 工厂（tun-dataplane.md §1.4），
-/// 本函数仅补 validate 前置与日志。
+/// The single source of dispatch truth is the `network::create_tun_provider` factory
+/// (tun-dataplane.md §1.4); this function only adds the validate precondition and logging.
 pub async fn create_tun_interface(
     config: TunConfig,
     mode: super::NetworkMode,
 ) -> Result<Box<dyn TunProvider>> {
-    config.validate().context("验证 TUN 配置失败")?;
+    config
+        .validate()
+        .context("failed to validate TUN configuration")?;
 
     debug!(target: "rillane::tun",
         name = ?config.name,
         mtu = config.mtu,
-        "创建 TUN 接口");
+        "creating TUN interface");
 
     super::create_tun_provider(&config, mode)
 }
 
-/// 便捷函数：解析网络包
+/// Convenience helper: parse a network packet
 pub fn parse_packet_info(data: &[u8]) -> Result<PacketInfo> {
     if data.is_empty() {
-        return Err(anyhow::anyhow!("空数据包"));
+        return Err(anyhow::anyhow!("empty packet"));
     }
 
     let packet_type = if data.len() >= 14 {
-        // 可能是以太网帧
+        // Possibly an Ethernet frame
         let ethertype = u16::from_be_bytes([data[12], data[13]]);
         PacketType::from_ethertype(ethertype)
     } else {
-        // 可能是纯 IP 包
+        // Possibly a bare IP packet
         let version = (data[0] >> 4) & 0x0F;
         PacketType::from_ip_version(version)
     };

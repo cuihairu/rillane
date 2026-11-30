@@ -1,11 +1,11 @@
-//! 流量过滤模块
+//! Traffic filtering module
 //!
-//! 提供跨平台的包过滤功能，包括：
-//! - 应用程序过滤
-//! - 进程过滤
-//! - 协议过滤
-//! - 端口过滤
-//! - 域名过滤
+//! Provides cross-platform packet filtering, including:
+//! - Application filtering
+//! - Process filtering
+//! - Protocol filtering
+//! - Port filtering
+//! - Domain filtering
 
 use std::{collections::HashMap, fmt, net::IpAddr};
 
@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-/// IP 是否为私有地址的辅助函数
+/// Helper: whether the IP is a private address
 fn is_ip_private(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(addr) => {
@@ -27,7 +27,7 @@ fn is_ip_private(ip: &IpAddr) -> bool {
     }
 }
 
-/// IP 是否为链路本地地址的辅助函数
+/// Helper: whether the IP is a link-local address
 fn is_ip_link_local(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(addr) => addr.is_link_local(),
@@ -35,60 +35,60 @@ fn is_ip_link_local(ip: &IpAddr) -> bool {
     }
 }
 
-/// 过滤配置
+/// Filtering config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilteringConfig {
-    /// 过滤模式
+    /// Filtering mode
     pub mode: FilteringMode,
-    /// 应用程序规则
+    /// Application rules
     pub applications: Vec<ApplicationRule>,
-    /// 进程规则
+    /// Process rules
     pub processes: Vec<ProcessRule>,
-    /// 协议规则
+    /// Protocol rules
     pub protocols: Vec<ProtocolRule>,
-    /// 端口规则
+    /// Port rules
     pub ports: Vec<PortRule>,
-    /// IP 规则
+    /// IP rules
     pub ip_addresses: Vec<IpRule>,
-    /// 域名规则
+    /// Domain rules
     pub domains: Vec<DomainRule>,
-    /// 是否启用过滤
+    /// Whether filtering is enabled
     pub enabled: bool,
 }
 
-/// 过滤模式
+/// Filtering mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum FilteringMode {
-    /// 黑名单模式
+    /// Blacklist mode
     #[default]
     Blacklist,
-    /// 白名单模式
+    /// Whitelist mode
     Whitelist,
-    /// 混合模式
+    /// Hybrid mode
     Hybrid,
 }
 
-/// 应用程序规则
+/// Application rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplicationRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 应用程序标识符 (包名、路径等)
+    /// Application identifier (package name, path, etc.)
     pub identifier: String,
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
-    /// 应用程序元数据
+    /// Application metadata
     pub metadata: HashMap<String, String>,
 }
 
 impl ApplicationRule {
-    /// 创建新的应用程序规则
+    /// Creates a new application rule
     pub fn new(name: String, identifier: String, action: FilterAction) -> Self {
         Self {
             name,
@@ -100,46 +100,46 @@ impl ApplicationRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 添加元数据
+    /// Adds metadata
     pub fn with_metadata<K: Into<String>, V: Into<String>>(mut self, key: K, value: V) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 }
 
-/// 进程规则
+/// Process rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 进程名称或路径
+    /// Process name or path
     pub process_name: String,
-    /// 进程 ID (可选)
+    /// Process ID (optional)
     pub process_id: Option<u32>,
-    /// 用户 ID (可选)
+    /// User ID (optional)
     pub user_id: Option<u32>,
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl ProcessRule {
-    /// 创建新的进程规则
+    /// Creates a new process rule
     pub fn new(name: String, process_name: String, action: FilterAction) -> Self {
         Self {
             name,
@@ -152,49 +152,49 @@ impl ProcessRule {
         }
     }
 
-    /// 设置进程 ID
+    /// Sets the process ID
     pub fn with_process_id(mut self, pid: u32) -> Self {
         self.process_id = Some(pid);
         self
     }
 
-    /// 设置用户 ID
+    /// Sets the user ID
     pub fn with_user_id(mut self, uid: u32) -> Self {
         self.user_id = Some(uid);
         self
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 检查是否匹配进程
+    /// Checks whether the process matches
     pub fn matches_process(&self, process_name: &str, pid: Option<u32>, uid: Option<u32>) -> bool {
         if !self.enabled {
             return false;
         }
 
-        // 检查进程名称
+        // Check the process name
         if !self.process_name.is_empty() && process_name != self.process_name {
             return false;
         }
 
-        // 检查进程 ID
+        // Check the process ID
         if let (Some(rule_pid), Some(pid)) = (self.process_id, pid) {
             if rule_pid != pid {
                 return false;
             }
         }
 
-        // 检查用户 ID
+        // Check the user ID
         if let (Some(rule_uid), Some(uid)) = (self.user_id, uid) {
             if rule_uid != uid {
                 return false;
@@ -205,23 +205,23 @@ impl ProcessRule {
     }
 }
 
-/// 协议规则
+/// Protocol rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProtocolRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 协议类型
+    /// Protocol type
     pub protocol: ProtocolType,
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl ProtocolRule {
-    /// 创建新的协议规则
+    /// Creates a new protocol rule
     pub fn new(name: String, protocol: ProtocolType, action: FilterAction) -> Self {
         Self {
             name,
@@ -232,20 +232,20 @@ impl ProtocolRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 }
 
-/// 协议类型
+/// Protocol type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolType {
@@ -257,12 +257,12 @@ pub enum ProtocolType {
     Icmp,
     /// ICMPv6
     Icmpv6,
-    /// 所有协议
+    /// All protocols
     All,
 }
 
 impl ProtocolType {
-    /// 从 IP 协议号解析
+    /// Parses from an IP protocol number
     pub fn from_ip_protocol(protocol: u8) -> Self {
         match protocol {
             1 => ProtocolType::Icmp,
@@ -273,7 +273,7 @@ impl ProtocolType {
         }
     }
 
-    /// 获取 IP 协议号
+    /// Returns the IP protocol number
     pub fn as_ip_protocol(&self) -> u8 {
         match self {
             ProtocolType::Icmp => 1,
@@ -284,7 +284,7 @@ impl ProtocolType {
         }
     }
 
-    /// 从字符串解析
+    /// Parses from a string
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_lowercase().as_str() {
             "tcp" => Ok(ProtocolType::Tcp),
@@ -292,28 +292,28 @@ impl ProtocolType {
             "icmp" => Ok(ProtocolType::Icmp),
             "icmpv6" => Ok(ProtocolType::Icmpv6),
             "all" => Ok(ProtocolType::All),
-            _ => Err(anyhow!("不支持的协议类型: {}", s)),
+            _ => Err(anyhow!("Unsupported protocol type: {}", s)),
         }
     }
 }
 
-/// 端口规则
+/// Port rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 端口范围
+    /// Port range
     pub ports: PortRange,
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl PortRule {
-    /// 创建新的端口规则
+    /// Creates a new port rule
     pub fn new(name: String, ports: PortRange, action: FilterAction) -> Self {
         Self {
             name,
@@ -324,19 +324,19 @@ impl PortRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 检查是否匹配端口
+    /// Checks whether the port matches
     pub fn matches_port(&self, port: u16) -> bool {
         if !self.enabled {
             return false;
@@ -346,45 +346,45 @@ impl PortRule {
     }
 }
 
-/// 端口范围
+/// Port range
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PortRange {
-    /// 单个端口
+    /// Single port
     Single { port: u16 },
-    /// 端口范围
+    /// Port range
     Range { start: u16, end: u16 },
-    /// 端口列表
+    /// Port list
     List { ports: Vec<u16> },
-    /// 所有端口
+    /// All ports
     All,
 }
 
 impl PortRange {
-    /// 创建单个端口
+    /// Creates a single port
     pub fn single(port: u16) -> Self {
         PortRange::Single { port }
     }
 
-    /// 创建端口范围
+    /// Creates a port range
     pub fn range(start: u16, end: u16) -> Result<Self> {
         if start > end {
-            return Err(anyhow!("起始端口不能大于结束端口"));
+            return Err(anyhow!("Start port must not be greater than end port"));
         }
         Ok(PortRange::Range { start, end })
     }
 
-    /// 创建端口列表
+    /// Creates a port list
     pub fn list(ports: Vec<u16>) -> Self {
         PortRange::List { ports }
     }
 
-    /// 创建所有端口
+    /// Creates all ports
     pub fn all() -> Self {
         PortRange::All
     }
 
-    /// 检查是否包含端口
+    /// Checks whether it contains the port
     pub fn contains(&self, port: u16) -> bool {
         match self {
             PortRange::Single { port: p } => *p == port,
@@ -394,7 +394,7 @@ impl PortRange {
         }
     }
 
-    /// 获取端口数量
+    /// Returns the port count
     pub fn count(&self) -> usize {
         match self {
             PortRange::Single { .. } => 1,
@@ -405,23 +405,23 @@ impl PortRange {
     }
 }
 
-/// IP 规则
+/// IP rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// IP 地址范围
+    /// IP address range
     pub addresses: IpRange,
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl IpRule {
-    /// 创建新的 IP 规则
+    /// Creates a new IP rule
     pub fn new(name: String, addresses: IpRange, action: FilterAction) -> Self {
         Self {
             name,
@@ -432,19 +432,19 @@ impl IpRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 检查是否匹配 IP
+    /// Checks whether the IP matches
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
         if !self.enabled {
             return false;
@@ -454,65 +454,67 @@ impl IpRule {
     }
 }
 
-/// IP 地址范围
+/// IP address range
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpRange {
-    /// 单个 IP
+    /// Single IP
     Single { address: IpAddr },
-    /// CIDR 网络
+    /// CIDR network
     Network { network: IpAddr, prefix: u8 },
-    /// IP 范围
+    /// IP range
     Range { start: IpAddr, end: IpAddr },
-    /// IP 列表
+    /// IP list
     List { addresses: Vec<IpAddr> },
-    /// 预定义范围
+    /// Predefined range
     Predefined { predefined: PredefinedIpRange },
 }
 
 impl IpRange {
-    /// 创建单个 IP
+    /// Creates a single IP
     pub fn single(address: IpAddr) -> Self {
         IpRange::Single { address }
     }
 
-    /// 创建 CIDR 网络
+    /// Creates a CIDR network
     pub fn network(network: IpAddr, prefix: u8) -> Result<Self> {
         match network {
             IpAddr::V4(_) => {
                 if prefix > 32 {
-                    return Err(anyhow!("IPv4 前缀长度不能超过 32"));
+                    return Err(anyhow!("IPv4 prefix length must not exceed 32"));
                 }
             }
             IpAddr::V6(_) => {
                 if prefix > 128 {
-                    return Err(anyhow!("IPv6 前缀长度不能超过 128"));
+                    return Err(anyhow!("IPv6 prefix length must not exceed 128"));
                 }
             }
         }
         Ok(IpRange::Network { network, prefix })
     }
 
-    /// 创建 IP 范围
+    /// Creates an IP range
     pub fn range(start: IpAddr, end: IpAddr) -> Result<Self> {
         if (start.is_ipv4() && end.is_ipv4()) || (start.is_ipv6() && end.is_ipv6()) {
             Ok(IpRange::Range { start, end })
         } else {
-            Err(anyhow!("起始地址和结束地址必须为同一 IP 版本"))
+            Err(anyhow!(
+                "Start and end addresses must be the same IP version"
+            ))
         }
     }
 
-    /// 创建 IP 列表
+    /// Creates an IP list
     pub fn list(addresses: Vec<IpAddr>) -> Self {
         IpRange::List { addresses }
     }
 
-    /// 创建预定义范围
+    /// Creates a predefined range
     pub fn predefined(predefined: PredefinedIpRange) -> Self {
         IpRange::Predefined { predefined }
     }
 
-    /// 检查是否包含 IP
+    /// Checks whether it contains the IP
     pub fn contains(&self, ip: IpAddr) -> bool {
         match self {
             IpRange::Single { address } => *address == ip,
@@ -551,7 +553,7 @@ impl IpRange {
         }
     }
 
-    /// 获取范围描述
+    /// Returns the range description
     pub fn as_string(&self) -> String {
         match self {
             IpRange::Single { address } => address.to_string(),
@@ -572,28 +574,28 @@ impl IpRange {
     }
 }
 
-/// 预定义 IP 范围
+/// Predefined IP ranges
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PredefinedIpRange {
-    /// 私有 IP
+    /// Private IP
     Private,
-    /// 本地回环
+    /// Local loopback
     Loopback,
-    /// 链路本地
+    /// Link-local
     LinkLocal,
-    /// 组播
+    /// Multicast
     Multicast,
-    /// 广播
+    /// Broadcast
     Broadcast,
-    /// 文档用途
+    /// Documentation use
     Documentation,
-    /// 公网 IP
+    /// Public IP
     Public,
 }
 
 impl PredefinedIpRange {
-    /// 检查是否包含 IP
+    /// Checks whether it contains the IP
     pub fn contains(&self, ip: IpAddr) -> bool {
         match self {
             PredefinedIpRange::Private => is_ip_private(&ip),
@@ -607,7 +609,7 @@ impl PredefinedIpRange {
                         && addr.octets()[2] == 255
                         && addr.octets()[3] == 255
                 }
-                IpAddr::V6(_) => false, // IPv6 没有广播地址
+                IpAddr::V6(_) => false, // IPv6 has no broadcast address
             },
             PredefinedIpRange::Documentation => {
                 match ip {
@@ -638,7 +640,7 @@ impl PredefinedIpRange {
         }
     }
 
-    /// 获取描述
+    /// Returns the description
     pub fn as_string(&self) -> String {
         match self {
             PredefinedIpRange::Private => "private".to_string(),
@@ -652,23 +654,23 @@ impl PredefinedIpRange {
     }
 }
 
-/// 域名规则
+/// Domain rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 域名模式
+    /// Domain pattern
     pub domains: DomainPattern,
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl DomainRule {
-    /// 创建新的域名规则
+    /// Creates a new domain rule
     pub fn new(name: String, domains: DomainPattern, action: FilterAction) -> Self {
         Self {
             name,
@@ -679,19 +681,19 @@ impl DomainRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 检查是否匹配域名
+    /// Checks whether the domain matches
     pub fn matches_domain(&self, domain: &str) -> bool {
         if !self.enabled {
             return false;
@@ -701,51 +703,51 @@ impl DomainRule {
     }
 }
 
-/// 域名模式
+/// Domain pattern
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainPattern {
-    /// 完全匹配
+    /// Exact match
     Exact { domain: String },
-    /// 后缀匹配
+    /// Suffix match
     Suffix { suffix: String },
-    /// 正则表达式
+    /// Regular expression
     Regex { pattern: String },
-    /// 域名列表
+    /// Domain list
     List { domains: Vec<String> },
-    /// 通配符
+    /// Wildcard
     Wildcard { pattern: String },
 }
 
 impl DomainPattern {
-    /// 创建完全匹配
+    /// Creates an exact match
     pub fn exact(domain: String) -> Self {
         DomainPattern::Exact { domain }
     }
 
-    /// 创建后缀匹配
+    /// Creates a suffix match
     pub fn suffix(suffix: String) -> Self {
         DomainPattern::Suffix { suffix }
     }
 
-    /// 创建正则表达式
+    /// Creates a regular expression
     pub fn regex(pattern: String) -> Result<Self> {
-        // 验证正则表达式
+        // Validate the regular expression
         regex::Regex::new(&pattern)?;
         Ok(DomainPattern::Regex { pattern })
     }
 
-    /// 创建域名列表
+    /// Creates a domain list
     pub fn list(domains: Vec<String>) -> Self {
         DomainPattern::List { domains }
     }
 
-    /// 创建通配符
+    /// Creates a wildcard
     pub fn wildcard(pattern: String) -> Self {
         DomainPattern::Wildcard { pattern }
     }
 
-    /// 检查是否匹配域名
+    /// Checks whether the domain matches
     pub fn matches(&self, domain: &str) -> bool {
         match self {
             DomainPattern::Exact { domain: d } => d == domain,
@@ -759,7 +761,7 @@ impl DomainPattern {
             }
             DomainPattern::List { domains } => domains.iter().any(|d| d == domain),
             DomainPattern::Wildcard { pattern } => {
-                // 简单的通配符实现 (只支持 * )
+                // Simple wildcard implementation (only supports * )
                 let pattern_parts: Vec<&str> = pattern.split('*').collect();
                 if pattern_parts.len() == 2 {
                     domain.starts_with(pattern_parts[0]) && domain.ends_with(pattern_parts[1])
@@ -773,48 +775,48 @@ impl DomainPattern {
     }
 }
 
-/// 过滤动作
+/// Filter action
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterAction {
-    /// 允许
+    /// Allow
     Allow,
-    /// 拒绝
+    /// Deny
     Deny,
-    /// 重定向
+    /// Redirect
     Redirect { target: String },
-    /// 重写
+    /// Rewrite
     Rewrite { target: String },
-    /// 限速
+    /// Throttle
     Throttle { rate: u64, burst: u64 },
 }
 
 impl FilterAction {
-    /// 检查是否为允许动作
+    /// Checks whether it is the allow action
     pub fn is_allow(&self) -> bool {
         matches!(self, FilterAction::Allow)
     }
 
-    /// 检查是否为拒绝动作
+    /// Checks whether it is the deny action
     pub fn is_deny(&self) -> bool {
         matches!(self, FilterAction::Deny)
     }
 }
 
-/// 过滤统计信息
+/// Filtering statistics
 #[derive(Debug, Clone)]
 pub struct FilterStats {
-    /// 总包数
+    /// Total packet count
     pub total_packets: u64,
-    /// 允许包数
+    /// Allowed packet count
     pub allowed_packets: u64,
-    /// 拒绝包数
+    /// Denied packet count
     pub denied_packets: u64,
-    /// 重定向包数
+    /// Redirected packet count
     pub redirected_packets: u64,
-    /// 规则命中统计
+    /// Rule hit statistics
     pub rule_hits: HashMap<String, u64>,
-    /// 最后更新时间
+    /// Last update time
     pub last_updated: std::time::Instant,
 }
 
@@ -832,17 +834,17 @@ impl Default for FilterStats {
 }
 
 impl FilterStats {
-    /// 创建新的统计
+    /// Creates new statistics
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 更新统计
+    /// Updates the statistics
     pub fn update(&mut self) {
         self.last_updated = std::time::Instant::now();
     }
 
-    /// 记录包处理
+    /// Records packet handling
     pub fn record_packet(&mut self, action: &FilterAction, rule_name: Option<&str>) {
         self.total_packets += 1;
 
@@ -859,7 +861,7 @@ impl FilterStats {
         }
     }
 
-    /// 获取命中率
+    /// Returns the hit rate
     pub fn hit_rate(&self) -> f64 {
         if self.total_packets == 0 {
             0.0
@@ -868,7 +870,7 @@ impl FilterStats {
         }
     }
 
-    /// 获取热门规则
+    /// Returns the top rules
     pub fn top_rules(&self, limit: usize) -> Vec<(String, u64)> {
         let mut rules: Vec<_> = self.rule_hits.iter().collect();
         rules.sort_by(|a, b| b.1.cmp(a.1));
@@ -880,25 +882,25 @@ impl FilterStats {
     }
 }
 
-/// 包过滤器抽象
+/// Packet filter abstraction
 #[async_trait]
 pub trait PacketFilter: Send + Sync + fmt::Debug {
-    /// 获取过滤配置
+    /// Returns the filtering config
     fn config(&self) -> &FilteringConfig;
 
-    /// 获取统计信息
+    /// Returns the statistics
     fn stats(&self) -> FilterStats;
 
-    /// 应用过滤规则
+    /// Applies the filtering rules
     async fn enable(&self) -> Result<()>;
 
-    /// 禁用过滤
+    /// Disables filtering
     async fn disable(&self) -> Result<()>;
 
-    /// 重新加载配置
+    /// Reloads the config
     async fn reload(&self, config: FilteringConfig) -> Result<()>;
 
-    /// 添加规则
+    /// Adds a rule
     async fn add_application_rule(&self, rule: ApplicationRule) -> Result<()>;
     async fn add_process_rule(&self, rule: ProcessRule) -> Result<()>;
     async fn add_protocol_rule(&self, rule: ProtocolRule) -> Result<()>;
@@ -906,48 +908,48 @@ pub trait PacketFilter: Send + Sync + fmt::Debug {
     async fn add_ip_rule(&self, rule: IpRule) -> Result<()>;
     async fn add_domain_rule(&self, rule: DomainRule) -> Result<()>;
 
-    /// 删除规则
+    /// Removes a rule
     async fn remove_rule(&self, rule_type: &str, name: &str) -> Result<()>;
 
-    /// 启用/禁用规则
+    /// Enables/disables a rule
     async fn enable_rule(&self, rule_type: &str, name: &str, enabled: bool) -> Result<()>;
 
-    /// 过滤包
+    /// Filters a packet
     async fn filter_packet(&self, packet_info: &PacketInfo) -> Result<FilterResult>;
 
-    /// 监控过滤事件
+    /// Monitors filter events
     async fn monitor_events(&self) -> Result<Box<dyn FilterMonitor>>;
 }
 
-/// 包信息
+/// Packet info
 #[derive(Debug, Clone)]
 pub struct PacketInfo {
-    /// 源 IP
+    /// Source IP
     pub src_ip: IpAddr,
-    /// 目标 IP
+    /// Destination IP
     pub dst_ip: IpAddr,
-    /// 源端口
+    /// Source port
     pub src_port: Option<u16>,
-    /// 目标端口
+    /// Destination port
     pub dst_port: Option<u16>,
-    /// 协议
+    /// Protocol
     pub protocol: ProtocolType,
-    /// 进程 ID (可选)
+    /// Process ID (optional)
     pub process_id: Option<u32>,
-    /// 用户 ID (可选)
+    /// User ID (optional)
     pub user_id: Option<u32>,
-    /// 应用程序标识 (可选)
+    /// Application identifier (optional)
     pub application: Option<String>,
-    /// 域名 (可选)
+    /// Domain (optional)
     pub domain: Option<String>,
-    /// 包长度
+    /// Packet length
     pub length: usize,
-    /// 时间戳
+    /// Timestamp
     pub timestamp: std::time::Instant,
 }
 
 impl PacketInfo {
-    /// 创建新的包信息
+    /// Creates new packet info
     pub fn new(src_ip: IpAddr, dst_ip: IpAddr, protocol: ProtocolType, length: usize) -> Self {
         Self {
             src_ip,
@@ -964,48 +966,48 @@ impl PacketInfo {
         }
     }
 
-    /// 设置端口
+    /// Sets the ports
     pub fn with_ports(mut self, src_port: u16, dst_port: u16) -> Self {
         self.src_port = Some(src_port);
         self.dst_port = Some(dst_port);
         self
     }
 
-    /// 设置进程信息
+    /// Sets the process info
     pub fn with_process(mut self, pid: u32, uid: u32) -> Self {
         self.process_id = Some(pid);
         self.user_id = Some(uid);
         self
     }
 
-    /// 设置应用程序
+    /// Sets the application
     pub fn with_application<S: Into<String>>(mut self, app: S) -> Self {
         self.application = Some(app.into());
         self
     }
 
-    /// 设置域名
+    /// Sets the domain
     pub fn with_domain<S: Into<String>>(mut self, domain: S) -> Self {
         self.domain = Some(domain.into());
         self
     }
 }
 
-/// 过滤结果
+/// Filter result
 #[derive(Debug, Clone)]
 pub struct FilterResult {
-    /// 动作
+    /// Action
     pub action: FilterAction,
-    /// 匹配的规则名称
+    /// Matching rule name
     pub rule_name: Option<String>,
-    /// 拒绝原因
+    /// Deny reason
     pub reason: Option<String>,
-    /// 是否命中
+    /// Whether matched
     pub matched: bool,
 }
 
 impl FilterResult {
-    /// 创建允许结果
+    /// Creates an allow result
     pub fn allow() -> Self {
         Self {
             action: FilterAction::Allow,
@@ -1015,7 +1017,7 @@ impl FilterResult {
         }
     }
 
-    /// 创建拒绝结果
+    /// Creates a deny result
     pub fn deny(rule_name: String, reason: String) -> Self {
         Self {
             action: FilterAction::Deny,
@@ -1025,7 +1027,7 @@ impl FilterResult {
         }
     }
 
-    /// 创建重定向结果
+    /// Creates a redirect result
     pub fn redirect(target: String, rule_name: String) -> Self {
         Self {
             action: FilterAction::Redirect { target },
@@ -1035,46 +1037,46 @@ impl FilterResult {
         }
     }
 
-    /// 检查是否允许
+    /// Checks whether allowed
     pub fn is_allowed(&self) -> bool {
         self.action.is_allow()
     }
 }
 
-/// 过滤监控器
+/// Filter monitor
 #[async_trait]
 pub trait FilterMonitor: Send + Sync {
-    /// 获取下一个事件
+    /// Returns the next event
     async fn next_event(&mut self) -> Result<FilterEvent>;
 }
 
-/// 过滤事件
+/// Filter event
 #[derive(Debug, Clone)]
 pub enum FilterEvent {
-    /// 规则命中
+    /// Rule hit
     RuleHit {
         rule_type: String,
         rule_name: String,
         packet_info: PacketInfo,
         action: FilterAction,
     },
-    /// 规则添加
+    /// Rule added
     RuleAdded {
         rule_type: String,
         rule_name: String,
     },
-    /// 规则删除
+    /// Rule removed
     RuleRemoved {
         rule_type: String,
         rule_name: String,
     },
-    /// 配置重载
+    /// Config reloaded
     ConfigReload,
-    /// 错误
+    /// Error
     Error(String),
 }
 
-/// 默认过滤配置
+/// Default filtering config
 pub fn default_filtering_config() -> FilteringConfig {
     FilteringConfig {
         mode: FilteringMode::Blacklist,

@@ -1,31 +1,44 @@
-//! Windows 接管面（RIL-033 代码面首段交付）：路由/DNS 事务与快照解析的
-//! **OS-free 决策层**——在 Linux 验证席上确定性可测（执行器可注入，
-//! 解析器吃真机文本形状的夹具）。真机 IO 面（wireguard-nt 会话、
-//! `route print` / `netsh` 真读、socket 旁路真绑定）归 win_net.rs
-//! （cfg windows，跨编译检查验证；运行期证据待真机——imac 主 /
-//! openclaw 备，SSH 授权面待恢复；验收「真实浏览器/游戏流进入共享
-//! 内核，DNS/代理拨号不循环，失败可补偿」的真机证据归机批次）。
+//! Windows takeover plane (RIL-033 first code deliverable): the **OS-free
+//! decision layer** for route/DNS transactions and snapshot parsing —
+//! deterministically testable on the Linux verification seat (executor
+//! injectable, parser fed fixtures shaped like real machine output).
+//! Real-machine IO (wireguard-nt sessions, real `route print` / `netsh`
+//! reads, real socket bypass binds) belongs to win_net.rs
+//! (cfg windows, verified by cross-compilation; runtime evidence awaits
+//! real machines — imac primary / openclaw backup, SSH authorization
+//! pending; the real-machine evidence for acceptance "real browser/game
+//! traffic enters the shared kernel, DNS/proxy dialing does not loop,
+//! failures are compensable" belongs to the machine batch).
 //!
-//! 形状对齐（RIL-032 探针结论的承接）：
-//! - **无自代理环原语**：RIL-032 在 imac 实证「出站 socket 显式 bind
-//!   物理口 IP 后同目标全程钉在物理口」——[`escape_bind_ip`] 即该
-//!   原语的计划面（主默认路由接口地址）；真绑定在 win_net.rs；
-//! - **事务补偿**：[`WinRouteTransaction`] 镜像 LinuxRouteTransaction
-//!   语义（prepare 零系统改动 / apply 失败逆序补偿 / rollback 幂等，
-//!   EEXIST 容忍仅 route add）——载荷 = argv 空格序列，「计划 = 执行」
-//!   同源无第二构造路径；
-//! - **事件映射**：[`WinNetSnapshot::diff_events`] 与 Linux NetSnapshot
-//!   同配对纪律（Change / Lost 成对 / Restored 成对，路由事件在前、
-//!   DNS 独立殿后；一次迁移一事件，不下游双反应）。Windows 身份 = 接口
-//!   地址（`route print` 无接口名列——名身份不可得，地址身份确定性
-//!   等价且 v4/v6 同构）；
-//! - **DNS 还原边界**：DnsHijack 撤销 = `source=dhcp`（还原 DHCP 提供
-//!   的解析器）；接管前静态配置的原文还原归 recovery 快照面（Linux
-//!   addr replace undo=del 同一边界注记，不冒充无损）。
+//! Shape alignment (carrying forward the RIL-032 probe findings):
+//! - **No self-proxy loop primitive**: RIL-032 proved on imac that "an
+//!   outbound socket explicitly bound to the physical NIC IP stays pinned
+//!   to the physical NIC for the same target" — [`escape_bind_ip`] is the
+//!   planning surface of that primitive (the primary default-route
+//!   interface address); the real bind lives in win_net.rs;
+//! - **Transaction compensation**: [`WinRouteTransaction`] mirrors
+//!   LinuxRouteTransaction semantics (prepare makes zero system changes /
+//!   apply compensates in reverse order on failure / rollback idempotent,
+//!   EEXIST tolerated only for route add) — payload = argv space
+//!   sequence, "plan = execution" from one source with no second
+//!   construction path;
+//! - **Event mapping**: [`WinNetSnapshot::diff_events`] follows the same
+//!   pairing discipline as the Linux NetSnapshot (Change / Lost pairs /
+//!   Restored pairs, route events first, DNS trailing independently; one
+//!   migration one event, no downstream double reaction). Windows
+//!   identity = interface address (`route print` has no interface-name
+//!   column — name identity is unobtainable, address identity is
+//!   deterministically equivalent and v4/v6 share the same shape);
+//! - **DNS restore boundary**: DnsHijack undo = `source=dhcp` (restores
+//!   the resolvers provided by DHCP); restoring the verbatim pre-takeover
+//!   static configuration belongs to the recovery snapshot plane (the
+//!   Linux addr replace undo=del carries the same boundary note, not
+//!   pretending to be lossless).
 //!
-//! 命令口径（现代 Windows，RIL-032 实测环境同代）：`route add/delete`
-//! 与 `netsh interface ip set dnsservers`；文本解析吃 `route print -4/-6`
-//! 与 `netsh interface ip show dnsservers` 的真机输出形状。
+//! Command surface (modern Windows, same generation as the RIL-032
+//! verified environment): `route add/delete` and `netsh interface ip set
+//! dnsservers`; text parsing consumes the real machine output shape of
+//! `route print -4/-6` and `netsh interface ip show dnsservers`.
 
 use std::io;
 use std::net::IpAddr;
@@ -36,16 +49,18 @@ use anyhow::{Context, Result};
 use super::ports::{NetworkEvent, RouteTransaction, SystemChange};
 
 // ---------------------------------------------------------------------------
-// 步骤形状（argv / undo / 载荷同源）
+// Step shapes (argv / undo / payload from one source)
 // ---------------------------------------------------------------------------
 
-/// 已执行的 Windows 接管步骤——apply 逆序撤销的事实源（与 Linux
-/// AppliedStep 同构：argv() 正向、undo_argv() 撤销、eexist_ok 幂等口径）
+/// An executed Windows takeover step — the source of truth for apply's
+/// reverse-order undo (isomorphic to the Linux AppliedStep: argv()
+/// forward, undo_argv() undo, eexist_ok idempotence)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WinAppliedStep {
     /// `route add <destination> mask <mask> <gateway> metric <m> if <idx>`
-    /// （include 路由与默认路由劫持同形；route add 重复添加报
-    /// "The object already exists" → eexist 视为已生效）
+    /// (same shape for include routes and default-route hijack; a repeated
+    /// route add reports "The object already exists" → eexist counts as
+    /// already effective)
     RouteAdded {
         destination: String,
         mask: String,
@@ -54,15 +69,18 @@ pub enum WinAppliedStep {
         interface_index: u32,
     },
     /// `netsh interface ip set dnsservers name=<iface> source=static
-    /// address=<addr> register=primary validate=no`（DNS 劫持到本地
-    /// 监听）；撤销 = source=dhcp 还原 DHCP 解析器（静态原文还原归
-    /// recovery 快照面——同 Linux addr undo=del 边界）
+    /// address=<addr> register=primary validate=no` (DNS hijacked to the
+    /// local listener); undo = source=dhcp restores the DHCP resolvers
+    /// (verbatim static restore belongs to the recovery snapshot plane —
+    /// the same boundary as Linux addr undo=del)
     DnsHijack { interface: String, address: IpAddr },
 }
 
 impl WinAppliedStep {
-    /// 正向执行 argv（apply 执行与载荷渲染共用——planner 只拼步骤，
-    /// argv 从步骤还原保证「计划 = 执行」无第二构造路径）
+    /// Forward execution argv (shared by apply execution and payload
+    /// rendering — the planner only assembles steps, argv is recovered
+    /// from the step so "plan = execution" has no second construction
+    /// path)
     pub fn argv(&self) -> Vec<String> {
         match self {
             WinAppliedStep::RouteAdded {
@@ -98,7 +116,8 @@ impl WinAppliedStep {
         }
     }
 
-    /// 逆序撤销 argv（rollback 与 apply 中途补偿共用）
+    /// Reverse-order undo argv (shared by rollback and mid-apply
+    /// compensation)
     pub fn undo_argv(&self) -> Vec<String> {
         match self {
             WinAppliedStep::RouteAdded {
@@ -128,24 +147,27 @@ impl WinAppliedStep {
         }
     }
 
-    /// EEXIST 是否视为成功（仅 `route add`——重复添加报 The object
-    /// already exists 即路由已生效，幂等语义；netsh set 天然幂等无
-    /// eexist 面）
+    /// Whether EEXIST counts as success (only `route add` — a repeated add
+    /// reporting "The object already exists" means the route is already
+    /// effective, idempotent semantics; netsh set is naturally idempotent
+    /// with no eexist surface)
     pub fn eexist_ok(&self) -> bool {
         matches!(self, WinAppliedStep::RouteAdded { .. })
     }
 }
 
-/// WinAppliedStep → 变更载荷（argv 空格序列——「计划 = 执行」同源）
+/// WinAppliedStep → change payload (argv space sequence — "plan =
+/// execution" from one source)
 pub fn win_step_payload(step: &WinAppliedStep) -> String {
     step.argv().join(" ")
 }
 
-/// 变更载荷 → WinAppliedStep（形状不符显式拒绝——prepare 系统零改动
-/// 的前提是载荷先可解释）
+/// Change payload → WinAppliedStep (shapes that do not match are
+/// explicitly rejected — prepare's zero system changes presuppose the
+/// payload is interpretable first)
 pub fn parse_win_step_payload(payload: &str) -> Result<WinAppliedStep> {
     let argv: Vec<&str> = payload.split_whitespace().collect();
-    let bad = || anyhow::anyhow!("未知 Windows 变更载荷: {payload}");
+    let bad = || anyhow::anyhow!("unknown Windows change payload: {payload}");
     Ok(match argv.as_slice() {
         ["route", "add", destination, "mask", mask, gateway, "metric", metric, "if", index] => {
             WinAppliedStep::RouteAdded {
@@ -171,16 +193,20 @@ pub fn parse_win_step_payload(payload: &str) -> Result<WinAppliedStep> {
 }
 
 // ---------------------------------------------------------------------------
-// 事务（镜像 LinuxRouteTransaction 语义）
+// Transaction (mirrors LinuxRouteTransaction semantics)
 // ---------------------------------------------------------------------------
 
-/// 步骤执行器（事务可注入面；真实现 win_net.rs `win_step_executor`）
+/// Step executor (the transaction's injectable surface; real
+/// implementation win_net.rs `win_step_executor`)
 pub type WinStepExecutor = Arc<dyn Fn(&[String]) -> io::Result<()> + Send + Sync>;
 
-/// Windows 路由/DNS 事务（RIL-004 RouteTransaction 实现）：与 Linux
-/// 同一纪律——prepare 只解析载荷零系统改动；apply 逐步执行、失败逆序
-/// 补偿本事务已应用步（route add 的 EEXIST 按幂等成功）；rollback 逆序
-/// 撤销、目标不存在视为已撤销（幂等）、重复回滚无操作。
+/// Windows route/DNS transaction (RIL-004 RouteTransaction impl): the
+/// same discipline as Linux — prepare only parses payloads with zero
+/// system changes; apply executes step by step and compensates in reverse
+/// order the steps this transaction already applied on failure (route
+/// add's EEXIST counts as idempotent success); rollback undoes in reverse
+/// order, a missing target counts as already undone (idempotent), and a
+/// repeated rollback is a no-op.
 #[derive(Clone)]
 pub struct WinRouteTransaction {
     exec: WinStepExecutor,
@@ -190,7 +216,7 @@ pub struct WinRouteTransaction {
 }
 
 impl WinRouteTransaction {
-    /// 注入执行器构造
+    /// Construct with an injected executor
     pub fn new(exec: WinStepExecutor) -> Self {
         Self {
             exec,
@@ -200,13 +226,13 @@ impl WinRouteTransaction {
         }
     }
 
-    /// 已应用步骤（测试/对账观察面）
+    /// Applied steps (test/reconciliation observation surface)
     pub fn applied(&self) -> &[WinAppliedStep] {
         &self.applied
     }
 
-    /// 逆序撤销一批步骤；目标不存在视为已撤销。返回 (已撤销数, 未消化
-    /// 失败)。
+    /// Undo a batch of steps in reverse order; a missing target counts as
+    /// already undone. Returns (number undone, unhandled failures).
     fn undo_all(&self, steps: &[WinAppliedStep]) -> (usize, Vec<String>) {
         let mut undone = 0usize;
         let mut failures = Vec::new();
@@ -228,13 +254,13 @@ impl WinRouteTransaction {
 impl RouteTransaction for WinRouteTransaction {
     fn prepare(&mut self, changes: Vec<SystemChange>) -> Result<()> {
         if self.closed {
-            anyhow::bail!("事务已回滚关闭");
+            anyhow::bail!("transaction closed by rollback");
         }
         let mut staged = Vec::with_capacity(changes.len());
         for change in &changes {
             staged.push(
                 parse_win_step_payload(&change.payload)
-                    .with_context(|| format!("变更载荷解析失败 id={}", change.id))?,
+                    .with_context(|| format!("change payload parse failed id={}", change.id))?,
             );
         }
         self.staged = staged;
@@ -243,7 +269,7 @@ impl RouteTransaction for WinRouteTransaction {
 
     fn apply(&mut self) -> Result<()> {
         if self.closed {
-            anyhow::bail!("事务已回滚关闭");
+            anyhow::bail!("transaction closed by rollback");
         }
         let steps = std::mem::take(&mut self.staged);
         let mut executed = Vec::new();
@@ -253,7 +279,7 @@ impl RouteTransaction for WinRouteTransaction {
                 Err(e) if step.eexist_ok() && is_eexist(&e) => executed.push(step.clone()),
                 Err(e) => {
                     let (undone, _) = self.undo_all(&executed);
-                    anyhow::bail!("步骤 {step:?} 应用失败: {e}；已逆序补偿回滚 {undone} 步");
+                    anyhow::bail!("step {step:?} apply failed: {e}; compensated {undone} steps in reverse order");
                 }
             }
         }
@@ -263,7 +289,7 @@ impl RouteTransaction for WinRouteTransaction {
 
     fn rollback(&mut self) -> Result<()> {
         if self.closed {
-            return Ok(()); // 幂等：重复回滚无操作
+            return Ok(()); // idempotent: a repeated rollback is a no-op
         }
         let applied = std::mem::take(&mut self.applied);
         self.staged.clear();
@@ -272,23 +298,26 @@ impl RouteTransaction for WinRouteTransaction {
         if failures.is_empty() {
             Ok(())
         } else {
-            anyhow::bail!("撤销未完全消化: {:?}", failures)
+            anyhow::bail!("undo not fully consumed: {:?}", failures)
         }
     }
 }
 
-/// EEXIST 口径（route add 重复添加的两种真机文本：The object already
-/// exists / Element already exists；win_recovery 重放路径复用）
+/// EEXIST criterion (two real-machine strings for a repeated route add:
+/// "The object already exists" / "Element already exists"; reused by the
+/// win_recovery replay path)
 pub fn is_eexist(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::AlreadyExists
         || e.to_string().contains("already exists")
         || e.to_string().contains("Already exists")
 }
 
-/// 撤销幂等口径：目标不存在（route delete 未命中 / 接口已无）视为已
-/// 撤销——rollback 幂等的机制面（真机文本：The route deletion failed:
-/// The element could not be found / Element not found / The system
-/// cannot find the file specified；win_recovery 撤销路径复用）
+/// Undo idempotence criterion: a missing target (route delete found
+/// nothing / interface already gone) counts as already undone — the
+/// mechanism behind rollback idempotence (real-machine strings: "The
+/// route deletion failed: The element could not be found" / "Element not
+/// found" / "The system cannot find the file specified"; reused by the
+/// win_recovery undo path)
 pub fn is_missing(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
         || e.to_string().contains("could not be found")
@@ -298,59 +327,78 @@ pub fn is_missing(e: &io::Error) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 快照（route print / netsh 解析 + 事件映射）
+// Snapshots (route print / netsh parsing + event mapping)
 // ---------------------------------------------------------------------------
 
-/// 单条默认路由（Windows 身份三件：网关 / 接口地址 / 度量）。接口名
-/// 不可得（route print 无名列）——接口地址即身份（确定性等价）。
+/// A single default route (Windows identity has three parts: gateway /
+/// interface address / metric). The interface name is unobtainable
+/// (route print has no name column) — the interface address is the
+/// identity (deterministically equivalent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinDefaultRoute {
-    /// 网关地址（v6 行可能带 %zone 后缀——zone 剥离，接口地址已承载
-    /// 接口身份）
+    /// Gateway address (v6 rows may carry a %zone suffix — the zone is
+    /// stripped, interface identity is already carried by the interface
+    /// address)
     pub gateway: IpAddr,
-    /// 接口地址（身份列）
+    /// Interface address (the identity column)
     pub interface: IpAddr,
-    /// 度量（route print 输出序即优先序——低者优先，序保持不过重排）
+    /// Metric (route print output order is priority order — lower wins,
+    /// order preserved without reordering)
     pub metric: u32,
-    /// 接口索引（v6 行首列 If 有值；v4 行无 → None）
+    /// Interface index (the v6 row's first If column has a value; v4 rows
+    /// have none → None)
     pub if_index: Option<u32>,
 }
 
-/// Windows 网络快照（[`super::takeover::NetSnapshot`] 的 Windows 同构；
-/// takeover 模块 cfg linux 门控——Windows 面自带形状避免跨门控引用）。
+/// Windows network snapshot (the Windows counterpart of
+/// [`super::takeover::NetSnapshot`]; the takeover module is cfg linux
+/// gated — the Windows plane carries its own shape to avoid referencing
+/// across the gate).
 pub struct WinNetSnapshot {
-    /// 默认路由序（route print 输出序 = 系统优先序；空 = 无默认路由）
+    /// Default route order (route print output order = system priority;
+    /// empty = no default route)
     pub default_routes: Vec<WinDefaultRoute>,
-    /// IPv6 默认路由序（route print -6 输出序；空 = 无 ::/0——主机若未开
-    /// v6 互联网出口如实无默认路由，不伪造 v6 出口）
+    /// IPv6 default route order (route print -6 output order; empty = no
+    /// ::/0 — if the host has no v6 internet egress, report no default
+    /// route truthfully, do not fabricate a v6 egress)
     pub default_routes_v6: Vec<WinV6DefaultRoute>,
-    /// 全接口 IPv6 地址（netsh interface ipv6 show addresses 逐接口输出序；
-    /// 用于 ::/0 主出口时按 If 索引查接口地址作出口身份——v6 route 行
-    /// 无接口地址列，这是 v6 身份的唯一确定性来源）
+    /// IPv6 addresses of all interfaces (netsh interface ipv6 show
+    /// addresses per-interface output order; used to look up the interface
+    /// address by If index as egress identity for the ::/0 primary egress
+    /// — v6 route rows have no interface address column, this is the only
+    /// deterministic source of v6 identity)
     pub v6_if_addresses: Vec<V6IfAddress>,
-    /// 全接口解析器地址序（netsh dnsservers 逐接口按输出序拼接）
+    /// Resolver addresses of all interfaces in order (netsh dnsservers
+    /// concatenated per interface in output order)
     pub dns_servers: Vec<IpAddr>,
 }
 
 impl WinNetSnapshot {
-    /// 主出口身份（首条默认路由的接口地址；None = 无默认路由）
+    /// Primary egress identity (the interface address of the first
+    /// default route; None = no default route)
     pub fn primary_iface_id(&self) -> Option<String> {
         self.default_routes.first().map(|r| r.interface.to_string())
     }
 
-    /// 旁路原语计划面（RIL-032 实证：出站 socket 显式 bind 物理口 IP
-    /// 后不被 TUN 捕获——本函数给「绑哪个 IP」的确定性答案；真绑定
-    /// 在 win_net.rs）。无默认路由 = None（不猜物理口）。
+    /// Planning surface of the bypass primitive (RIL-032 proved that
+    /// explicitly binding an outbound socket to the physical NIC IP
+    /// avoids TUN capture — this function gives the deterministic answer
+    /// to "which IP to bind"; the real bind is in win_net.rs). No default
+    /// route = None (do not guess the physical NIC).
     pub fn escape_bind_ip(&self) -> Option<IpAddr> {
         self.default_routes.first().map(|r| r.interface)
     }
 
-    /// v6 主出口身份（首个 ::/0 路由的 If 索引 → 该接口地址；链路本地
-    /// 不可作出站 bind 目标——无全局单播地址时 None 如实不猜）。
+    /// v6 primary egress identity (If index of the first ::/0 route →
+    /// that interface's address; a link-local address cannot be an
+    /// outbound bind target — None truthfully reported when there is no
+    /// global unicast address).
     pub fn escape_bind_ip_v6(&self) -> Option<IpAddr> {
         let primary = self.default_routes_v6.first()?;
-        // 只取全球单播：链路本地不可作出站 bind 目标（scoped 地址，%zone
-        // 已剥离不可路由）、回环不通网——都宁可 None 也不猜。
+        // Only global unicast: link-local cannot be an outbound bind
+        // target (scoped address, %zone already stripped so it is not
+        // routable), loopback cannot reach the network — prefer None over
+        // guessing in both cases.
         self.v6_if_addresses
             .iter()
             .filter(|a| a.if_index == primary.if_index)
@@ -358,16 +406,17 @@ impl WinNetSnapshot {
             .map(|a| a.address)
     }
 
-    /// 差分 → 网络事件（self = 新，prev = 旧）。与 Linux NetSnapshot
-    /// 同配对纪律：
-    /// - 主出口变换（Some a → Some b，a≠b）：`DefaultRouteChanged{Some b}`
-    /// - 主出口丢失（Some → None）：`DefaultRouteChanged{None}` +
-    ///   `ConnectivityLost`（成对——一次迁移一事件）
-    /// - 主出口恢复（None → Some b）：`DefaultRouteChanged{Some b}` +
-    ///   `ConnectivityRestored`
-    /// - 解析器序变化：`SystemDnsChanged`（独立事件）
+    /// Diff → network events (self = new, prev = old). Same pairing
+    /// discipline as the Linux NetSnapshot:
+    /// - Primary egress change (Some a → Some b, a≠b):
+    ///   `DefaultRouteChanged{Some b}`
+    /// - Primary egress loss (Some → None): `DefaultRouteChanged{None}` +
+    ///   `ConnectivityLost` (paired — one migration one event)
+    /// - Primary egress restore (None → Some b): `DefaultRouteChanged{Some
+    ///   b}` + `ConnectivityRestored`
+    /// - Resolver order change: `SystemDnsChanged` (independent event)
     ///
-    /// 路由事件在前、DNS 事件在后。
+    /// Route events first, DNS events last.
     pub fn diff_events(&self, prev: &Self) -> Vec<NetworkEvent> {
         let mut events = Vec::new();
         let new_primary = self.primary_iface_id();
@@ -394,10 +443,12 @@ impl WinNetSnapshot {
     }
 }
 
-/// 解析 `route print -4` 输出的默认路由（IPv4 表 Active Routes 段：
-/// 五列 `Network Destination Netmask Gateway Interface Metric`，仅收
-/// `0.0.0.0 0.0.0.0` 行；表头/分隔线/Interface List/持久路由段/
-/// Default gateway 尾行全部忽略；输出序 = 系统优先序不过重排）。
+/// Parse the default routes out of `route print -4` output (IPv4 table
+/// Active Routes section: five columns `Network Destination Netmask
+/// Gateway Interface Metric`, only `0.0.0.0 0.0.0.0` rows are accepted;
+/// headers / separator lines / Interface List / persistent routes
+/// section / the trailing Default gateway line are all ignored; output
+/// order = system priority order, no reordering).
 pub fn parse_route_print_ipv4(text: &str) -> Vec<WinDefaultRoute> {
     text.lines()
         .filter_map(|line| {
@@ -408,8 +459,10 @@ pub fn parse_route_print_ipv4(text: &str) -> Vec<WinDefaultRoute> {
             if cols[0] != "0.0.0.0" || cols[1] != "0.0.0.0" {
                 return None;
             }
-            // 表头行本身也是 5 列文本（Network/Netmask/Gateway/Interface/
-            // Metric）——后三列必须可解析才收（表头不 parse，自然滤除）
+            // The header row itself is 5 columns of text
+            // (Network/Netmask/Gateway/Interface/Metric) — the last three
+            // columns must parse to be accepted (the header does not
+            // parse, so it is filtered naturally)
             let gateway: IpAddr = cols[2].parse().ok()?;
             let interface: IpAddr = cols[3].parse().ok()?;
             let metric: u32 = cols[4].parse().ok()?;
@@ -423,29 +476,35 @@ pub fn parse_route_print_ipv4(text: &str) -> Vec<WinDefaultRoute> {
         .collect()
 }
 
-/// IPv6 默认路由行（`route print -6` 的 `::/0` 行）。IPv6 表无接口
-/// 地址列——If 索引即接口身份；接口地址归 win_net.rs 组合面（真机
-/// 按 If 索引查 Get-NetIPAddress），此处只承载行本身的事实。
+/// An IPv6 default route row (`::/0` in `route print -6`). The IPv6
+/// table has no interface address column — the If index is the interface
+/// identity; interface addresses belong to the win_net.rs composition
+/// surface (real machines look up Get-NetIPAddress by If index), this
+/// only carries the facts of the row itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinV6DefaultRoute {
-    /// If 列（接口索引——Windows v6 侧的接口身份）
+    /// The If column (interface index — Windows v6-side interface
+    /// identity)
     pub if_index: u32,
-    /// Metric 列
+    /// The Metric column
     pub metric: u32,
-    /// 网关（`%zone` 后缀剥离——zone 是作用域号，接口身份由 if_index
-    /// 承载）
+    /// Gateway (`%zone` suffix stripped — the zone is a scope number,
+    /// interface identity is carried by if_index)
     pub gateway: IpAddr,
 }
 
-/// 解析 `route print -6` 输出的默认路由（IPv6 表 Active Routes 段：
-/// 四列 `If Metric Network Destination Gateway`，仅收目的 `::/0` 行；
-/// 表头/分隔线/其他目的行忽略；解析失败行跳过不猜）。
+/// Parse the default routes out of `route print -6` output (IPv6 table
+/// Active Routes section: four columns `If Metric Network Destination
+/// Gateway`, only destination `::/0` rows are accepted; headers /
+/// separator lines / other destinations are ignored; unparseable rows
+/// are skipped without guessing).
 pub fn parse_route_print_ipv6(text: &str) -> Vec<WinV6DefaultRoute> {
     text.lines()
         .filter_map(|line| {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            // 表头也是四列（If/Metric/Network Destination/Gateway）——
-            // 数字列必须可解析才收
+            // The header is also four columns (If/Metric/Network
+            // Destination/Gateway) — the numeric columns must parse to be
+            // accepted
             if cols.len() != 4 || cols[2] != "::/0" {
                 return None;
             }
@@ -459,30 +518,38 @@ pub fn parse_route_print_ipv6(text: &str) -> Vec<WinV6DefaultRoute> {
 }
 
 // ---------------------------------------------------------------------------
-// v6 接口面（route print -6 只有 If 索引没有接口地址列——出口身份由
-// netsh interface ipv6 show interfaces/addresses 按 If 索引组合；RIL-033
-// 机批次真机形状夹具钉死：块头 `Interface 13: 以太网`，行首 If 索引，
-// 地址带 %zone 作用域号须剥离后解析，分类 Global/LinkLocal/Other）
+// v6 interface surface (route print -6 has only the If index, no
+// interface address column — egress identity is composed from netsh
+// interface ipv6 show interfaces/addresses by If index; the RIL-033
+// machine batch pinned the real machine shape fixtures: block header
+// `Interface 13: <name>` (Chinese-locale display name on the real host),
+// If index at the start of the line, addresses
+// carry a %zone scope number that must be stripped before parsing,
+// classified Global/LinkLocal/Other)
 // ---------------------------------------------------------------------------
 
-/// netsh 接口索引行（v4/v6 show interfaces 同形）
+/// A netsh interface index row (same shape in v4/v6 show interfaces)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WinIfInterface {
-    /// If 索引
+    /// If index
     pub if_index: u32,
-    /// 接口名（netsh 显示名；非路由身份——路由行不带名）
+    /// Interface name (netsh display name; not the route identity — route
+    /// rows carry no name)
     pub name: String,
 }
 
-/// 解析 `netsh interface ipv{4,6} show interfaces` 输出：块头 `Idx Met
-/// MTU State Name` + 分隔线后逐行 `13 20 1500 connected 以太网`；状态
-/// 词集显式枚举（connected/disconnected），其后即接口名（可含空格）；
-/// 表头/分隔线/不可识别行跳过不猜；输出序保真。
+/// Parse `netsh interface ipv{4,6} show interfaces` output: block header
+/// `Idx Met MTU State Name` + rows like `13 20 1500 connected <name>`
+/// (the real host shows a Chinese-locale name) after the separator; the
+/// state word set is explicitly enumerated
+/// (connected/disconnected), the interface name (may contain spaces)
+/// follows it; headers / separator lines / unrecognized rows are skipped
+/// without guessing; output order preserved.
 pub fn parse_netsh_ipv4_interfaces(text: &str) -> Vec<WinIfInterface> {
     parse_netsh_show_interfaces(text)
 }
 
-/// 解析 `netsh interface ipv6 show interfaces` 输出（与 v4 同形）
+/// Parse `netsh interface ipv6 show interfaces` output (same shape as v4)
 pub fn parse_netsh_ipv6_interfaces(text: &str) -> Vec<WinIfInterface> {
     parse_netsh_show_interfaces(text)
 }
@@ -517,36 +584,42 @@ fn parse_netsh_show_interfaces(text: &str) -> Vec<WinIfInterface> {
     out
 }
 
-/// 接口 IPv6 地址分类（出站 bind 可用性由它决定）
+/// Interface IPv6 address classification (determines outbound bind
+/// usability)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V6AddrKind {
-    /// 全局单播（可作出站 bind 目标）
+    /// Global unicast (can be an outbound bind target)
     Global,
-    /// 回环 ::1
+    /// Loopback ::1
     Loopback,
-    /// 链路本地 fe80::/10（不可作出站 bind 目标——None 兜底不用它）
+    /// Link-local fe80::/10 (cannot be an outbound bind target — the None
+    /// fallback never uses it)
     LinkLocal,
-    /// 其它（唯一地址/组播等——不作出口身份）
+    /// Other (unique local / multicast etc. — not an egress identity)
     Other,
 }
 
-/// 接口 IPv6 地址（带 If 索引身份）
+/// An interface IPv6 address (with If index identity)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V6IfAddress {
-    /// If 索引（路由行 v6 侧的接口身份）
+    /// If index (the v6-side interface identity from route rows)
     pub if_index: u32,
-    /// 地址（%zone 已剥离）
+    /// Address (%zone already stripped)
     pub address: IpAddr,
-    /// 分类
+    /// Classification
     pub kind: V6AddrKind,
 }
 
-/// 解析 `netsh interface ipv6 show addresses` 输出：逐接口块（块头
-/// `Interface 13: 以太网`——If 索引即本块身份），表头/分隔线后逐行
-/// `<DAD-Type> <DAD-State> infinite infinite <addr>`；地址 %zone
-/// （%13）剥离后解析，解析失败行跳过不猜；::1 归 Loopback、fe80::/10
-/// 归 LinkLocal、其余可解析归 Global；块头不可解析接口号时地址不
-/// 归属（丢弃）——身份不可得就不造。
+/// Parse `netsh interface ipv6 show addresses` output: per-interface
+/// blocks (block header `Interface 13: <name>`, Chinese-locale display
+/// name on the real host — the If index is the block's identity), then
+/// rows after the header/separator in the shape
+/// `<DAD-Type> <DAD-State> infinite infinite <addr>`; addresses are
+/// parsed after stripping %zone (e.g. %13), unparseable rows are skipped
+/// without guessing; ::1 is Loopback, fe80::/10 is LinkLocal, the rest
+/// parse as Global; when the block header's interface number cannot be
+/// parsed the addresses are unattributed (dropped) — no identity, no
+/// fabrication.
 pub fn parse_netsh_ipv6_addresses(text: &str) -> Vec<V6IfAddress> {
     let mut out = Vec::new();
     let mut cur: Option<u32> = None;
@@ -560,8 +633,9 @@ pub fn parse_netsh_ipv6_addresses(text: &str) -> Vec<V6IfAddress> {
             continue;
         }
         let Some(if_index) = cur else { continue };
-        // 地址在行末列（Addr Type/DAD State/Valid/Pref 五列形状——
-        // 取末 token，%zone 剥离后解析；非地址行自然滤除）
+        // The address is the last column (Addr Type/DAD State/Valid/Pref
+        // five-column shape — take the last token, parse after stripping
+        // %zone; non-address rows are filtered naturally)
         let Some(last) = line.split_whitespace().next_back() else {
             continue;
         };
@@ -591,12 +665,16 @@ pub fn parse_netsh_ipv6_addresses(text: &str) -> Vec<V6IfAddress> {
     out
 }
 
-/// 解析 `netsh interface ip show dnsservers` 输出：逐接口配置块收集
-/// 解析器地址（静态与 DHCP 提供两形状同收——快照只关心当下生效的
-/// 解析器序）。真机两形状：首服务器跟在标签行后（`…DNS Servers:
-/// 192.168.5.1` / `…through DHCP: 192.168.5.1`），后续服务器独占缩进行
-/// ——整行 parse 优先，失败再取末个冒号后的 token 尝试；标签/`none`
-/// /后缀注册行不产出假地址（冒号后非 IP 自然滤除）；输出序保真。
+/// Parse `netsh interface ip show dnsservers` output: collect resolver
+/// addresses from per-interface configuration blocks (both the static
+/// and DHCP-provided shapes are accepted — the snapshot only cares about
+/// the resolver order currently in effect). Two real-machine shapes: the
+/// first server follows the label line (`…DNS Servers: 192.168.5.1` /
+/// `…through DHCP: 192.168.5.1`), subsequent servers get their own
+/// indented lines — whole-line parse first, on failure take the token
+/// after the last colon; label / `none` / suffix-registration lines
+/// yield no fake addresses (a non-IP after the colon is filtered
+/// naturally); output order preserved.
 pub fn parse_netsh_dnsservers(text: &str) -> Vec<IpAddr> {
     text.lines()
         .filter_map(|line| {
@@ -613,30 +691,33 @@ pub fn parse_netsh_dnsservers(text: &str) -> Vec<IpAddr> {
 mod tests {
     use super::*;
 
-    /// RIL-033 机批次：netsh show interfaces 真机形状（imac 实录）——
-    /// If 索引/名含空格/中文名/disconnected 状态行全收
+    /// RIL-033 machine batch: netsh show interfaces real-machine shape
+    /// (recorded on imac) — If index / names with spaces / Chinese-locale
+    /// name / disconnected state rows all accepted
     #[test]
     fn netsh_if_parsers_take_real_machine_shape() {
-        let text = "\nIdx     Met         MTU          State                Name\n---  ----------  ----------  ------------  ---------------------------\n  1          75  4294967295  connected     Loopback Pseudo-Interface 1\n 13          20        1500  connected     以太网\n 42           5        1420  connected     wg-meshlet\n 20          25        1500  disconnected  WLAN\n 18          35        2800  connected     ZeroTier One [db64858fedb29f06]\n";
+        let text = "\nIdx     Met         MTU          State                Name\n---  ----------  ----------  ------------  ---------------------------\n  1          75  4294967295  connected     Loopback Pseudo-Interface 1\n 13          20        1500  connected     以太网\n 42           5        1420  connected     wg-meshlet\n 20          25        1500  disconnected  WLAN\n 18          35        2800  connected     ZeroTier One [db64858fedb29f06]\n"; // i18n-keep: 以太网 is a Chinese-locale netsh display name fixture
         let ifs = parse_netsh_ipv6_interfaces(text);
-        assert_eq!(ifs.len(), 5, "表头与分隔线不收");
+        assert_eq!(ifs.len(), 5, "header and separator lines not accepted");
         assert_eq!(ifs[0].if_index, 1);
         assert_eq!(ifs[0].name, "Loopback Pseudo-Interface 1");
         assert_eq!(ifs[1].if_index, 13);
-        assert_eq!(ifs[1].name, "以太网");
+        assert_eq!(ifs[1].name, "以太网"); // i18n-keep
         assert_eq!(ifs[4].name, "ZeroTier One [db64858fedb29f06]");
-        // v4 同形同解析器
+        // v4 same shape, same parser
         assert_eq!(parse_netsh_ipv4_interfaces(text)[2].name, "wg-meshlet");
-        // 不可识别行（表头复述/空行）不产出
+        // Unrecognized rows (header echo / blank line) produce nothing
         assert!(parse_netsh_ipv6_interfaces("Idx Met MTU State Name\n").is_empty());
     }
 
-    /// RIL-033 机批次：netsh v6 addresses 真机形状（imac 实录）——块头
-    /// If 索引、%zone 剥离、::1/fe80 分类；全球单播（真机无 v6 互联网
-    /// 出口——夹具补 240e 全球地址行钉分类面）
+    /// RIL-033 machine batch: netsh v6 addresses real-machine shape
+    /// (recorded on imac) — block header If index, %zone stripping,
+    /// ::1/fe80 classification; global unicast (the real host has no v6
+    /// internet egress — the fixture adds a 240e global address row to pin
+    /// the classification surface)
     #[test]
     fn netsh_v6_addresses_zones_and_kinds() {
-        let text = "\nInterface 1: Loopback Pseudo-Interface 1\n\nAddr Type  DAD State   Valid Life Pref. Life Address\n---------  ----------- ---------- ---------- ------------------------\nOther      Preferred     infinite   infinite ::1\n\nInterface 13: 以太网\n\nAddr Type  DAD State   Valid Life Pref. Life Address\n---------  ----------- ---------- ---------- ------------------------\nOther      Preferred     infinite   infinite fe80::8574:720b:b70d:87a7%13\nOther      Preferred     infinite   infinite 240e:3a1:1234:abcd::1\n";
+        let text = "\nInterface 1: Loopback Pseudo-Interface 1\n\nAddr Type  DAD State   Valid Life Pref. Life Address\n---------  ----------- ---------- ---------- ------------------------\nOther      Preferred     infinite   infinite ::1\n\nInterface 13: 以太网\n\nAddr Type  DAD State   Valid Life Pref. Life Address\n---------  ----------- ---------- ---------- ------------------------\nOther      Preferred     infinite   infinite fe80::8574:720b:b70d:87a7%13\nOther      Preferred     infinite   infinite 240e:3a1:1234:abcd::1\n"; // i18n-keep: 以太网 Chinese-locale block header fixture
         let addrs = parse_netsh_ipv6_addresses(text);
         assert_eq!(addrs.len(), 3);
         assert_eq!(addrs[0].if_index, 1);
@@ -644,15 +725,16 @@ mod tests {
         assert_eq!(
             addrs[1].address.to_string(),
             "fe80::8574:720b:b70d:87a7",
-            "%zone 必须剥离后可解析"
+            "%zone must be stripped before parsing"
         );
         assert_eq!(addrs[1].kind, V6AddrKind::LinkLocal);
         assert_eq!(addrs[2].kind, V6AddrKind::Global);
     }
 
-    /// RIL-033 机批次：v6 出口身份——有 ::/0 且接口有全球单播 → 给全球
-    /// 地址；仅链路本地 → None（不猜不可 bind 的目标）；无 ::/0 → None
-    /// （imac 实况：无 v6 默认路由如实 None）
+    /// RIL-033 machine batch: v6 egress identity — a ::/0 route plus a
+    /// global unicast on the interface → the global address; link-local
+    /// only → None (no guessing an unbindable target); no ::/0 → None
+    /// (imac reality: no v6 default route means truthfully None)
     #[test]
     fn v6_escape_bind_prefers_global_and_refuses_linklocal() {
         let route = |if_index| WinV6DefaultRoute {
@@ -677,17 +759,17 @@ mod tests {
         assert_eq!(
             snap.escape_bind_ip_v6().map(|a| a.to_string()),
             Some("240e:3a1:1234:abcd::1".to_string()),
-            "全球单播优先于链路本地"
+            "global unicast preferred over link-local"
         );
         snap.v6_if_addresses
             .retain(|a| a.kind == V6AddrKind::LinkLocal);
         assert_eq!(
             snap.escape_bind_ip_v6(),
             None,
-            "仅链路本地不可 bind——None 不猜"
+            "link-local only is not bindable — None, no guessing"
         );
         snap.default_routes_v6.clear();
-        assert_eq!(snap.escape_bind_ip_v6(), None, "无 ::/0 如实无 v6 出口");
+        assert_eq!(snap.escape_bind_ip_v6(), None, "no ::/0 means no v6 egress");
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -708,7 +790,8 @@ mod tests {
         }
     }
 
-    /// 记录 argv 序的假执行器（可编程第 n 次失败）
+    /// A fake executor recording argv order (the nth call can be
+    /// programmed to fail)
     type RecordedCalls = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
     fn recording_exec(
@@ -723,14 +806,14 @@ mod tests {
             let i = n2.fetch_add(1, Ordering::SeqCst);
             calls2.lock().unwrap().push(argv.to_vec());
             if Some(i) == fail_at {
-                return Err(io::Error::other("拒绝执行（注入失败）"));
+                return Err(io::Error::other("execution denied (injected failure)"));
             }
             Ok(())
         });
         (exec, calls, n)
     }
 
-    // ---- 步骤形状（argv / undo / 载荷同源）----
+    // ---- Step shapes (argv / undo / payload from one source) ----
 
     #[test]
     fn win_step_roundtrip_and_undo_shapes() {
@@ -795,17 +878,19 @@ mod tests {
         );
         assert!(!d.eexist_ok());
 
-        // 载荷同源往返：「计划 = 执行」无第二构造路径
+        // Payload roundtrip from one source: "plan = execution" with no
+        // second construction path
         for s in [route_step(), dns_step()] {
             let payload = win_step_payload(&s);
             assert_eq!(parse_win_step_payload(&payload).unwrap(), s);
         }
-        // 形状不符显式拒绝（ip 面载荷不是 Windows 形状）
+        // Shapes that do not match are explicitly rejected (an ip-plane
+        // payload is not a Windows shape)
         assert!(parse_win_step_payload("ip route replace default dev eth0 table 100").is_err());
         assert!(parse_win_step_payload("route add broken").is_err());
     }
 
-    // ---- 事务（镜像 LinuxRouteTransaction 语义）----
+    // ---- Transactions (mirroring LinuxRouteTransaction semantics) ----
 
     #[test]
     fn win_transaction_prepare_zero_change_and_apply_order() {
@@ -821,10 +906,10 @@ mod tests {
                 payload: win_step_payload(&dns_step()),
             },
         ];
-        // prepare 零系统改动（执行器零调用）
+        // prepare makes zero system changes (zero executor calls)
         tx.prepare(changes.clone()).unwrap();
         assert!(calls.lock().unwrap().is_empty());
-        // apply 按暂存序执行，argv 与步骤同源
+        // apply executes in staged order, argv from the same step source
         tx.apply().unwrap();
         let done = calls.lock().unwrap();
         assert_eq!(done.len(), 2);
@@ -832,19 +917,21 @@ mod tests {
         assert_eq!(done[1], dns_step().argv());
         drop(done);
         assert_eq!(tx.applied(), &[route_step(), dns_step()]);
-        // prepare 载荷不可解释 → Err 且零系统改动
+        // prepare with an uninterpretable payload → Err and zero system
+        // changes
         let mut tx2 = WinRouteTransaction::new(exec.clone());
         tx2.prepare(vec![SystemChange {
             id: "bad".into(),
             payload: "netsh interface ip set dns name=X source=static address=nonsense".into(),
         }])
         .unwrap_err();
-        assert_eq!(calls.lock().unwrap().len(), 2); // 仍只有首轮 apply 的两次
+        assert_eq!(calls.lock().unwrap().len(), 2); // still only the two calls from the first apply
     }
 
     #[test]
     fn win_transaction_apply_failure_compensates_in_reverse() {
-        // 第 2 步（DNS 劫持）失败 → 已执行的 route add 被逆序补偿
+        // Step 2 (DNS hijack) fails → the already-executed route add is
+        // compensated in reverse order
         let (exec, calls, _n) = recording_exec(Some(1));
         let mut tx = WinRouteTransaction::new(exec);
         tx.prepare(vec![
@@ -859,17 +946,22 @@ mod tests {
         ])
         .unwrap();
         let err = tx.apply().unwrap_err();
-        assert!(err.to_string().contains("逆序补偿回滚 1 步"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("compensated 1 steps in reverse order"),
+            "{err}"
+        );
         let done = calls.lock().unwrap();
         assert_eq!(done.len(), 3);
         assert_eq!(done[0], route_step().argv()); // apply
-        assert_eq!(done[1], dns_step().argv()); // apply 失败
-        assert_eq!(done[2], route_step().undo_argv()); // 补偿
+        assert_eq!(done[1], dns_step().argv()); // apply failure
+        assert_eq!(done[2], route_step().undo_argv()); // compensation
     }
 
     #[test]
     fn win_transaction_eexist_tolerated_for_route_add_only() {
-        // route add 报 "The object already exists" → 幂等成功
+        // route add reporting "The object already exists" → idempotent
+        // success
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls2 = calls.clone();
         let exec: WinStepExecutor = Arc::new(move |argv: &[String]| {
@@ -885,7 +977,8 @@ mod tests {
         tx.apply().unwrap();
         assert_eq!(tx.applied(), &[route_step()]);
 
-        // DnsHijack 无 eexist 面：同样报错必须失败并报补偿
+        // DnsHijack has no eexist surface: the same error must fail and
+        // report compensation
         let exec2: WinStepExecutor =
             Arc::new(|_: &[String]| Err(io::Error::other("The object already exists.")));
         let mut tx2 = WinRouteTransaction::new(exec2);
@@ -914,21 +1007,22 @@ mod tests {
         .unwrap();
         tx.apply().unwrap();
         tx.rollback().unwrap();
-        // 撤销逆序：DNS 先、路由后
+        // Undo in reverse: DNS first, route last
         {
             let done = calls.lock().unwrap();
             assert_eq!(done.len(), 4);
             assert_eq!(done[2], dns_step().undo_argv());
             assert_eq!(done[3], route_step().undo_argv());
         }
-        // 重复回滚无操作（幂等）
+        // A repeated rollback is a no-op (idempotent)
         tx.rollback().unwrap();
         assert_eq!(calls.lock().unwrap().len(), 4);
-        // 关闭后 prepare/apply 拒绝
+        // prepare/apply rejected after close
         assert!(tx.prepare(vec![]).is_err());
         assert!(tx.apply().is_err());
 
-        // 撤销目标不存在（Element not found）→ 视为已撤销，不报错
+        // Undo target missing ("Element not found") → counts as already
+        // undone, no error
         let exec2: WinStepExecutor = Arc::new(|argv: &[String]| {
             if argv[0] == "route" && argv[1] == "delete" {
                 Err(io::Error::other(
@@ -948,7 +1042,7 @@ mod tests {
         tx3.rollback().unwrap(); // missing-as-undone
     }
 
-    // ---- 快照解析（真机文本形状夹具）----
+    // ---- Snapshot parsing (real-machine text shape fixtures) ----
 
     #[test]
     fn win_route_print_ipv4_parsing_scopes_sections_and_order() {
@@ -974,7 +1068,11 @@ Persistent Routes:
 Default gateway:      192.168.5.1
 ===========================================================================";
         let routes = parse_route_print_ipv4(fixture);
-        assert_eq!(routes.len(), 2, "仅 0.0.0.0/0 行；输出序=优先序不过重排");
+        assert_eq!(
+            routes.len(),
+            2,
+            "only 0.0.0.0/0 rows; output order = priority order, no reordering"
+        );
         assert_eq!(routes[0].gateway, "192.168.5.1".parse::<IpAddr>().unwrap());
         assert_eq!(
             routes[0].interface,
@@ -983,8 +1081,10 @@ Default gateway:      192.168.5.1
         assert_eq!(routes[0].metric, 25);
         assert_eq!(routes[0].if_index, None);
         assert_eq!(routes[1].gateway, "192.168.6.1".parse::<IpAddr>().unwrap());
-        // On-link 行不是 5 列可解析形状（网关列 On-link 不 parse）自然滤除
-        // —— 隐含于 len==2；表头/Interface List/持久路由段同样滤除
+        // On-link rows are not a 5-column parseable shape (the gateway
+        // column "On-link" does not parse) and are filtered naturally —
+        // implied by len==2; header / Interface List / persistent routes
+        // sections are filtered the same way
     }
 
     #[test]
@@ -1002,7 +1102,7 @@ If        Metric Network Destination      Gateway
         assert_eq!(
             routes[0].gateway,
             "fe80::1".parse::<IpAddr>().unwrap(),
-            "%zone 剥离"
+            "%zone stripped"
         );
         assert_eq!(routes[1].if_index, 9);
         assert_eq!(
@@ -1023,7 +1123,7 @@ Configuration for interface \"Wi-Fi\"
 
 Configuration for interface \"以太网\"
     DNS servers configured through DHCP: 192.168.5.1
-        Register with which suffix:        Primary only";
+        Register with which suffix:        Primary only"; // i18n-keep: 以太网 Chinese-locale interface name fixture
         assert_eq!(
             parse_netsh_dnsservers(fixture),
             vec![
@@ -1031,14 +1131,14 @@ Configuration for interface \"以太网\"
                 "10.0.0.53".parse::<IpAddr>().unwrap(),
                 "192.168.5.1".parse::<IpAddr>().unwrap(),
             ],
-            "静态与 DHCP 两形状同收；none/表头/标签行自然滤除；序保真"
+            "both static and DHCP shapes accepted; none/headers/label lines filtered naturally; order preserved"
         );
         assert!(
             parse_netsh_dnsservers("Configuration for interface \"X\"\n    (none)\n").is_empty()
         );
     }
 
-    // ---- 事件差分（与 Linux NetSnapshot 同配对纪律）----
+    // ---- Event diff (same pairing discipline as the Linux NetSnapshot) ----
 
     fn snap(iface: Option<&str>, dns: &[&str]) -> WinNetSnapshot {
         let default_routes = iface
@@ -1061,11 +1161,12 @@ Configuration for interface \"以太网\"
 
     #[test]
     fn win_snapshot_diff_events_pairing_matches_linux_discipline() {
-        // 无变化 → 零事件（一次迁移一事件，不下游双反应）
+        // No change → zero events (one migration one event, no downstream
+        // double reaction)
         let a = snap(Some("192.168.5.117"), &["192.168.5.1"]);
         assert!(a.diff_events(&a).is_empty());
 
-        // 主出口变换（Some a → Some b）：单事件 Change{b}
+        // Primary egress change (Some a → Some b): single event Change{b}
         let b = snap(Some("192.168.6.14"), &["192.168.5.1"]);
         assert_eq!(
             b.diff_events(&a),
@@ -1074,8 +1175,8 @@ Configuration for interface \"以太网\"
             }]
         );
 
-        // 主出口丢失（Some → None）：Change{None} + Lost 成对（DNS 序
-        // 不变——纯路由丢失场景）
+        // Primary egress loss (Some → None): Change{None} + Lost paired
+        // (DNS order unchanged — a pure route-loss scenario)
         let lost = snap(None, &["192.168.5.1"]);
         assert_eq!(
             lost.diff_events(&a),
@@ -1085,7 +1186,8 @@ Configuration for interface \"以太网\"
             ]
         );
 
-        // 主出口恢复（None → Some）：Change{b} + Restored 成对
+        // Primary egress restore (None → Some): Change{b} + Restored
+        // paired
         assert_eq!(
             a.diff_events(&lost),
             vec![
@@ -1096,14 +1198,15 @@ Configuration for interface \"以太网\"
             ]
         );
 
-        // 解析器序变化：独立 SystemDnsChanged（路由不变则仅此一件）
+        // Resolver order change: independent SystemDnsChanged (routes
+        // unchanged, so this event alone)
         let dns_changed = snap(Some("192.168.5.117"), &["10.0.0.53"]);
         assert_eq!(
             dns_changed.diff_events(&a),
             vec![NetworkEvent::SystemDnsChanged]
         );
 
-        // 路由 + 解析器同变：路由事件在前、DNS 殿后
+        // Route + resolver change together: route event first, DNS last
         let both = snap(Some("192.168.6.14"), &["10.0.0.53"]);
         assert_eq!(
             both.diff_events(&a),
@@ -1120,9 +1223,11 @@ Configuration for interface \"以太网\"
     fn win_snapshot_escape_bind_ip_and_primary_identity() {
         let s = snap(Some("192.168.5.117"), &["192.168.5.1"]);
         assert_eq!(s.primary_iface_id().as_deref(), Some("192.168.5.117"));
-        // 旁路原语计划面 = 主默认路由接口地址（RIL-032 imac 实证原语的输入）
+        // Bypass primitive planning surface = primary default-route
+        // interface address (the input to the primitive proven on imac in
+        // RIL-032)
         assert_eq!(s.escape_bind_ip(), Some("192.168.5.117".parse().unwrap()));
-        // 无默认路由不猜物理口
+        // No default route: do not guess the physical NIC
         let lost = snap(None, &[]);
         assert_eq!(lost.escape_bind_ip(), None);
         assert_eq!(lost.primary_iface_id(), None);

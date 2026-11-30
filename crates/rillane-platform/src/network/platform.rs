@@ -1,8 +1,10 @@
-//! 平台特定实现（占位死稿——未编译，`network/mod.rs` 中保持注释态）
+//! Platform-specific implementations (placeholder dead draft -- not compiled, kept commented
+//! out in `network/mod.rs`)
 //!
-//! Linux 真实现已按 [tun-dataplane.md](../../../docs/design/tun-dataplane.md)
-//! §1.4 落在 `network/linux.rs`（T0 起）；本文件不参与编译，仅存早期草稿，
-//! 其 `packet_stream` 签名随 trait 裁剪（§1.2）已过时，勿据此恢复。
+//! The Linux real implementation landed in `network/linux.rs` per
+//! [tun-dataplane.md](../../../docs/design/tun-dataplane.md) §1.4 (since T0); this file is not
+//! part of the build and only preserves an early draft -- its `packet_stream` signature is
+//! obsolete following the trait slimming (§1.2); do not restore from it.
 
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -21,7 +23,7 @@ use super::filter::{
 use super::route::{RouteRule, RouteStats, RouteManager, RoutingConfig};
 use super::tun::{PacketInfo as TunPacketInfo, TunConfig, TunProvider};
 
-/// macOS Utun 提供者（占位实现）
+/// macOS utun provider (placeholder implementation)
 #[derive(Debug)]
 pub struct MacosUtunProvider {
     config: TunConfig,
@@ -29,7 +31,7 @@ pub struct MacosUtunProvider {
 
 impl MacosUtunProvider {
     pub fn new(config: TunConfig) -> Result<Self> {
-        warn!("MacosUtunProvider 是占位实现，功能未完成");
+        warn!("MacosUtunProvider is a placeholder implementation; not yet functional");
         Ok(Self { config })
     }
 }
@@ -37,11 +39,11 @@ impl MacosUtunProvider {
 #[async_trait]
 impl TunProvider for MacosUtunProvider {
     async fn read_packet(&mut self) -> Result<(Bytes, TunPacketInfo)> {
-        Err(anyhow!("MacosUtunProvider 未实现"))
+        Err(anyhow!("MacosUtunProvider not implemented"))
     }
 
     async fn write_packet(&mut self, _packet: Bytes) -> Result<()> {
-        Err(anyhow!("MacosUtunProvider 未实现"))
+        Err(anyhow!("MacosUtunProvider not implemented"))
     }
 
     fn packet_stream(&self) -> Pin<Box<dyn Stream<Item = Result<(Bytes, TunPacketInfo)>> + Send>> {
@@ -49,7 +51,7 @@ impl TunProvider for MacosUtunProvider {
     }
 }
 
-/// macOS TAP 提供者（占位实现）
+/// macOS TAP provider (placeholder implementation)
 #[derive(Debug)]
 pub struct MacosTapProvider {
     config: TunConfig,
@@ -57,7 +59,7 @@ pub struct MacosTapProvider {
 
 impl MacosTapProvider {
     pub fn new(config: TunConfig) -> Result<Self> {
-        warn!("MacosTapProvider 是占位实现，功能未完成");
+        warn!("MacosTapProvider is a placeholder implementation; not yet functional");
         Ok(Self { config })
     }
 }
@@ -65,11 +67,11 @@ impl MacosTapProvider {
 #[async_trait]
 impl TunProvider for MacosTapProvider {
     async fn read_packet(&mut self) -> Result<(Bytes, TunPacketInfo)> {
-        Err(anyhow!("MacosTapProvider 未实现"))
+        Err(anyhow!("MacosTapProvider not implemented"))
     }
 
     async fn write_packet(&mut self, _packet: Bytes) -> Result<()> {
-        Err(anyhow!("MacosTapProvider 未实现"))
+        Err(anyhow!("MacosTapProvider not implemented"))
     }
 
     fn packet_stream(&self) -> Pin<Box<dyn Stream<Item = Result<(Bytes, TunPacketInfo)>> + Send>> {
@@ -77,7 +79,7 @@ impl TunProvider for MacosTapProvider {
     }
 }
 
-/// macOS 路由管理器（占位实现）
+/// macOS route manager (placeholder implementation)
 #[derive(Debug)]
 pub struct MacosRouteManager {
     config: RoutingConfig,
@@ -85,7 +87,7 @@ pub struct MacosRouteManager {
 
 impl MacosRouteManager {
     pub async fn new(config: RoutingConfig) -> Result<Self> {
-        warn!("MacosRouteManager 是占位实现，功能未完成");
+        warn!("MacosRouteManager is a placeholder implementation; not yet functional");
         Ok(Self { config })
     }
 }
@@ -109,7 +111,7 @@ impl RouteManager for MacosRouteManager {
     }
 
     async fn add_route(&self, _rule: RouteRule) -> Result<()> {
-        Err(anyhow!("MacosRouteManager 未实现"))
+        Err(anyhow!("MacosRouteManager not implemented"))
     }
 
     async fn remove_route(&self, _name: &str) -> Result<()> {
@@ -117,7 +119,7 @@ impl RouteManager for MacosRouteManager {
     }
 
     async fn modify_route(&self, _rule: RouteRule) -> Result<()> {
-        Err(anyhow!("MacosRouteManager 未实现"))
+        Err(anyhow!("MacosRouteManager not implemented"))
     }
 
     async fn get_routing_table(&self) -> Result<Vec<RouteRule>> {
@@ -133,7 +135,7 @@ impl RouteManager for MacosRouteManager {
     }
 }
 
-/// macOS 包过滤器（占位实现）
+/// macOS packet filter (placeholder implementation)
 #[derive(Debug)]
 pub struct MacosPacketFilter {
     config: FilteringConfig,
@@ -141,7 +143,7 @@ pub struct MacosPacketFilter {
 
 impl MacosPacketFilter {
     pub fn new(config: FilteringConfig) -> Result<Self> {
-        warn!("MacosPacketFilter 是占位实现，功能未完成");
+        warn!("MacosPacketFilter is a placeholder implementation; not yet functional");
         Ok(Self { config })
     }
 }
@@ -201,7 +203,7 @@ impl PacketFilter for MacosPacketFilter {
     }
 }
 
-/// macOS DNS 处理器（占位实现）
+/// macOS DNS handler (placeholder implementation)
 #[derive(Debug)]
 pub struct MacosDnsHandler {
     config: DnsConfig,
@@ -209,7 +211,7 @@ pub struct MacosDnsHandler {
 
 impl MacosDnsHandler {
     pub async fn new(config: DnsConfig) -> Result<Self> {
-        warn!("MacosDnsHandler 是占位实现，功能未完成");
+        warn!("MacosDnsHandler is a placeholder implementation; not yet functional");
         Ok(Self { config })
     }
 }
@@ -233,6 +235,6 @@ impl DnsHandler for MacosDnsHandler {
     }
 
     async fn handle_query(&self, _query: DnsQuery) -> Result<DnsResponse> {
-        Err(anyhow!("MacosDnsHandler 未实现"))
+        Err(anyhow!("MacosDnsHandler not implemented"))
     }
 }

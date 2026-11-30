@@ -1,32 +1,41 @@
-//! Windows 服务管理（SCM）FFI（RIL-035 机批次）——advapi32 动态解析
-//! （`LoadLibraryW`/`GetProcAddress`，同 [`super::win_tun`]/
-//! [`super::win_owner_ffi`] 纪律：任一导出缺失即整体报错，不引
-//! windows-sys/winapi 依赖）。
+//! Windows service management (SCM) FFI (RIL-035 machine batch) —
+//! advapi32 dynamic resolution
+//! (`LoadLibraryW`/`GetProcAddress`, same discipline as
+//! [`super::win_tun`]/
+//! [`super::win_owner_ffi`]: any missing export fails the whole thing, no
+//! windows-sys/winapi dependency).
 //!
-//! **服务端**：`StartServiceCtrlDispatcherW` 阻塞主循环 +
-//! `RegisterServiceCtrlHandlerExW`（SERVICE_CONTROL_STOP/SHUTDOWN 置
-//! 停止旗）+ `SetServiceStatus`（START_PENDING→RUNNING→STOPPED）。
-//! 服务主体经 `run_service` 注入（服务线程内跑一次，随后空转等停）；
-//! `StartServiceW` 传参进 `ServiceRun.args`（SCM 崩溃重启不带参——
-//! 服务据此区分「apply-route」与「纯恢复」两态）。
-//! **客户端**（管理员会话装配面）：`OpenSCManagerW`/`CreateServiceW`
-//!（WIN32_OWN_PROCESS + DEMAND_START）/`StartServiceW`/
-//! `QueryServiceStatusEx`（SC_STATUS_PROCESS_INFO 含 dwProcessId——
-//! 崩溃测试按 pid 定位，勿按映像名误杀自己）/`ControlService`(STOP)/
-//! `DeleteService`/`ChangeServiceConfig2W`(FAILURE_ACTIONS——SC_ACTION
-//! _RESTART，真机「服务崩溃→SCM 自动重启→恢复」闭环面)。
+//! **Server side**: `StartServiceCtrlDispatcherW` blocking main loop +
+//! `RegisterServiceCtrlHandlerExW` (SERVICE_CONTROL_STOP/SHUTDOWN sets
+//! the stop flag) + `SetServiceStatus`
+//! (START_PENDING→RUNNING→STOPPED).
+//! The service body is injected via `run_service` (runs once on the
+//! service thread, then idles until stop);
+//! `StartServiceW` arguments arrive in `ServiceRun.args` (an SCM crash
+//! restart passes no arguments — the service distinguishes the
+//! "apply-route" and "pure recovery" states by this).
+//! **Client side** (administrator session assembly surface):
+//! `OpenSCManagerW`/`CreateServiceW`
+//! (WIN32_OWN_PROCESS + DEMAND_START)/`StartServiceW`/
+//! `QueryServiceStatusEx` (SC_STATUS_PROCESS_INFO carries dwProcessId —
+//! the crash test locates by pid, do not kill itself by image name)/
+//! `ControlService`(STOP)/
+//! `DeleteService`/`ChangeServiceConfig2W`(FAILURE_ACTIONS —
+//! SC_ACTION_RESTART, the real-machine "service crash → SCM auto restart
+//! → recovery" closed-loop surface).
 //!
-//! 契约：本模块只做 SCM 生命周期面，不掺业务；恢复语义
-//! （`recover_windows`/`win_journaling_executor`/
-//! `handle_network_event_windows`）在 [`super::win_recovery`]，
-//! 装配在 `examples/win_service_probe.rs`。
+//! Contract: this module only covers the SCM lifecycle surface, no
+//! business logic; recovery semantics
+//! (`recover_windows`/`win_journaling_executor`/
+//! `handle_network_event_windows`) live in [`super::win_recovery`],
+//! assembly in `examples/win_service_probe.rs`.
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-// —— 常量（winnt.h / winsvc.h）——
+// —— Constants (winnt.h / winsvc.h) ——
 pub const SC_MANAGER_ALL_ACCESS: u32 = 0xF003F;
 pub const SERVICE_ALL_ACCESS: u32 = 0xF01FF;
 pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10;
@@ -41,20 +50,20 @@ pub const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x4;
 pub const SERVICE_CONTROL_STOP: u32 = 0x1;
 pub const SERVICE_CONTROL_SHUTDOWN: u32 = 0x5;
 pub const SERVICE_CONTROL_INTERROGATE: u32 = 0x4;
-/// SC_STATUS_PROCESS_INFO（QueryServiceStatusEx 信息级）
+/// SC_STATUS_PROCESS_INFO (QueryServiceStatusEx info level)
 pub const SC_STATUS_PROCESS_INFO: u32 = 0;
 pub const SERVICE_CONFIG_FAILURE_ACTIONS: u32 = 2;
 pub const SC_ACTION_RESTART: u32 = 1;
 pub const NO_ERROR: u32 = 0;
 
-// kernel32（动态解析底盘公共件）
+// kernel32 (shared dynamic-resolution base)
 extern "system" {
     fn LoadLibraryW(lpwstring: *const u16) -> *mut c_void;
     fn GetProcAddress(hmodule: *mut c_void, lpprocname: *const u8) -> *mut c_void;
     fn GetLastError() -> u32;
 }
 
-/// SERVICE_STATUS（winsvc.h，8×u32）
+/// SERVICE_STATUS (winsvc.h, 8×u32)
 #[repr(C)]
 pub struct ServiceStatus {
     pub service_type: u32,
@@ -66,7 +75,8 @@ pub struct ServiceStatus {
     pub wait_hint: u32,
 }
 
-/// SERVICE_STATUS_PROCESS（9×u32；dwProcessId 供崩溃测试按 pid 定位）
+/// SERVICE_STATUS_PROCESS (9×u32; dwProcessId lets the crash test locate
+/// by pid)
 #[repr(C)]
 pub struct ServiceStatusProcess {
     pub base: ServiceStatus,
@@ -74,14 +84,15 @@ pub struct ServiceStatusProcess {
     pub service_flags: u32,
 }
 
-/// SC_ACTION（winsvc.h）
+/// SC_ACTION (winsvc.h)
 #[repr(C)]
 pub struct ScAction {
     pub action: u32,
     pub delay: u32,
 }
 
-/// SERVICE_FAILURE_ACTIONSW（winsvc.h；lpsaActions 指向 ScAction 数组）
+/// SERVICE_FAILURE_ACTIONSW (winsvc.h; lpsaActions points at an ScAction
+/// array)
 #[repr(C)]
 pub struct ServiceFailureActionsW {
     pub reset_period: u32,
@@ -91,7 +102,8 @@ pub struct ServiceFailureActionsW {
     pub action_array: *mut ScAction,
 }
 
-/// SERVICE_TABLE_ENTRYW（winsvc.h；末项 name=NULL 终结）
+/// SERVICE_TABLE_ENTRYW (winsvc.h; the final entry's name=NULL
+/// terminates)
 #[repr(C)]
 pub struct ServiceTableEntryW {
     pub name: *const u16,
@@ -102,8 +114,9 @@ pub type ServiceMainFn = unsafe extern "system" fn(u32, *mut *mut u16);
 pub type HandlerExFn = unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32;
 type ServiceStatusHandle = *mut c_void;
 
-// advapi32 导出函数指针形状（win_owner_ffi 同式：具名别名供结构体字段
-// 与 transmute turbofish共用——clippy missing_transmute_annotations）
+// advapi32 exported function pointer shapes (same style as win_owner_ffi:
+// named aliases shared by struct fields and transmute turbofish — clippy
+// missing_transmute_annotations)
 type OpenScManagerFn = unsafe extern "system" fn(*const u16, *const u16, u32) -> *mut c_void;
 type OpenServiceFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> *mut c_void;
 type CreateServiceFn = unsafe extern "system" fn(
@@ -133,7 +146,8 @@ type RegisterServiceCtrlHandlerFn =
     unsafe extern "system" fn(*const u16, HandlerExFn, *mut c_void) -> ServiceStatusHandle;
 type SetServiceStatusFn = unsafe extern "system" fn(ServiceStatusHandle, *mut ServiceStatus) -> i32;
 
-/// advapi32 导出集（LoadLibraryW 动态解析；任一缺失=Err）
+/// advapi32 export set (dynamically resolved via LoadLibraryW; any
+/// missing = Err)
 #[derive(Clone, Copy)]
 struct AdvapiFns {
     open_sc_manager: OpenScManagerFn,
@@ -201,9 +215,9 @@ fn advapi32() -> &'static Result<AdvapiFns, String> {
     })
 }
 
-// —— 客户端 ——
+// —— Client side ——
 
-/// SCM 连接（OpenSCManagerW；Drop 关闭）
+/// SCM connection (OpenSCManagerW; Drop closes)
 pub struct ScmClient {
     handle: *mut c_void,
 }
@@ -219,9 +233,10 @@ impl ScmClient {
         }
     }
 
-    /// 创建服务（WIN32_OWN_PROCESS + DEMAND_START，LocalSystem）。
-    /// `bin_path` 即 ImagePath 原文（含空格路径由调用方自带引号）；
-    /// 已存在=Err（1073），调用方先查再建。
+    /// Create a service (WIN32_OWN_PROCESS + DEMAND_START, LocalSystem).
+    /// `bin_path` is the verbatim ImagePath (paths with spaces must be
+    /// quoted by the caller); already exists=Err (1073), the caller checks
+    /// first, then creates.
     pub fn create_service(
         &self,
         name: &str,
@@ -245,7 +260,7 @@ impl ScmClient {
                 ptr::null(),     // lpLoadOrderGroup
                 ptr::null_mut(), // lpdwTagId
                 ptr::null(),     // lpDependencies
-                ptr::null(),     // lpServiceStartName（=LocalSystem）
+                ptr::null(),     // lpServiceStartName (=LocalSystem)
                 ptr::null(),     // lpPassword
             )
         };
@@ -261,7 +276,7 @@ impl ScmClient {
         }
     }
 
-    /// 打开已有服务（不存在=Err 1060）
+    /// Open an existing service (not found=Err 1060)
     pub fn open_service(&self, name: &str) -> Result<ServiceHandle, String> {
         let fns = advapi32().as_ref().map_err(|e| e.clone())?;
         let n = wide(name);
@@ -278,7 +293,7 @@ impl ScmClient {
         }
     }
 
-    /// 服务在册与否（OpenService 口径）
+    /// Whether the service is registered (OpenService criterion)
     pub fn service_exists(&self, name: &str) -> bool {
         self.open_service(name).is_ok()
     }
@@ -294,14 +309,15 @@ impl Drop for ScmClient {
     }
 }
 
-/// 服务句柄（生命周期操作；Drop 关闭）
+/// Service handle (lifecycle operations; Drop closes)
 pub struct ServiceHandle {
     handle: *mut c_void,
     name: String,
 }
 
 impl ServiceHandle {
-    /// 启动并传参（`args` → ServiceMain argv[1..]；SCM 失败重启不带参）
+    /// Start with arguments (`args` → ServiceMain argv[1..]; an SCM
+    /// failure restart passes no arguments)
     pub fn start(&self, args: &[&str]) -> Result<(), String> {
         let fns = advapi32().as_ref().map_err(|e| e.clone())?;
         let wide_args: Vec<Vec<u16>> = args.iter().map(|s| wide(s)).collect();
@@ -330,7 +346,7 @@ impl ServiceHandle {
         Ok(self.query_status_process()?.base.current_state)
     }
 
-    /// QueryServiceStatusEx(SC_STATUS_PROCESS_INFO)：状态 + 进程 pid
+    /// QueryServiceStatusEx(SC_STATUS_PROCESS_INFO): state + process pid
     pub fn query_status_process(&self) -> Result<ServiceStatusProcess, String> {
         let fns = advapi32().as_ref().map_err(|e| e.clone())?;
         let mut buf: ServiceStatusProcess = unsafe { std::mem::zeroed() };
@@ -355,7 +371,7 @@ impl ServiceHandle {
         }
     }
 
-    /// 停止（SERVICE_CONTROL_STOP；err 1062=已停止）
+    /// Stop (SERVICE_CONTROL_STOP; err 1062=already stopped)
     pub fn stop(&self) -> Result<(), String> {
         let fns = advapi32().as_ref().map_err(|e| e.clone())?;
         let mut status: ServiceStatus = unsafe { std::mem::zeroed() };
@@ -371,8 +387,8 @@ impl ServiceHandle {
         }
     }
 
-    /// 失败动作 = 重启（延迟 5s；reset_period 1d）——「服务崩溃→SCM
-    /// 自动重启」闭环的开关面
+    /// Failure action = restart (5s delay; reset_period 1d) — the switch
+    /// behind the "service crash → SCM auto restart" closed loop
     pub fn set_restart_on_failure(&self) -> Result<(), String> {
         let fns = advapi32().as_ref().map_err(|e| e.clone())?;
         let mut action = ScAction {
@@ -404,7 +420,8 @@ impl ServiceHandle {
         }
     }
 
-    /// 标记删除（句柄全关 + 进程退出后名号消失）
+    /// Mark for deletion (the name disappears once all handles are closed +
+    /// the process exits)
     pub fn delete(&self) -> Result<(), String> {
         let fns = advapi32().as_ref().map_err(|e| e.clone())?;
         let ok = unsafe { (fns.delete_service)(self.handle) };
@@ -428,13 +445,13 @@ impl Drop for ServiceHandle {
     }
 }
 
-// —— 服务端 ——
+// —— Server side ——
 
-/// 服务运行上下文（服务线程递给 body）
+/// Service run context (handed to the body on the service thread)
 pub struct ServiceRun {
-    /// STOP/SHUTDOWN 控制置位；body 与主循环据此退出
+    /// STOP/SHUTDOWN controls set this; body and main loop exit on it
     pub stop: Arc<AtomicBool>,
-    /// StartServiceW 传参（argv[1..]）；SCM 崩溃重启=空
+    /// StartServiceW arguments (argv[1..]); an SCM crash restart = empty
     pub args: Vec<String>,
 }
 
@@ -442,10 +459,11 @@ type ServiceBody = Box<dyn FnOnce(&ServiceRun) + Send>;
 static RUN: OnceLock<Mutex<Option<ServiceBody>>> = OnceLock::new();
 static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
-/// 服务端入口：注册单服务调度表并阻塞至停止。body 在服务线程内跑
-/// 一次（做恢复/装路由等工作），随后本函数空转轮询停止旗，收到
-/// STOP/SHUTDOWN 后回报 STOPPED。非 SCM 上下文调用=Err（调度器起不
-/// 来，err 1063）。
+/// Server entry: registers a single-service dispatch table and blocks
+/// until stop. The body runs once on the service thread (recovery /
+/// route installation etc.), then this function idles polling the stop
+/// flag and reports STOPPED once STOP/SHUTDOWN arrives. Called outside an
+/// SCM context = Err (the dispatcher cannot start, err 1063).
 pub fn run_service(name: &str, body: ServiceBody) -> Result<(), String> {
     let fns = advapi32().as_ref().map_err(|e| e.clone())?;
     if RUN.get().is_some() {
@@ -454,7 +472,8 @@ pub fn run_service(name: &str, body: ServiceBody) -> Result<(), String> {
     let _ = RUN.set(Mutex::new(Some(body)));
     let _ = STOP_FLAG.set(Arc::new(AtomicBool::new(false)));
 
-    // 名串必须活过调度器调用——绑定而非临时（table 持指针）
+    // The name string must outlive the dispatcher call — bind it, do not
+    // use a temporary (the table holds a pointer)
     let name_w = wide(name);
     let mut table = [
         ServiceTableEntryW {
@@ -476,9 +495,10 @@ pub fn run_service(name: &str, body: ServiceBody) -> Result<(), String> {
     }
 }
 
-/// SERVICE_MAIN：登记 handler（须首做）→ START_PENDING → RUNNING →
-/// 跑 body → 等停止旗 → STOPPED。argv[0]=服务名（登记用），argv[1..]
-/// =StartServiceW 传参。
+/// SERVICE_MAIN: register the handler (must be first) → START_PENDING →
+/// RUNNING → run the body → wait on the stop flag → STOPPED.
+/// argv[0]=service name (for registration), argv[1..]=StartServiceW
+/// arguments.
 unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     let fns = match advapi32() {
         Ok(f) => *f,
@@ -530,7 +550,7 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     st.controls_accepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
     (fns.set_service_status)(handle, &mut st);
 
-    // body 一次（恢复/装路由），随后空转等停
+    // Body once (recovery / route installation), then idle until stop
     let body = RUN
         .get()
         .and_then(|r| r.lock().ok().and_then(|mut g| g.take()));
@@ -548,7 +568,8 @@ unsafe extern "system" fn service_main(argc: u32, argv: *mut *mut u16) {
     (fns.set_service_status)(handle, &mut st);
 }
 
-/// HandlerEx：STOP/SHUTDOWN → 置停止旗；其余照常应答 NO_ERROR。
+/// HandlerEx: STOP/SHUTDOWN → set the stop flag; everything else answers
+/// NO_ERROR as usual.
 unsafe extern "system" fn handler_ex(
     control: u32,
     _event_type: u32,

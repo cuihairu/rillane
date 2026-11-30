@@ -1,36 +1,52 @@
-//! RIL-034 Windows 进程归属真机探针（imac 实跑；交叉编译
-//! x86_64-pc-windows-gnu，与 win_probe.rs 同部署纪律）。
+//! RIL-034 Windows process-ownership real-machine probe (run on imac;
+//! cross-compiled to x86_64-pc-windows-gnu, same deployment discipline as
+//! win_probe.rs).
 //!
-//! 验收序列（todo RIL-034 验收原文逐项：同目标多进程、UDP、进程
-//! 退出、端口复用、权限失败、unknown 策略——均有真机证据）：
-//! - P0 自归属：进程内 TCP 自连接（listener+connect+accept 全真套
-//!   接字）→ 表四元组 → Known(自身 pid + 启动时间 + 完整路径)；
-//!   同表反方向键 → 自身 pid（方向不错认）。顺带自验字节序解码
-//!   （按已知端口查行，错码即查无——win_owner_ffi 模块头注记）
-//! - P1 同目标多进程：3 个 helper 进程连同一目标端口（同 remote、
-//!   不同本地口）→ 各键各归各 pid，身份三字段齐全、启动时间不早于
-//!   spawn；反方向键全归父 pid——同目标多进程零串扰
-//! - P2 UDP：helper 持 UDP 端口 → Known(helper pid)；kill → 表行
-//!   消失 → NotFound（UDP 与 TCP 同机制同界）
-//! - P3 进程退出 + 负缓存：已知键 Known → kill+wait → 直探
-//!   TableProbe::Absent（表证据）→ 解析 Unknown(NotFound) 两次
-//!   （负缓存命中路径仍回验表——活源纪律）
-//! - P4 端口复用：helper A 持固定 UDP 口 → Known(pidA) → kill →
-//!   helper B 绑同口 → 同键翻 Known(pidB≠pidA)（表 pid 回验翻缓存）
-//!   ；P4b TCP 固定口重绑（SO_REUSEADDR）为信息面——TIME_WAIT 残留
-//!   窗口内同元组重绑是内核口径观察点，不作 PASS 准据
-//! - P5 权限失败：identity(自身)=Some 对照 identity(PPL pid)=None
-//!   （RIL034_PPL_PID 由 run.ps1 以 MsMpEng 等受保护进程注入；
-//!   OpenProcess QUERY_LIMITED 对 PPL 恒拒——stderr 带 GetLastError）
-//! - P6 unknown：确无归属的端口 → 直探 Absent + 解析 Unknown(NotFound)
-//!   （unknown 策略应用归 RIL-015/016 路由面，探针只证解析三态）
-//! - std 模式（run.ps1 经 runas /trustlevel:0x20000 降权实跑）：
-//!   标准用户下表读是否被拒（Denied 真机口径）+ PPL 身份仍拒
+//! Acceptance sequence (each item verbatim from the RIL-034 todo:
+//! same-target multi-process, UDP, process exit, port reuse, permission
+//! failure, unknown policy — all with real-machine evidence):
+//! - P0 self-ownership: in-process TCP self-connection (listener +
+//!   connect + accept, all real sockets) → table four-tuple → Known(own
+//!   pid + start time + full path); the reverse key in the same table →
+//!   own pid (direction not misidentified). Also self-checks byte-order
+//!   decoding (look up the row by a known port, wrong decoding finds
+//!   nothing — win_owner_ffi module header note)
+//! - P1 same-target multi-process: 3 helper processes connect to the same
+//!   target port (same remote, different local ports) → each key maps to
+//!   its own pid, all three identity fields present, start time not before
+//!   spawn; reverse keys all map to the parent pid — zero cross-talk
+//!   among same-target processes
+//! - P2 UDP: a helper holds a UDP port → Known(helper pid); kill → the
+//!   table row disappears → NotFound (UDP shares TCP's mechanism and
+//!   bounds)
+//! - P3 process exit + negative cache: a known key Known → kill+wait →
+//!   direct probe TableProbe::Absent (table evidence) → resolves
+//!   Unknown(NotFound) twice (the negative-cache hit path still
+//!   revalidates the table — live-source discipline)
+//! - P4 port reuse: helper A holds a fixed UDP port → Known(pidA) → kill
+//!   → helper B binds the same port → the same key flips to
+//!   Known(pidB≠pidA) (table pid revalidation flips the cache);
+//!   P4b TCP fixed-port rebinding (SO_REUSEADDR) is informational —
+//!   rebinding the same tuple inside the TIME_WAIT residue window is an
+//!   kernel-criterion observation, not a PASS criterion
+//! - P5 permission failure: identity(self)=Some versus identity(PPL
+//!   pid)=None (RIL034_PPL_PID injected by run.ps1 from protected
+//!   processes such as MsMpEng; OpenProcess QUERY_LIMITED is always
+//!   refused for PPL — stderr carries GetLastError)
+//! - P6 unknown: a genuinely unowned port → direct probe Absent +
+//!   resolves Unknown(NotFound) (applying the unknown policy belongs to
+//!   the RIL-015/016 routing plane, the probe only proves the three
+//!   resolution states)
+//! - std mode (run.ps1 actually runs de-elevated via runas
+//!   /trustlevel:0x20000): whether table reads are denied as a standard
+//!   user (Denied real-machine criterion) + PPL identity still refused
 //!
-//! 运行：管理员 PowerShell `probe.exe`（helper/std 模式勿手跑）；
-//! 输出 PROBE 行供证据文档引用；退出码 0 = 全部通过。
+//! Run: administrator PowerShell `probe.exe` (do not run helper/std modes
+//! by hand); PROBE lines are cited by the evidence doc; exit code 0 =
+//! all passed.
 
-/// 非 Windows 席：探针无运行面（`--all-targets` 仍要求 crate 有 main）
+/// Non-Windows seat: the probe has no run surface (`--all-targets` still
+/// requires the crate to have a main)
 #[cfg(not(windows))]
 fn main() {}
 
@@ -54,12 +70,13 @@ mod probe {
     use rillane_platform::network::win_owner::WinOwnerResolver;
     use rillane_platform::network::win_owner_ffi::{real_identity_source, real_table_probe};
 
-    /// 固定口（避开常用段；占用即诚实 FAIL 换口）
+    /// Fixed ports (avoiding common ranges; if taken, FAIL honestly and
+    /// switch)
     const UDP_MAIN: u16 = 53187;
     const UDP_EXIT: u16 = 53189;
     const UDP_REUSE: u16 = 53191;
     const TCP_FIXED: u16 = 53192;
-    /// unknown 段的无人端口
+    /// Unowned ports for the unknown section
     const UNBOUND_A: u16 = 59973;
     const UNBOUND_B: u16 = 59974;
 
@@ -102,7 +119,8 @@ mod probe {
         )
     }
 
-    /// helper 进程退出兜底（Err 路径也不留孤儿/占口）
+    /// Helper process exit fallback (no orphans / held ports on Err paths
+    /// either)
     struct KillOnDrop(Child);
 
     impl Drop for KillOnDrop {
@@ -112,7 +130,8 @@ mod probe {
         }
     }
 
-    /// spawn helper 并等它的 PORT 行（bind/connect 已完成的凭据）
+    /// Spawn a helper and wait for its PORT line (proof that bind/connect
+    /// completed)
     fn spawn_helper(args: &[&str]) -> Result<(KillOnDrop, u16), String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let mut child = Command::new(exe)
@@ -183,10 +202,12 @@ mod probe {
             ephem,
             format!("127.0.0.1:{lp}").parse::<SocketAddr>().unwrap(),
         );
-        // 自归属不经过 helper——pid 对照用自身 pid
+        // Self-ownership does not go through a helper — compare against
+        // our own pid
         let got = expect_known(resolver.resolve(&key, deadline()), std::process::id())?;
         let _ = accepted;
-        // 反方向键（listener 侧为 local）同归自身 pid——方向不错认
+        // The reverse key (listener side as local) also maps to our own
+        // pid — direction not misidentified
         let rev = tcp_key(
             lp,
             format!("127.0.0.1:{ephem}").parse::<SocketAddr>().unwrap(),
@@ -232,9 +253,10 @@ mod probe {
                 }
                 other => return Err(format!("resolve={other:?}")),
             }
-            helpers.push(h); // 存活到段末统一清
+            helpers.push(h); // kept alive until the section-end cleanup
         }
-        // 反方向键全归父 pid——同目标多进程零串扰
+        // Reverse keys all map to the parent pid — zero cross-talk among
+        // same-target processes
         for s in &streams {
             let peer = s.peer_addr().map_err(|e| format!("peer: {e}"))?;
             let rev = tcp_key(lp, peer);
@@ -315,8 +337,9 @@ mod probe {
         }
     }
 
-    /// 信息面：TCP 固定口重绑（SO_REUSEADDR）——TIME_WAIT 残留窗口
-    /// 内核口径观察，不作 PASS 准据（P4 UDP 已证缓存翻正机制）
+    /// Informational: TCP fixed-port rebinding (SO_REUSEADDR) — a kernel
+    /// criterion observation inside the TIME_WAIT residue window, not a
+    /// PASS criterion (P4 UDP already proved the cache flip mechanism)
     fn p4b_tcp_rebind_info(resolver: &WinOwnerResolver) -> String {
         let outcome = (|| -> Result<String, String> {
             let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("bind: {e}"))?;
@@ -352,10 +375,12 @@ mod probe {
         }
     }
 
-    /// 提权会话面（信息，不作门禁）：真机事实——imac 的 admin token
-    /// + QUERY_LIMITED 读 MsMpEng/csrss 身份均不被拒（本机无 PPL 执行
-    /// 面，admin 级身份拒绝不存在）；身份拒绝只在标准用户下实证——
-    /// 门禁在 std 段的 `PROBE P5-PERMDENIED`（run.ps1 断言）。
+    /// Elevated-session surface (informational, not a gate): real-machine
+    /// fact — on imac the admin token + QUERY_LIMITED reading
+    /// MsMpEng/csrss identities is not refused (this host has no PPL
+    /// enforcement, so an admin-level identity denial does not exist);
+    /// identity denial is only proven under a standard user — the gate is
+    /// the std section's `PROBE P5-PERMDENIED` (asserted by run.ps1).
     fn p5_elevated_info() -> String {
         let ident = real_identity_source();
         let own = std::process::id();
@@ -379,8 +404,10 @@ mod probe {
         format!("self path={:?}; {note}", self_id.process_name)
     }
 
-    /// std 降权段权限失败门禁：标准用户身份源——自身可读、候选进程
-    /// 身份被拒（OpenProcess err=5，stderr 诊断）→ 真机权限失败证据
+    /// std de-elevated section's permission-failure gate: under a standard
+    /// user identity source — self readable, the candidate process
+    /// identity denied (OpenProcess err=5, stderr diagnostic) →
+    /// real-machine permission-failure evidence
     fn p5_std_check() -> Result<String, String> {
         let ident = real_identity_source();
         let own = std::process::id();
@@ -425,8 +452,9 @@ mod probe {
         Ok("tcp+udp unbound -> Absent / Unknown(NotFound)".to_string())
     }
 
-    /// 标准用户短序列（runas /trustlevel:0x20000 降权跑；信息面，
-    /// 表读是否被拒 = Denied 真机口径）
+    /// Standard-user short sequence (run de-elevated via runas
+    /// /trustlevel:0x20000; informational — whether table reads are denied
+    /// = Denied real-machine criterion)
     fn std_mode() {
         let resolver = WinOwnerResolver::with_real_sources();
         let sock = match UdpSocket::bind(("127.0.0.1", 0)) {
@@ -500,7 +528,8 @@ mod probe {
         } else {
             println!("STD-PPL no-candidate");
         }
-        // P5 权限失败门禁（std 降权 token——本机唯一真实拒绝面）
+        // P5 permission-failure gate (the std de-elevated token — the only
+        // real denial surface on this host)
         let r = p5_std_check();
         let ok = r.is_ok();
         println!(
@@ -516,12 +545,14 @@ mod probe {
             .and_then(|s| s.parse().ok())
             .ok_or("usage: hold-conn <remote> [local_port]")?;
         let local = args.get(3).and_then(|s| s.parse::<u16>().ok());
-        // 固定本地口场景（TIME_WAIT 残留窗口）：SO_REUSEADDR 重绑重试
-        // （失败不 `?` 一错即出——200ms 间隔重试，attempt 用尽才报错）
+        // Fixed local port scenario (TIME_WAIT residue window): retry the
+        // SO_REUSEADDR rebind (failures do not `?` out on the first
+        // error — retry every 200ms, error only when attempts run out)
         let mut attempts = if local.is_some() { 10 } else { 1 };
         let conn = loop {
             attempts -= 1;
-            // 立即调用闭包收住 `?`（只逃内层，不逃 hold_conn——重试语义）
+            // Invoke the closure immediately to catch `?` (escapes only
+            // the inner layer, not hold_conn — retry semantics)
             let attempt: Result<TcpStream, String> = (|| match local {
                 Some(lp) => {
                     let addr = SocketAddr::from(([127, 0, 0, 1], lp));
@@ -549,7 +580,7 @@ mod probe {
         };
         let lp = conn.local_addr().map_err(|e| format!("addr: {e}"))?.port();
         println!("PORT {lp}");
-        std::thread::sleep(Duration::from_secs(300)); // 父进程收尾即 kill
+        std::thread::sleep(Duration::from_secs(300)); // killed when the parent wraps up
         Ok(())
     }
 

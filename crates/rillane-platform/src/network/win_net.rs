@@ -1,19 +1,26 @@
-//! Windows 真机 IO 面（RIL-033）：决策全在 win_takeover.rs（OS-free、
-//! Linux 验证席已确定性回归）——本模块只做四件事：进程执行、真机文本
-//! 读取后委托解析、旁路绑定原语、适配器 If 索引取 OS 权威口径。
+//! Windows real-machine IO plane (RIL-033): all decisions live in
+//! win_takeover.rs (OS-free, deterministically regressed on the Linux
+//! verification seat) — this module only does four things: process
+//! execution, delegating to parsers after reading real machine text, the
+//! bypass bind primitive, and taking the OS-authoritative interface If
+//! index.
 //!
-//! **真机运行期证据（RIL-033 机批次，2026-11-21 imac）**：
-//! `examples/win_probe.rs` 实跑——Wintun 适配器上线、真实应用流
-//! （ping.exe / curl.exe）经封环进入数据面、旁路绑定原语、失败补偿与
-//! 幂等清理全部实测；证据见
-//! `docs/acceptance-evidence/ril-033-windows-takeover.md`。
-//! 本模块运行期现状 = 已在 Windows 真机运行（非仅跨编译检查）。
+//! **Real-machine runtime evidence (RIL-033 machine batch, 2026-11-21
+//! imac)**: `examples/win_probe.rs` ran for real — the Wintun adapter came
+//! up, real application traffic (ping.exe / curl.exe) entered the data
+//! plane through the capture ring, and the bypass bind primitive, failure
+//! compensation, and idempotent cleanup were all exercised; evidence in
+//! `docs/acceptance-evidence/ril-033-windows-takeover.md`.
+//! This module's runtime status = has run on real Windows hardware (not
+//! merely cross-compile checked).
 //!
-//! 边界（诚实注记）：
-//! - wireguard-nt 会话（内核加密隧道面）不在此——选型事实与替代
-//!   论证见 win_tun.rs 模块头；
-//! - DNS 劫持撤销 = source=dhcp（还原 DHCP 解析器）；接管前静态配置
-//!   的原文快照归 recovery 面（与 Linux 同边界）。
+//! Boundaries (honest notes):
+//! - wireguard-nt sessions (the kernel encrypted-tunnel surface) are not
+//!   here — for the selection facts and alternatives see the win_tun.rs
+//!   module header;
+//! - DNS hijack undo = source=dhcp (restores the DHCP resolvers); the
+//!   verbatim pre-takeover static configuration snapshot belongs to the
+//!   recovery plane (same boundary as Linux).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
@@ -27,25 +34,28 @@ use super::win_takeover::{
     parse_route_print_ipv4, parse_route_print_ipv6, WinNetSnapshot, WinStepExecutor,
 };
 
-/// 真机步骤执行器：argv[0] = route.exe / netsh.exe（System32 前缀
-/// 不必显式——CreateProcess 按系统路径解析）；非零退出 → stderr 文本
-/// 进 io::Error（win_takeover 的 eexist/missing 文本谓词吃的就是这个
-/// 形状）。
+/// Real-machine step executor: argv[0] = route.exe / netsh.exe (the
+/// System32 prefix need not be explicit — CreateProcess resolves via the
+/// system path); a non-zero exit → stderr text into an io::Error (this is
+/// exactly the shape win_takeover's eexist/missing text predicates
+/// consume).
 pub fn win_step_executor() -> WinStepExecutor {
     Arc::new(|argv: &[String]| {
         let output = Command::new(&argv[0])
             .args(&argv[1..])
             .output()
-            .map_err(|e| io::Error::other(format!("{} 启动失败: {e}", argv[0])))?;
+            .map_err(|e| io::Error::other(format!("{} failed to start: {e}", argv[0])))?;
         if output.status.success() {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // route.exe 把错误写 stdout、netsh 写 stderr——两处拼接成谓词
-        // 可吃的单一文本（非零退出即失败，文本只服务于幂等分类）
+        // route.exe writes errors to stdout, netsh to stderr — both are
+        // concatenated into a single text the predicates can consume
+        // (non-zero exit means failure, the text only serves idempotence
+        // classification)
         Err(io::Error::other(format!(
-            "{} 退出 {:?}: {}{}",
+            "{} exit {:?}: {}{}",
             argv[0],
             output.status.code(),
             stderr.trim(),
@@ -54,18 +64,19 @@ pub fn win_step_executor() -> WinStepExecutor {
     })
 }
 
-/// 读取真机网络快照：`route print -4` → parse_route_print_ipv4，
-/// `netsh interface ip show dnsservers` → parse_netsh_dnsservers
-/// （决策与容错全在解析器——本函数只负责取回文本）。
+/// Read a real-machine network snapshot: `route print -4` →
+/// parse_route_print_ipv4, `netsh interface ip show dnsservers` →
+/// parse_netsh_dnsservers (decisions and fault tolerance live entirely in
+/// the parsers — this function only fetches the text).
 pub fn read_net_snapshot() -> Result<WinNetSnapshot> {
     let out = |argv: &[&str]| -> Result<String> {
         let o = Command::new(argv[0])
             .args(&argv[1..])
             .output()
-            .with_context(|| format!("{} 启动失败", argv[0]))?;
+            .with_context(|| format!("{} failed to start", argv[0]))?;
         if !o.status.success() {
             anyhow::bail!(
-                "{} 退出 {:?}: {}",
+                "{} exit {:?}: {}",
                 argv[0],
                 o.status.code(),
                 String::from_utf8_lossy(&o.stderr).trim()
@@ -86,12 +97,14 @@ pub fn read_net_snapshot() -> Result<WinNetSnapshot> {
     })
 }
 
-/// 适配器 If 索引（**OS 权威口径**）：`netsh interface ipv4 show interfaces`
-/// 按适配器名查。为什么不以 `WintunGetAdapterLUID` 为准——RIL-033 imac
-/// 真机实证（2026-11-21 11:03）：新建 Wintun 适配器 LUID 的 If 索引位可
-/// 为 0，直接取低 24 位会得到不可路由的索引，`route add … if 0` 报
-/// 「指定的接口不存在」；netsh 口径即 TCP/IP 栈真实索引。调用方把
-/// LUID 派生值当回退。
+/// Adapter If index (**OS-authoritative criterion**): looked up by
+/// adapter name from `netsh interface ipv4 show interfaces`. Why not trust
+/// `WintunGetAdapterLUID` — proven on the RIL-033 imac real machine
+/// (2026-11-21 11:03): the If index bits of a freshly created Wintun
+/// adapter's LUID can be 0, taking the low 24 bits directly yields a
+/// non-routable index, and `route add … if 0` reports "The specified
+/// interface does not exist"; netsh's criterion is the TCP/IP stack's
+/// real index. Callers fall back to the LUID-derived value.
 pub fn adapter_if_index(name: &str) -> Option<u32> {
     let o = Command::new("netsh")
         .args(["interface", "ipv4", "show", "interfaces"])
@@ -106,18 +119,22 @@ pub fn adapter_if_index(name: &str) -> Option<u32> {
         .map(|i| i.if_index)
 }
 
-/// 旁路绑定原语（RIL-032 imac 实证的面）：出站 UDP socket 显式 bind
-/// 物理口 IP → 同目标全程钉在物理口，不被 TUN 捕获。bind_ip 来自
-/// [`WinNetSnapshot::escape_bind_ip`]；端口 0 = 系统分配（socket 生命周期
-/// 由调用方持有）。
+/// Bypass bind primitive (the surface proven on imac in RIL-032): an
+/// outbound UDP socket explicitly bound to the physical NIC IP → stays
+/// pinned to the physical NIC for the same target, not captured by the
+/// TUN. bind_ip comes from [`WinNetSnapshot::escape_bind_ip`]; port 0 =
+/// system-assigned (the socket lifetime is held by the caller).
 pub fn bind_escape_udp(bind_ip: std::net::IpAddr) -> io::Result<UdpSocket> {
     UdpSocket::bind((bind_ip, 0))
 }
 
-/// TCP 旁路拨号（RIL-033 机批次接入 socket2 面）：先 bind 物理口 IP 再
-/// connect——std `TcpStream` 无「先 bind 后 connect」直配接口，走
-/// socket2 原语。代理拨号/DNS 上游的 TCP 出站全走这里，杜绝被 TUN
-/// 路由吸走成环（RIL-032 双连接对照实验的原语化）。
+/// TCP bypass dialing (socket2 surface wired in the RIL-033 machine
+/// batch): bind the physical NIC IP first, then connect — std
+/// `TcpStream` has no direct "bind before connect" interface, so use the
+/// socket2 primitive. All TCP egress for proxy dialing / DNS upstream
+/// goes through here, preventing it from being pulled into the TUN route
+/// and looping (the primitive form of the RIL-032 dual-connection control
+/// experiment).
 pub fn connect_escape_tcp(bind_ip: IpAddr, remote: SocketAddr) -> io::Result<TcpStream> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(remote),

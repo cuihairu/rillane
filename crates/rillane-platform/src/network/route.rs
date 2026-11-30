@@ -1,10 +1,10 @@
-//! 路由管理模块
+//! Route management module
 //!
-//! 提供跨平台的系统路由管理，包括：
-//! - 路由表增删改查
-//! - 路由策略配置
-//! - 路由优先级管理
-//! - 路由规则匹配
+//! Provides cross-platform system route management, including:
+//! - Route table CRUD
+//! - Routing policy configuration
+//! - Route priority management
+//! - Route rule matching
 
 use std::{
     collections::HashMap,
@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-/// IP 是否为私有地址的辅助函数
+/// Helper: whether an IP is a private address
 fn is_ip_private(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(addr) => {
@@ -31,7 +31,7 @@ fn is_ip_private(ip: &IpAddr) -> bool {
     }
 }
 
-/// IP 是否为链路本地地址的辅助函数
+/// Helper: whether an IP is a link-local address
 fn is_ip_link_local(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(addr) => addr.is_link_local(),
@@ -39,66 +39,67 @@ fn is_ip_link_local(ip: &IpAddr) -> bool {
     }
 }
 
-/// 路由配置
-///（Default：TunIngressConfig 缺省/`network.routing` 块缺席的转换缺省，
-/// enabled=false = 只建设备不动系统路由）
+/// Routing configuration
+/// (Default: conversion defaults for TunIngressConfig defaults / an absent
+/// `network.routing` block; enabled=false = build the device only, leave
+/// system routes untouched)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RoutingConfig {
-    /// 路由模式
+    /// Routing mode
     pub mode: RoutingMode,
-    /// 默认网关
+    /// Default gateway
     pub default_gateway: Option<IpAddr>,
-    /// DNS 服务器
+    /// DNS servers
     pub dns_servers: Vec<IpAddr>,
-    /// 路由规则
+    /// Route rules
     pub rules: Vec<RouteRule>,
-    /// 绕过规则
+    /// Bypass rules
     pub bypass_rules: Vec<BypassRule>,
-    /// 是否启用路由
+    /// Whether routing is enabled
     pub enabled: bool,
 }
 
-/// 路由模式
+/// Routing mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum RoutingMode {
-    /// 全局路由
+    /// Global routing
     #[default]
     Global,
-    /// 分应用路由
+    /// Per-application routing
     Application,
-    /// 域名路由
+    /// Domain routing
     Domain,
-    /// IP 路由
+    /// IP routing
     Ip,
-    /// 混合路由
+    /// Hybrid routing
     Hybrid,
 }
 
-/// 路由规则
+/// Route rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 规则优先级 (数字越小优先级越高)
+    /// Rule priority (lower number = higher priority)
     pub priority: i32,
-    /// 目标网络
+    /// Destination network
     pub destination: RouteDestination,
-    /// 网关
+    /// Gateway
     pub gateway: Option<IpAddr>,
-    /// 接口
+    /// Interface
     pub interface: Option<String>,
-    /// 路由类型
+    /// Route type
     pub route_type: RouteType,
-    /// 指标
+    /// Metric
     pub metric: Option<u32>,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl RouteRule {
-    /// 创建新的路由规则
+    /// Creates a new route rule
     pub fn new(name: String, destination: RouteDestination) -> Self {
         Self {
             name,
@@ -112,55 +113,55 @@ impl RouteRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 设置网关
+    /// Sets the gateway
     pub fn with_gateway(mut self, gateway: IpAddr) -> Self {
         self.gateway = Some(gateway);
         self
     }
 
-    /// 设置接口
+    /// Sets the interface
     pub fn with_interface<S: Into<String>>(mut self, interface: S) -> Self {
         self.interface = Some(interface.into());
         self
     }
 
-    /// 设置路由类型
+    /// Sets the route type
     pub fn with_type(mut self, route_type: RouteType) -> Self {
         self.route_type = route_type;
         self
     }
 
-    /// 设置指标
+    /// Sets the metric
     pub fn with_metric(mut self, metric: u32) -> Self {
         self.metric = Some(metric);
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 验证规则
+    /// Validates the rule
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
-            return Err(anyhow!("路由规则名称不能为空"));
+            return Err(anyhow!("route rule name must not be empty"));
         }
 
         self.destination.validate()?;
 
-        // 验证网关和目标网络的兼容性
+        // Verifies gateway / destination-network compatibility
         if let Some(gateway) = self.gateway {
             if !self.destination.is_compatible_with(gateway) {
                 return Err(anyhow!(
-                    "网关 {} 与目标网络 {:?} 不兼容",
+                    "gateway {} is incompatible with destination network {:?}",
                     gateway,
                     self.destination
                 ));
@@ -171,54 +172,54 @@ impl RouteRule {
     }
 }
 
-/// 路由目标
+/// Route destination
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RouteDestination {
-    /// IPv4 网络
+    /// IPv4 network
     Ipv4Network { network: Ipv4Addr, prefix: u8 },
-    /// IPv6 网络
+    /// IPv6 network
     Ipv6Network { network: Ipv6Addr, prefix: u8 },
-    /// 默认路由
+    /// Default route
     #[default]
     Default,
-    /// 主机路由
+    /// Host route
     Host { address: IpAddr },
 }
 
 impl RouteDestination {
-    /// 创建 IPv4 网络
+    /// Creates an IPv4 network
     pub fn ipv4(network: Ipv4Addr, prefix: u8) -> Result<Self> {
         if prefix > 32 {
-            return Err(anyhow!("IPv4 前缀长度不能超过 32"));
+            return Err(anyhow!("IPv4 prefix length must not exceed 32"));
         }
         Ok(RouteDestination::Ipv4Network { network, prefix })
     }
 
-    /// 创建 IPv6 网络
+    /// Creates an IPv6 network
     pub fn ipv6(network: Ipv6Addr, prefix: u8) -> Result<Self> {
         if prefix > 128 {
-            return Err(anyhow!("IPv6 前缀长度不能超过 128"));
+            return Err(anyhow!("IPv6 prefix length must not exceed 128"));
         }
         Ok(RouteDestination::Ipv6Network { network, prefix })
     }
 
-    /// 创建主机路由
+    /// Creates a host route
     pub fn host(address: IpAddr) -> Self {
         RouteDestination::Host { address }
     }
 
-    /// 验证目标
+    /// Validates the destination
     pub fn validate(&self) -> Result<()> {
         match self {
             RouteDestination::Ipv4Network { prefix, .. } => {
                 if *prefix > 32 {
-                    return Err(anyhow!("IPv4 前缀长度不能超过 32"));
+                    return Err(anyhow!("IPv4 prefix length must not exceed 32"));
                 }
             }
             RouteDestination::Ipv6Network { prefix, .. } => {
                 if *prefix > 128 {
-                    return Err(anyhow!("IPv6 前缀长度不能超过 128"));
+                    return Err(anyhow!("IPv6 prefix length must not exceed 128"));
                 }
             }
             RouteDestination::Default | RouteDestination::Host { .. } => {}
@@ -226,7 +227,7 @@ impl RouteDestination {
         Ok(())
     }
 
-    /// 检查与网关的兼容性
+    /// Checks compatibility with a gateway
     pub fn is_compatible_with(&self, gateway: IpAddr) -> bool {
         match (self, gateway) {
             (RouteDestination::Ipv4Network { .. }, IpAddr::V4(_)) => true,
@@ -240,7 +241,7 @@ impl RouteDestination {
         }
     }
 
-    /// 检查地址是否匹配
+    /// Checks whether an address matches
     pub fn matches(&self, address: IpAddr) -> bool {
         match (self, address) {
             (RouteDestination::Ipv4Network { network, prefix }, IpAddr::V4(addr)) => {
@@ -260,7 +261,7 @@ impl RouteDestination {
         }
     }
 
-    /// 获取字符串表示
+    /// Returns the string representation
     pub fn as_string(&self) -> String {
         match self {
             RouteDestination::Ipv4Network { network, prefix } => {
@@ -275,39 +276,39 @@ impl RouteDestination {
     }
 }
 
-/// 路由类型
+/// Route type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum RouteType {
-    /// 单播路由
+    /// Unicast route
     #[default]
     Unicast,
-    /// 多播路由
+    /// Multicast route
     Multicast,
-    /// 广播路由
+    /// Broadcast route
     Broadcast,
-    /// 任何路由
+    /// Any route
     Any,
 }
 
-/// 绕过规则
+/// Bypass rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BypassRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 绕过条件
+    /// Bypass condition
     pub condition: BypassCondition,
-    /// 动作
+    /// Action
     pub action: BypassAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
 }
 
 impl BypassRule {
-    /// 创建新的绕过规则
+    /// Creates a new bypass rule
     pub fn new(name: String, condition: BypassCondition, action: BypassAction) -> Self {
         Self {
             name,
@@ -318,19 +319,19 @@ impl BypassRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 检查是否匹配
+    /// Checks whether it matches
     pub fn matches(&self, address: IpAddr, interface: Option<&str>) -> bool {
         if !self.enabled {
             return false;
@@ -361,46 +362,46 @@ impl BypassRule {
     }
 }
 
-/// 绕过条件
+/// Bypass condition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BypassCondition {
-    /// IP 范围
+    /// IP range
     IpRange { start: IpAddr, end: IpAddr },
-    /// 接口名称
+    /// Interface name
     Interface { name: String },
-    /// 私有 IP
+    /// Private IP
     PrivateIp,
-    /// 局域网 IP
+    /// LAN IP
     LanIp,
 }
 
-/// 绕过动作
+/// Bypass action
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BypassAction {
-    /// 直接连接
+    /// Connect directly
     Direct,
-    /// 忽略
+    /// Ignore
     Ignore,
-    /// 转发
+    /// Forward
     Forward { gateway: IpAddr },
 }
 
-/// 路由统计信息
+/// Route statistics
 #[derive(Debug, Clone)]
 pub struct RouteStats {
-    /// 活跃路由数
+    /// Number of active routes
     pub active_routes: usize,
-    /// 总路由数
+    /// Total number of routes
     pub total_routes: usize,
-    /// 路由命中次数
+    /// Route hit counts
     pub route_hits: HashMap<String, u64>,
-    /// 绕过命中次数
+    /// Bypass hit counts
     pub bypass_hits: HashMap<String, u64>,
-    /// 路由失败次数
+    /// Route failure count
     pub route_failures: u64,
-    /// 最后更新时间
+    /// Last update time
     pub last_updated: std::time::Instant,
 }
 
@@ -418,32 +419,32 @@ impl Default for RouteStats {
 }
 
 impl RouteStats {
-    /// 创建新的统计
+    /// Creates new statistics
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 更新统计
+    /// Updates the statistics
     pub fn update(&mut self) {
         self.last_updated = std::time::Instant::now();
     }
 
-    /// 记录路由命中
+    /// Records a route hit
     pub fn record_hit(&mut self, rule_name: &str) {
         *self.route_hits.entry(rule_name.to_string()).or_insert(0) += 1;
     }
 
-    /// 记录绕过命中
+    /// Records a bypass hit
     pub fn record_bypass(&mut self, rule_name: &str) {
         *self.bypass_hits.entry(rule_name.to_string()).or_insert(0) += 1;
     }
 
-    /// 记录失败
+    /// Records a failure
     pub fn record_failure(&mut self) {
         self.route_failures += 1;
     }
 
-    /// 获取热门路由
+    /// Returns the top routes
     pub fn top_routes(&self, limit: usize) -> Vec<(String, u64)> {
         let mut routes: Vec<_> = self.route_hits.iter().collect();
         routes.sort_by(|a, b| b.1.cmp(a.1));
@@ -455,69 +456,69 @@ impl RouteStats {
     }
 }
 
-/// 路由管理器抽象
+/// Route manager abstraction
 #[async_trait]
 pub trait RouteManager: Send + Sync + fmt::Debug {
-    /// 获取路由配置
+    /// Returns the routing configuration
     fn config(&self) -> &RoutingConfig;
 
-    /// 获取统计信息
+    /// Returns the statistics
     fn stats(&self) -> RouteStats;
 
-    /// 应用路由配置
+    /// Applies the routing configuration
     async fn apply_routing(&self) -> Result<()>;
 
-    /// 清理路由配置
+    /// Clears the routing configuration
     async fn clear_routing(&self) -> Result<()>;
 
-    /// 添加路由规则
+    /// Adds a route rule
     async fn add_route(&self, rule: RouteRule) -> Result<()>;
 
-    /// 删除路由规则
+    /// Removes a route rule
     async fn remove_route(&self, name: &str) -> Result<()>;
 
-    /// 修改路由规则
+    /// Modifies a route rule
     async fn modify_route(&self, rule: RouteRule) -> Result<()>;
 
-    /// 获取路由表
+    /// Returns the routing table
     async fn get_routing_table(&self) -> Result<Vec<RouteRule>>;
 
-    /// 查找路由
+    /// Looks up a route
     async fn lookup_route(&self, destination: IpAddr) -> Result<Option<RouteRule>>;
 
-    /// 启用/禁用路由
+    /// Enables/disables a route
     async fn enable_route(&self, name: &str, enabled: bool) -> Result<()>;
 
-    /// 刷新路由缓存
+    /// Flushes the route cache
     async fn flush_cache(&self) -> Result<()>;
 
-    /// 监控路由变化
+    /// Monitors route changes
     async fn monitor_changes(&self) -> Result<Box<dyn RouteMonitor>>;
 }
 
-/// 路由监控器
+/// Route monitor
 #[async_trait]
 pub trait RouteMonitor: Send + Sync {
-    /// 获取下一个变化事件
+    /// Returns the next change event
     async fn next_event(&mut self) -> Result<RouteEvent>;
 }
 
-/// 路由事件
+/// Route event
 #[derive(Debug, Clone)]
 pub enum RouteEvent {
-    /// 路由添加
+    /// Route added
     Added(RouteRule),
-    /// 路由删除
+    /// Route removed
     Removed(String),
-    /// 路由修改
+    /// Route modified
     Modified(RouteRule),
-    /// 路由表刷新
+    /// Routing table flushed
     Flush,
-    /// 错误
+    /// Error
     Error(String),
 }
 
-/// 便捷函数
+/// Convenience function
 pub fn ipv4_netmask(prefix: u8) -> u32 {
     if prefix >= 32 {
         0xFFFFFFFF
@@ -534,30 +535,30 @@ pub fn ipv6_netmask(prefix: u8) -> u128 {
     }
 }
 
-/// 解析 CIDR 格式
+/// Parses CIDR format
 pub fn parse_cidr(cidr: &str) -> Result<RouteDestination> {
     if let Some((addr_str, prefix_str)) = cidr.split_once('/') {
         let addr: IpAddr = addr_str
             .parse()
-            .with_context(|| format!("无效的 IP 地址: {}", addr_str))?;
+            .with_context(|| format!("invalid IP address: {}", addr_str))?;
         let prefix: u8 = prefix_str
             .parse()
-            .with_context(|| format!("无效的前缀长度: {}", prefix_str))?;
+            .with_context(|| format!("invalid prefix length: {}", prefix_str))?;
 
         match addr {
             IpAddr::V4(v4) => RouteDestination::ipv4(v4, prefix),
             IpAddr::V6(v6) => RouteDestination::ipv6(v6, prefix),
         }
     } else {
-        // 如果没有前缀，尝试解析为主机地址
+        // Without a prefix, try to parse as a host address
         let addr: IpAddr = cidr
             .parse()
-            .with_context(|| format!("无效的 IP 地址: {}", cidr))?;
+            .with_context(|| format!("invalid IP address: {}", cidr))?;
         Ok(RouteDestination::host(addr))
     }
 }
 
-/// 默认的绕过规则
+/// Default bypass rules
 pub fn default_bypass_rules() -> Vec<BypassRule> {
     vec![
         BypassRule::new(
@@ -584,42 +585,42 @@ pub fn default_bypass_rules() -> Vec<BypassRule> {
     ]
 }
 
-/// 路由管理器工厂
+/// Route manager factory
 pub struct RouteManagerFactory;
 
 impl RouteManagerFactory {
-    /// 创建平台特定的路由管理器
+    /// Creates a platform-specific route manager
     pub async fn create(config: RoutingConfig) -> Result<Box<dyn RouteManager>> {
-        info!(target: "rillane::route", mode = ?config.mode, "创建路由管理器");
+        info!(target: "rillane::route", mode = ?config.mode, "creating route manager");
 
         #[cfg(target_os = "linux")]
         {
-            // TODO: 平台特定实现待完成
-            Err(anyhow!("Linux 路由管理器待实现"))
+            // TODO: platform-specific implementation pending
+            Err(anyhow!("Linux route manager not yet implemented"))
         }
 
         #[cfg(target_os = "macos")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("macOS 路由管理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("macOS route manager not yet implemented"));
         }
 
         #[cfg(target_os = "windows")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("Windows 路由管理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("Windows route manager not yet implemented"));
         }
 
         #[cfg(target_os = "android")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("Android 路由管理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("Android route manager not yet implemented"));
         }
 
         #[cfg(target_os = "ios")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("iOS 路由管理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("iOS route manager not yet implemented"));
         }
 
         #[cfg(not(any(
@@ -630,7 +631,7 @@ impl RouteManagerFactory {
             target_os = "ios"
         )))]
         {
-            return Err(anyhow!("不支持的平台"));
+            return Err(anyhow!("unsupported platform"));
         }
     }
 }

@@ -1,26 +1,34 @@
-//! Windows 数据面（RIL-033 机批次）：Wintun 用户态会话 = Windows 的
-//! TUN 等价物，实现 RIL-004 [`CapturePort`]。
+//! Windows data plane (RIL-033 machine batch): a Wintun userspace session
+//! = the Windows equivalent of a TUN, implementing RIL-004
+//! [`CapturePort`].
 //!
-//! **选型事实（wireguard-nt vs Wintun，2026-11-21 机批次钉死）**：
-//! wireguard-nt 是**纯内核实现**——官方 API 只有适配器管理面
-//! （WireGuardCreateAdapter/SetConfiguration/SetAdapterState），文档原话
-//! "all tunnel packet I/O is performed by the NT kernel driver itself"，
-//! **不存在用户态收发包函数**；rillane 需要在用户态读包入代理栈，故
-//! 数据面只能走 Wintun（0.14 用户态封环 API：CreateAdapter/
-//! StartSession/ReceivePacket/SendPacket）。wireguard-nt 面（内核加密
-//! 隧道）留作上游对接的可选层，不在本模块。机上事实：wintun.sys 0.14
-//! 已在驱动库（RIL-032 pnputil 实测），wireguard-tools 安装目录无任何
-//! 用户态 wireguard DLL——FFI 目标为随探针部署的 wintun.dll（官方构建
-//! 0.14.1）。
+//! **Selection facts (wireguard-nt vs Wintun, pinned by the 2026-11-21
+//! machine batch)**: wireguard-nt is a **pure kernel implementation** —
+//! the official API covers only adapter management
+//! (WireGuardCreateAdapter/SetConfiguration/SetAdapterState); the docs
+//! say verbatim
+//! "all tunnel packet I/O is performed by the NT kernel driver itself" —
+//! **no userspace packet send/receive functions exist**; rillane needs to
+//! read packets in userspace into the proxy stack, so the data plane can
+//! only use Wintun (the 0.14 userspace capture-ring API: CreateAdapter/
+//! StartSession/ReceivePacket/SendPacket). The wireguard-nt surface (kernel
+//! encrypted tunnel) is reserved as an optional upstream-integration
+//! layer, not in this module. On-machine facts: wintun.sys 0.14 is in the
+//! driver store (verified via pnputil in RIL-032), the wireguard-tools
+//! install directory has no userspace wireguard DLL — the FFI target is
+//! the wintun.dll deployed alongside the probe (official build 0.14.1).
 //!
-//! 加载方式：`LoadLibraryW("wintun.dll")` 动态解析全部导出（不引
-//! windows-sys/winapi 依赖；kernel32 三函数直 extern）。探针/宿主把
-//! wintun.dll 放在 exe 旁，LoadLibrary 默认搜索路径命中。
+//! Loading: `LoadLibraryW("wintun.dll")` dynamically resolves all exports
+//! (no windows-sys/winapi dependency; the three kernel32 functions are
+//! extern'd directly). Probe/host puts wintun.dll next to the exe and
+//! LoadLibrary's default search path finds it.
 //!
-//! 契约对齐（RIL-004）：[`WinTunCapturePort::recv`] 就绪语义——环空时
-//! `WouldBlock`（与 Linux [`super::takeover::LinuxTakeoverPort`] 的
-//! mpsc Empty 同口径，不自旋）；解析失败计数跳过不中断；包经
-//! [`super::ipcodec::parse_packet_meta`] 归一中立元数据。
+//! Contract alignment (RIL-004): [`WinTunCapturePort::recv`] readiness
+//! semantics — an empty ring returns `WouldBlock` (same criterion as the
+//! Linux [`super::takeover::LinuxTakeoverPort`] mpsc Empty, no spinning);
+//! parse failures are counted and skipped without interrupting; packets
+//! go through [`super::ipcodec::parse_packet_meta`] into neutral
+//! metadata.
 
 use std::ffi::c_void;
 use std::io;
@@ -32,23 +40,28 @@ use std::sync::{Arc, Mutex};
 use super::ipcodec::parse_packet_meta;
 use super::ports::{CapturePort, CapturedInput, PacketInput};
 
-/// Wintun 环容量下限（wintun.h WINTUN_MIN_RING_CAPACITY，128 KiB）
+/// Wintun ring capacity lower bound (wintun.h WINTUN_MIN_RING_CAPACITY,
+/// 128 KiB)
 pub const WINTUN_MIN_RING_CAPACITY: u32 = 0x20000;
-/// Wintun 环容量上限（wintun.h WINTUN_MAX_RING_CAPACITY，64 MiB）
+/// Wintun ring capacity upper bound (wintun.h WINTUN_MAX_RING_CAPACITY,
+/// 64 MiB)
 pub const WINTUN_MAX_RING_CAPACITY: u32 = 0x4000000;
-/// 单包上限（wintun.h WINTUN_MAX_IP_PACKET_SIZE）
+/// Single packet size cap (wintun.h WINTUN_MAX_IP_PACKET_SIZE)
 pub const WINTUN_MAX_IP_PACKET_SIZE: u32 = 0xFFFF;
 
 type AdapterHandle = *mut c_void;
 type SessionHandle = *mut c_void;
 
-/// 最近一次系统错误码（Win32 错误面）。FFI 调用后取——wintun 自身不
-/// 返回错误码，失败只给 NULL，真相在 LastError（RIL-033 真机诊断面）。
+/// Most recent system error code (the Win32 error surface). Read right
+/// after an FFI call — wintun itself returns no error code, failures only
+/// give NULL; the truth is in LastError (RIL-033 real-machine diagnostic
+/// surface).
 pub fn last_error() -> u32 {
     unsafe { GetLastError() }
 }
 
-// kernel32 加载面（windows-gnu/msvc 默认链接 kernel32——无需 import lib）
+// kernel32 loading surface (windows-gnu/msvc link kernel32 by default —
+// no import lib needed)
 extern "system" {
     fn LoadLibraryW(lpwstring: *const u16) -> *mut c_void;
     fn GetProcAddress(hmodule: *mut c_void, lpprocname: *const u8) -> *mut c_void;
@@ -57,7 +70,7 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
-// wintun.h 全签名（0.14.1；stdcall/x64 = system ABI）
+// All wintun.h signatures (0.14.1; stdcall/x64 = system ABI)
 type CreateAdapterFn =
     unsafe extern "system" fn(*const u16, *const u16, *const c_void) -> AdapterHandle;
 type OpenAdapterFn = unsafe extern "system" fn(*const u16) -> AdapterHandle;
@@ -88,19 +101,21 @@ struct Exports {
     send_packet: SendPacketFn,
 }
 
-/// wintun.dll 加载句柄（Drop = FreeLibrary）
+/// wintun.dll load handle (Drop = FreeLibrary)
 pub struct WintunApi {
     module: *mut c_void,
     exports: Exports,
 }
 
-// 句柄仅作不透明指针传递；FFI 函数本身线程安全面见 wintun 文档
+// Handles are passed only as opaque pointers; the FFI functions'
+// thread-safety surface is described in the wintun docs
 unsafe impl Send for WintunApi {}
 unsafe impl Sync for WintunApi {}
 
 impl WintunApi {
-    /// 动态加载 wintun.dll 并解析全部所需导出；任一导出缺失即报错
-    /// （不猜形状——0.12 起环 API 稳定，缺导出 = 版本不兼容）
+    /// Dynamically load wintun.dll and resolve all required exports; any
+    /// missing export is an error (no guessing shapes — the ring API has
+    /// been stable since 0.12, a missing export = incompatible version)
     pub fn load(dll_path: &str) -> io::Result<Self> {
         let wide: Vec<u16> = std::ffi::OsStr::new(dll_path)
             .encode_wide()
@@ -115,7 +130,9 @@ impl WintunApi {
                 let sym = std::ffi::CString::new(name).unwrap();
                 let p = GetProcAddress(module, sym.as_ptr().cast());
                 if p.is_null() {
-                    Err(io::Error::other(format!("wintun.dll 缺导出 {name}")))
+                    Err(io::Error::other(format!(
+                        "wintun.dll missing export {name}"
+                    )))
                 } else {
                     Ok(p)
                 }
@@ -143,7 +160,8 @@ impl WintunApi {
         }
     }
 
-    /// 运行中驱动版本（0x00050000 风格编码；0 = 驱动未装）
+    /// Running driver version (0x00050000-style encoding; 0 = driver not
+    /// installed)
     pub fn running_driver_version(&self) -> u32 {
         unsafe { (self.exports.driver_version)() }
     }
@@ -162,19 +180,21 @@ impl Drop for WintunApi {
     }
 }
 
-/// Wintun 适配器（Create 或 Open；Drop = CloseAdapter）
+/// Wintun adapter (Create or Open; Drop = CloseAdapter)
 pub struct WintunDevice {
     api: Arc<WintunApi>,
     adapter: AdapterHandle,
 }
 
-// 适配器句柄为不透明对象指针；wintun API 声明适配器调用线程安全
+// The adapter handle is an opaque object pointer; the wintun API declares
+// adapter calls thread-safe
 unsafe impl Send for WintunDevice {}
 unsafe impl Sync for WintunDevice {}
 
 impl WintunDevice {
-    /// 创建适配器（需管理员；GUID None = 随机生成）。TunnelType 仅作
-    /// 适配器描述，用产品名便于真机辨识。
+    /// Create an adapter (requires administrator; GUID None = randomly
+    /// generated). TunnelType is only an adapter description; use the
+    /// product name for easy identification on real machines.
     pub fn create(api: &Arc<WintunApi>, name: &str, tunnel_type: &str) -> io::Result<Self> {
         let n = WintunApi::wide(name);
         let t = WintunApi::wide(tunnel_type);
@@ -188,7 +208,8 @@ impl WintunDevice {
         })
     }
 
-    /// 打开既有适配器（同进程重启/接管恢复路径）
+    /// Open an existing adapter (same-process restart / takeover recovery
+    /// path)
     pub fn open(api: &Arc<WintunApi>, name: &str) -> io::Result<Self> {
         let n = WintunApi::wide(name);
         let adapter = unsafe { (api.exports.open_adapter)(n.as_ptr()) };
@@ -201,25 +222,27 @@ impl WintunDevice {
         })
     }
 
-    /// NET_LUID（u64 位型；转 ifIndex 用 `(luid & 0xFFFFFF) as u32`——
-    /// Windows 保留低 24 位为 ifIndex）
+    /// NET_LUID (u64 bitfield; convert to ifIndex with
+    /// `(luid & 0xFFFFFF) as u32` — Windows reserves the low 24 bits for
+    /// the ifIndex)
     pub fn luid(&self) -> u64 {
         let mut luid = 0u64;
         unsafe { (self.api.exports.get_adapter_luid)(self.adapter, &mut luid) };
         luid
     }
 
-    /// 会话 If 索引（路由 `-if` 参数用；低 24 位）
+    /// Session If index (for the route `-if` argument; the low 24 bits)
     pub fn if_index(&self) -> u32 {
         (self.luid() & 0xFF_FFFF) as u32
     }
 
-    /// 开会话（容量须在 [128 KiB, 64 MiB]；失败即 LastError）
+    /// Start a session (capacity must be within [128 KiB, 64 MiB];
+    /// failure means LastError)
     pub fn start_session(&self, capacity: u32) -> io::Result<WintunSession> {
         if !(WINTUN_MIN_RING_CAPACITY..=WINTUN_MAX_RING_CAPACITY).contains(&capacity) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("环容量 {capacity} 出界 [{WINTUN_MIN_RING_CAPACITY}, {WINTUN_MAX_RING_CAPACITY}]"),
+                format!("ring capacity {capacity} out of bounds [{WINTUN_MIN_RING_CAPACITY}, {WINTUN_MAX_RING_CAPACITY}]"),
             ));
         }
         let session = unsafe { (self.api.exports.start_session)(self.adapter, capacity) };
@@ -239,8 +262,9 @@ impl Drop for WintunDevice {
     }
 }
 
-/// Wintun 会话（用户态封环；Drop = EndSession）。收发走两把锁分面：
-/// 接收单线程纪律（wintun 文档），发送可并发（Allocate 线程安全）。
+/// Wintun session (userspace capture ring; Drop = EndSession). Send and
+/// receive use two separate locks: single-threaded receive discipline
+/// (wintun docs), sends may be concurrent (Allocate is thread-safe).
 pub struct WintunSession {
     api: Arc<WintunApi>,
     session: SessionHandle,
@@ -250,25 +274,27 @@ unsafe impl Send for WintunSession {}
 unsafe impl Sync for WintunSession {}
 
 impl WintunSession {
-    /// 读就绪事件句柄（WAIT_OBJECT_0 = 环有包；0 超时 = 轮询语义）。
-    /// 句柄生命周期跟随会话——不得在 EndSession 后使用。
+    /// Read-ready event handle (WAIT_OBJECT_0 = packets in the ring; 0
+    /// timeout = polling semantics). The handle's lifetime follows the
+    /// session — it must not be used after EndSession.
     pub fn wait_handle(&self) -> *mut c_void {
         unsafe { (self.api.exports.read_wait_event)(self.session) }
     }
 
-    /// 就绪轮询（不阻塞）：环有包 = true
+    /// Readiness poll (non-blocking): packets in the ring = true
     pub fn has_packet_ready(&self) -> bool {
         unsafe { WaitForSingleObject(self.wait_handle(), 0) == 0 } // WAIT_OBJECT_0
     }
 
-    /// 收一个包（拷贝出环并释放环槽位）。环空 = `Ok(None)`（就绪语义，
-    /// 由调用方决定轮询/挂事件）；其它失败 = LastError。
+    /// Receive one packet (copy out of the ring and release the ring
+    /// slot). Empty ring = `Ok(None)` (readiness semantics, the caller
+    /// decides to poll / wait on the event); other failures = LastError.
     pub fn receive(&self) -> io::Result<Option<Vec<u8>>> {
         let mut size = 0u32;
         let pkt = unsafe { (self.api.exports.receive_packet)(self.session, &mut size) };
         if pkt.is_null() {
             let err = io::Error::last_os_error();
-            // ERROR_NO_MORE_ITEMS (259) = 环空，非错误
+            // ERROR_NO_MORE_ITEMS (259) = empty ring, not an error
             return if err.raw_os_error() == Some(259) {
                 Ok(None)
             } else {
@@ -280,14 +306,15 @@ impl WintunSession {
         Ok(Some(bytes))
     }
 
-    /// 发一个包进栈（下行；IP 整包，≤ 0xFFFF）。环满（Allocate 失败
-    /// ERROR_BUFFER_OVERFLOW）= 显式错误不静默丢。
+    /// Send one packet into the stack (downlink; a whole IP packet, ≤
+    /// 0xFFFF). A full ring (Allocate fails with ERROR_BUFFER_OVERFLOW)
+    /// = an explicit error, never a silent drop.
     pub fn send(&self, packet: &[u8]) -> io::Result<()> {
         if packet.is_empty() || packet.len() as u64 > WINTUN_MAX_IP_PACKET_SIZE as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "包长 {} 出界 (1, {WINTUN_MAX_IP_PACKET_SIZE}]",
+                    "packet length {} out of bounds (1, {WINTUN_MAX_IP_PACKET_SIZE}]",
                     packet.len()
                 ),
             ));
@@ -311,25 +338,29 @@ impl Drop for WintunSession {
     }
 }
 
-/// 捕获端口用量（与 Linux [`super::takeover::TakeoverPortStats`] 同构）
+/// Capture port usage (isomorphic to the Linux
+/// [`super::takeover::TakeoverPortStats`])
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WinTunPortStats {
-    /// 已捕获进契约面的包数
+    /// Packets captured into the contract plane
     pub captured: u64,
-    /// L3 元数据解析失败跳过数（坏包不当零不当丢）
+    /// L3 metadata parse failures skipped (bad packets are neither
+    /// treated as zero nor dropped silently)
     pub parse_errors: u64,
 }
 
-/// RIL-004 [`CapturePort`] 的 Windows 实现：Wintun 环 → 中立捕获输入。
-/// 接收面单线程纪律由内部互斥承载（recv(&mut self) 契约本身就排除
-/// 并发 recv——锁只保护 stats 与 FFI 调用的串行化）。
+/// Windows implementation of RIL-004 [`CapturePort`]: the Wintun ring →
+/// neutral capture input. The receive side's single-thread discipline is
+/// carried by an internal mutex (the recv(&mut self) contract itself
+/// excludes concurrent recv — the lock only serializes stats and FFI
+/// calls).
 pub struct WinTunCapturePort {
     session: WintunSession,
     stats: Mutex<WinTunPortStats>,
 }
 
 impl WinTunCapturePort {
-    /// 由已开会话构造
+    /// Construct from an already-open session
     pub fn new(session: WintunSession) -> Self {
         Self {
             session,
@@ -337,17 +368,18 @@ impl WinTunCapturePort {
         }
     }
 
-    /// 端口用量快照
+    /// Port usage snapshot
     pub fn stats(&self) -> WinTunPortStats {
-        *self.stats.lock().expect("锁")
+        *self.stats.lock().expect("lock")
     }
 
-    /// 下行发包直通（代理栈回注用；与 recv 分面无锁竞争）
+    /// Direct downlink packet send (for proxy stack re-injection; no
+    /// lock contention with the recv side)
     pub fn send(&self, packet: &[u8]) -> io::Result<()> {
         self.session.send(packet)
     }
 
-    /// 会话就绪轮询（async 适配器挂事件用）
+    /// Session readiness poll (for the async adapter's event hook)
     pub fn has_packet_ready(&self) -> bool {
         self.session.has_packet_ready()
     }
@@ -361,15 +393,16 @@ impl CapturePort for WinTunCapturePort {
                 Some(bytes) => {
                     match parse_packet_meta(&bytes) {
                         Ok(meta) => {
-                            self.stats.lock().expect("锁").captured += 1;
+                            self.stats.lock().expect("lock").captured += 1;
                             return Ok(Some(CapturedInput::Packet(PacketInput {
                                 packet: bytes,
                                 meta,
                             })));
                         }
                         Err(_) => {
-                            self.stats.lock().expect("锁").parse_errors += 1;
-                            // 坏包跳过继续（不当零不当丢，计数可见）
+                            self.stats.lock().expect("lock").parse_errors += 1;
+                            // Skip bad packets and continue (neither
+                            // treated as zero nor dropped, count visible)
                         }
                     }
                 }
@@ -378,16 +411,17 @@ impl CapturePort for WinTunCapturePort {
     }
 }
 
-/// 探针/装配面的旁路地址辅助：bind IP 为 v6 时须全局单播（链路本地
-/// 不可作出站目标——win_takeover [`super::win_takeover::V6AddrKind`]
-/// 分类已挡）；此处只做类型断言防误用。
+/// Bypass-address helper for probe / assembly surfaces: a v6 bind IP
+/// must be global unicast (link-local cannot be an outbound target —
+/// win_takeover [`super::win_takeover::V6AddrKind`] classification
+/// already blocks it); here only a type assertion guards against misuse.
 pub fn assert_bindable(ip: IpAddr) -> io::Result<()> {
     match ip {
         IpAddr::V4(_) => Ok(()),
         IpAddr::V6(v6) if !v6.is_loopback() && v6.segments()[0] & 0xffc0 != 0xfe80 => Ok(()),
         IpAddr::V6(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "v6 bind 地址须为全局单播（链路本地/回环不可作出站目标）",
+            "v6 bind address must be global unicast (link-local/loopback cannot be an outbound target)",
         )),
     }
 }
@@ -396,16 +430,19 @@ pub fn assert_bindable(ip: IpAddr) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// 环容量校验（OS-free；FFI 加载面归真机探针——Linux 席上不引 DLL）
+    /// Ring capacity validation (OS-free; the FFI loading surface belongs
+    /// to the real-machine probe — the Linux seat pulls no DLL)
     #[test]
     fn ring_capacity_bounds_are_enforced_without_dll() {
-        // load 失败路径也不 panic（Linux 席无 DLL——但本模块 cfg windows
-        // 整体不参与 Linux 测试，此测试仅在 windows 席编译运行）
+        // The load-failure path does not panic either (no DLL on the Linux
+        // seat — but this module's cfg windows is entirely excluded from
+        // Linux tests, this test compiles and runs only on the Windows
+        // seat)
         assert!((WINTUN_MIN_RING_CAPACITY..=WINTUN_MAX_RING_CAPACITY)
             .contains(&WINTUN_MIN_RING_CAPACITY));
     }
 
-    /// bind 地址类型断言（OS-free 纯判定）
+    /// bind address type assertion (OS-free pure decision)
     #[test]
     fn bindable_addresses_are_typed() {
         assert!(assert_bindable("192.168.5.117".parse().unwrap()).is_ok());

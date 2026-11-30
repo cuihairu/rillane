@@ -1,9 +1,9 @@
-//! P3-5 performance-io.md §5：TCP relay 缓冲对照基准（本地回环）。
+//! P3-5 performance-io.md §5: TCP relay buffer comparison benchmark (local loopback).
 //!
-//! 拓扑：source --TCP--> relay(copy_bidirectional_with_sizes) --TCP--> sink。
-//! source 单向灌 32 MiB，sink read_to_end 计收毕；criterion 按
-//! `Throughput::Bytes` 折算 MiB/s。对照组 8K/32K/64K/256K 缓冲。
-//! 本地实跑、噪声不判 CI（§5/§7.5）。
+//! Topology: source --TCP--> relay(copy_bidirectional_with_sizes) --TCP--> sink.
+//! The source pumps 32 MiB one-way, sink read_to_end marks completion; criterion
+//! converts to MiB/s via `Throughput::Bytes`. Comparison group: 8K/32K/64K/256K buffers.
+//! Run locally; noise is not a CI gate (§5/§7.5).
 
 use std::sync::OnceLock;
 
@@ -20,7 +20,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 async fn pump_once(relay_buf: usize) -> std::io::Result<()> {
-    // 两条独立回环连接：source→relay_in、relay_out→sink
+    // Two independent loopback connections: source->relay_in, relay_out->sink
     let in_listener = TcpListener::bind("127.0.0.1:0").await?;
     let out_listener = TcpListener::bind("127.0.0.1:0").await?;
     let in_addr = in_listener.local_addr()?;
@@ -56,7 +56,7 @@ async fn pump_once(relay_buf: usize) -> std::io::Result<()> {
             }
             got += n;
         }
-        // 主动断开另一方向，让 relay 的 copy_bidirectional 收敛
+        // Drop our side of the other direction so the relay's copy_bidirectional converges
         drop(sink);
         Ok(())
     });

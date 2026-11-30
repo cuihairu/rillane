@@ -1,22 +1,32 @@
-//! 透明接管 socket 面（RIL-139）：REDIRECT / TPROXY 两机制的监听原语与
-//! 原目标恢复 + 规则规划（纯 argv 构造，执行归调用方/特权验收门）。
+//! Transparent takeover socket surface (RIL-139): listening primitives and
+//! original-destination recovery for the REDIRECT / TPROXY mechanisms +
+//! rule planning (pure argv construction; execution belongs to the caller /
+//! privileged acceptance gate).
 //!
-//! 机制口径：
-//! - **REDIRECT**：conntrack NAT REDIRECT 把目标流量转向本机监听；已接管
-//!   连接的**原目标**经 `SO_ORIGINAL_DST`（getsockopt，SOL_IP/SOL_IPV6，
-//!   opt 80）恢复。**未接管直连**（无 conntrack NAT 记录）getsockopt 返回
-//!   ENOENT——按具名拒绝上抛（不静默取零/本地地址，防非透明直连被误路由）。
-//! - **TPROXY**：监听 socket 设 `IP_TRANSPARENT`（需 CAP_NET_ADMIN，无权限
-//!   显式报错不静默降级）后绑定**非本地**目标地址——TPROXY 连接保持原目标
-//!   为 socket 本地地址，故**原目标 = accepted socket `local_addr()`**
-//!   （无需 cmsg）。
+//! Mechanism criteria:
+//! - **REDIRECT**: conntrack NAT REDIRECT turns targeted traffic to the local
+//!   listener; the **original destination** of a taken-over connection is
+//!   recovered via `SO_ORIGINAL_DST` (getsockopt, SOL_IP/SOL_IPV6, opt 80).
+//!   For an **untaken-over direct connection** (no conntrack NAT record)
+//!   getsockopt returns ENOENT - raised as a named refusal (never silently
+//!   zero/local addresses, preventing non-transparent direct traffic from
+//!   being misrouted).
+//! - **TPROXY**: the listening socket sets `IP_TRANSPARENT` (needs
+//!   CAP_NET_ADMIN; without the privilege it errors out explicitly, never
+//!   silently degrades) and then binds the **non-local** destination address -
+//!   a TPROXY connection keeps the original destination as the socket's local
+//!   address, so **original destination = accepted socket `local_addr()`**
+//!   (no cmsg needed).
 //!
-//! 边界（验收口径，具名于 networking.md transparent 节）：
-//! - TCP 应用面交付；UDP/QUIC 应用面不交付（catalog 口径）；
-//! - 平台面=Linux（iptables/nftables + IP_TRANSPARENT/SO_ORIGINAL_DST）——
-//!   Windows/macOS（WFP/pf）不在本项；
-//! - 规则应用/撤销需 CAP_NET_ADMIN；本验收门（#[ignore]）在具平台权限的
-//!   机器上跑，普通席位只跑负路径契约（ENOENT / EPERM 具名拒绝）。
+//! Boundaries (acceptance criteria, named in the networking.md transparent
+//! section):
+//! - TCP application face delivered; UDP/QUIC application face not delivered
+//!   (catalog criterion);
+//! - Platform face = Linux (iptables/nftables + IP_TRANSPARENT/
+//!   SO_ORIGINAL_DST) - Windows/macOS (WFP/pf) are out of scope for this item;
+//! - Rule apply/undo needs CAP_NET_ADMIN; this acceptance gate (#[ignore])
+//!   runs on machines holding platform privilege; ordinary seats run only the
+//!   negative-path contract (ENOENT / EPERM named refusals).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -27,16 +37,19 @@ use socket2::{Domain, SockAddr, Socket, Type};
 
 use crate::network::takeover::TAKEOVER_FWMARK;
 
-/// `SO_ORIGINAL_DST`（linux/netfilter_ipv4.h；IPv6 同号 under SOL_IPV6）
+/// `SO_ORIGINAL_DST` (linux/netfilter_ipv4.h; same number under SOL_IPV6 for
+/// IPv6)
 pub const SO_ORIGINAL_DST: libc::c_int = 80;
-/// `IP_TRANSPARENT`（linux/in.h）
+/// `IP_TRANSPARENT` (linux/in.h)
 const IP_TRANSPARENT: libc::c_int = 19;
-/// TPROXY 标记流量路由 mark（与 TAKEOVER_FWMARK 逃逸 mark 相邻、语义独立：
-/// 逃逸 mark 走物理网卡，TPROXY mark 走 local 表回本机监听）
+/// Routing mark for TPROXY-marked traffic (adjacent to and semantically
+/// independent of the TAKEOVER_FWMARK escape mark: the escape mark rides the
+/// physical NIC, the TPROXY mark rides the local table back to the local
+/// listener)
 pub const TPROXY_MARK: u32 = 0x5E46;
 
-/// 从 getsockopt 裸缓冲解析 IPv4 `sockaddr_in`（family u16 + port u16(be)
-/// + addr 4B(be) + 8B 填充；len≥16）。
+/// Parses an IPv4 `sockaddr_in` from the raw getsockopt buffer (family u16 +
+/// port u16(be) + addr 4B(be) + 8B padding; len>=16).
 pub fn parse_sockaddr_in(buf: &[u8]) -> Option<SocketAddr> {
     if buf.len() < 16 {
         return None;
@@ -46,8 +59,8 @@ pub fn parse_sockaddr_in(buf: &[u8]) -> Option<SocketAddr> {
     Some(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
-/// 从裸缓冲解析 IPv6 `sockaddr_in6`（family u16 + port u16(be) + flowinfo
-/// u32 + addr 16B + scope_id u32；len≥28）。
+/// Parses an IPv6 `sockaddr_in6` from the raw buffer (family u16 + port
+/// u16(be) + flowinfo u32 + addr 16B + scope_id u32; len>=28).
 pub fn parse_sockaddr_in6(buf: &[u8]) -> Option<SocketAddr> {
     if buf.len() < 28 {
         return None;
@@ -60,8 +73,10 @@ pub fn parse_sockaddr_in6(buf: &[u8]) -> Option<SocketAddr> {
     Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)))
 }
 
-/// 恢复 REDIRECT 连接的原目标：先试 IPv4（SOL_IP）再试 IPv6（SOL_IPV6），
-/// 取先成功者；无 conntrack NAT 记录（未接管直连）→ ENOENT → 具名拒绝。
+/// Recovers the original destination of a REDIRECT connection: tries IPv4
+/// (SOL_IP) first, then IPv6 (SOL_IPV6), taking the first success; no
+/// conntrack NAT record (untaken-over direct connection) -> ENOENT -> named
+/// refusal.
 pub fn original_destination<S: AsRawFd>(sock: &S) -> io::Result<SocketAddr> {
     let fd = sock.as_raw_fd();
     let mut v4 = [0u8; 16];
@@ -78,7 +93,7 @@ pub fn original_destination<S: AsRawFd>(sock: &S) -> io::Result<SocketAddr> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "连接未被接管（无 conntrack NAT REDIRECT 记录；非透明直连须拒绝，不静默取本地地址）",
+        "connection not taken over (no conntrack NAT REDIRECT record; non-transparent direct connections must be refused, never silently mapped to a local address)",
     ))
 }
 
@@ -104,14 +119,15 @@ fn getsockopt_sockaddr(
     Ok(())
 }
 
-/// 建 TPROXY 监听 socket：`IP_TRANSPARENT`（SOL_IP，bind 前）+ bind +
-/// listen + 非阻塞。IPv4 面交付（规则规划为 IPv4；IPv6 需
-/// IPV6_TRANSPARENT 与 v6 规则面，归后续项——具名拒绝不静默降级）。
+/// Builds a TPROXY listening socket: `IP_TRANSPARENT` (SOL_IP, before bind) +
+/// bind + listen + non-blocking. IPv4 face delivered (rule planning is IPv4;
+/// IPv6 needs IPV6_TRANSPARENT and a v6 rule face, deferred to a later item -
+/// named refusal, no silent degradation).
 pub fn make_transparent_listener(listen: SocketAddr) -> io::Result<std::net::TcpListener> {
     let IpAddr::V4(_) = listen.ip() else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "transparent 接管仅 IPv4 面交付（RIL-139：规则规划为 IPv4；IPv6 需 IPV6_TRANSPARENT 与 v6 规则面，归后续项）",
+            "transparent takeover delivers the IPv4 face only (RIL-139: rule planning is IPv4; IPv6 needs IPV6_TRANSPARENT and a v6 rule face, deferred to a later item)",
         ));
     };
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -122,8 +138,9 @@ pub fn make_transparent_listener(listen: SocketAddr) -> io::Result<std::net::Tcp
     Ok(socket.into())
 }
 
-/// 给监听 socket 设 `IP_TRANSPARENT`（TPROXY 前置；需 CAP_NET_ADMIN——
-/// 无权限显式报错点名，不静默降级）。socket 须未绑定（bind 前设置）。
+/// Sets `IP_TRANSPARENT` on a listening socket (TPROXY prerequisite; needs
+/// CAP_NET_ADMIN - without the privilege it errors out naming the cause, no
+/// silent degradation). The socket must be unbound (set before bind).
 pub fn set_transparent<S: AsRawFd>(sock: &S) -> io::Result<()> {
     let fd = sock.as_raw_fd();
     let one: libc::c_int = 1;
@@ -140,28 +157,30 @@ pub fn set_transparent<S: AsRawFd>(sock: &S) -> io::Result<()> {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(
             e.kind(),
-            format!("IP_TRANSPARENT 设置失败（需 CAP_NET_ADMIN；无权限时 TPROXY 面不可用）：{e}"),
+            format!("IP_TRANSPARENT set failed (needs CAP_NET_ADMIN; without the privilege the TPROXY face is unavailable): {e}"),
         ));
     }
     Ok(())
 }
 
-/// 透明接管规则：apply/undo 均为 `iptables`/`ip` argv（首元素即程序名），
-/// 经既有 StepExecutor 口径执行（shell-out；与 RIL-029 `ip` 面同构）。
+/// Transparent takeover rules: apply/undo are both `iptables`/`ip` argv
+/// (first element is the program name), executed via the existing StepExecutor
+/// criterion (shell-out; isomorphic to the RIL-029 `ip` surface).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransparentRule {
-    /// 幂等键（对账/诊断/undo 定位）
+    /// Idempotency key (reconciliation / diagnostics / undo locating)
     pub label: String,
-    /// apply argv（如 `["iptables", "-t", "nat", "-A", ...]`）
+    /// apply argv (e.g. `["iptables", "-t", "nat", "-A", ...]`)
     pub apply: Vec<String>,
-    /// undo argv（如 `["iptables", "-t", "nat", "-D", ...]`；幂等：目标不存在
-    /// 视为已撤销）
+    /// undo argv (e.g. `["iptables", "-t", "nat", "-D", ...]`; idempotent: a
+    /// missing target counts as already undone)
     pub undo: Vec<String>,
 }
 
-/// REDIRECT 规则规划（IPv4 NAT REDIRECT）：PREROUTING（经路由器的入站）
-/// 与 OUTPUT（本机产生流量，排除逃逸 mark——自环防制面，mark 口径与
-/// RIL-029 逃逸表同值）两条链。`ports` 空 = 全端口单规则；非空 = 逐端口。
+/// REDIRECT rule plan (IPv4 NAT REDIRECT): two chains, PREROUTING (inbound
+/// via the router) and OUTPUT (locally generated traffic, escape mark
+/// excluded - anti-loop face, same mark value as the RIL-029 escape table).
+/// Empty `ports` = one all-ports rule; non-empty = per-port.
 pub fn plan_redirect_rules(
     listen: SocketAddr,
     ports: &[u16],
@@ -176,7 +195,7 @@ pub fn plan_redirect_rules(
     let mut rules = Vec::new();
     for p in &port_specs {
         let dport = dport_arg(*p);
-        // PREROUTING：经路由器的入站流量
+        // PREROUTING: inbound traffic via the router
         let label = format!(
             "redirect:prerouting:{}",
             p.map_or("all".into(), |x| x.to_string())
@@ -200,7 +219,8 @@ pub fn plan_redirect_rules(
                 &["--to-ports".into(), to_ports.clone()],
             ),
         });
-        // OUTPUT：本机产生流量，排除逃逸 mark（本进程出站不回收）
+        // OUTPUT: locally generated traffic, escape mark excluded (this
+        // process's outbound traffic is not recaptured)
         let label = format!(
             "redirect:output:{}",
             p.map_or("all".into(), |x| x.to_string())
@@ -223,8 +243,9 @@ pub fn plan_redirect_rules(
     rules
 }
 
-/// TPROXY 规则规划（IPv4）：mangle PREROUTING TPROXY（on-port/on-ip）+ 标记
-/// 流量经 ip rule fwmark + local 路由回本机监听。`ports` 语义同 redirect。
+/// TPROXY rule plan (IPv4): mangle PREROUTING TPROXY (on-port/on-ip) +
+/// marked traffic returning to the local listener via ip rule fwmark + local
+/// route. `ports` semantics match redirect.
 pub fn plan_tproxy_rules(
     listen: SocketAddr,
     ports: &[u16],
@@ -258,7 +279,8 @@ pub fn plan_tproxy_rules(
             label,
         });
     }
-    // ip rule fwmark + local 路由（标记流量回本机监听；undo 逆序）
+    // ip rule fwmark + local route (marked traffic returns to the local
+    // listener; undo in reverse order)
     rules.push(TransparentRule {
         label: "tproxy:rule".into(),
         apply: vec![
@@ -339,7 +361,7 @@ fn iptables_argv(
     v
 }
 
-/// 逃逸 mark 缺省（RIL-029 同值）
+/// Escape mark default (same value as RIL-029)
 pub const DEFAULT_ESCAPE_MARK: u32 = TAKEOVER_FWMARK;
 
 #[cfg(test)]
@@ -356,9 +378,12 @@ mod tests {
         buf[5] = 0x00;
         buf[6] = 0x02;
         buf[7] = 0x0a;
-        let sa = parse_sockaddr_in(&buf).expect("v4 解析");
+        let sa = parse_sockaddr_in(&buf).expect("v4 parse");
         assert_eq!(sa, "192.0.2.10:8080".parse::<SocketAddr>().unwrap());
-        assert!(parse_sockaddr_in(&buf[..8]).is_none(), "短缓冲拒绝");
+        assert!(
+            parse_sockaddr_in(&buf[..8]).is_none(),
+            "short buffer rejected"
+        );
     }
 
     #[test]
@@ -374,67 +399,75 @@ mod tests {
         buf[11] = 0xb8;
         buf[23] = 0x01;
         buf[24] = 0; // scope_id 0
-        let sa = parse_sockaddr_in6(&buf).expect("v6 解析");
+        let sa = parse_sockaddr_in6(&buf).expect("v6 parse");
         assert_eq!(sa, "[2001:db8::1]:443".parse::<SocketAddr>().unwrap());
-        assert!(parse_sockaddr_in6(&buf[..16]).is_none(), "短缓冲拒绝");
-    }
-
-    /// 未接管直连：original_destination 具名拒绝（ENOENT——无 conntrack
-    /// NAT 记录），不静默取零地址。本测试无特权可跑（直连 socket 本就无
-    /// NAT 记录，确定返回 ENOENT）。
-    #[test]
-    fn unredirected_connection_is_named_refused() {
-        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("建 socket");
-        let err = original_destination(&sock).expect_err("未接管应拒绝");
         assert!(
-            err.to_string().contains("未被接管"),
-            "错误应点名未接管: {err}"
+            parse_sockaddr_in6(&buf[..16]).is_none(),
+            "short buffer rejected"
         );
     }
 
-    /// TPROXY 前置：无 CAP_NET_ADMIN 时 set_transparent 显式报错点名权限；
-    /// root 下设置成功（读回验证）。环境分支（同 RIL-029 socket bypass 测）。
+    /// Untaken-over direct connection: original_destination refuses by name
+    /// (ENOENT - no conntrack NAT record), never silently returning the zero
+    /// address. This test runs unprivileged (a direct socket has no NAT record
+    /// by construction, so ENOENT is deterministic).
+    #[test]
+    fn unredirected_connection_is_named_refused() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("create socket");
+        let err = original_destination(&sock).expect_err("untaken-over must be refused");
+        assert!(
+            err.to_string().contains("not taken over"),
+            "error must name the untaken-over state: {err}"
+        );
+    }
+
+    /// TPROXY prerequisite: without CAP_NET_ADMIN, set_transparent errors out
+    /// explicitly naming the privilege; as root it succeeds (verified by
+    /// reading back). Environment-branched (same as the RIL-029 socket bypass
+    /// test).
     #[test]
     fn transparent_set_requires_privilege_or_succeeds_as_root() {
-        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("建 socket");
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("create socket");
         let result = set_transparent(&sock);
         if unsafe { libc::geteuid() } == 0 {
-            result.expect("root 下应设上 IP_TRANSPARENT");
+            result.expect("IP_TRANSPARENT should be set as root");
         } else {
-            let err = result.expect_err("无权限应显式报错");
+            let err = result.expect_err("missing privilege should error explicitly");
             assert!(
                 err.to_string().contains("CAP_NET_ADMIN"),
-                "错误应点名权限: {err}"
+                "error must name the privilege: {err}"
             );
         }
     }
 
-    /// TPROXY 监听构造：无 CAP_NET_ADMIN 时具名拒绝（EPERM → 点名权限）；
-    /// root 下建监听成功（读回非阻塞）。环境分支（同
-    /// transparent_set_requires_privilege_or_succeeds_as_root）。
+    /// TPROXY listener construction: without CAP_NET_ADMIN it refuses by name
+    /// (EPERM -> names the privilege); as root the listener is created
+    /// successfully (reads back non-blocking). Environment-branched (same as
+    /// transparent_set_requires_privilege_or_succeeds_as_root).
     #[test]
     fn transparent_listener_requires_privilege_or_succeeds_as_root() {
         let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let result = make_transparent_listener(listen);
         if unsafe { libc::geteuid() } == 0 {
-            let l = result.expect("root 下应建上 TPROXY 监听");
+            let l = result.expect("TPROXY listener should be created as root");
             assert!(l.local_addr().is_ok());
         } else {
-            let err = result.expect_err("无权限应显式报错");
+            let err = result.expect_err("missing privilege should error explicitly");
             assert!(
                 err.to_string().contains("CAP_NET_ADMIN"),
-                "错误应点名权限: {err}"
+                "error must name the privilege: {err}"
             );
         }
     }
 
-    /// REDIRECT 规则规划：PREROUTING + OUTPUT（排除逃逸 mark）逐端口；
-    /// 全端口单规则；undo 与 apply 同构（-A ↔ -D）。
+    /// REDIRECT rule plan: PREROUTING + OUTPUT (escape mark excluded),
+    /// per-port; single all-ports rule; undo is isomorphic to apply
+    /// (-A <-> -D).
     #[test]
     fn redirect_rule_plan_shape() {
         let listen: SocketAddr = "0.0.0.0:12345".parse().unwrap();
         let rules = plan_redirect_rules(listen, &[80, 443], DEFAULT_ESCAPE_MARK);
-        assert_eq!(rules.len(), 4, "两端口 × PREROUTING/OUTPUT");
+        assert_eq!(rules.len(), 4, "two ports x PREROUTING/OUTPUT");
         // PREROUTING 80
         assert_eq!(rules[0].label, "redirect:prerouting:80");
         assert!(rules[0].apply.iter().any(|i| i == "-A"));
@@ -443,7 +476,7 @@ mod tests {
         assert!(rules[0].apply.iter().any(|i| i == "--to-ports"));
         assert!(rules[0].apply.iter().any(|i| i == "12345"));
         assert!(rules[0].undo.iter().any(|i| i == "-D"));
-        // OUTPUT 80 排除逃逸 mark
+        // OUTPUT 80 excludes the escape mark
         assert!(rules[1].apply.iter().any(|i| i == "OUTPUT"));
         assert!(rules[1].apply.iter().any(|i| i == "!"));
         assert!(rules[1]
@@ -452,13 +485,14 @@ mod tests {
             .any(|i| i.as_str() == DEFAULT_ESCAPE_MARK.to_string()));
         assert!(rules[1].apply.iter().any(|i| i == "mark"));
 
-        // 全端口：单规则对
+        // All ports: single rule pair
         let rules_all = plan_redirect_rules(listen, &[], DEFAULT_ESCAPE_MARK);
         assert_eq!(rules_all.len(), 2);
         assert!(!rules_all[0].apply.iter().any(|i| i == "--dport"));
     }
 
-    /// TPROXY 规则规划：mangle TPROXY + ip rule + ip route；undo 逆序。
+    /// TPROXY rule plan: mangle TPROXY + ip rule + ip route; undo in reverse
+    /// order.
     #[test]
     fn tproxy_rule_plan_shape() {
         let listen: SocketAddr = "0.0.0.0:12345".parse().unwrap();

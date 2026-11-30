@@ -1,11 +1,11 @@
-//! DNS 分流解析引擎（dns-partition.md §2/§3）
+//! DNS partitioned resolution engine (dns-partition.md §2/§3)
 //!
-//! `dns.rs` 是数据模型层；本文件是引擎面：
-//! - wire format 手写 RFC 1035 最小编解码（A/AAAA/CNAME，D-1）
-//! - 分流判定（exact/suffix 规则 → domestic/trusted 两组，D-2）
-//! - TTL 钳位缓存 + 负缓存（D-4）
-//! - 防污染二态（off / cross_check 并发双查，D-3）
-//! - 原子计数统计快照（D-5）+ 本地 UDP 监听（D-7）
+//! `dns.rs` is the data model layer; this file is the engine surface:
+//! - wire format: hand-written minimal RFC 1035 codec (A/AAAA/CNAME, D-1)
+//! - partition decision (exact/suffix rules → domestic/trusted groups, D-2)
+//! - TTL-clamped cache + negative cache (D-4)
+//! - anti-poison two-state (off / cross_check concurrent dual query, D-3)
+//! - atomic counter stats snapshot (D-5) + local UDP listener (D-7)
 
 use std::{
     collections::{HashMap, HashSet},
@@ -39,12 +39,14 @@ use super::dns::{
 };
 
 // ---------------------------------------------------------------------------
-// 域名规范化（D-4 / §5-E4）
+// Domain normalization (D-4 / §5-E4)
 // ---------------------------------------------------------------------------
 
-/// 域名规范化：trim + 剔尾点 + ASCII 小写折叠；空域/超长/空标签 → Invalid。
+/// Domain normalization: trim + strip trailing dots + ASCII lowercase fold;
+/// empty domain / too long / empty label → Invalid.
 ///
-/// 缓存键、分流匹配、wire 编码统一走本形——命中与判定一致性的前提。
+/// Cache keys, partition matching, and wire encoding all use this canonical
+/// form — the precondition for hit/decision consistency.
 pub fn normalize_domain(domain: &str) -> Result<String, ResolveError> {
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if d.is_empty() || d.len() > 253 {
@@ -58,22 +60,22 @@ pub fn normalize_domain(domain: &str) -> Result<String, ResolveError> {
     Ok(d)
 }
 
-/// 解析错误（§5-E2/NxDomain 区分面）
+/// Resolution errors (§5-E2/NxDomain distinction surface)
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolveError {
-    #[error("域名不存在（NXDOMAIN）：{0}")]
+    #[error("domain does not exist (NXDOMAIN): {0}")]
     NxDomain(String),
-    #[error("上游全部失败：{0}")]
+    #[error("all upstreams failed: {0}")]
     UpstreamFailure(String),
-    #[error("非法域名：{0}")]
+    #[error("invalid domain: {0}")]
     InvalidDomain(String),
 }
 
 // ---------------------------------------------------------------------------
-// wire format（D-1 / §5-E5/E6）
+// wire format (D-1 / §5-E5/E6)
 // ---------------------------------------------------------------------------
 
-/// 已解码的查询报文
+/// Decoded query message
 #[derive(Debug, Clone)]
 pub struct DnsWireQuery {
     pub id: u16,
@@ -81,7 +83,7 @@ pub struct DnsWireQuery {
     pub qtype: DnsRecordType,
 }
 
-/// 已解码的应答报文
+/// Decoded response message
 #[derive(Debug, Clone)]
 pub struct DnsWireResponse {
     pub id: u16,
@@ -89,7 +91,7 @@ pub struct DnsWireResponse {
     pub answers: Vec<DnsAnswer>,
 }
 
-/// 应答记录（引擎面数据形）
+/// Response record (engine-side data shape)
 #[derive(Debug, Clone, PartialEq)]
 pub struct DnsAnswer {
     pub domain: String,
@@ -98,7 +100,7 @@ pub struct DnsAnswer {
     pub data: DnsAnswerData,
 }
 
-/// 应答数据（MVP 支持面；`Other` 不回写应答）
+/// Answer data (MVP supported set; `Other` is not written back in responses)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DnsAnswerData {
     A(Ipv4Addr),
@@ -108,7 +110,7 @@ pub enum DnsAnswerData {
 }
 
 impl DnsAnswer {
-    /// A 记录便捷构造（测试/构造面）
+    /// A record convenience constructor (test/construction surface)
     pub fn a(domain: &str, ip: Ipv4Addr, ttl: u32) -> Self {
         Self {
             domain: domain.to_string(),
@@ -118,7 +120,7 @@ impl DnsAnswer {
         }
     }
 
-    /// 应答中的 IP 集合（cross_check 分歧判定面，§5-E7）
+    /// IP set within the answer (cross_check disagreement decision surface, §5-E7)
     fn ips(&self) -> Option<IpAddr> {
         match self.data {
             DnsAnswerData::A(v4) => Some(IpAddr::V4(v4)),
@@ -128,16 +130,17 @@ impl DnsAnswer {
     }
 }
 
-/// 编码域名（标签形；调用前须规范化，编码失败即构造期错误）
+/// Encode a domain name (label form; caller must normalize first — an encode
+/// failure is a construction-time error)
 fn encode_name(out: &mut Vec<u8>, domain: &str) -> Result<()> {
     let mut total = 1usize;
     for label in domain.split('.') {
         ensure!(
             !label.is_empty() && label.len() <= 63,
-            "非法域名标签：{label:?}"
+            "invalid domain label: {label:?}"
         );
         total += 1 + label.len();
-        ensure!(total <= 255, "域名超长（>255）：{domain:?}");
+        ensure!(total <= 255, "domain name too long (>255): {domain:?}");
         out.push(label.len() as u8);
         out.extend_from_slice(label.as_bytes());
     }
@@ -145,16 +148,18 @@ fn encode_name(out: &mut Vec<u8>, domain: &str) -> Result<()> {
     Ok(())
 }
 
-/// 读域名（支持压缩指针；§5-E5 跳数上限 32、总长上限 255）
+/// Read a domain name (supports compression pointers; §5-E5 jump limit 32,
+/// total length limit 255)
 ///
-/// 返回 `(域名, 名字结束处偏移)`——首个指针之后按跳转计，回溯位置记在
-/// `next` 中供连续读取。
+/// Returns `(domain, offset where the name ends)` — after the first pointer,
+/// jumps are counted; the resume position is recorded in `next` for
+/// sequential reads.
 fn read_name(buf: &[u8], mut pos: usize) -> Result<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut next: Option<usize> = None;
     let mut jumps = 0usize;
     loop {
-        ensure!(pos < buf.len(), "名字读取越界");
+        ensure!(pos < buf.len(), "name read out of bounds");
         let len = buf[pos];
         match len & 0xC0 {
             0 => {
@@ -163,29 +168,32 @@ fn read_name(buf: &[u8], mut pos: usize) -> Result<(String, usize)> {
                     break;
                 }
                 let l = len as usize;
-                ensure!(pos + 1 + l <= buf.len(), "标签越界");
+                ensure!(pos + 1 + l <= buf.len(), "label out of bounds");
                 labels.push(String::from_utf8_lossy(&buf[pos + 1..pos + 1 + l]).into_owned());
                 pos += 1 + l;
                 let total: usize = labels.iter().map(|s| s.len() + 1).sum();
-                ensure!(total <= 255, "名字超长（>255）");
+                ensure!(total <= 255, "name too long (>255)");
             }
             0xC0 => {
-                ensure!(pos + 2 <= buf.len(), "压缩指针越界");
+                ensure!(pos + 2 <= buf.len(), "compression pointer out of bounds");
                 let target = (((len & 0x3F) as usize) << 8) | buf[pos + 1] as usize;
                 if next.is_none() {
                     next = Some(pos + 2);
                 }
                 pos = target;
                 jumps += 1;
-                ensure!(jumps <= 32, "压缩指针跳数超限（疑似环）");
+                ensure!(
+                    jumps <= 32,
+                    "compression pointer jump limit exceeded (loop suspected)"
+                );
             }
-            _ => bail!("保留标签类型（01/10）"),
+            _ => bail!("reserved label type (01/10)"),
         }
     }
     Ok((labels.join("."), next.unwrap_or(pos)))
 }
 
-/// 编码查询（header + 单 QD，RD=1，D-1）
+/// Encode a query (header + single QD, RD=1, D-1)
 pub fn encode_query(id: u16, domain: &str, qtype: DnsRecordType) -> Result<Vec<u8>> {
     let norm = normalize_domain(domain).map_err(|e| anyhow!("{e}"))?;
     let mut out = Vec::with_capacity(norm.len() + 16);
@@ -199,45 +207,51 @@ pub fn encode_query(id: u16, domain: &str, qtype: DnsRecordType) -> Result<Vec<u
     Ok(out)
 }
 
-/// 解码查询（监听侧入面）
+/// Decode a query (listener-side entry)
 pub fn decode_query(buf: &[u8]) -> Result<DnsWireQuery> {
-    ensure!(buf.len() >= 12, "查询报文短于头部");
+    ensure!(buf.len() >= 12, "query message shorter than header");
     let id = u16::from_be_bytes([buf[0], buf[1]]);
     let flags = u16::from_be_bytes([buf[2], buf[3]]);
-    ensure!(flags & 0x8000 == 0, "收到应答而非查询（QR=1）");
+    ensure!(
+        flags & 0x8000 == 0,
+        "received a response, not a query (QR=1)"
+    );
     let qd = u16::from_be_bytes([buf[4], buf[5]]);
-    ensure!(qd >= 1, "查询无问题段（QD=0）");
+    ensure!(qd >= 1, "query has no question section (QD=0)");
     let (domain, pos) = read_name(buf, 12)?;
-    ensure!(pos + 4 <= buf.len(), "问题段越界");
+    ensure!(pos + 4 <= buf.len(), "question section out of bounds");
     let qtype = DnsRecordType::from_u16(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
     Ok(DnsWireQuery { id, domain, qtype })
 }
 
-/// 解码应答（上游入面；§5-E6 由调用方校验 id）
+/// Decode a response (upstream-side entry; §5-E6 caller verifies id)
 pub fn decode_response(buf: &[u8]) -> Result<DnsWireResponse> {
-    ensure!(buf.len() >= 12, "应答报文短于头部");
+    ensure!(buf.len() >= 12, "response message shorter than header");
     let id = u16::from_be_bytes([buf[0], buf[1]]);
     let flags = u16::from_be_bytes([buf[2], buf[3]]);
-    ensure!(flags & 0x8000 != 0, "非应答报文（QR=0）");
+    ensure!(flags & 0x8000 != 0, "not a response message (QR=0)");
     let rcode = (flags & 0x000F) as u8;
     let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
     let mut pos = 12;
     for _ in 0..qd {
         let (_, p) = read_name(buf, pos)?;
-        ensure!(p + 4 <= buf.len(), "问题段越界");
+        ensure!(p + 4 <= buf.len(), "question section out of bounds");
         pos = p + 4;
     }
     let mut answers = Vec::with_capacity(an.min(64));
     for _ in 0..an {
         let (name, p) = read_name(buf, pos)?;
         pos = p;
-        ensure!(pos + 10 <= buf.len(), "应答固定段越界");
+        ensure!(
+            pos + 10 <= buf.len(),
+            "response fixed section out of bounds"
+        );
         let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
         let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
         let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
         pos += 10;
-        ensure!(pos + rdlen <= buf.len(), "rdata 越界");
+        ensure!(pos + rdlen <= buf.len(), "rdata out of bounds");
         let data = match rtype {
             1 if rdlen == 4 => DnsAnswerData::A(Ipv4Addr::new(
                 buf[pos],
@@ -267,7 +281,8 @@ pub fn decode_response(buf: &[u8]) -> Result<DnsWireResponse> {
     Ok(DnsWireResponse { id, rcode, answers })
 }
 
-/// 编码应答（监听侧出面；`Other` 数据不回写，QR|RD|RA 置位）
+/// Encode a response (listener-side exit; `Other` data is not written back,
+/// QR|RD|RA set)
 pub fn encode_response(
     id: u16,
     domain: &str,
@@ -275,7 +290,8 @@ pub fn encode_response(
     rcode: u8,
     answers: &[DnsAnswer],
 ) -> Vec<u8> {
-    // 先组记录体（类型从数据变体派生，防 rtype 与 rdata 失配）
+    // Build the record body first (type derived from the data variant,
+    // preventing rtype/rdata mismatch)
     let mut body: Vec<(String, u16, u32, Vec<u8>)> = Vec::with_capacity(answers.len());
     for a in answers {
         let (rtype, rdata) = match &a.data {
@@ -304,10 +320,10 @@ pub fn encode_response(
     let mut out = Vec::with_capacity(12 + qname.len() + 16 + body.len() * 40);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&(0x8180u16 | (u16::from(rcode) & 0x000F)).to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1（回显问题段）
+    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1 (echo the question section)
     out.extend_from_slice(&(body.len() as u16).to_be_bytes());
     out.extend_from_slice(&[0u8; 4]); // NS/AR = 0
-    let _ = encode_name(&mut out, &qname); // 规范化后必然成功
+    let _ = encode_name(&mut out, &qname); // must succeed after normalization
     out.extend_from_slice(&qtype.as_u16().to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // IN
     for (name, rtype, ttl, rdata) in body {
@@ -322,22 +338,23 @@ pub fn encode_response(
 }
 
 // ---------------------------------------------------------------------------
-// 分流判定（D-2）
+// Partition decision (D-2)
 // ---------------------------------------------------------------------------
 
-/// 上游组（命名按「污染风险」语义建模，§9-3）
+/// Upstream group (named after the "poisoning risk" semantics, §9-3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpstreamGroup {
     Domestic,
     Trusted,
 }
 
-/// 分流规则模式（轻量两态——正则变体不进热路径，§9-5）
+/// Partition rule pattern (lightweight two-state — regex variants stay out of
+/// the hot path, §9-5)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionPattern {
-    /// 完全匹配（规范化形存储）
+    /// Exact match (stored in normalized form)
     Exact(String),
-    /// 后缀匹配（存储带前导点：`.cn`）
+    /// Suffix match (stored with leading dot: `.cn`)
     Suffix(String),
 }
 
@@ -350,7 +367,7 @@ impl PartitionPattern {
     }
 }
 
-/// 分流表：规则先到先得 + default 兜底（D-2）
+/// Partition table: rules first-match-wins + default fallback (D-2)
 #[derive(Debug, Clone)]
 pub struct DnsPartition {
     rules: Vec<(PartitionPattern, UpstreamGroup)>,
@@ -358,17 +375,18 @@ pub struct DnsPartition {
 }
 
 impl DnsPartition {
-    /// 分流规则条数（RIL-144 诊断快照观测面）
+    /// Partition rule count (RIL-144 diagnostic snapshot observation surface)
     pub fn rules_len(&self) -> usize {
         self.rules.len()
     }
 
-    /// 兜底组（RIL-144 诊断快照观测面）
+    /// Fallback group (RIL-144 diagnostic snapshot observation surface)
     pub fn default_group(&self) -> UpstreamGroup {
         self.default
     }
 
-    /// 构造并校验（§5-E1：exact 非空、suffix 须前导点、模式须可规范化）
+    /// Construct and validate (§5-E1: exact non-empty, suffix must have a
+    /// leading dot, patterns must be normalizable)
     pub fn new(
         rules: Vec<(PartitionPattern, UpstreamGroup)>,
         default: UpstreamGroup,
@@ -377,17 +395,17 @@ impl DnsPartition {
         for (pat, group) in rules {
             let pat = match pat {
                 PartitionPattern::Exact(d) => {
-                    let n =
-                        normalize_domain(&d).map_err(|e| anyhow!("分流规则 exact 非法：{e}"))?;
+                    let n = normalize_domain(&d)
+                        .map_err(|e| anyhow!("invalid partition exact rule: {e}"))?;
                     PartitionPattern::Exact(n)
                 }
                 PartitionPattern::Suffix(s) => {
                     ensure!(
                         s.starts_with('.') && s.len() > 1,
-                        "分流规则 suffix 须以 '.' 开头（裸域用 exact）：{s:?}"
+                        "partition suffix rule must start with '.' (use exact for bare domains): {s:?}"
                     );
                     let body = normalize_domain(&s[1..])
-                        .map_err(|e| anyhow!("分流规则 suffix 主体非法：{e}"))?;
+                        .map_err(|e| anyhow!("invalid partition suffix rule body: {e}"))?;
                     PartitionPattern::Suffix(format!(".{body}"))
                 }
             };
@@ -399,7 +417,8 @@ impl DnsPartition {
         })
     }
 
-    /// 判定域名应走的上游组（输入须为规范化形）
+    /// Decide which upstream group a domain should use (input must be
+    /// normalized)
     pub fn select(&self, norm_domain: &str) -> UpstreamGroup {
         self.rules
             .iter()
@@ -410,7 +429,7 @@ impl DnsPartition {
 }
 
 // ---------------------------------------------------------------------------
-// 缓存（D-4 / §5-E3）
+// Cache (D-4 / §5-E3)
 // ---------------------------------------------------------------------------
 
 struct CacheEntry {
@@ -424,14 +443,15 @@ enum CacheEntryData {
     Negative,
 }
 
-/// 缓存命中形
+/// Cache hit shape
 #[derive(Debug, Clone)]
 pub(crate) enum CacheHit {
     Positive(Vec<DnsAnswer>),
     Negative,
 }
 
-/// TTL 钳位缓存（键 = 规范域名 + qtype；负缓存独立开关）
+/// TTL-clamped cache (key = normalized domain + qtype; negative cache has its
+/// own switch)
 pub(crate) struct DnsCache {
     max_entries: usize,
     min_ttl: u64,
@@ -455,7 +475,8 @@ impl DnsCache {
         }
     }
 
-    /// 查命中（过期当场移除；`now` 入参供测试钉时序）
+    /// Look up a hit (expired entries removed on the spot; the `now` argument
+    /// lets tests pin timing)
     pub(crate) fn get(&mut self, key: &(String, u16), now: Instant) -> Option<CacheHit> {
         let expired = self.entries.get(key)?.expires <= now;
         if expired {
@@ -468,7 +489,8 @@ impl DnsCache {
         }
     }
 
-    /// 插正缓存（逐应答 TTL 钳位；全 0 不缓存，§5-E3）
+    /// Insert into the positive cache (TTL clamped per answer; all-zero TTLs
+    /// are not cached, §5-E3)
     pub(crate) fn insert_positive(
         &mut self,
         key: (String, u16),
@@ -503,7 +525,7 @@ impl DnsCache {
         );
     }
 
-    /// 插负缓存（独立开关与 TTL）
+    /// Insert into the negative cache (independent switch and TTL)
     pub(crate) fn insert_negative(&mut self, key: (String, u16), now: Instant) {
         if !self.enable_negative {
             return;
@@ -520,7 +542,7 @@ impl DnsCache {
         );
     }
 
-    /// 满员逐出最早插入（seq 序，D-4）
+    /// Evict the earliest insertion when full (seq order, D-4)
     fn evict_if_full(&mut self, key: &(String, u16)) {
         if self.entries.contains_key(key) || self.entries.len() < self.max_entries {
             return;
@@ -541,10 +563,10 @@ impl DnsCache {
 }
 
 // ---------------------------------------------------------------------------
-// 统计（D-5）
+// Stats (D-5)
 // ---------------------------------------------------------------------------
 
-/// 引擎统计计数器（Atomic 面——热路径无锁）
+/// Engine stat counters (atomic surface — lock-free on the hot path)
 #[derive(Debug, Default)]
 pub struct DnsStatsCounters {
     total_queries: AtomicU64,
@@ -561,7 +583,7 @@ impl DnsStatsCounters {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// 快照（hit_rate 口径同 `DnsStats::cache_hit_rate`）
+    /// Snapshot (hit_rate semantics same as `DnsStats::cache_hit_rate`)
     pub fn snapshot(&self) -> DnsStatsSnapshot {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let hits = g(&self.cache_hits);
@@ -583,7 +605,7 @@ impl DnsStatsCounters {
     }
 }
 
-/// 统计快照（控制面暴露面，M1）
+/// Stats snapshot (control-plane exposure surface, M1)
 #[derive(Debug, Clone, PartialEq)]
 pub struct DnsStatsSnapshot {
     pub total_queries: u64,
@@ -597,50 +619,54 @@ pub struct DnsStatsSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// 解析器（D-3 / §5-E1/E2）
+// Resolver (D-3 / §5-E1/E2)
 // ---------------------------------------------------------------------------
 
-/// 防污染模式（D-3；不设 TrustedOnly——见 §9-3）
+/// Anti-poison mode (D-3; no TrustedOnly variant — see §9-3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AntiPoison {
-    /// 纯分流：单组直查，污染如实呈现
+    /// Pure partitioning: query a single group directly, poisoning shown as-is
     #[default]
     Off,
-    /// 并发双查：应答 IP 集合不相交判分歧，取 trusted 面
+    /// Concurrent dual query: disjoint answer IP sets signal disagreement;
+    /// take the trusted side
     CrossCheck,
 }
 
-/// 加密上游形态（G1-8）：UDP / DoT（RFC 7858）/ DoH（RFC 8484）。
+/// Encrypted upstream forms (G1-8): UDP / DoT (RFC 7858) / DoH (RFC 8484).
 ///
-/// wire 格式三态共用（RFC 1035 编解码复用同一套）；UDP 之外的 TLS 校验
-/// 由 [`ResolverConfig::tls_skip_verify`] 统一裁决（缺省校验，webpki 根）。
+/// All three share the same wire format (RFC 1035 codec reused); TLS
+/// verification for non-UDP is decided uniformly by
+/// [`ResolverConfig::tls_skip_verify`] (verify by default, webpki roots).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DnsUpstream {
-    /// 传统 UDP DNS（`ip:port`）
+    /// Traditional UDP DNS (`ip:port`)
     Udp(SocketAddr),
-    /// DNS over TLS：`tls://host[:port]`（缺省 853）。host 可为 IP 或域名
-    /// （域名在连接期经系统解析器落地——引导期自举问题 M1 接受此口径）；
-    /// SNI = host 原串。
+    /// DNS over TLS: `tls://host[:port]` (default 853). host may be an IP or
+    /// a domain (domains resolve via the system resolver at connect time —
+    /// the bootstrap chicken-and-egg problem, accepted this way in M1);
+    /// SNI = the host string as-is.
     Dot {
         host: String,
         port: u16,
         sni: String,
     },
-    /// DNS over HTTPS：完整 `https://…` URL（GET `?dns=` base64url，
-    /// RFC 8484 §4.1 建议载荷 id=0）
+    /// DNS over HTTPS: full `https://…` URL (GET `?dns=` base64url,
+    /// RFC 8484 §4.1 recommends payload id=0)
     Doh { url: String },
 }
 
 impl DnsUpstream {
-    /// 解析上游串（dns_config.rs 转换层与引擎测试共用）：
-    /// `ip:port` → Udp；`tls://host[:port]` / `dot://…` → Dot（缺省 853，
-    /// host 缺失即 Err）；`https://…` → Doh（整 URL 保留）。
+    /// Parse an upstream string (shared by the dns_config.rs conversion layer
+    /// and engine tests):
+    /// `ip:port` → Udp; `tls://host[:port]` / `dot://…` → Dot (default 853,
+    /// missing host is Err); `https://…` → Doh (whole URL preserved).
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim();
         if let Some(rest) = s.strip_prefix("https://") {
             ensure!(
                 !rest.trim().is_empty() && rest.trim() != "/",
-                "DoH 上游 URL 缺 host:{s:?}"
+                "DoH upstream URL missing host:{s:?}"
             );
             return Ok(DnsUpstream::Doh { url: s.to_string() });
         }
@@ -652,15 +678,15 @@ impl DnsUpstream {
                 Some((h, p)) => {
                     let port: u16 = p
                         .parse()
-                        .with_context(|| format!("DoT 上游端口非法:{s:?}"))?;
-                    ensure!(port != 0, "DoT 上游端口不能为 0:{s:?}");
+                        .with_context(|| format!("invalid DoT upstream port:{s:?}"))?;
+                    ensure!(port != 0, "DoT upstream port must not be 0:{s:?}");
                     (h, port)
                 }
                 None => (rest, 853),
             };
             ensure!(
                 !host.is_empty() && !host.contains('/'),
-                "DoT 上游缺 host:{s:?}"
+                "DoT upstream missing host:{s:?}"
             );
             return Ok(DnsUpstream::Dot {
                 host: host.to_string(),
@@ -669,9 +695,9 @@ impl DnsUpstream {
             });
         }
         let addr: SocketAddr = s.parse().with_context(|| {
-            format!("DNS 上游须为 ip:port / tls://host:port / https://url 形式:{s:?}")
+            format!("DNS upstream must be ip:port / tls://host:port / https://url form:{s:?}")
         })?;
-        ensure!(addr.port() != 0, "DNS 上游端口不能为 0:{s:?}");
+        ensure!(addr.port() != 0, "DNS upstream port must not be 0:{s:?}");
         Ok(DnsUpstream::Udp(addr))
     }
 }
@@ -686,83 +712,96 @@ impl fmt::Display for DnsUpstream {
     }
 }
 
-/// 解析器形状快照（RIL-144 诊断「展示实际解析器/查询出站」读取面；
-/// rillaned 映射为 serde DTO 交 `/dns/resolvers`）。
+/// Resolver shape snapshot (RIL-144 diagnostic "show actual resolver / query
+/// egress" read surface; rillaned maps it to a serde DTO for
+/// `/dns/resolvers`).
 #[derive(Debug, Clone)]
 pub struct DnsResolverSnapshot {
-    /// 国内/本地组上游（Display 形式：`udp:…` / `tls://…` / `doh:…`）
+    /// Domestic/local group upstreams (Display form: `udp:…` / `tls://…` /
+    /// `doh:…`)
     pub domestic: Vec<String>,
-    /// 可信组上游
+    /// Trusted group upstreams
     pub trusted: Vec<String>,
-    /// 引导组上游（IP 字面量专用面）
+    /// Bootstrap group upstreams (IP-literal-only surface)
     pub bootstrap: Vec<String>,
-    /// 引导模式：`declared-exclusive`（声明引导——DoT 域名 host 排他走
-    /// 引导，落地失败即查询失败不回落系统解析器）| `system-fallback`
-    ///（未声明——连接期系统解析器落地，具名泄漏/回环风险）
+    /// Bootstrap mode: `declared-exclusive` (bootstrap declared — DoT domain
+    /// hosts resolve exclusively via bootstrap; a resolution failure fails the
+    /// query with no fallback to the system resolver) | `system-fallback`
+    /// (not declared — system resolver at connect time; named leak/loop risk)
     pub bootstrap_mode: &'static str,
-    /// 分流规则条数
+    /// Partition rule count
     pub rules: usize,
-    /// 兜底组（domestic | trusted）
+    /// Fallback group (domestic | trusted)
     pub default_group: &'static str,
-    /// 防污染模式（off | cross-check）
+    /// Anti-poison mode (off | cross-check)
     pub anti_poison: &'static str,
-    /// 单次查询超时毫秒
+    /// Per-query timeout in milliseconds
     pub timeout_ms: u64,
-    /// 每服务器重试次数
+    /// Retries per server
     pub retries: u32,
-    /// 缓存是否启用
+    /// Whether caching is enabled
     pub cache_enabled: bool,
-    /// DoT/DoH 证书校验是否关闭（仅回环测试显式声明，快照如实呈现）
+    /// Whether DoT/DoH certificate verification is disabled (loopback tests
+    /// only, explicitly declared; snapshot reports it as-is)
     pub tls_skip_verify: bool,
-    /// 出站 fwmark 值（0 = 不打标）
+    /// Egress fwmark value (0 = unmarked)
     pub egress_mark: u32,
-    /// UDP 上游出站是否打标（socket 级旁路入口存在）
+    /// Whether UDP upstream egress is marked (socket-level bypass entry exists)
     pub udp_egress_marked: bool,
-    /// DoT 上游出站是否打标（socket 级旁路入口存在）
+    /// Whether DoT upstream egress is marked (socket-level bypass entry exists)
     pub dot_egress_marked: bool,
-    /// DoH 上游出站是否打标——恒 false：reqwest 无 socket 级入口，
-    /// mark ≠ 0 时 DoH 不旁路（具名缺口，不冒充零泄漏）
+    /// Whether DoH upstream egress is marked — always false: reqwest has no
+    /// socket-level entry, so with mark ≠ 0 DoH is not bypassed (named gap,
+    /// does not pretend to be zero-leak)
     pub doh_egress_marked: bool,
 }
 
-/// 解析器构造配置
+/// Resolver construction config
 #[derive(Debug, Clone)]
 pub struct ResolverConfig {
-    /// 国内/本地组上游
+    /// Domestic/local group upstreams
     pub domestic: Vec<DnsUpstream>,
-    /// 可信组上游
+    /// Trusted group upstreams
     pub trusted: Vec<DnsUpstream>,
-    /// 分流规则（先到先得）
+    /// Partition rules (first match wins)
     pub rules: Vec<(PartitionPattern, UpstreamGroup)>,
-    /// 未命中兜底组
+    /// Fallback group on no match
     pub default_group: UpstreamGroup,
-    /// 防污染模式
+    /// Anti-poison mode
     pub anti_poison: AntiPoison,
-    /// 单次查询超时
+    /// Per-query timeout
     pub timeout: Duration,
-    /// 每服务器重试次数（0 = 单次）
+    /// Retries per server (0 = single attempt)
     pub retries: u32,
-    /// 缓存配置（None = 不缓存）
+    /// Cache config (None = no caching)
     pub cache: Option<DnsCacheConfig>,
-    /// DoT/DoH 证书校验开关（缺省 false = 校验；回环测试置 true）
+    /// DoT/DoH certificate verification switch (default false = verify;
+    /// loopback tests set true)
     pub tls_skip_verify: bool,
-    /// 出站 fwmark（RIL-020 DNS 上游 socket 旁路）：非 0 时上游 UDP/DoT
-    /// socket 打 SO_MARK 走逃逸表（net_mark 半边①配套 `ip rule fwmark`
-    /// 半边②）——TUN include 路由下 DNS 上游不被拽回代理环。0 = 不打
-    /// （存量零差异）；DoH 经 reqwest 无 socket 级入口，mark ≠ 0 时
-    /// 显式降级 warn（一次）。
+    /// Egress fwmark (RIL-020 DNS upstream socket bypass): when non-zero,
+    /// upstream UDP/DoT sockets get SO_MARK and take the escape table
+    /// (net_mark half ① paired with the `ip rule fwmark` half ②) — under TUN
+    /// include routes, DNS upstreams are not dragged back into the proxy
+    /// loop. 0 = unmarked (zero diff for existing setups); DoH goes through
+    /// reqwest with no socket-level entry, so with mark ≠ 0 it explicitly
+    /// degrades with a warn (once).
     pub egress_mark: u32,
-    /// 引导上游（RIL-144）：专用于落地 DoT 域名形式 host 的 IP——配置层
-    /// 已保证只收 IP 字面量（UDP `ip:port` / `tls://ip:port`），回环向量
-    /// 构造性排除。声明后引导是排他面：DoT 域名 host 只走此组，落地失败
-    /// 即查询失败（不静默回落系统解析器——失败有提示有报错）；空 = 既有
-    /// 口径（域名 host 连接期经系统解析器落地，转换层构建期 warn 点名）。
+    /// Bootstrap upstreams (RIL-144): dedicated IPs for resolving DoT domain
+    /// hosts — the config layer only accepts IP literals (UDP `ip:port` /
+    /// `tls://ip:port`), constructively excluding loop vectors. Once declared,
+    /// bootstrap is exclusive: DoT domain hosts use only this group, and a
+    /// resolution failure fails the query (no silent fallback to the system
+    /// resolver — failure is surfaced with an error); empty = existing
+    /// behavior (domain hosts resolve via the system resolver at connect
+    /// time, warned by name at conversion-layer build time).
     pub bootstrap: Vec<DnsUpstream>,
 }
 
-/// DoT/DoH 共享 TLS 面（每解析器构造一次；connector + DoH HTTP 客户端）。
-/// 进程级 TLS 提供方显式选 ring（依赖图同持 ring 与 aws_lc_rs 两特征，
-/// `builder()` 双提供方歧义下 panic——rillane-protocols tls.rs 同款裁决）。
+/// Shared DoT/DoH TLS surface (constructed once per resolver; connector +
+/// DoH HTTP client). The process-wide TLS provider is explicitly set to ring
+/// (the dependency graph carries both ring and aws_lc_rs features;
+/// `builder()` panics on the two-provider ambiguity — same ruling as
+/// rillane-protocols tls.rs).
 struct DnsTlsCtx {
     connector: TlsConnector,
     doh: reqwest::Client,
@@ -771,7 +810,7 @@ struct DnsTlsCtx {
 fn dns_tls_ctx(skip_verify: bool) -> Result<DnsTlsCtx> {
     static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INSTALL.get_or_init(|| {
-        // install_default Err = 已有默认 provider，尊重既有安装
+        // install_default Err = a default provider already exists; respect it
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
@@ -790,14 +829,15 @@ fn dns_tls_ctx(skip_verify: bool) -> Result<DnsTlsCtx> {
     let doh = reqwest::Client::builder()
         .danger_accept_invalid_certs(skip_verify)
         .build()
-        .context("DoH HTTP 客户端构造失败")?;
+        .context("failed to build DoH HTTP client")?;
     Ok(DnsTlsCtx {
         connector: TlsConnector::from(std::sync::Arc::new(config)),
         doh,
     })
 }
 
-/// 跳过证书验证的验证器（回环测试专用路径；生产缺省不启用）
+/// Certificate verifier that skips verification (loopback-test-only path; not
+/// enabled by default in production)
 #[derive(Debug)]
 struct NoVerifier;
 
@@ -847,13 +887,14 @@ impl ServerCertVerifier for NoVerifier {
     }
 }
 
-/// 分流解析器
+/// Partitioned resolver
 pub struct DnsResolver {
     domestic: Vec<DnsUpstream>,
     trusted: Vec<DnsUpstream>,
-    /// 引导上游（RIL-144）：IP 字面量专用面，落地 DoT 域名 host——
-    /// 声明后排他（失败即查询失败不回落系统解析器），空 = 系统解析器
-    /// 既有口径
+    /// Bootstrap upstreams (RIL-144): IP-literal-only surface for resolving
+    /// DoT domain hosts — exclusive once declared (failure fails the query,
+    /// no fallback to the system resolver); empty = existing system-resolver
+    /// behavior
     bootstrap: Vec<DnsUpstream>,
     partition: DnsPartition,
     cache: Option<Mutex<DnsCache>>,
@@ -862,20 +903,25 @@ pub struct DnsResolver {
     retries: u32,
     stats: DnsStatsCounters,
     query_ids: AtomicU16,
-    /// singleflight（2026-11-03 P2）：并发冷名 miss 各自查上游的 stampede
-    /// 去重。键 =（规范域名, qtype）；值 = 首查任务的 watch 接收端。首查
-    /// 结果（含负缓存）经 watch 广播给所有等待者；等待者不重复查上游。
-    /// tokio Mutex（守卫可跨 await，锁不跨上游查询——仅保护 map 访问）。
+    /// singleflight (2026-11-03 P2): dedupe the stampede where concurrent
+    /// cold-name misses each hit upstream. Key = (normalized domain, qtype);
+    /// value = the watch receiver of the first-query task. The first query's
+    /// result (including negative cache) is broadcast via watch to all
+    /// waiters; waiters do not re-query upstream.
+    /// tokio Mutex (guard may hold across await; the lock never spans an
+    /// upstream query — it only protects map access).
     inflight: tokio::sync::Mutex<InflightMap>,
-    /// DoT/DoH 共享 TLS 面（无加密上游也构造——构造成本一次，避免逐查询判空）
+    /// Shared DoT/DoH TLS surface (constructed even without encrypted
+    /// upstreams — one-time cost, avoids per-query null checks)
     tls: DnsTlsCtx,
-    /// 出站 fwmark（RIL-020 上游 socket 旁路；0 = 不打）
+    /// Egress fwmark (RIL-020 upstream socket bypass; 0 = unmarked)
     egress_mark: u32,
-    /// TLS 校验开关（构造期存档——快照如实呈现；跳过仅限回环测试）
+    /// TLS verification switch (archived at construction — snapshot reports
+    /// it as-is; skipping is loopback-test only)
     tls_skip_verify: bool,
 }
 
-/// singleflight 映射（见 DnsResolver::inflight 注）。
+/// singleflight map (see the DnsResolver::inflight comment).
 #[derive(Clone)]
 struct InflightSlot {
     receiver: watch::Receiver<Option<Result<Vec<DnsAnswer>, ResolveError>>>,
@@ -895,32 +941,36 @@ impl fmt::Debug for DnsResolver {
 }
 
 impl DnsResolver {
-    /// 构造（§5-E1 全量校验：default 组 / 规则引用组非空、cross_check 双组非空）
+    /// Construct (§5-E1 full validation: default group / rule-referenced
+    /// groups non-empty, both groups non-empty for cross_check)
     pub fn new(cfg: ResolverConfig) -> Result<Self> {
-        ensure!(cfg.timeout > Duration::ZERO, "DNS 超时须大于 0");
+        ensure!(
+            cfg.timeout > Duration::ZERO,
+            "DNS timeout must be greater than 0"
+        );
         let group_empty = |g: UpstreamGroup| match g {
             UpstreamGroup::Domestic => cfg.domestic.is_empty(),
             UpstreamGroup::Trusted => cfg.trusted.is_empty(),
         };
         ensure!(
             !group_empty(cfg.default_group),
-            "缺省上游组 {:?} 无可用服务器",
+            "default upstream group {:?} has no usable servers",
             cfg.default_group
         );
         for (_, group) in &cfg.rules {
             ensure!(
                 !group_empty(*group),
-                "分流规则指向的上游组 {group:?} 无可用服务器"
+                "upstream group {group:?} referenced by partition rules has no usable servers"
             );
         }
         if cfg.anti_poison == AntiPoison::CrossCheck {
             ensure!(
                 !cfg.domestic.is_empty(),
-                "cross_check 防污染需要 domestic 上游"
+                "cross_check anti-poison requires domestic upstreams"
             );
             ensure!(
                 !cfg.trusted.is_empty(),
-                "cross_check 防污染需要 trusted 上游"
+                "cross_check anti-poison requires trusted upstreams"
             );
         }
         let partition = DnsPartition::new(cfg.rules, cfg.default_group)?;
@@ -944,16 +994,19 @@ impl DnsResolver {
         })
     }
 
-    /// 统计快照（验收「命中率有指标」的读取面）
+    /// Stats snapshot (read surface for the acceptance item "hit rate has
+    /// metrics")
     pub fn stats_snapshot(&self) -> DnsStatsSnapshot {
         self.stats.snapshot()
     }
 
-    /// 解析器形状快照（RIL-144 诊断「展示实际解析器/查询出站」）：静态
-    /// 面一次成型——上游组/引导组（Display 形式）、引导模式（排他 / 系统
-    /// 回落具名）、分流规则数、兜底组、防污染、超时/重试、缓存、TLS 校验
-    /// 开关、旁路状态（UDP/DoT 有 socket 级打点入口；DoH 无——mark ≠ 0
-    /// 时 DoH 不旁路，具名缺口不冒充零泄漏）。
+    /// Resolver shape snapshot (RIL-144 diagnostic "show actual resolver /
+    /// query egress"): static surface built once — upstream/bootstrap groups
+    /// (Display form), bootstrap mode (exclusive / named system fallback),
+    /// partition rule count, fallback group, anti-poison, timeout/retries,
+    /// cache, TLS verification switch, bypass status (UDP/DoT have
+    /// socket-level marking entries; DoH does not — with mark ≠ 0 DoH is not
+    /// bypassed; the named gap is not dressed up as zero-leak).
     pub fn resolver_snapshot(&self) -> DnsResolverSnapshot {
         let disp = |v: &[DnsUpstream]| v.iter().map(|u| u.to_string()).collect();
         let marked = self.egress_mark != 0;
@@ -986,14 +1039,15 @@ impl DnsResolver {
         }
     }
 
-    /// 清空缓存
+    /// Clear the cache
     pub fn clear_cache(&self) {
         if let Some(cache) = &self.cache {
             cache.lock().expect("dns cache lock").clear();
         }
     }
 
-    /// 解析域名（分流 → 防污染 → 缓存；§5-E2 全败不 fallback）
+    /// Resolve a domain (partition → anti-poison → cache; §5-E2 no fallback
+    /// when everything fails)
     pub async fn resolve(
         &self,
         domain: &str,
@@ -1021,10 +1075,13 @@ impl DnsResolver {
             }
         }
 
-        // singleflight：并发冷名去重。首个调用者执行上游查询，其余等待其
-        // 结果（watch 广播），不重复查上游（§5-E 突发 stampede 防御）。
-        // 锁只保护 map 访问（短临界），不跨上游查询。循环：先看槽位——
-        // 占用则等待；空则抢占成为首查者（退出循环执行查询）。
+        // singleflight: dedupe concurrent cold names. The first caller runs
+        // the upstream query; the rest wait for its result (watch broadcast)
+        // and do not re-query upstream (§5-E burst stampede defense).
+        // The lock only guards map access (short critical section) and never
+        // spans an upstream query. Loop: first inspect the slot — if taken,
+        // wait; if free, grab it and become the first querier (exit the loop
+        // to run the query).
         let (tx, rx) = watch::channel(None);
         let token = Arc::new(());
         loop {
@@ -1057,7 +1114,7 @@ impl DnsResolver {
             }
         }
 
-        // 首查者：执行上游查询并广播结果。
+        // First querier: run the upstream query and broadcast the result.
         let group = self.partition.select(&d);
         let result = match (group, self.anti_poison) {
             (UpstreamGroup::Domestic, AntiPoison::CrossCheck) => self.cross_check(&d, qtype).await,
@@ -1074,7 +1131,8 @@ impl DnsResolver {
             }
         }
 
-        // 广播给等待者，随后移除 inflight 槽位（仅首查者移除）。
+        // Broadcast to waiters, then remove the inflight slot (first querier
+        // only).
         let _ = tx.send(Some(result.clone()));
         let mut inflight = self.inflight.lock().await;
         if let Some(current) = inflight.get(&key) {
@@ -1085,7 +1143,8 @@ impl DnsResolver {
         result
     }
 
-    /// cross_check 面（§5-E7）：两面 IP 集合不相交 → 取 trusted + 计数
+    /// cross_check surface (§5-E7): disjoint IP sets on both sides → take
+    /// trusted + increment the counter
     async fn cross_check(
         &self,
         domain: &str,
@@ -1116,7 +1175,8 @@ impl DnsResolver {
         }
     }
 
-    /// 单组查询（组内逐服务器 × retries；§5-E2 全败记数返回）
+    /// Single-group query (each server in the group × retries; §5-E2 count
+    /// and return when all fail)
     async fn query_group(
         &self,
         group: UpstreamGroup,
@@ -1150,7 +1210,7 @@ impl DnsResolver {
                 {
                     Ok(resp) => {
                         if resp.rcode == 3 {
-                            // NXDOMAIN 终止重试（负缓存由 resolve 插入）
+                            // NXDOMAIN stops retries (negative cache inserted by resolve)
                             return Err(ResolveError::NxDomain(domain.to_string()));
                         }
                         if resp.rcode != 0 {
@@ -1158,7 +1218,7 @@ impl DnsResolver {
                             continue;
                         }
                         if resp.answers.is_empty() {
-                            last_err = Some(format!("{server}: 空应答"));
+                            last_err = Some(format!("{server}: empty answer"));
                             continue;
                         }
                         return Ok(resp.answers);
@@ -1169,15 +1229,16 @@ impl DnsResolver {
         }
         self.stats.inc(&self.stats.upstream_failures);
         Err(ResolveError::UpstreamFailure(
-            last_err.unwrap_or_else(|| "无可用上游".to_string()),
+            last_err.unwrap_or_else(|| "no upstream available".to_string()),
         ))
     }
 }
 
-/// 单上游查询分发（G1-8）：UDP / DoT / DoH 三态同 wire 格式（RFC 1035）。
-/// UDP/DoT 用随机 id 并校验应答 id（§5-E6）；DoH 按 RFC 8484 §4.1 载荷
-/// id=0（缓存友好，TLS 已保真伪）。
-#[allow(clippy::too_many_arguments)] // 传输 dispatch：参数皆查询上下文（同 handle_dns_query 口径）
+/// Single-upstream query dispatch (G1-8): UDP / DoT / DoH all share the same
+/// wire format (RFC 1035). UDP/DoT use a fresh id and verify the response id
+/// (§5-E6); DoH uses payload id=0 per RFC 8484 §4.1 (cache-friendly; TLS
+/// already protects integrity/authenticity).
+#[allow(clippy::too_many_arguments)] // transport dispatch: all args are query context (same convention as handle_dns_query)
 async fn query_upstream(
     server: &DnsUpstream,
     domain: &str,
@@ -1194,7 +1255,7 @@ async fn query_upstream(
             udp_exchange(
                 *addr,
                 id,
-                &encode_query(id, domain, qtype).map_err(|e| format!("编码失败:{e}"))?,
+                &encode_query(id, domain, qtype).map_err(|e| format!("encode failed:{e}"))?,
                 timeout,
                 egress_mark,
             )
@@ -1202,7 +1263,8 @@ async fn query_upstream(
         }
         DnsUpstream::Dot { host, port, sni } => {
             let id = ids.fetch_add(1, Ordering::Relaxed);
-            let packet = encode_query(id, domain, qtype).map_err(|e| format!("编码失败:{e}"))?;
+            let packet =
+                encode_query(id, domain, qtype).map_err(|e| format!("encode failed:{e}"))?;
             let io = DotIo { tls, egress_mark };
             dot_exchange(host, *port, sni, &packet, id, timeout, &io, bootstrap).await
         }
@@ -1210,29 +1272,34 @@ async fn query_upstream(
             if egress_mark != 0 {
                 warn_doh_unbypassed(url);
             }
-            let packet = encode_query(0, domain, qtype).map_err(|e| format!("编码失败:{e}"))?;
+            let packet =
+                encode_query(0, domain, qtype).map_err(|e| format!("encode failed:{e}"))?;
             doh_exchange(url, &packet, timeout, &tls.doh).await
         }
     }
 }
 
-/// DoH 旁路缺口显式降级（进程级一次）：reqwest 无 socket 级打点入口，
-/// mark ≠ 0 时 DoH 上游走系统栈（TUN include 下可能进隧道）——点名
-/// 原因与可用替代（UDP/DoT 上游已旁路），不静默。
+/// Explicit degradation for the DoH bypass gap (once per process): reqwest
+/// has no socket-level marking entry, so with mark ≠ 0 DoH upstreams go
+/// through the system stack (under TUN include they may enter the tunnel) —
+/// name the cause and the available alternative (UDP/DoT upstreams are
+/// bypassed), never silent.
 static DOH_UNBYPASSED_WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 fn warn_doh_unbypassed(url: &str) {
     if DOH_UNBYPASSED_WARNED.get().is_none() && DOH_UNBYPASSED_WARNED.set(()).is_ok() {
         tracing::warn!(
             target: "rillane::network",
             %url,
-            "DoH 上游无 socket 级旁路入口（reqwest 不暴露 socket），egress_mark 对 DoH 不生效——TUN include 下 DoH 查询可能经隧道；需要旁路请改用 UDP/DoT 上游"
+            "DoH upstream has no socket-level bypass entry (reqwest does not expose the socket); egress_mark does not apply to DoH — under TUN include, DoH queries may traverse the tunnel; use UDP/DoT upstreams if bypass is needed"
         );
     }
 }
 
-/// 单上游 UDP 查询（临时端口 + connect 源过滤 + §5-E6 id 校验）。
-/// socket 经 net_mark 旁路面建（RIL-020：mark ≠ 0 打 SO_MARK，TUN
-/// include 下查询不被拽回隧道；降级纪律同 net_mark）。
+/// Single-upstream UDP query (ephemeral port + connect source filtering +
+/// §5-E6 id verification).
+/// The socket is built via the net_mark bypass surface (RIL-020: mark ≠ 0
+/// sets SO_MARK so queries are not dragged back into the tunnel under TUN
+/// include; degradation discipline same as net_mark).
 async fn udp_exchange(
     server: SocketAddr,
     id: u16,
@@ -1245,43 +1312,49 @@ async fn udp_exchange(
     } else {
         "[::]:0"
     };
-    let bind_addr: SocketAddr = bind.parse().expect("临时绑定地址恒法");
+    let bind_addr: SocketAddr = bind
+        .parse()
+        .expect("ephemeral bind address is always valid");
     let std_sock = rillane_core::net_mark::bind_udp_marked(bind_addr, egress_mark)
-        .map_err(|e| format!("绑定临时端口失败：{e}"))?;
-    let sock = UdpSocket::from_std(std_sock).map_err(|e| format!("socket 收编失败：{e}"))?;
+        .map_err(|e| format!("failed to bind ephemeral port: {e}"))?;
+    let sock = UdpSocket::from_std(std_sock).map_err(|e| format!("failed to adopt socket: {e}"))?;
     sock.connect(server)
         .await
-        .map_err(|e| format!("连接 {server} 失败：{e}"))?;
+        .map_err(|e| format!("failed to connect to {server}: {e}"))?;
     let recv = tokio::time::timeout(timeout, async {
         sock.send(packet)
             .await
-            .map_err(|e| format!("发送失败：{e}"))?;
+            .map_err(|e| format!("send failed: {e}"))?;
         let mut buf = vec![0u8; 512];
         let n = sock
             .recv(&mut buf)
             .await
-            .map_err(|e| format!("接收失败：{e}"))?;
+            .map_err(|e| format!("receive failed: {e}"))?;
         buf.truncate(n);
         Ok::<Vec<u8>, String>(buf)
     })
     .await
-    .map_err(|_| format!("{server} 超时（{timeout:?}）"))??;
-    let resp = decode_response(&recv).map_err(|e| format!("{server} 解码失败：{e}"))?;
+    .map_err(|_| format!("{server} timed out ({timeout:?})"))??;
+    let resp = decode_response(&recv).map_err(|e| format!("{server} decode failed: {e}"))?;
     if resp.id != id {
         return Err(format!(
-            "{server} 应答 id 不匹配（期望 {id}，得 {}）",
+            "{server} response id mismatch (expected {id}, got {})",
             resp.id
         ));
     }
     Ok(resp)
 }
 
-/// DoT 对端连接三态（RIL-144）：①host 为 IP 字面量 → 直连（无解析面，
-/// 回环构造性排除）；②域名 host + 引导上游非空 → 经引导组落地（排他面
-/// ——落地失败即查询失败，报错点名 bootstrap，绝不静默回落系统解析器
-/// ——「失败不无提示回系统 DNS」验收锚点）；③域名 host 无引导 = 既有
-/// 口径（系统解析器落地，转换层构建期 warn 点名泄漏/回环风险）。
-/// ②③连接均走 RIL-020 旁路面（mark ≠ 0 打 SO_MARK）。
+/// DoT peer connection, three-state (RIL-144): ① host is an IP literal →
+/// connect directly (no resolution surface, loop constructively excluded);
+/// ② domain host + non-empty bootstrap upstreams → resolve via the bootstrap
+/// group (exclusive — resolution failure fails the query, the error names
+/// bootstrap, never a silent fallback to the system resolver — the
+/// "failure does not silently fall back to system DNS" acceptance anchor);
+/// ③ domain host without bootstrap = existing behavior (system resolver at
+/// connect time; conversion layer warns by name at build time about the
+/// leak/loop risk). ②③ connections both go through the RIL-020 bypass
+/// surface (mark ≠ 0 sets SO_MARK).
 async fn connect_dot_peer(
     host: &str,
     port: u16,
@@ -1309,17 +1382,20 @@ async fn connect_dot_peer(
             }
         }
         return Err(format!(
-            "bootstrap 解析 {host} 后连接失败：{}",
-            last.unwrap_or_else(|| "引导落地为空".to_string())
+            "connect after bootstrap resolve of {host} failed: {}",
+            last.unwrap_or_else(|| "bootstrap resolution empty".to_string())
         ));
     }
     connect_peer_marked(&format!("{host}:{port}"), io.egress_mark).await
 }
 
-/// 引导落地（RIL-144）：对引导组（配置层保证 IP 字面量——引导自身不再
-/// 需要解析，回环向量构造性排除）逐上游查 A/AAAA，收齐首个有地址上游
-/// 的候选表（去重保序），供 DoT 域名 host 连接逐候选首胜。全组无地址
-/// 即 Err——不回落系统解析器（静默回落即重开回环向量）。
+/// Bootstrap resolution (RIL-144): query A/AAAA against each bootstrap
+/// upstream (config layer guarantees IP literals — bootstrap itself needs no
+/// resolution, loop vectors constructively excluded), collecting the first
+/// upstream that yields addresses into a candidate list (dedup, order
+/// preserved) for the DoT domain host connection to try first-wins per
+/// candidate. If the whole group yields nothing → Err — no fallback to the
+/// system resolver (a silent fallback would reopen the loop vector).
 async fn bootstrap_lookup(
     bootstrap: &[DnsUpstream],
     host: &str,
@@ -1330,9 +1406,12 @@ async fn bootstrap_lookup(
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut last_err: Option<String> = None;
     for server in bootstrap {
-        // 引导查询直呼传输层（不走 query_upstream——那会构成 async fn
-        // 递归环；配置层已保证引导只收 IP 字面量，此处 dispatch 纯完备
-        // 性：DoH 分支实际不可达）。单次引导查询超时与业务查询同源。
+        // Bootstrap queries call the transport layer directly (not
+        // query_upstream — that would form an async fn recursion cycle; the
+        // config layer guarantees bootstrap only holds IP literals, so this
+        // dispatch is purely for completeness: the DoH branch is actually
+        // unreachable). A single bootstrap query shares the business query
+        // timeout.
         for qtype in [DnsRecordType::A, DnsRecordType::Aaaa] {
             let dispatched = match server {
                 DnsUpstream::Udp(addr) => {
@@ -1340,18 +1419,20 @@ async fn bootstrap_lookup(
                     udp_exchange(
                         *addr,
                         id,
-                        &encode_query(id, host, qtype).map_err(|e| format!("编码失败:{e}"))?,
+                        &encode_query(id, host, qtype).map_err(|e| format!("encode failed:{e}"))?,
                         timeout,
                         io.egress_mark,
                     )
                     .await
                 }
                 DnsUpstream::Dot { host: h, port, sni } => {
-                    // 引导 DoT 上游 host 恒 IP 字面量（配置层保证）——直连
-                    // 无解析面；叶函数交换，不构成 async fn 递归环
+                    // Bootstrap DoT upstream host is always an IP literal
+                    // (guaranteed by the config layer) — direct connection
+                    // with no resolution surface; leaf-function exchange, no
+                    // async fn recursion cycle
                     let id = BOOTSTRAP_IDS.fetch_add(1, Ordering::Relaxed);
                     let packet =
-                        encode_query(id, host, qtype).map_err(|e| format!("编码失败:{e}"))?;
+                        encode_query(id, host, qtype).map_err(|e| format!("encode failed:{e}"))?;
                     let peer = format!("{h}:{port}");
                     let tcp = connect_peer_marked(&peer, io.egress_mark).await?;
                     let recv = tokio::time::timeout(
@@ -1359,12 +1440,12 @@ async fn bootstrap_lookup(
                         dot_io_exchange(io, sni, tcp, &packet, &peer),
                     )
                     .await
-                    .map_err(|_| format!("{peer} 超时（{timeout:?}）"))??;
+                    .map_err(|_| format!("{peer} timed out ({timeout:?})"))??;
                     decode_checked(recv, id, &peer)
                 }
                 DnsUpstream::Doh { url } => {
                     let packet =
-                        encode_query(0, host, qtype).map_err(|e| format!("编码失败:{e}"))?;
+                        encode_query(0, host, qtype).map_err(|e| format!("encode failed:{e}"))?;
                     doh_exchange(url, &packet, timeout, &io.tls.doh).await
                 }
             };
@@ -1391,23 +1472,25 @@ async fn bootstrap_lookup(
         }
     }
     Err(format!(
-        "bootstrap 解析 {host} 失败（引导排他面：不回落系统解析器）:{}",
-        last_err.unwrap_or_else(|| "引导上游无应答地址".to_string())
+        "bootstrap resolve of {host} failed (bootstrap exclusive: no system-resolver fallback):{}",
+        last_err.unwrap_or_else(|| "bootstrap upstreams gave no answer addresses".to_string())
     ))
 }
 
-/// 引导查询专用 id 源（独立计数——与业务上游 id 空间互不干扰，回环
-/// 面 id 冲突不可能）
+/// Dedicated id source for bootstrap queries (independent counting — never
+/// interferes with the business upstream id space, so id collisions on the
+/// loop surface are impossible)
 static BOOTSTRAP_IDS: AtomicU16 = AtomicU16::new(0x4200);
 
-/// DoT 对端连接（RIL-020 旁路面）：mark=0 走原生 `connect`（多候选
-/// 首胜语义零差异）；mark ≠ 0 时先落地 host 候选再逐个 marked 连接
-///（首个胜出；set_mark 失败降级由 net_mark 统一处理）。
+/// DoT peer connection (RIL-020 bypass surface): mark=0 uses native
+/// `connect` (zero difference from the multi-candidate first-wins semantics);
+/// mark ≠ 0 first resolves host candidates then connects to each marked
+/// (first wins; set_mark failure degradation handled uniformly by net_mark).
 async fn connect_peer_marked(peer: &str, egress_mark: u32) -> Result<TcpStream, String> {
     if egress_mark == 0 {
         return TcpStream::connect(peer)
             .await
-            .map_err(|e| format!("连接 {peer} 失败：{e}"));
+            .map_err(|e| format!("failed to connect to {peer}: {e}"));
     }
     let addrs = tokio::task::spawn_blocking({
         let peer = peer.to_string();
@@ -1418,8 +1501,8 @@ async fn connect_peer_marked(peer: &str, egress_mark: u32) -> Result<TcpStream, 
         }
     })
     .await
-    .map_err(|e| format!("解析任务失败：{e}"))?
-    .map_err(|e| format!("解析 {peer} 失败：{e}"))?;
+    .map_err(|e| format!("resolve task failed: {e}"))?
+    .map_err(|e| format!("failed to resolve {peer}: {e}"))?;
     let mut last: Option<std::io::Error> = None;
     for addr in addrs {
         match rillane_core::net_mark::connect_tcp_marked(addr, egress_mark).await {
@@ -1428,23 +1511,26 @@ async fn connect_peer_marked(peer: &str, egress_mark: u32) -> Result<TcpStream, 
         }
     }
     Err(format!(
-        "连接 {peer} 失败：{}",
+        "failed to connect to {peer}: {}",
         last.map(|e| e.to_string())
-            .unwrap_or_else(|| "无候选地址".to_string())
+            .unwrap_or_else(|| "no candidate addresses".to_string())
     ))
 }
 
-/// DoT 交换（RFC 7858）：TCP+TLS 连接后逐消息 2 字节大端长度前缀。
-/// host 允许域名（连接期落地：引导排他 / 系统解析器既有口径，见
-/// [`connect_dot_peer`]）；SNI = 配置 host。
-/// DoT 连接 IO 上下文（TLS 面 + 旁路 mark，RIL-020；RIL-144 起携带
-/// 完整 TLS 面——引导落地需复用 DoT/DoH 传输）。
+/// DoT exchange (RFC 7858): after a TCP+TLS connection, a 2-byte big-endian
+/// length prefix per message.
+/// host may be a domain (resolved at connect time: bootstrap-exclusive /
+/// existing system-resolver behavior, see [`connect_dot_peer`]); SNI = the
+/// configured host.
+/// DoT connection IO context (TLS surface + bypass mark, RIL-020; since
+/// RIL-144 carries the full TLS surface — bootstrap resolution needs to reuse
+/// the DoT/DoH transports).
 struct DotIo<'a> {
     tls: &'a DnsTlsCtx,
     egress_mark: u32,
 }
 
-#[allow(clippy::too_many_arguments)] // DoT 一往返：host 落地三态 + 交换上下文（同 handle_dns_query 口径）
+#[allow(clippy::too_many_arguments)] // DoT one round-trip: host resolution three-state + exchange context (same convention as handle_dns_query)
 async fn dot_exchange(
     host: &str,
     port: u16,
@@ -1457,21 +1543,23 @@ async fn dot_exchange(
 ) -> Result<DnsWireResponse, String> {
     let peer = format!("{host}:{port}");
     let fut = async {
-        // RIL-020：连接经 net_mark 旁路面（mark ≠ 0 打 SO_MARK 逃逸）；
-        // RIL-144：域名 host 的落地路径见 connect_dot_peer（引导排他 /
-        // 系统解析器既有口径三态）
+        // RIL-020: connection goes through the net_mark bypass surface
+        // (mark ≠ 0 sets SO_MARK for escape);
+        // RIL-144: the domain host resolution path is in connect_dot_peer
+        // (three-state: bootstrap-exclusive / existing system resolver)
         let tcp = connect_dot_peer(host, port, timeout, io, bootstrap).await?;
         dot_io_exchange(io, sni, tcp, packet, &peer).await
     };
     let recv = tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| format!("{peer} 超时（{timeout:?}）"))??;
+        .map_err(|_| format!("{peer} timed out ({timeout:?})"))??;
     decode_checked(recv, id, &peer)
 }
 
-/// DoT TLS 握手 + 长度前缀一往返（dot_exchange 与引导面共用——引导直呼
-/// 此叶函数 + [`decode_checked`]，不经 dot_exchange，async fn 递归环
-/// 构造性排除）。
+/// DoT TLS handshake + length-prefixed one round-trip (shared by
+/// dot_exchange and bootstrap — bootstrap calls this leaf function +
+/// [`decode_checked`] directly, bypassing dot_exchange, so async fn recursion
+/// is constructively excluded).
 async fn dot_io_exchange(
     io: &DotIo<'_>,
     sni: &str,
@@ -1480,49 +1568,51 @@ async fn dot_io_exchange(
     peer: &str,
 ) -> Result<Vec<u8>, String> {
     let name = rustls::pki_types::ServerName::try_from(sni.to_string())
-        .map_err(|e| format!("SNI {sni:?} 非法：{e}"))?;
+        .map_err(|e| format!("invalid SNI {sni:?}: {e}"))?;
     let mut stream = io
         .tls
         .connector
         .connect(name, tcp)
         .await
-        .map_err(|e| format!("{peer} TLS 握手失败：{e}"))?;
+        .map_err(|e| format!("{peer} TLS handshake failed: {e}"))?;
     stream
         .write_all(&(packet.len() as u16).to_be_bytes())
         .await
-        .map_err(|e| format!("{peer} 写长度失败：{e}"))?;
+        .map_err(|e| format!("{peer} failed to write length: {e}"))?;
     stream
         .write_all(packet)
         .await
-        .map_err(|e| format!("{peer} 写查询失败：{e}"))?;
+        .map_err(|e| format!("{peer} failed to write query: {e}"))?;
     let mut len_buf = [0u8; 2];
     stream
         .read_exact(&mut len_buf)
         .await
-        .map_err(|e| format!("{peer} 读长度失败：{e}"))?;
+        .map_err(|e| format!("{peer} failed to read length: {e}"))?;
     let len = u16::from_be_bytes(len_buf) as usize;
     let mut buf = vec![0u8; len];
     stream
         .read_exact(&mut buf)
         .await
-        .map_err(|e| format!("{peer} 读应答失败：{e}"))?;
+        .map_err(|e| format!("{peer} failed to read response: {e}"))?;
     Ok(buf)
 }
 
-/// wire 应答解码 + id 校验共用尾（udp/dot/引导三面同口径）
+/// Shared tail for wire response decode + id verification (same convention on
+/// the udp/dot/bootstrap surfaces)
 fn decode_checked(recv: Vec<u8>, id: u16, peer: &str) -> Result<DnsWireResponse, String> {
-    let resp = decode_response(&recv).map_err(|e| format!("{peer} 解码失败：{e}"))?;
+    let resp = decode_response(&recv).map_err(|e| format!("{peer} decode failed: {e}"))?;
     if resp.id != id {
         return Err(format!(
-            "{peer} 应答 id 不匹配（期望 {id}，得 {}）",
+            "{peer} response id mismatch (expected {id}, got {})",
             resp.id
         ));
     }
     Ok(resp)
 }
 
-/// DoH 交换（RFC 8484 GET）：`?dns=` base64url 无填充，载荷 id=0，
-/// `accept: application/dns-message`；应答体即 wire 消息。
+/// DoH exchange (RFC 8484 GET): `?dns=` base64url without padding, payload
+/// id=0, `accept: application/dns-message`; the response body is the wire
+/// message.
 async fn doh_exchange(
     url: &str,
     packet: &[u8],
@@ -1538,10 +1628,10 @@ async fn doh_exchange(
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| format!("{url} 请求失败：{e}"))?;
+            .map_err(|e| format!("{url} request failed: {e}"))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("{url} 上游返回 {status}"));
+            return Err(format!("{url} upstream returned {status}"));
         }
         let content_type = resp
             .headers()
@@ -1550,47 +1640,63 @@ async fn doh_exchange(
             .unwrap_or("")
             .to_string();
         if !content_type.starts_with("application/dns-message") {
-            tracing::warn!(target: "rillane::network", %content_type, %url, "DoH 应答 content-type 非 dns-message");
+            tracing::warn!(
+                target: "rillane::network",
+                %content_type,
+                %url,
+                "DoH response content-type is not dns-message"
+            );
         }
         let body = resp
             .bytes()
             .await
-            .map_err(|e| format!("{url} 读应答失败：{e}"))?;
+            .map_err(|e| format!("{url} failed to read response: {e}"))?;
         Ok::<Vec<u8>, String>(body.to_vec())
     };
     let recv = tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| format!("{url} 超时（{timeout:?}）"))??;
-    let resp = decode_response(&recv).map_err(|e| format!("{url} 解码失败：{e}"))?;
+        .map_err(|_| format!("{url} timed out ({timeout:?})"))??;
+    let resp = decode_response(&recv).map_err(|e| format!("{url} decode failed: {e}"))?;
     if resp.id != 0 {
-        return Err(format!("{url} 应答 id 应为 0（RFC 8484），得 {}", resp.id));
+        return Err(format!(
+            "{url} response id must be 0 (RFC 8484), got {}",
+            resp.id
+        ));
     }
     Ok(resp)
 }
 
 // ---------------------------------------------------------------------------
-// 本地 UDP 监听（D-7）
+// Local UDP listener (D-7)
 // ---------------------------------------------------------------------------
 
-/// 本地 DNS 监听（recv → 解码 → resolve → 回包；oneshot 关桥排空）
+/// Local DNS listener (recv → decode → resolve → reply; oneshot bridge-close
+/// drain)
 pub struct LocalDnsServer {
     resolver: Arc<DnsResolver>,
     local_address: IpAddr,
     local_port: u16,
-    /// fake-ip 池（G1-10）：Some = 对客户端 A 查询按池段稳定假地址应答
-    ///（不触上游，TTL 1）；None = 关闭，存量行为零差异。RIL-142 起 v6
-    /// 池随表装配（range6 在场时 AAAA 同答假地址）
+    /// fake-ip pool (G1-10): Some = client A queries get stable fake
+    /// addresses from the pool range (no upstream touch, TTL 1); None =
+    /// disabled, zero diff from existing behavior. Since RIL-142 the v6 pool
+    /// is assembled with the table (with range6 present, AAAA likewise
+    /// answers a fake address)
     fake_ip: Option<Arc<rillane_core::fake_ip::FakeIpTable>>,
-    /// 例外域名表（RIL-142）：Some = 命中例外的 A/AAAA 查询跳过池分配
-    /// 照常真实解析；None = 无例外（既有面零差异）
+    /// Exception domain table (RIL-142): Some = A/AAAA queries matching an
+    /// exception skip pool allocation and resolve for real as usual;
+    /// None = no exceptions (zero diff from the existing surface)
     fake_ip_exceptions: Option<Arc<rillane_core::fake_ip::FakeIpExceptions>>,
-    /// 静态 hosts 表（G2-15）：Some = A/AAAA 查询命中直接应答真实映射
-    /// 地址（不触上游、不经 fake-ip，优先级高于 fake-ip）；None = 无表，
-    /// 存量行为零差异
+    /// Static hosts table (G2-15): Some = matching A/AAAA queries are
+    /// answered directly with the real mapped address (no upstream touch, no
+    /// fake-ip; takes priority over fake-ip); None = no table, zero diff from
+    /// existing behavior
     hosts: Option<Arc<rillane_core::hosts::DnsHosts>>,
-    /// 代际源（RIL-020 解析上下文）：Some = fake-ip 分配把当下配置代际
-    /// 身份写进绑定（`reverse_with_context` 可读，路由据此挂正确代际）；
-    /// None = 空代际（显式缺失，不伪造）。builder 注入，存量构造零差异。
+    /// Generation source (RIL-020 resolution context): Some = fake-ip
+    /// allocation writes the current config generation identity into the
+    /// binding (readable via `reverse_with_context`, so routing attaches the
+    /// correct generation); None = empty generation (explicit absence, not
+    /// fabricated). Injected by the builder; zero diff from existing
+    /// construction.
     generation_source: Option<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
@@ -1613,8 +1719,10 @@ impl LocalDnsServer {
         }
     }
 
-    /// 注入例外域名表（RIL-142）：命中例外的 A/AAAA 查询跳过池分配
-    /// 照常真实解析（虚拟应答不覆盖显式例外面）。未注入 = 无例外。
+    /// Inject the exception domain table (RIL-142): A/AAAA queries matching
+    /// an exception skip pool allocation and resolve for real (virtual
+    /// answers do not cover explicitly declared exception surfaces). Not
+    /// injected = no exceptions.
     pub fn with_fake_ip_exceptions(
         mut self,
         exceptions: Arc<rillane_core::fake_ip::FakeIpExceptions>,
@@ -1623,31 +1731,40 @@ impl LocalDnsServer {
         self
     }
 
-    /// 注入代际源（RIL-020 解析上下文）：fake-ip 分配时取当下配置代际
-    /// 身份写进绑定。运行时装配在发布协调器（RIL-019）接线后传入真实
-    /// 代际读数；未注入 = 空代际。
+    /// Inject the generation source (RIL-020 resolution context): fake-ip
+    /// allocation takes the current config generation identity and writes it
+    /// into the binding. Runtime wiring passes the real generation reading
+    /// after the publish coordinator (RIL-019) hookup; not injected = empty
+    /// generation.
     pub fn with_generation_source(mut self, source: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
         self.generation_source = Some(source);
         self
     }
 
-    /// 监听地址
+    /// Listen address
     pub fn local_addr(&self) -> SocketAddr {
         SocketAddr::new(self.local_address, self.local_port)
     }
 
-    /// 服务循环：关桥信号到达即停收（在途查询任务自然收尾）
+    /// Service loop: stops receiving when the bridge-close signal arrives
+    /// (in-flight query tasks finish naturally)
     pub async fn serve(self, shutdown: oneshot::Receiver<()>) -> Result<()> {
         let std_sock = std::net::UdpSocket::bind((self.local_address, self.local_port))
             .with_context(|| {
                 format!(
-                    "绑定 DNS 监听 {}:{} 失败",
+                    "failed to bind DNS listener {}:{}",
                     self.local_address, self.local_port
                 )
             })?;
-        std_sock.set_nonblocking(true).context("设监听非阻塞失败")?;
-        let sock = UdpSocket::from_std(std_sock.try_clone().context("克隆监听 socket 失败")?)
-            .context("注册监听 socket 失败")?;
+        std_sock
+            .set_nonblocking(true)
+            .context("failed to set listener non-blocking")?;
+        let sock = UdpSocket::from_std(
+            std_sock
+                .try_clone()
+                .context("failed to clone listener socket")?,
+        )
+        .context("failed to register listener socket")?;
         let mut shutdown = shutdown;
         let mut buf = vec![0u8; 512];
         loop {
@@ -1656,13 +1773,21 @@ impl LocalDnsServer {
                 recvd = sock.recv_from(&mut buf) => match recvd {
                     Ok((n, peer)) => {
                         let data = buf[..n].to_vec();
-                        // 每查询克隆 socket 走独立任务（回包源端口不变；克隆继承非阻塞位）
+                        // Clone the socket per query into its own task (reply
+                        // source port unchanged; the clone inherits the
+                        // non-blocking flag)
                         let worker = match std_sock.try_clone() {
                             Ok(s) => match UdpSocket::from_std(s) {
                                 Ok(w) => w,
-                                Err(e) => { warn!("注册查询 socket 失败：{e}"); continue }
+                                Err(e) => {
+                                    warn!("failed to register query socket: {e}");
+                                    continue
+                                }
                             },
-                            Err(e) => { warn!("克隆查询 socket 失败：{e}"); continue }
+                            Err(e) => {
+                                warn!("failed to clone query socket: {e}");
+                                continue
+                            }
                         };
                         let resolver = self.resolver.clone();
                         let fake_ip = self.fake_ip.clone();
@@ -1683,7 +1808,7 @@ impl LocalDnsServer {
                             .await;
                         });
                     }
-                    Err(e) => warn!("DNS 监听收包失败：{e}"),
+                    Err(e) => warn!("DNS listener receive failed: {e}"),
                 }
             }
         }
@@ -1691,15 +1816,20 @@ impl LocalDnsServer {
     }
 }
 
-/// 单查询处理（坏查询丢弃；NXDOMAIN/失败按 rcode 回写）。
-/// hosts 表（G2-15）命中即静态映射直答（真实地址、TTL 1，不触上游；
-/// 名命中族不符给空 NOERROR 不泄上游）。fake-ip 开启时客户端 A 查询按
-/// 池段稳定假地址直接应答（不触上游，TTL 1 秒）；RIL-142 起 v6 池在
-/// 场时 AAAA 同答假地址（v6 池缺席 = AAAA 照常真实解析，存量零差异；
-/// v6 池满全钉住同答 SERVFAIL）；例外域名命中跳过池分配照常真实解析。
-/// 其余类型照常真实解析（应用走 IPv6 且无 v6 池即回到 IP 直连路由
-/// 语义，不破流）。
-#[allow(clippy::too_many_arguments)] // 私有单查询处理：参数皆上下文注入（同 runtime_builder/tun_tcp 口径）
+/// Single-query handling (bad queries dropped; NXDOMAIN/failure written back
+/// per rcode).
+/// A hosts table hit (G2-15) answers directly with the static mapping (real
+/// address, TTL 1, no upstream touch; a name hit with a mismatched family
+/// yields an empty NOERROR without leaking upstream). With fake-ip enabled,
+/// client A queries are answered directly with a stable fake address from
+/// the pool range (no upstream touch, TTL 1 second); since RIL-142, with the
+/// v6 pool present AAAA likewise answers a fake address (v6 pool absent =
+/// AAAA resolves for real as usual, zero diff for existing setups; v6 pool
+/// full and fully pinned answers SERVFAIL); exception domain hits skip pool
+/// allocation and resolve for real. All other types resolve for real as
+/// usual (an app on IPv6 without a v6 pool falls back to direct IP routing
+/// semantics — no flow breakage).
+#[allow(clippy::too_many_arguments)] // private single-query handling: all args are injected context (same convention as runtime_builder/tun_tcp)
 async fn handle_dns_query(
     sock: UdpSocket,
     peer: SocketAddr,
@@ -1712,10 +1842,13 @@ async fn handle_dns_query(
 ) {
     let reply = match decode_query(&data) {
         Ok(q) => {
-            // hosts 直答（G2-15，先于 fake-ip：映射即静态语义，命中给真实
-            // 地址——该地址不属池段，入口反查不介入，路由按地址语义走）。
-            // None = 无表或名未命中（继续 fake-ip/上游）；Some(空) = 名命中
-            // 但族不符（空 NOERROR，不泄上游）
+            // hosts direct answer (G2-15, before fake-ip: the mapping is a
+            // static semantic — a hit yields the real address, which is
+            // outside the pool range, so ingress reverse lookup does not
+            // intervene and routing follows address semantics).
+            // None = no table or name miss (continue with fake-ip/upstream);
+            // Some(empty) = name hit but family mismatch (empty NOERROR, no
+            // upstream leak)
             let hosts_hit = match (hosts.as_ref(), q.qtype) {
                 (Some(t), DnsRecordType::A) => t.lookup(&q.domain, true),
                 (Some(t), DnsRecordType::Aaaa) => t.lookup(&q.domain, false),
@@ -1736,23 +1869,29 @@ async fn handle_dns_query(
                     .collect();
                 encode_response(q.id, &q.domain, q.qtype, 0, &answers)
             } else if let (Some(table), DnsRecordType::A) = (fake_ip.as_ref(), q.qtype) {
-                // 例外命中（RIL-142）：跳过池分配，照常真实解析（虚拟
-                // 应答不覆盖显式例外面）
+                // Exception hit (RIL-142): skip pool allocation, resolve for
+                // real as usual (virtual answers do not cover explicitly
+                // declared exception surfaces)
                 if fake_ip_exceptions
                     .as_ref()
                     .is_some_and(|x| x.matches(&q.domain))
                 {
-                    debug!("fake-ip 例外命中：{} 回真实解析", q.domain);
+                    debug!(
+                        "fake-ip exception hit: {} falls back to real resolution",
+                        q.domain
+                    );
                     resolve_and_reply(sock, peer, &q, &resolver).await;
                     return;
                 }
-                // RIL-020：分配挂解析上下文（代际源注入则取当下代际，未
-                // 注入空串=显式缺失）；池满且全钉住（活跃会话在用）→
-                // SERVFAIL，绝不转手在用地址
+                // RIL-020: allocation attaches the resolution context (with a
+                // generation source injected, take the current generation;
+                // without one, empty string = explicit absence); pool full
+                // and fully pinned (active sessions in use) → SERVFAIL,
+                // never hand out in-use addresses
                 let generation = generation_source.as_ref().map(|f| f()).unwrap_or_default();
                 match table.alloc_with_generation(&q.domain, &generation) {
                     Ok(ip) => {
-                        debug!("fake-ip 应答：{} → {ip}（gen {generation:?}）", q.domain);
+                        debug!("fake-ip answer: {} → {ip} (gen {generation:?})", q.domain);
                         encode_response(
                             q.id,
                             &q.domain,
@@ -1767,27 +1906,35 @@ async fn handle_dns_query(
                         )
                     }
                     Err(e) => {
-                        debug!("fake-ip 池耗尽（{e}），回 SERVFAIL");
+                        debug!("fake-ip pool exhausted ({e}), answering SERVFAIL");
                         encode_response(q.id, &q.domain, q.qtype, 2, &[])
                     }
                 }
             } else if let (Some(table), DnsRecordType::Aaaa) = (fake_ip.as_ref(), q.qtype) {
-                // RIL-142 双栈：例外命中 → 真实解析（同 A 口径）；v6 池
-                // 缺席（range6 无）→ NoV6Pool 显式回落真实解析（存量零
-                // 差异，不伪造地址）；v6 池满全钉住 → SERVFAIL（同 v4
-                // 口径，绝不转手在用地址）
+                // RIL-142 dual stack: exception hit → real resolution (same
+                // convention as A); v6 pool absent (no range6) → NoV6Pool
+                // explicitly falls back to real resolution (zero diff for
+                // existing setups, no fabricated address); v6 pool full and
+                // fully pinned → SERVFAIL (same convention as v4, never hand
+                // out in-use addresses)
                 if fake_ip_exceptions
                     .as_ref()
                     .is_some_and(|x| x.matches(&q.domain))
                 {
-                    debug!("fake-ip 例外命中：{} 回真实解析", q.domain);
+                    debug!(
+                        "fake-ip exception hit: {} falls back to real resolution",
+                        q.domain
+                    );
                     resolve_and_reply(sock, peer, &q, &resolver).await;
                     return;
                 }
                 let generation = generation_source.as_ref().map(|f| f()).unwrap_or_default();
                 match table.alloc_v6_with_generation(&q.domain, &generation) {
                     Ok(ip) => {
-                        debug!("fake-ip v6 应答：{} → {ip}（gen {generation:?}）", q.domain);
+                        debug!(
+                            "fake-ip v6 answer: {} → {ip} (gen {generation:?})",
+                            q.domain
+                        );
                         encode_response(
                             q.id,
                             &q.domain,
@@ -1802,12 +1949,15 @@ async fn handle_dns_query(
                         )
                     }
                     Err(rillane_core::fake_ip::FakeIpError::NoV6Pool { .. }) => {
-                        debug!("fake-ip v6 池缺席（range6 无），{} 回真实解析", q.domain);
+                        debug!(
+                            "fake-ip v6 pool absent (no range6), {} falls back to real resolution",
+                            q.domain
+                        );
                         resolve_and_reply(sock, peer, &q, &resolver).await;
                         return;
                     }
                     Err(e) => {
-                        debug!("fake-ip v6 池耗尽（{e}），回 SERVFAIL");
+                        debug!("fake-ip v6 pool exhausted ({e}), answering SERVFAIL");
                         encode_response(q.id, &q.domain, q.qtype, 2, &[])
                     }
                 }
@@ -1817,17 +1967,18 @@ async fn handle_dns_query(
             }
         }
         Err(e) => {
-            debug!("丢弃坏 DNS 查询：{e:#}");
+            debug!("dropping bad DNS query: {e:#}");
             return;
         }
     };
     if let Err(e) = sock.send_to(&reply, peer).await {
-        debug!("DNS 回包失败：{e}");
+        debug!("DNS reply failed: {e}");
     }
 }
 
-/// 真实解析 + 回写（既有 else 分支抽出共用：例外命中 / v6 池缺席
-/// 回落 / 非 fake-ip 面三类路径同口径——Ok 应答 / NXDOMAIN / SERVFAIL）。
+/// Real resolution + writeback (the extracted shared tail of the existing else
+/// branch: exception hit / v6-pool-absent fallback / non-fake-ip surfaces —
+/// three paths with the same convention: Ok answer / NXDOMAIN / SERVFAIL).
 async fn resolve_and_reply(
     sock: UdpSocket,
     peer: SocketAddr,
@@ -1838,20 +1989,21 @@ async fn resolve_and_reply(
         Ok(answers) => encode_response(q.id, &q.domain, q.qtype, 0, &answers),
         Err(ResolveError::NxDomain(_)) => encode_response(q.id, &q.domain, q.qtype, 3, &[]),
         Err(e) => {
-            debug!("DNS 查询失败（回 SERVFAIL）：{e}");
+            debug!("DNS query failed (answering SERVFAIL): {e}");
             encode_response(q.id, &q.domain, q.qtype, 2, &[])
         }
     };
     if let Err(e) = sock.send_to(&reply, peer).await {
-        debug!("DNS 回包失败：{e}");
+        debug!("DNS reply failed: {e}");
     }
 }
 
 // ---------------------------------------------------------------------------
-// DnsHandler 桥接（D-6：工厂真实现）
+// DnsHandler bridge (D-6: factory real implementation)
 // ---------------------------------------------------------------------------
 
-/// 引擎承载的 `DnsHandler` 实现（既有 NetworkManager 路径的桥）
+/// Engine-hosted `DnsHandler` implementation (bridge for the existing
+/// NetworkManager path)
 pub struct EngineDnsHandler {
     config: DnsConfig,
     resolver: Arc<DnsResolver>,
@@ -1873,7 +2025,8 @@ impl fmt::Debug for EngineDnsHandler {
 }
 
 impl EngineDnsHandler {
-    /// 从 `DnsConfig` 装配（D-6：UDP 直连可用；加密/零上游 Err 指引）
+    /// Assemble from `DnsConfig` (D-6: UDP direct works; encrypted/zero
+    /// upstream yields an Err with guidance)
     pub fn from_dns_config(config: &DnsConfig) -> Result<Self> {
         let mut udp = Vec::new();
         let mut rejected = Vec::new();
@@ -1889,17 +2042,20 @@ impl EngineDnsHandler {
         }
         ensure!(
             rejected.is_empty(),
-            "DNS 上游为 TCP/加密类型（MVP 仅支持 UDP 上游，dns-partition.md §9-1）：{}",
+            "DNS upstreams are TCP/encrypted type (MVP supports only UDP upstreams, dns-partition.md §9-1): {}",
             rejected.join(", ")
         );
-        ensure!(!udp.is_empty(), "无可用 UDP DNS 上游（enabled 或类型核对）");
+        ensure!(
+            !udp.is_empty(),
+            "no usable UDP DNS upstream (check enabled or type)"
+        );
         ensure!(
             config.local_port != 0,
-            "本地监听端口不能为 0（配置面无端口发现通道）"
+            "local listen port must not be 0 (no port-discovery channel on the config surface)"
         );
         if !config.filters.is_empty() {
             warn!(
-                "DNS 过滤规则（filters）不在 P2-8 面内，已忽略 {} 条（dns-partition.md §9-5）",
+                "DNS filter rules (filters) are outside the P2-8 surface, ignored {} rules (dns-partition.md §9-5)",
                 config.filters.len()
             );
         }
@@ -1926,7 +2082,7 @@ impl EngineDnsHandler {
         })
     }
 
-    /// 引擎直通（控制面/测试读取面）
+    /// Engine pass-through (control-plane/test read surface)
     pub fn resolver(&self) -> Arc<DnsResolver> {
         self.resolver.clone()
     }
@@ -1968,11 +2124,16 @@ impl DnsHandler for EngineDnsHandler {
     }
 
     async fn start(&self) -> Result<()> {
-        // task 闸先行（start/stop 同序，避免死锁）；shutdown_tx 获取后
-        // 仅同步赋值，不再跨 await（P3：曾持 shutdown_tx 锁跨 task 锁 await）。
+        // Take the task gate first (same order in start/stop to avoid
+        // deadlock); after acquiring shutdown_tx only assign synchronously,
+        // never across an await (P3: the shutdown_tx lock once spanned an
+        // await on the task lock).
         let mut task_guard = self.task.lock().await;
         let mut tx = self.shutdown_tx.lock().await;
-        ensure!(tx.is_none(), "DNS 监听已启动（重复 start）");
+        ensure!(
+            tx.is_none(),
+            "DNS listener already started (duplicate start)"
+        );
         let (stx, srx) = oneshot::channel();
         let server = LocalDnsServer::new(
             self.resolver.clone(),
@@ -1983,7 +2144,7 @@ impl DnsHandler for EngineDnsHandler {
         );
         let handle = tokio::spawn(async move {
             if let Err(e) = server.serve(srx).await {
-                error!("DNS 监听异常退出：{e:#}");
+                error!("DNS listener exited abnormally: {e:#}");
             }
         });
         *task_guard = Some(handle);
@@ -2019,7 +2180,7 @@ impl DnsHandler for EngineDnsHandler {
             ),
             Err(ResolveError::NxDomain(_)) => (DnsResponseCode::NXDomain, Vec::new()),
             Err(e) => {
-                debug!("DNS 查询失败：{e}");
+                debug!("DNS query failed: {e}");
                 (DnsResponseCode::ServFail, Vec::new())
             }
         };
@@ -2037,22 +2198,26 @@ impl DnsHandler for EngineDnsHandler {
 
     async fn add_server(&self, _server: DnsServer) -> Result<()> {
         Err(anyhow!(
-            "MVP 静态配置面：上游变更走配置热更新（dns-partition.md §9-5）"
+            "MVP static config surface: upstream changes go through config hot reload (dns-partition.md §9-5)"
         ))
     }
 
     async fn remove_server(&self, _name: &str) -> Result<()> {
         Err(anyhow!(
-            "MVP 静态配置面：上游变更走配置热更新（dns-partition.md §9-5）"
+            "MVP static config surface: upstream changes go through config hot reload (dns-partition.md §9-5)"
         ))
     }
 
     async fn add_filter_rule(&self, _rule: DnsFilterRule) -> Result<()> {
-        Err(anyhow!("过滤规则不在 P2-8 面内（dns-partition.md §9-5）"))
+        Err(anyhow!(
+            "filter rules are outside the P2-8 surface (dns-partition.md §9-5)"
+        ))
     }
 
     async fn remove_filter_rule(&self, _name: &str) -> Result<()> {
-        Err(anyhow!("过滤规则不在 P2-8 面内（dns-partition.md §9-5）"))
+        Err(anyhow!(
+            "filter rules are outside the P2-8 surface (dns-partition.md §9-5)"
+        ))
     }
 
     async fn clear_cache(&self) -> Result<()> {
@@ -2066,7 +2231,7 @@ impl DnsHandler for EngineDnsHandler {
     }
 
     async fn monitor_events(&self) -> Result<Box<dyn DnsMonitor>> {
-        Err(anyhow!("MVP 无 DNS 事件流（dns-partition.md §6）"))
+        Err(anyhow!("MVP has no DNS event stream (dns-partition.md §6)"))
     }
 }
 
@@ -2097,7 +2262,8 @@ mod tests {
         }
     }
 
-    /// mock 上游：按域名返回 (rcode, answers)，计数到达查询（§7-4/5 数据源）
+    /// Mock upstream: returns (rcode, answers) by domain and counts arriving
+    /// queries (§7-4/5 data source)
     async fn spawn_mock(
         responder: impl Fn(&str) -> (u8, Vec<DnsAnswer>) + Send + Sync + 'static,
     ) -> (SocketAddr, Arc<AtomicUsize>) {
@@ -2123,7 +2289,8 @@ mod tests {
         (addr, hits)
     }
 
-    /// §7-1：查询 golden 字节（id/flags/qname/qtype 逐偏移；含规范化小写）
+    /// §7-1: query golden bytes (id/flags/qname/qtype by offset; includes
+    /// normalized lowercase)
     #[test]
     fn wire_query_golden_bytes() {
         let q = encode_query(0x1234, "Example.COM.", DnsRecordType::A).unwrap();
@@ -2144,7 +2311,8 @@ mod tests {
         assert_eq!(q, expect);
     }
 
-    /// §7-1：压缩指针应答解码（golden 手组字节）
+    /// §7-1: response decode with compression pointer (golden bytes assembled
+    /// by hand)
     #[test]
     fn wire_decode_response_with_compression_ptr() {
         let mut b: Vec<u8> = Vec::new();
@@ -2160,14 +2328,14 @@ mod tests {
         b.extend_from_slice(&[0]);
         b.extend_from_slice(&1u16.to_be_bytes());
         b.extend_from_slice(&1u16.to_be_bytes());
-        // answer1: 指针 → offset 12，A 1.2.3.4 ttl 300
+        // answer1: pointer → offset 12, A 1.2.3.4 ttl 300
         b.extend_from_slice(&0xC00Cu16.to_be_bytes());
         b.extend_from_slice(&1u16.to_be_bytes());
         b.extend_from_slice(&1u16.to_be_bytes());
         b.extend_from_slice(&300u32.to_be_bytes());
         b.extend_from_slice(&4u16.to_be_bytes());
         b.extend_from_slice(&[1, 2, 3, 4]);
-        // answer2: 指针，AAAA ::1 ttl 60
+        // answer2: pointer, AAAA ::1 ttl 60
         b.extend_from_slice(&0xC00Cu16.to_be_bytes());
         b.extend_from_slice(&28u16.to_be_bytes());
         b.extend_from_slice(&1u16.to_be_bytes());
@@ -2189,21 +2357,21 @@ mod tests {
         );
     }
 
-    /// §7-1：E5 指针环 / 截断 / QR=0 拒收
+    /// §7-1: E5 pointer loop / truncation / QR=0 rejection
     #[test]
     fn wire_decode_rejects_bad_frames() {
-        // 短头
+        // short header
         assert!(decode_response(&[0u8; 8]).is_err());
-        // QR=0（查询当应答）
+        // QR=0 (query presented as response)
         let mut q = encode_query(1, "a.b", DnsRecordType::A).unwrap();
         assert!(decode_response(&q).is_err());
-        // 压缩指针自指环（E5）
+        // compression pointer self-loop (E5)
         let mut ring = vec![0u8; 12];
         ring[4] = 0;
-        ring[5] = 1; // QD=1 迫使读名字
-        ring.extend_from_slice(&[0xC0, 0x0C]); // 指向自身
+        ring[5] = 1; // QD=1 to force reading a name
+        ring.extend_from_slice(&[0xC0, 0x0C]); // points at itself
         assert!(decode_response(&ring).is_err());
-        // rdata 越界（rdlen 声 4 实 2）
+        // rdata out of bounds (rdlen claims 4, only 2 present)
         q[2] = 0x81;
         q[3] = 0x80; // QR=1
         q[6] = 0;
@@ -2217,7 +2385,8 @@ mod tests {
         assert!(decode_response(&q).is_err());
     }
 
-    /// §7-2：规则命中 / 先到先得 / default 回退 / 规范化存储
+    /// §7-2: rule hit / first-match-wins / default fallback / normalized
+    /// storage
     #[test]
     fn partition_select_order_and_default() {
         let p = DnsPartition::new(
@@ -2234,12 +2403,12 @@ mod tests {
             UpstreamGroup::Trusted,
         )
         .unwrap();
-        assert_eq!(p.select("a.b"), UpstreamGroup::Domestic, "先到先得");
+        assert_eq!(p.select("a.b"), UpstreamGroup::Domestic, "first match wins");
         assert_eq!(p.select("x.b"), UpstreamGroup::Trusted);
         assert_eq!(
             p.select("other.com"),
             UpstreamGroup::Trusted,
-            "default 兜底"
+            "default fallback"
         );
         let p2 = DnsPartition::new(
             vec![(
@@ -2249,10 +2418,15 @@ mod tests {
             UpstreamGroup::Trusted,
         )
         .unwrap();
-        assert_eq!(p2.select("mixed.case"), UpstreamGroup::Domestic, "小写存储");
+        assert_eq!(
+            p2.select("mixed.case"),
+            UpstreamGroup::Domestic,
+            "stored lowercase"
+        );
     }
 
-    /// §5-E1：suffix 前导点校验 + 尾点规范化 + 裸 TLD 不吃 suffix
+    /// §5-E1: suffix leading-dot validation + trailing-dot normalization +
+    /// bare TLD does not match a suffix
     #[test]
     fn partition_validates_and_normalizes_suffix() {
         assert!(DnsPartition::new(
@@ -2283,11 +2457,12 @@ mod tests {
         assert_eq!(
             p.select("cn"),
             UpstreamGroup::Trusted,
-            "裸 TLD 不吃 .cn 后缀"
+            "bare TLD does not match the .cn suffix"
         );
     }
 
-    /// §7-3：TTL 钳位 / ttl=0 不缓存 / 逐出最旧 / 负缓存到期
+    /// §7-3: TTL clamp / ttl=0 not cached / evict oldest / negative cache
+    /// expiry
     #[test]
     fn cache_clamp_evict_negative() {
         let cfg = DnsCacheConfig {
@@ -2303,26 +2478,26 @@ mod tests {
         let key = ("a.test".to_string(), 1);
         c.insert_positive(key.clone(), &[v4("a.test", [1, 1, 1, 1], 5)], now);
         match c.get(&key, now).unwrap() {
-            CacheHit::Positive(a) => assert_eq!(a[0].ttl, 60, "下钳位"),
-            _ => panic!("应命中正缓存"),
+            CacheHit::Positive(a) => assert_eq!(a[0].ttl, 60, "lower clamp"),
+            _ => panic!("should hit positive cache"),
         }
         let key2 = ("b.test".to_string(), 1);
         c.insert_positive(key2.clone(), &[v4("b.test", [2, 2, 2, 2], 1000)], now);
         match c.get(&key2, now).unwrap() {
-            CacheHit::Positive(a) => assert_eq!(a[0].ttl, 100, "上钳位"),
-            _ => panic!("应命中正缓存"),
+            CacheHit::Positive(a) => assert_eq!(a[0].ttl, 100, "upper clamp"),
+            _ => panic!("should hit positive cache"),
         }
         let key0 = ("zero.test".to_string(), 1);
         c.insert_positive(key0.clone(), &[v4("zero.test", [3, 3, 3, 3], 0)], now);
-        assert!(c.get(&key0, now).is_none(), "ttl=0 不缓存");
+        assert!(c.get(&key0, now).is_none(), "ttl=0 must not be cached");
         let nk = ("nx.test".to_string(), 1);
         c.insert_negative(nk.clone(), now);
         assert!(matches!(c.get(&nk, now), Some(CacheHit::Negative)));
         assert!(
             c.get(&nk, now + Duration::from_secs(31)).is_none(),
-            "负缓存应到期"
+            "negative cache should expire"
         );
-        // 逐出最旧（独立小缓存 max=2）
+        // evict oldest (separate small cache max=2)
         let mut small = DnsCache::new(&DnsCacheConfig {
             max_entries: 2,
             ..DnsCacheConfig::default()
@@ -2333,16 +2508,17 @@ mod tests {
         small.insert_positive(k1.clone(), &[v4("1", [1, 1, 1, 1], 300)], now);
         small.insert_positive(k2.clone(), &[v4("2", [2, 2, 2, 2], 300)], now);
         small.insert_positive(k3.clone(), &[v4("3", [3, 3, 3, 3], 300)], now);
-        assert!(small.get(&k1, now).is_none(), "最旧应被逐出");
+        assert!(small.get(&k1, now).is_none(), "oldest should be evicted");
         assert!(small.get(&k2, now).is_some());
         assert!(small.get(&k3, now).is_some());
     }
 
-    /// §5-E1 构造校验：default/规则引用组/cross_check 双组/timeout
+    /// §5-E1 construction validation: default / rule-referenced groups /
+    /// cross_check both groups / timeout
     #[test]
     fn resolver_config_validates() {
         let err = DnsResolver::new(base_cfg()).unwrap_err();
-        assert!(err.to_string().contains("无可用服务器"), "{err}");
+        assert!(err.to_string().contains("no usable servers"), "{err}");
         let cfg = ResolverConfig {
             trusted: vec![DnsUpstream::Udp("223.5.5.5:53".parse().unwrap())],
             rules: vec![(
@@ -2368,7 +2544,8 @@ mod tests {
         assert!(DnsResolver::new(cfg).is_err());
     }
 
-    /// §7-3：规范化入缓存键——二次查询命中 + hit_rate 口径 + E4 非法域
+    /// §7-3: normalized cache key — second query hit + hit_rate semantics +
+    /// E4 invalid domain
     #[tokio::test]
     async fn resolver_normalizes_and_serves_from_cache() {
         let (mock, hits) = spawn_mock(|_| (0, vec![v4("x", [9, 9, 9, 9], 300)])).await;
@@ -2380,8 +2557,12 @@ mod tests {
         let a1 = r.resolve("EXAMPLE.COM.", DnsRecordType::A).await.unwrap();
         assert_eq!(a1[0].data, DnsAnswerData::A(Ipv4Addr::new(9, 9, 9, 9)));
         let a2 = r.resolve("example.com", DnsRecordType::A).await.unwrap();
-        assert_eq!(a2, a1, "大小写+尾点规范化后同键");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "第二次应走缓存");
+        assert_eq!(a2, a1, "same key after case + trailing-dot normalization");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "second query should hit cache"
+        );
         let s = r.stats_snapshot();
         assert_eq!((s.cache_hits, s.cache_misses), (1, 1));
         assert!((s.cache_hit_rate - 0.5).abs() < f64::EPSILON);
@@ -2395,9 +2576,11 @@ mod tests {
         );
     }
 
-    /// P2 深审回归（2026-11-03）：并发冷名 miss 只查一次上游（singleflight）。
-    /// tokio::join! 同时发起 N=8 同名 A 查询，上游到达计数应为 1（此前
-    /// 全部 miss 会击穿上游）。全部结果一致且非空。
+    /// P2 deep-audit regression (2026-11-03): concurrent cold-name misses hit
+    /// upstream only once (singleflight).
+    /// tokio::join! launches N=8 same-name A queries at once; the upstream
+    /// arrival count should be 1 (previously all misses would have hammered
+    /// upstream). All results consistent and non-empty.
     #[tokio::test]
     async fn resolver_concurrent_cold_miss_singleflight() {
         let (mock, hits) = spawn_mock(|_| (0, vec![v4("x", [9, 9, 9, 9], 300)])).await;
@@ -2421,17 +2604,18 @@ mod tests {
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
-            "并发冷名 miss 应 singleflight，仅一次上游查询"
+            "concurrent cold-name misses should singleflight to a single upstream query"
         );
-        // inflight 槽位应被清理，不泄漏。
+        // inflight slots should be cleaned up, not leaked.
         assert!(
             r.inflight.lock().await.is_empty(),
-            "查询完成后 inflight 应清理"
+            "inflight should be cleaned up after queries complete"
         );
     }
 
-    /// 审核回归（2026-11-03）：首查任务被取消时，singleflight 槽位必须
-    /// 随 sender drop 自愈；等待者不能永久挂在已死首查者上。
+    /// Review regression (2026-11-03): when the first-query task is
+    /// cancelled, singleflight slots must self-heal on sender drop; waiters
+    /// must not hang forever on a dead first querier.
     #[tokio::test]
     async fn resolver_recovers_when_singleflight_leader_is_cancelled() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2486,18 +2670,19 @@ mod tests {
 
         let answers = tokio::time::timeout(Duration::from_secs(2), follower)
             .await
-            .expect("等待者应从被取消的首查者自愈")
+            .expect("waiter should self-heal from the cancelled first querier")
             .unwrap()
             .unwrap();
         assert_eq!(answers[0].data, DnsAnswerData::A(Ipv4Addr::new(9, 9, 9, 9)));
         server.abort();
         assert!(
             resolver.inflight.lock().await.is_empty(),
-            "自愈后 inflight 应清理"
+            "inflight should be cleaned up after self-heal"
         );
     }
 
-    /// 验收口径 1：规则命中走 domestic、未命中走 default（到达面断言）
+    /// Acceptance criterion 1: rule hit goes domestic, miss goes default
+    /// (arrival-surface assertion)
     #[tokio::test]
     async fn resolver_routes_to_selected_group() {
         let (dom, dom_hits) = spawn_mock(|_| (0, vec![v4("x", [6, 6, 6, 6], 300)])).await;
@@ -2516,7 +2701,7 @@ mod tests {
         assert_eq!(
             a[0].data,
             DnsAnswerData::A(Ipv4Addr::new(6, 6, 6, 6)),
-            "规则命中走 domestic"
+            "rule hit goes domestic"
         );
         assert_eq!(dom_hits.load(Ordering::SeqCst), 1);
         assert_eq!(trs_hits.load(Ordering::SeqCst), 0);
@@ -2524,7 +2709,7 @@ mod tests {
         assert_eq!(
             a[0].data,
             DnsAnswerData::A(Ipv4Addr::new(9, 9, 9, 9)),
-            "未命中走 default"
+            "miss goes default"
         );
         assert_eq!(dom_hits.load(Ordering::SeqCst), 1);
         assert_eq!(trs_hits.load(Ordering::SeqCst), 1);
@@ -2532,7 +2717,8 @@ mod tests {
         assert_eq!((s.domestic_queries, s.trusted_queries), (1, 1));
     }
 
-    /// 验收口径 3（off 面）：domestic 污染结果如实返回
+    /// Acceptance criterion 3 (off surface): domestic poisoning results are
+    /// returned as-is
     #[tokio::test]
     async fn anti_poison_off_serves_domestic_as_is() {
         let (dom, _) = spawn_mock(|d| {
@@ -2559,12 +2745,13 @@ mod tests {
         assert_eq!(
             a[0].data,
             DnsAnswerData::A(Ipv4Addr::new(6, 6, 6, 6)),
-            "off 面如实呈现 domestic 结果"
+            "off surface shows domestic results as-is"
         );
         assert_eq!(r.stats_snapshot().pollution_suspected, 0);
     }
 
-    /// 验收口径 3（cross_check 面）：分歧取 trusted + 计数；一致取 domestic
+    /// Acceptance criterion 3 (cross_check surface): disagreement takes
+    /// trusted + counter; agreement takes domestic
     #[tokio::test]
     async fn anti_poison_cross_check_detects_disagreement() {
         let (dom, _) = spawn_mock(|d| {
@@ -2600,19 +2787,24 @@ mod tests {
         assert_eq!(
             a[0].data,
             DnsAnswerData::A(Ipv4Addr::new(9, 9, 9, 9)),
-            "分歧取 trusted 面（防污染）"
+            "disagreement takes trusted (anti-poison)"
         );
         assert_eq!(r.stats_snapshot().pollution_suspected, 1);
         let a = r.resolve("agree.test", DnsRecordType::A).await.unwrap();
         assert_eq!(
             a[0].data,
             DnsAnswerData::A(Ipv4Addr::new(7, 7, 7, 7)),
-            "一致取 domestic 面（地理就近）"
+            "agreement takes domestic (geographically near)"
         );
-        assert_eq!(r.stats_snapshot().pollution_suspected, 1, "一致不计分歧");
+        assert_eq!(
+            r.stats_snapshot().pollution_suspected,
+            1,
+            "agreement is not counted as disagreement"
+        );
     }
 
-    /// §5-E7：单边失败取成功方不计分歧
+    /// §5-E7: single-side failure takes the successful side, no disagreement
+    /// counted
     #[tokio::test]
     async fn cross_check_single_side_failure_takes_success() {
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2635,7 +2827,7 @@ mod tests {
         assert_eq!(r.stats_snapshot().pollution_suspected, 0);
     }
 
-    /// §5-E2：上游全败（不 fallback 系统 DNS）
+    /// §5-E2: all upstreams fail (no fallback to system DNS)
     #[tokio::test]
     async fn resolver_all_upstreams_fail() {
         let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2653,7 +2845,7 @@ mod tests {
         assert_eq!(r.stats_snapshot().upstream_failures, 1);
     }
 
-    /// §7-3：NXDOMAIN 负缓存命中（上游计数不增）
+    /// §7-3: NXDOMAIN negative cache hit (upstream count does not increase)
     #[tokio::test]
     async fn nxdomain_negative_cache_hit() {
         let (mock, hits) = spawn_mock(|_| (3, vec![])).await;
@@ -2666,12 +2858,17 @@ mod tests {
         assert!(matches!(err, ResolveError::NxDomain(_)));
         let err2 = r.resolve("gone.test", DnsRecordType::A).await.unwrap_err();
         assert!(matches!(err2, ResolveError::NxDomain(_)));
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "第二次走负缓存");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "second query served by negative cache"
+        );
         let s = r.stats_snapshot();
         assert_eq!((s.cache_hits, s.cache_misses), (1, 1));
     }
 
-    /// §7-6：监听端到端（真 socket 查询 → 应答/NXDOMAIN → 关桥退出）
+    /// §7-6: listener end-to-end (real socket query → answer/NXDOMAIN →
+    /// bridge-close exit)
     #[tokio::test]
     async fn local_dns_server_end_to_end() {
         let (mock, _) = spawn_mock(|d| {
@@ -2697,7 +2894,7 @@ mod tests {
         cli.connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        // 端口释放有窗口——发包轮询直到收答
+        // port release has a window — poll sends until an answer arrives
         let mut raw = [0u8; 512];
         let mut got = None;
         for _ in 0..100 {
@@ -2713,7 +2910,7 @@ mod tests {
                 break;
             }
         }
-        let n = got.expect("监听应答查询");
+        let n = got.expect("listener should answer queries");
         let resp = decode_response(&raw[..n]).unwrap();
         assert_eq!(resp.id, 0x4242);
         assert_eq!(resp.rcode, 0);
@@ -2727,17 +2924,19 @@ mod tests {
         let n = cli.recv(&mut raw).await.unwrap();
         let resp = decode_response(&raw[..n]).unwrap();
         assert_eq!((resp.id, resp.rcode), (0x77, 3));
-        // 关桥排空
+        // bridge-close drain
         drop(tx);
         let out = tokio::time::timeout(Duration::from_secs(3), task)
             .await
-            .expect("serve 应退出")
+            .expect("serve should exit")
             .unwrap();
         assert!(out.is_ok());
     }
 
-    /// G1-10 fake-ip：A 查询按池段稳定假地址应答（不触上游），同域名复得
-    /// 同地址，反查还原原域名；AAAA 照常走真实解析路径（mock 上游计数可辨）。
+    /// G1-10 fake-ip: A queries answered with a stable pool-range fake address
+    /// (no upstream touch); the same domain gets the same address back, and
+    /// reverse lookup restores the original domain; AAAA goes down the real
+    /// resolution path as usual (distinguishable via mock upstream count).
     #[tokio::test]
     async fn fake_ip_dns_answers_and_reverses() {
         let (mock, hits) = spawn_mock(|d| (0, vec![v4(d, [8, 8, 4, 4], 120)])).await;
@@ -2782,48 +2981,63 @@ mod tests {
                         return decode_response(&raw[..n]).unwrap();
                     }
                 }
-                panic!("监听未在限时内应答 {domain} {qtype:?}");
+                panic!("listener did not answer {domain} {qtype:?} in time");
             }
         };
 
-        // A 查询 → 池段假地址（非上游真值），稳定复得，反查命中
+        // A query → pool-range fake address (not the upstream true value),
+        // stable repeat, reverse hit
         let resp = query(0x11, "example.com", DnsRecordType::A).await;
         let DnsAnswerData::A(fake) = resp.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
         assert_eq!(resp.rcode, 0);
-        assert_eq!(resp.answers[0].ttl, 1, "假地址 TTL 1");
-        assert!(table.in_range(&fake), "应答应落在池段内：{fake}");
-        assert_ne!(fake, Ipv4Addr::new(8, 8, 4, 4), "不得是上游真值");
+        assert_eq!(resp.answers[0].ttl, 1, "fake address TTL 1");
+        assert!(
+            table.in_range(&fake),
+            "answer should fall in pool range: {fake}"
+        );
+        assert_ne!(
+            fake,
+            Ipv4Addr::new(8, 8, 4, 4),
+            "must not be the upstream true value"
+        );
         assert_eq!(table.reverse(&fake).as_deref(), Some("example.com"));
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
-            "A 查询不触上游"
+            "A queries must not touch upstream"
         );
 
-        // 同域名再查 → 同假地址
+        // same domain again → same fake address
         let again = query(0x12, "example.com", DnsRecordType::A).await;
         let DnsAnswerData::A(fake2) = again.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
-        assert_eq!(fake, fake2, "同域名恒同假地址");
+        assert_eq!(
+            fake, fake2,
+            "same domain always yields the same fake address"
+        );
 
-        // AAAA → 照常真实解析（触上游；mock 按域名回 A 值，AAAA 查询上游
-        // 无 AAAA 应答 → 引擎按无应答/失败路径回包，仅断言触达上游）
+        // AAAA → real resolution as usual (touches upstream; mock answers A
+        // values by domain, so the AAAA query gets no AAAA answer from
+        // upstream → the engine replies via the no-answer/failure path; only
+        // assert that upstream was reached)
         let _ = query(0x13, "other.test", DnsRecordType::Aaaa).await;
         assert!(
             hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "AAAA 应触上游（fake-ip 只拦 A）"
+            "AAAA should touch upstream (fake-ip only intercepts A)"
         );
 
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 
-    /// RIL-020 解析上下文：代际源注入后 fake-ip 分配把当下代际写进绑定
-    ///（reverse_with_context 可读）；未注入 = 空代际显式缺失；池满全钉
-    /// → SERVFAIL（不转手在用地址）。
+    /// RIL-020 resolution context: with the generation source injected, fake-ip
+    /// allocation writes the current generation into the binding (readable via
+    /// `reverse_with_context`); not injected = empty generation as explicit
+    /// absence; pool full and fully pinned → SERVFAIL (no handing out in-use
+    /// addresses).
     #[tokio::test]
     async fn fake_ip_alloc_carries_generation_context_and_servfails_when_exhausted() {
         let (mock, _hits) = spawn_mock(|d| (0, vec![v4(d, [8, 8, 4, 4], 120)])).await;
@@ -2832,7 +3046,7 @@ mod tests {
             ..base_cfg()
         };
         let resolver = Arc::new(DnsResolver::new(cfg).unwrap());
-        // /30 池恰 4 地址，便于打满
+        // /30 pool has exactly 4 addresses, easy to fill
         let table =
             Arc::new(rillane_core::fake_ip::FakeIpTable::from_cidr("198.18.0.0/30").unwrap());
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2857,46 +3071,55 @@ mod tests {
         cli.connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        // 分配 4 个域名（打满 /30 池），代际读数应进绑定
+        // allocate 4 domains (fill the /30 pool); the generation reading
+        // should land in the binding
         async fn query(cli: &UdpSocket, id: u16, domain: &str) -> DnsWireResponse {
             let q = encode_query(id, domain, DnsRecordType::A).unwrap();
             cli.send(&q).await.unwrap();
             let mut raw = [0u8; 512];
             let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut raw))
                 .await
-                .expect("监听应答查询")
+                .expect("listener should answer queries")
                 .unwrap();
             decode_response(&raw[..n]).unwrap()
         }
         let mut fakes = Vec::new();
         for i in 1..=4 {
             let resp = query(&cli, 0x20 + i, &format!("d{i}.test")).await;
-            assert_eq!(resp.rcode, 0, "打满前应答 NOERROR");
+            assert_eq!(resp.rcode, 0, "answers NOERROR before filling");
             let DnsAnswerData::A(ip) = resp.answers[0].data else {
-                panic!("应为 A 应答");
+                panic!("should be an A answer");
             };
             fakes.push(ip);
         }
-        let ctx = table.reverse_with_context(&fakes[0]).expect("应有上下文");
+        let ctx = table
+            .reverse_with_context(&fakes[0])
+            .expect("context should exist");
         assert_eq!(ctx.domain, "d1.test");
-        assert_eq!(ctx.generation_id, "gen-live-1", "代际源读数应进绑定");
+        assert_eq!(
+            ctx.generation_id, "gen-live-1",
+            "generation source reading should land in the binding"
+        );
 
-        // 钉满全池 → 新域名 SERVFAIL（不转手在用地址）
+        // pin the whole pool → new domain SERVFAIL (no handing out in-use
+        // addresses)
         for ip in &fakes {
-            assert!(table.pin(ip), "钉住在用地址");
+            assert!(table.pin(ip), "pin in-use address");
         }
         let resp = query(&cli, 0x30, "overflow.test").await;
-        assert_eq!(resp.rcode, 2, "全钉住耗尽应 SERVFAIL");
+        assert_eq!(resp.rcode, 2, "fully pinned exhaustion should be SERVFAIL");
         assert!(resp.answers.is_empty());
 
-        // 关桥排空
+        // bridge-close drain
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 
-    /// RIL-142 双栈应答（验收：双栈映射池）：v6 池在场时 AAAA 查询按
-    /// 池段稳定假地址应答（不触上游——mock 计数不增；TTL 1；反查两族
-    /// 各自还原域名，v4 池行为零差异并存）。
+    /// RIL-142 dual-stack answer (acceptance: dual-stack mapping pool): with
+    /// the v6 pool present, AAAA queries are answered with a stable pool-range
+    /// fake address (no upstream touch — mock count does not increase; TTL 1;
+    /// reverse lookup for each family restores the domain; v4 pool behavior
+    /// coexists with zero diff).
     #[tokio::test]
     async fn fakeip_v6_pool_answers_aaaa_and_reverse_works() {
         let (mock, hits) = spawn_mock(|d| (0, vec![v4(d, [8, 8, 4, 4], 120)])).await;
@@ -2933,61 +3156,71 @@ mod tests {
             let mut raw = [0u8; 512];
             let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut raw))
                 .await
-                .expect("监听应答查询")
+                .expect("listener should answer queries")
                 .unwrap();
             decode_response(&raw[..n]).unwrap()
         }
 
         let r1 = query_aaaa(&cli, 0x41, "v6.test").await;
-        assert_eq!(r1.rcode, 0, "v6 池在场 AAAA 应 NOERROR");
+        assert_eq!(
+            r1.rcode, 0,
+            "AAAA with the v6 pool present should be NOERROR"
+        );
         let DnsAnswerData::Aaaa(ip6) = r1.answers[0].data else {
-            panic!("应为 AAAA 应答");
+            panic!("should be an AAAA answer");
         };
-        assert_eq!(r1.answers[0].ttl, 1, "假地址 TTL 1");
+        assert_eq!(r1.answers[0].ttl, 1, "fake address TTL 1");
         assert_eq!(r1.answers[0].rtype, DnsRecordType::Aaaa);
         assert!(
             table.in_range_ip(&std::net::IpAddr::V6(ip6)),
-            "假 v6 落池段"
+            "fake v6 falls in the pool range"
         );
         assert_eq!(
             table.reverse_ip(&std::net::IpAddr::V6(ip6)).as_deref(),
             Some("v6.test"),
-            "v6 反查还原域名"
+            "v6 reverse lookup restores the domain"
         );
-        // 同域名再查 → 同一假地址（稳定）；走池不触上游
+        // same domain again → the same fake address (stable); pool path
+        // without touching upstream
         let r2 = query_aaaa(&cli, 0x42, "v6.test").await;
         let DnsAnswerData::Aaaa(ip6_again) = r2.answers[0].data else {
-            panic!("应为 AAAA 应答");
+            panic!("should be an AAAA answer");
         };
-        assert_eq!(ip6, ip6_again, "同域名 AAAA 恒同假地址");
+        assert_eq!(
+            ip6, ip6_again,
+            "same domain AAAA always yields the same fake address"
+        );
 
-        // A 查询走 v4 池（零差异并存），v4 反查不受 v6 绑定影响
+        // A query goes through the v4 pool (coexists with zero diff); v4
+        // reverse lookup is unaffected by the v6 binding
         let qa = encode_query(0x43, "v6.test", DnsRecordType::A).unwrap();
         cli.send(&qa).await.unwrap();
         let mut raw = [0u8; 512];
         let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut raw))
             .await
-            .expect("A 应答")
+            .expect("A answer")
             .unwrap();
         let ra = decode_response(&raw[..n]).unwrap();
         let DnsAnswerData::A(ip4) = ra.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
-        assert!(table.in_range(&ip4), "假 v4 落 v4 池段");
+        assert!(table.in_range(&ip4), "fake v4 falls in the v4 pool range");
         assert_eq!(table.reverse(&ip4).as_deref(), Some("v6.test"));
         assert_eq!(
             hits.load(Ordering::SeqCst),
             0,
-            "全程不触上游（A/AAAA 均池内应答）"
+            "no upstream touch at all (A/AAAA both answered from pools)"
         );
 
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 
-    /// RIL-142 存量零差异（验收：切换/缺席有明确行为）：v6 池缺席
-    /// （range6 无）时 AAAA 查询显式回落真实解析——上游应答原样回写，
-    /// 不伪造假地址也不 SERVFAIL。
+    /// RIL-142 zero diff for existing setups (acceptance: switching/absent
+    /// has clear behavior): when the v6 pool is absent (no range6), AAAA
+    /// queries explicitly fall back to real resolution — the upstream answer
+    /// is written back as-is, neither a fabricated fake address nor
+    /// SERVFAIL.
     #[tokio::test]
     async fn fakeip_v6_absent_falls_back_to_real_resolution() {
         let (mock, hits) = spawn_mock(|d| {
@@ -3007,7 +3240,7 @@ mod tests {
             ..base_cfg()
         };
         let resolver = Arc::new(DnsResolver::new(cfg).unwrap());
-        // v4 池在场、无 v6 池（存量 fake-ip 面原样）
+        // v4 pool present, no v6 pool (existing fake-ip surface as-is)
         let table =
             Arc::new(rillane_core::fake_ip::FakeIpTable::from_cidr("198.18.0.0/15").unwrap());
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3031,31 +3264,33 @@ mod tests {
         let mut raw = [0u8; 512];
         let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut raw))
             .await
-            .expect("监听应答查询")
+            .expect("listener should answer queries")
             .unwrap();
         let resp = decode_response(&raw[..n]).unwrap();
         assert_eq!(resp.rcode, 0);
         let DnsAnswerData::Aaaa(ip6) = resp.answers[0].data else {
-            panic!("应为 AAAA 应答");
+            panic!("should be an AAAA answer");
         };
         assert_eq!(
             ip6,
             "2001:db8::42".parse::<Ipv6Addr>().unwrap(),
-            "上游真实应答原样回写"
+            "upstream real answer written back as-is"
         );
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
-            "v6 池缺席应触上游（真实解析）"
+            "v6 pool absent should touch upstream (real resolution)"
         );
-        assert_eq!(table.len(), 0, "AAAA 查询不写 v4 池");
+        assert_eq!(table.len(), 0, "AAAA query must not write the v4 pool");
 
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 
-    /// RIL-142 例外（验收：例外面明确）：命中例外后缀的查询跳过池分配
-    /// 照常真实解析（不写池、触上游）；非例外域名照常假地址应答。
+    /// RIL-142 exceptions (acceptance: exception surface is explicit): queries
+    /// matching an exception suffix skip pool allocation and resolve for real
+    /// (no pool write, upstream touched); non-exception domains are answered
+    /// with fake addresses as usual.
     #[tokio::test]
     async fn fakeip_exceptions_skip_pool_allocation() {
         let (mock, hits) = spawn_mock(|d| (0, vec![v4(d, [8, 8, 8, 8], 60)])).await;
@@ -3091,38 +3326,55 @@ mod tests {
             let mut raw = [0u8; 512];
             let n = tokio::time::timeout(Duration::from_secs(2), cli.recv(&mut raw))
                 .await
-                .expect("监听应答查询")
+                .expect("listener should answer queries")
                 .unwrap();
             decode_response(&raw[..n]).unwrap()
         }
 
-        // 例外子域命中 → 真实解析（上游应答原样回写）
+        // exception subdomain hit → real resolution (upstream answer written
+        // back as-is)
         let r = query_a(&cli, 0x61, "a.except.example").await;
         assert_eq!(r.rcode, 0);
         let DnsAnswerData::A(ip) = r.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
-        assert_eq!(ip, Ipv4Addr::new(8, 8, 8, 8), "例外命中走真实解析");
-        assert!(!table.in_range(&ip), "例外应答不落池段");
+        assert_eq!(
+            ip,
+            Ipv4Addr::new(8, 8, 8, 8),
+            "exception hit takes real resolution"
+        );
+        assert!(
+            !table.in_range(&ip),
+            "exception answer must not fall in the pool range"
+        );
 
-        // 非全标签相似名不命中 → 照常假地址
+        // similar name that is not a full-label match → fake address as usual
         let r = query_a(&cli, 0x62, "notexcept.example").await;
         let DnsAnswerData::A(fake_ip) = r.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
-        assert!(table.in_range(&fake_ip), "非例外照常假地址");
+        assert!(
+            table.in_range(&fake_ip),
+            "non-exception gets a fake address as usual"
+        );
 
-        // 池分配面只记非例外域名（例外查询零占用）
-        assert_eq!(table.len(), 1, "例外域名不入池");
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "仅例外查询触上游");
+        // pool allocation only records non-exception domains (exception
+        // queries consume nothing)
+        assert_eq!(table.len(), 1, "exception domains do not enter the pool");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "only the exception query touches upstream"
+        );
 
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 
-    /// RIL-020 上游 socket 旁路：egress_mark ≠ 0 时 UDP 上游查询走
-    /// net_mark 建连面（无 CAP 环境 set_mark 失败降级普通 socket）——
-    /// mark 全局态串行化同 net_mark 测试纪律。
+    /// RIL-020 upstream socket bypass: with egress_mark ≠ 0, UDP upstream
+    /// queries go through the net_mark connection surface (in CAP-less
+    /// environments a set_mark failure degrades to a plain socket) — mark
+    /// global-state serialization per the net_mark test discipline.
     #[tokio::test]
     async fn resolver_with_egress_mark_still_resolves_via_marked_path() {
         let (mock, hits) = spawn_mock(|d| (0, vec![v4(d, [9, 9, 9, 9], 60)])).await;
@@ -3135,18 +3387,20 @@ mod tests {
         let answers = resolver
             .resolve("marked.test", DnsRecordType::A)
             .await
-            .expect("mark ≠ 0（降级或真打）都应解析成功");
+            .expect("with mark ≠ 0 (degraded or real) resolution should still succeed");
         assert_eq!(answers[0].data, DnsAnswerData::A(Ipv4Addr::new(9, 9, 9, 9)));
         assert!(
             hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "上游应收到查询"
+            "upstream should have received the query"
         );
     }
 
-    /// G2-15 hosts 映射：A/AAAA 命中按映射直答真实地址（不触上游、不经
-    /// fake-ip，TTL 1）；名命中族不符 → 空 NOERROR 不泄上游；未命中回落
-    /// 既有路径（A → fake-ip 池段、AAAA → 上游）；hosts 优先于 fake-ip
-    ///（表内域名给真值不被假地址化）。
+    /// G2-15 hosts mapping: A/AAAA hits answer directly with the mapped
+    /// real address (no upstream touch, no fake-ip, TTL 1); a name hit with
+    /// a mismatched family yields an empty NOERROR without leaking upstream;
+    /// a miss falls through to the existing paths (A → fake-ip pool range,
+    /// AAAA → upstream); hosts take priority over fake-ip (domains in the
+    /// table get the true value, not a fake address).
     #[tokio::test]
     async fn hosts_answers_before_upstream_and_fake_ip() {
         let (mock, hits) = spawn_mock(|d| (0, vec![v4(d, [8, 8, 4, 4], 120)])).await;
@@ -3195,55 +3449,73 @@ mod tests {
                         return decode_response(&raw[..n]).unwrap();
                     }
                 }
-                panic!("监听未在限时内应答 {domain} {qtype:?}");
+                panic!("listener did not answer {domain} {qtype:?} in time");
             }
         };
 
-        // A 命中 → 真实映射地址（非池段、非上游真值），不触上游
+        // A hit → real mapped address (outside pool range, not the upstream
+        // true value), no upstream touch
         let resp = query(0x21, "mapped.test", DnsRecordType::A).await;
         let DnsAnswerData::A(mapped) = resp.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
         assert_eq!(resp.rcode, 0);
-        assert_eq!(mapped, Ipv4Addr::new(10, 0, 0, 9), "hosts 映射直答真值");
+        assert_eq!(
+            mapped,
+            Ipv4Addr::new(10, 0, 0, 9),
+            "hosts mapping answers with the real value"
+        );
         assert_eq!(resp.answers[0].ttl, 1);
-        assert!(!table.in_range(&mapped), "hosts 命中不经 fake-ip");
+        assert!(
+            !table.in_range(&mapped),
+            "hosts hit does not go through fake-ip"
+        );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // 名命中族不符（mapped.test 仅 v4）→ 空 NOERROR，不泄上游
+        // name hit with mismatched family (mapped.test is v4 only) → empty
+        // NOERROR, no upstream leak
         let resp = query(0x22, "mapped.test", DnsRecordType::Aaaa).await;
-        assert_eq!(resp.rcode, 0, "族不符应为 NOERROR 空应答");
-        assert!(resp.answers.is_empty(), "族不符不应答任何记录");
+        assert_eq!(resp.rcode, 0, "family mismatch should be an empty NOERROR");
+        assert!(
+            resp.answers.is_empty(),
+            "family mismatch should answer no records"
+        );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // AAAA 命中 v6 条目 → Aaaa 直答
+        // AAAA hits a v6 entry → answered directly
         let resp = query(0x23, "v6only.test", DnsRecordType::Aaaa).await;
         let DnsAnswerData::Aaaa(v6) = resp.answers[0].data else {
-            panic!("应为 AAAA 应答");
+            panic!("should be an AAAA answer");
         };
         assert_eq!(v6, std::net::Ipv6Addr::LOCALHOST);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // 表外域名：A → fake-ip 池段（hosts 未命中回落既有路径）
+        // off-table domain: A → fake-ip pool range (hosts miss falls back to
+        // the existing path)
         let resp = query(0x24, "unknown.test", DnsRecordType::A).await;
         let DnsAnswerData::A(fake) = resp.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("should be an A answer");
         };
-        assert!(table.in_range(&fake), "表外 A 应走 fake-ip 池段：{fake}");
+        assert!(
+            table.in_range(&fake),
+            "off-table A should go through the fake-ip pool range: {fake}"
+        );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // 表外域名 AAAA → 上游（fake-ip 只拦 A；计数可辨）
+        // off-table domain AAAA → upstream (fake-ip only intercepts A; count
+        // distinguishable)
         let _ = query(0x25, "unknown.test", DnsRecordType::Aaaa).await;
         assert!(
             hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-            "表外 AAAA 应触上游"
+            "off-table AAAA should touch upstream"
         );
 
         drop(tx);
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 
-    /// §7-7 工厂：UDP 可用 / 加密上游 Err / 零上游 Err / 端口 0 Err
+    /// §7-7 factory: UDP works / encrypted upstream Err / zero upstreams Err /
+    /// port 0 Err
     #[test]
     fn factory_udp_ok_encrypted_err() {
         let dns_cfg = |servers: Vec<DnsServer>, port: u16| DnsConfig {
@@ -3280,10 +3552,10 @@ mod tests {
             DnsServerType::Udp,
         );
         let err = EngineDnsHandler::from_dns_config(&dns_cfg(vec![udp], 0)).unwrap_err();
-        assert!(err.to_string().contains("端口"), "{err}");
+        assert!(err.to_string().contains("port"), "{err}");
     }
 
-    /// DnsHandler 桥接：handle_query 直通 + start/stop 生命周期
+    /// DnsHandler bridge: handle_query pass-through + start/stop lifecycle
     #[tokio::test]
     async fn handler_lifecycle_and_handle_query() {
         let (mock, _) = spawn_mock(|_| (0, vec![v4("x", [1, 0, 0, 1], 60)])).await;
@@ -3313,22 +3585,23 @@ mod tests {
         assert_eq!(resp.records.len(), 1);
         assert!(
             matches!(&resp.records[0].data, DnsRecordData::A(ip) if *ip == "1.0.0.1".parse::<Ipv4Addr>().unwrap()),
-            "A 记录数据面：{:?}",
+            "A record data surface: {:?}",
             resp.records[0].data
         );
         h.start().await.unwrap();
-        assert!(h.start().await.is_err(), "重复 start 应 Err");
+        assert!(h.start().await.is_err(), "duplicate start should Err");
         h.stop().await.unwrap();
         h.start().await.unwrap();
         h.stop().await.unwrap();
     }
 
     // -------------------------------------------------------------------
-    // G1-8：加密上游（DoT RFC 7858 / DoH RFC 8484）
+    // G1-8: encrypted upstreams (DoT RFC 7858 / DoH RFC 8484)
     // -------------------------------------------------------------------
 
-    /// 上游串三形态解析：`ip:port`（UDP）/ `tls://`、`dot://`（DoT，缺省
-    /// 853）/ `https://`（DoH）；其余形态与非法值拒绝。
+    /// Upstream string three-form parsing: `ip:port` (UDP) / `tls://`,
+    /// `dot://` (DoT, default 853) / `https://` (DoH); other forms and
+    /// invalid values are rejected.
     #[test]
     fn upstream_parse_forms() {
         assert_eq!(
@@ -3365,33 +3638,35 @@ mod tests {
         assert!(DnsUpstream::parse("tls://h:0").is_err());
     }
 
-    /// 回环自签 acceptor（SAN=localhost；配合 tls_skip_verify 使用）
+    /// Loopback self-signed acceptor (SAN=localhost; used together with
+    /// tls_skip_verify)
     fn loopback_acceptor() -> tokio_rustls::TlsAcceptor {
         use rustls::pki_types::pem::PemObject;
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("rcgen self-signed cert");
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
             rustls::pki_types::CertificateDer::pem_slice_iter(certified.cert.pem().as_bytes())
                 .collect::<Result<_, _>>()
-                .expect("证书 PEM 解析");
+                .expect("cert PEM parse");
         let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
             certified.key_pair.serialize_pem().as_bytes(),
         )
-        .expect("私钥读取");
+        .expect("private key read");
         let builder = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol version");
         tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(
             builder
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
-                .expect("服务端证书装配"),
+                .expect("server cert assembly"),
         ))
     }
 
-    /// DoT 回环（RFC 7858）：2 字节大端长度前缀逐消息；应答 id 与查询一致。
+    /// DoT loopback (RFC 7858): 2-byte big-endian length prefix per message;
+    /// response id matches the query id.
     #[tokio::test]
     async fn dot_loopback_roundtrip() {
         use tokio::net::TcpListener;
@@ -3442,16 +3717,20 @@ mod tests {
         assert_eq!(a[0].data, DnsAnswerData::A(Ipv4Addr::new(10, 1, 2, 3)));
     }
 
-    /// RIL-144 引导排他面（验收「防止解析依赖循环及 TUN 重捕获」+「失败
-    /// 不无提示回系统 DNS」）：①DoT 域名 host 经引导组落地为 127.0.0.1
-    /// 后完成 DoT 回环往返（引导声明 → 排他路径）；②引导组声明但落地
-    /// 失败 → 报错点名 bootstrap——host 用系统解析器可落地的 localhost
-    /// （若静默回落系统路径，报错不会含 bootstrap 字样）。
+    /// RIL-144 bootstrap-exclusive surface (acceptance: "prevent resolution
+    /// dependency cycles and TUN re-capture" + "failure does not silently
+    /// return to system DNS"): ① a DoT domain host resolves through the
+    /// bootstrap group to 127.0.0.1 and completes a DoT loopback round-trip
+    /// (bootstrap declared → exclusive path); ② bootstrap declared but
+    /// resolution fails → the error names bootstrap — host is localhost,
+    /// which the system resolver could resolve (if the code silently fell
+    /// back, the error would not contain the word bootstrap).
     #[tokio::test]
     async fn dot_domain_host_uses_exclusive_bootstrap() {
-        // 引导组：UDP mock 把任意查询答成 127.0.0.1
+        // bootstrap group: UDP mock answers any query as 127.0.0.1
         let (mock, _) = spawn_mock(|_| (0, vec![v4("dot.boot.test", [127, 0, 0, 1], 60)])).await;
-        // DoT 上游：域名 host + 本机随机端口回环服务（同 dot_loopback 口径）
+        // DoT upstream: domain host + local random-port loopback service
+        // (same convention as dot_loopback)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let acceptor = loopback_acceptor();
@@ -3497,21 +3776,23 @@ mod tests {
         let r = DnsResolver::new(cfg).unwrap();
         let a = r.resolve("boot.test", DnsRecordType::A).await.unwrap();
         assert_eq!(a[0].data, DnsAnswerData::A(Ipv4Addr::new(10, 1, 2, 3)));
-        // 快照如实呈现：排他模式 + 引导组 Display
+        // snapshot reports as-is: exclusive mode + bootstrap group Display
         let snap = r.resolver_snapshot();
         assert_eq!(snap.bootstrap_mode, "declared-exclusive");
         assert_eq!(snap.bootstrap, vec![format!("udp:{mock}")]);
-        assert!(!snap.doh_egress_marked, "DoH 缺口恒具名 false");
+        assert!(!snap.doh_egress_marked, "DoH gap is always named false");
     }
 
-    /// RIL-144：引导声明但落地失败 → 查询失败且报错点名 bootstrap
-    ///（验收「失败不无提示回系统 DNS」——不静默回落系统解析器）。
+    /// RIL-144: bootstrap declared but resolution fails → the query fails
+    /// and the error names bootstrap (acceptance "failure does not silently
+    /// return to system DNS" — no silent fallback to the system resolver).
     #[tokio::test]
     async fn dot_domain_host_bootstrap_failure_is_named() {
         let cfg = ResolverConfig {
             trusted: vec![DnsUpstream::Dot {
-                // localhost 系统解析器可落地——若静默回落会去连
-                // 127.0.0.1:1（报错不含 bootstrap 字样）
+                // localhost is resolvable by the system resolver — a silent
+                // fallback would connect to 127.0.0.1:1 (error would not
+                // contain the word bootstrap)
                 host: "localhost".into(),
                 port: 1,
                 sni: "localhost".into(),
@@ -3528,9 +3809,10 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string().contains("bootstrap"),
-            "报错应点名引导面（不静默回落系统解析器）:{err}"
+            "error should name the bootstrap surface (no silent fallback to the system resolver):{err}"
         );
-        // 未声明引导 = 既有口径（快照具名 system-fallback）
+        // bootstrap not declared = existing behavior (snapshot names
+        // system-fallback)
         let cfg2 = ResolverConfig {
             trusted: vec![DnsUpstream::Dot {
                 host: "localhost".into(),
@@ -3543,8 +3825,9 @@ mod tests {
         assert_eq!(r2.resolver_snapshot().bootstrap_mode, "system-fallback");
     }
 
-    /// DoH 回环（RFC 8484 GET）：`?dns=` base64url 无填充、载荷 id=0、
-    /// `application/dns-message`；应答体即 wire 消息。
+    /// DoH loopback (RFC 8484 GET): `?dns=` base64url without padding,
+    /// payload id=0, `application/dns-message`; the response body is the
+    /// wire message.
     #[tokio::test]
     async fn doh_loopback_roundtrip() {
         use tokio::net::TcpListener;
@@ -3557,7 +3840,7 @@ mod tests {
             let Ok(mut tls) = acceptor.accept(tcp).await else {
                 return;
             };
-            // 读请求直到头结束（\r\n\r\n）
+            // read the request until the headers end (\r\n\r\n)
             let mut buf = Vec::new();
             let mut chunk = [0u8; 1024];
             loop {
@@ -3609,13 +3892,14 @@ mod tests {
         assert_eq!(a[0].data, DnsAnswerData::A(Ipv4Addr::new(10, 0, 9, 9)));
     }
 
-    /// DoH 载荷 id=0 口径（RFC 8484 §4.1）：doh_exchange 发出的查询包
-    /// 头两字节（id 字段）为 0；对照 UDP/DoT 路径 id 原样编码。
+    /// DoH payload id=0 convention (RFC 8484 §4.1): the first two bytes
+    /// (id field) of the query packet sent by doh_exchange are 0; contrast
+    /// with the UDP/DoT path where the id is encoded as-is.
     #[test]
     fn doh_payload_uses_zero_id() {
         let packet = encode_query(0, "zero.test", DnsRecordType::A).unwrap();
-        assert_eq!(&packet[..2], &[0, 0], "DoH 载荷 id 须为 0");
+        assert_eq!(&packet[..2], &[0, 0], "DoH payload id must be 0");
         let packet = encode_query(0x4E00, "zero.test", DnsRecordType::A).unwrap();
-        assert_eq!(&packet[..2], &[0x4E, 0x00], "UDP/DoT id 原样编码");
+        assert_eq!(&packet[..2], &[0x4E, 0x00], "UDP/DoT id encoded as-is");
     }
 }

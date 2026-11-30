@@ -1,20 +1,23 @@
-//! 平台端口契约（RIL-004）：CapturePort、SocketBypass、NetworkEvents 与
-//! RouteTransaction 的最小接口。新增端口先留在本模块（架构 §5 落点），
-//! 不把所有方法堆进一个巨型 trait——Mihomo/sing-box 的平台接口仅作参照。
+//! Platform port contracts (RIL-004): minimal interfaces for CapturePort, SocketBypass,
+//! NetworkEvents and RouteTransaction. New ports stay in this module first (architecture
+//! §5 landing spot); do not pile every method into one giant trait -- the Mihomo/sing-box
+//! platform interfaces are reference only.
 //!
-//! 三条硬边界（RIL-004 验收）：
-//! 1. packet 与 socket 输入分别建模（`CapturedInput` 两个变体、载荷不同），
-//!    不共享一个笼统的「流量」类型；
-//! 2. 契约零 OS 细节——只有 `IpAddr`/`SocketAddr`/不透明句柄，没有
-//!    `RawFd`/`libc`/平台结构体；Linux TUN、移动 packetFlow、透明代理
-//!    适配器（RIL-029/033/043）在实现侧各自映射；
-//! 3. OS 细节不流入规则求值——rillane-routing 只依赖 rillane-config +
-//!    rillane-core，本模块类型不出现在任何规则求值输入里。
+//! Three hard boundaries (RIL-004 acceptance):
+//! 1. packet and socket inputs are modeled separately (`CapturedInput` two variants,
+//!    different payloads), not sharing one vague "traffic" type;
+//! 2. the contract carries zero OS details -- only `IpAddr`/`SocketAddr`/opaque handles,
+//!    no `RawFd`/`libc`/platform structs; Linux TUN, mobile packetFlow, and transparent
+//!    proxy adapters (RIL-029/033/043) each map on the implementation side;
+//! 3. OS details never flow into rule evaluation -- rillane-routing depends only on
+//!    rillane-config + rillane-core, and this module's types appear in no rule-evaluation
+//!    input.
 //!
-//! 同步最小面：trait 不绑定异步运行时，适配器自行包 async（tun.rs/
-//! linux.rs 已是 async 面）。系统副作用的完整计划/补偿语义在 RIL-018
-//! 展开，这里只钉住最小事务语义：apply 失败自动撤销本事务已应用步、
-//! rollback 幂等、只撤销本实例修改。
+//! Sync minimal face: traits are not bound to an async runtime; adapters wrap async
+//! themselves (tun.rs/linux.rs are already async faces). The full plan/compensation
+//! semantics of system side effects are expanded in RIL-018; here we pin only the
+//! minimal transaction semantics: apply failure automatically undoes this transaction's
+//! applied steps, rollback is idempotent, and only this instance's changes are undone.
 
 use std::{
     collections::VecDeque,
@@ -23,140 +26,151 @@ use std::{
 
 use anyhow::Result;
 
-/// 进入内核的捕获输入（RIL-004）：packet 与 socket 分别建模。
+/// Capture input entering the kernel (RIL-004): packet and socket modeled separately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapturedInput {
-    /// 包输入（TUN / 移动 packetFlow）：原始 L3 整包，内核负责解析重组
+    /// Packet input (TUN / mobile packetFlow): raw whole L3 packet; the kernel handles
+    /// parsing and reassembly
     Packet(PacketInput),
-    /// 套接字输入（透明代理 REDIRECT/TPROXY、本机拨号）：已还原的五元组
+    /// Socket input (transparent proxy REDIRECT/TPROXY, local dial): restored 5-tuple
     Socket(SocketInput),
 }
 
-/// 包输入载荷：整包字节 + 观察 IP 头元数据。零 OS 类型。
+/// Packet input payload: whole packet bytes + observed IP header metadata. No OS types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketInput {
-    /// 原始 L3 整包字节（含 IP 头）
+    /// Raw whole L3 packet bytes (including IP header)
     pub packet: Vec<u8>,
-    /// IP 头元数据（适配器解析，避免规则求值重复解包）
+    /// IP header metadata (parsed by the adapter, avoiding repeat unpacking in rule evaluation)
     pub meta: PacketMeta,
 }
 
-/// 包输入元数据：网络中立三元组。
+/// Packet input metadata: network-neutral 3-tuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketMeta {
-    /// 源地址
+    /// Source address
     pub src: IpAddr,
-    /// 目的地址
+    /// Destination address
     pub dst: IpAddr,
-    /// IP 协议
+    /// IP protocol
     pub protocol: IpProtocol,
 }
 
-/// IP 协议（中立枚举；未建模协议走 `Other`，由规则求值按不支持处理）
+/// IP protocol (neutral enum; unmodeled protocols go to `Other`, treated as
+/// unsupported by rule evaluation)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpProtocol {
     /// TCP
     Tcp,
-    /// UDP（含 QUIC）
+    /// UDP (including QUIC)
     Udp,
     /// ICMP
     Icmp,
-    /// 未建模协议号
+    /// Unmodeled protocol number
     Other(u8),
 }
 
-/// 套接字输入载荷：透明代理/本机入口已还原的五元组。与包输入不同，
-/// 无需解析——直接给出会话两端。
+/// Socket input payload: 5-tuple already restored by the transparent proxy/local
+/// entry. Unlike packet input, no parsing is needed -- both ends of the session are
+/// given directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketInput {
-    /// 传输协议
+    /// Transport protocol
     pub transport: TransportProtocol,
-    /// 本地侧地址（REDIRECT/TPROXY 命中的本地 socket）
+    /// Local-side address (the local socket hit by REDIRECT/TPROXY)
     pub local: SocketAddr,
-    /// 原始目的地址（get_original_dst 还原）
+    /// Original destination address (restored via get_original_dst)
     pub remote: SocketAddr,
 }
 
-/// 传输协议（套接字输入面只承载流式与数据报两种）
+/// Transport protocol (socket input face carries only stream and datagram)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportProtocol {
-    /// TCP 流
+    /// TCP stream
     Tcp,
-    /// UDP 数据报（含 QUIC）
+    /// UDP datagram (including QUIC)
     Udp,
 }
 
-/// 流量接管端口（RIL-004）：内核统一从这里取输入。Linux TUN（RIL-029）、
-/// Windows Wintun（RIL-033）、移动 packetFlow（RIL-043）各自实现。
+/// Traffic takeover port (RIL-004): the kernel takes all input from here. Implemented
+/// separately by Linux TUN (RIL-029), Windows Wintun (RIL-033), mobile packetFlow
+/// (RIL-043).
 pub trait CapturePort: Send {
-    /// 接收下一个捕获输入；`Ok(None)` = 端口已关闭、不再有输入。
-    /// 实现不得自旋阻塞占用内核线程——同步面按就绪语义返回错误或
-    /// 由适配器在 async 侧包装。
+    /// Receive the next captured input; `Ok(None)` = the port is closed and has no
+    /// more input. Implementations must not spin-block an engine thread -- the sync
+    /// face returns an error with readiness semantics or is wrapped in async by the
+    /// adapter.
     fn recv(&mut self) -> std::io::Result<Option<CapturedInput>>;
 }
 
-/// 不透明 socket 句柄：适配器自有解释（Linux fd、Android protect 目标、
-/// Windows socket 等）。契约层禁止把 fd 语义带进来（RIL-004 边界）。
+/// Opaque socket handle: interpreted by the adapter itself (Linux fd, Android protect
+/// target, Windows socket, etc.). The contract layer must not carry fd semantics
+/// (RIL-004 boundary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SocketHandle(pub(crate) u64);
 
 impl SocketHandle {
-    /// 构造句柄（适配器从自己的 socket 表示映射）
+    /// Construct a handle (the adapter maps from its own socket representation)
     pub fn new(raw: u64) -> Self {
         Self(raw)
     }
 
-    /// 数值口径（仅适配器实现侧使用；诊断输出不解释其含义）
+    /// Numeric view (for adapter implementation side only; diagnostic output does not
+    /// interpret its meaning)
     pub fn as_u64(self) -> u64 {
         self.0
     }
 }
 
-/// 出站旁路（RIL-004）：把内核自己的出站 socket（代理拨号、DNS 上游）
-/// 标记为绕过接管，防自环。Linux 对 SO_MARK 逃逸表（linux.rs auto-bypass
-/// 集）、Android 对 VpnService.protect——契约只保留「标记一次 socket」
-/// 这一最小面。
+/// Outbound bypass (RIL-004): mark the kernel's own outbound sockets (proxy dials,
+/// DNS upstreams) as exempt from takeover to prevent self-loops. Linux uses the
+/// SO_MARK escape table (linux.rs auto-bypass set), Android uses VpnService.protect --
+/// the contract keeps only the minimal "mark a socket once" surface.
 pub trait SocketBypass: Send {
-    /// 标记该 socket 旁路接管。幂等：重复标记同一句柄无副作用。
+    /// Mark this socket as bypassing takeover. Idempotent: repeated marks of the same
+    /// handle have no side effects.
     fn bypass(&self, socket: SocketHandle) -> Result<()>;
 }
 
-/// 网络事件（RIL-004）：宿主网络状态变化的最小事件面。切网恢复语义
-/// （RIL-031/046）由各平台适配器产生，契约只钉事件种类。
+/// Network events (RIL-004): minimal event surface for host network state changes.
+/// Network-switch recovery semantics (RIL-031/046) are produced by each platform
+/// adapter; the contract pins only the event kinds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkEvent {
-    /// 默认路由/出口接口变化（Wi-Fi↔蜂窝、网卡切换）
+    /// Default route / egress interface changed (Wi-Fi <-> cellular, NIC switch)
     DefaultRouteChanged {
-        /// 新出口接口名（None = 无默认路由）
+        /// New egress interface name (None = no default route)
         interface: Option<String>,
     },
-    /// 网络连通性丢失
+    /// Network connectivity lost
     ConnectivityLost,
-    /// 网络连通性恢复
+    /// Network connectivity restored
     ConnectivityRestored,
-    /// 系统解析器变化（DNS 服务器列表变更）
+    /// System resolver changed (DNS server list changed)
     SystemDnsChanged,
 }
 
-/// 网络事件源（RIL-004）。
+/// Network event source (RIL-004).
 pub trait NetworkEvents: Send {
-    /// 接收下一个事件；`None` = 事件流已关闭。
+    /// Receive the next event; `None` = the event stream is closed.
     fn recv(&mut self) -> Option<NetworkEvent>;
 }
 
-/// 单条系统副作用（RIL-004 最小建模）：幂等键 + 适配器自有载荷。契约
-/// 不解释载荷——它只流向 [`RouteTransaction`] 的平台实现（nftables/WFP/
-/// 路由表细节都在里面），绝不流入规则求值。
+/// One system side effect (RIL-004 minimal model): idempotency key + adapter-owned
+/// payload. The contract does not interpret the payload -- it only flows to the
+/// platform implementation of [`RouteTransaction`] (nftables/WFP/routing table details
+/// live there), never into rule evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemChange {
-    /// 幂等键：撤销与对账按它识别（如 `route:default:eth0`、`nft:rillane/0`）
+    /// Idempotency key: undo and reconciliation identify by it (e.g.
+    /// `route:default:eth0`, `nft:rillane/0`)
     pub id: String,
-    /// 适配器自有载荷（变更的序列化规格；契约层不透明）
+    /// Adapter-owned payload (serialized spec of the change; opaque at the contract layer)
     pub payload: String,
 }
 
 impl SystemChange {
-    /// 构造系统变更
+    /// Construct a system change
     pub fn new(id: impl Into<String>, payload: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -165,27 +179,29 @@ impl SystemChange {
     }
 }
 
-/// 系统副作用事务（RIL-004 最小面；完整计划/补偿与持久化在 RIL-018）：
-/// prepare → apply →（可选）rollback。语义：
-/// - prepare 只登记预检，失败时系统零改动；
-/// - apply 任一步失败自动撤销**本事务**已应用步（补偿），不触碰其他
-///   实例/其他事务的修改；
-/// - rollback 撤销本事务已应用的全部变更，幂等（重复调用 `Ok(())`），
-///   未 apply 的事务回滚为无操作。
+/// System side-effect transaction (RIL-004 minimal face; full plan/compensation and
+/// persistence in RIL-018): prepare -> apply -> (optional) rollback. Semantics:
+/// - prepare only registers prechecks; on failure the system is unchanged;
+/// - if any apply step fails, automatically undo **this transaction's** applied
+///   steps (compensation), never touching other instances'/transactions' changes;
+/// - rollback undoes all applied changes of this transaction, idempotently
+///   (repeated calls return `Ok(())`); rolling back an unapplied transaction is a no-op.
 pub trait RouteTransaction: Send {
-    /// 预检并暂存变更（系统零改动）。重复 prepare 以最后一次为准。
+    /// Precheck and stage changes (system unchanged). Repeated prepare uses the last call.
     fn prepare(&mut self, changes: Vec<SystemChange>) -> Result<()>;
 
-    /// 应用暂存的变更；失败自动补偿本事务已应用步并报错。
+    /// Apply staged changes; on failure automatically compensate this transaction's
+    /// applied steps and report the error.
     fn apply(&mut self) -> Result<()>;
 
-    /// 显式撤销本事务全部已应用变更（幂等）。
+    /// Explicitly undo all applied changes of this transaction (idempotent).
     fn rollback(&mut self) -> Result<()>;
 }
 
-/// 内存参考实现（契约测试/适配器对照）：钉住最小事务语义，也证明四个
-/// trait 可实现、可 mock（RIL-004 交付面的一部分；真实 Linux 实现归
-/// RIL-029/RIL-018）。
+/// In-memory reference implementation (for contract tests/adapter comparison): pins
+/// the minimal transaction semantics, also proving the four traits are implementable
+/// and mockable (part of the RIL-004 deliverable; the real Linux implementation belongs
+/// to RIL-029/RIL-018).
 #[derive(Debug, Default)]
 pub struct InMemoryRouteTransaction {
     staged: Vec<SystemChange>,
@@ -194,7 +210,7 @@ pub struct InMemoryRouteTransaction {
 }
 
 impl InMemoryRouteTransaction {
-    /// 本事务已应用的变更（测试/对账观察面）
+    /// Changes applied by this transaction (test/reconciliation observation face)
     pub fn applied(&self) -> &[SystemChange] {
         &self.applied
     }
@@ -203,7 +219,7 @@ impl InMemoryRouteTransaction {
 impl RouteTransaction for InMemoryRouteTransaction {
     fn prepare(&mut self, changes: Vec<SystemChange>) -> Result<()> {
         if self.closed {
-            anyhow::bail!("事务已回滚关闭");
+            anyhow::bail!("transaction closed after rollback");
         }
         self.staged = changes;
         Ok(())
@@ -211,12 +227,13 @@ impl RouteTransaction for InMemoryRouteTransaction {
 
     fn apply(&mut self) -> Result<()> {
         if self.closed {
-            anyhow::bail!("事务已回滚关闭");
+            anyhow::bail!("transaction closed after rollback");
         }
         if self.applied.is_empty() && self.staged.is_empty() {
-            return Ok(()); // 无变更即无操作
+            return Ok(()); // no changes, no-op
         }
-        // 参考实现按序全量应用；真实实现逐步应用、失败即补偿
+        // Reference implementation applies all in order; real implementations apply
+        // step by step and compensate on failure
         self.applied = self.staged.clone();
         self.staged.clear();
         Ok(())
@@ -224,7 +241,7 @@ impl RouteTransaction for InMemoryRouteTransaction {
 
     fn rollback(&mut self) -> Result<()> {
         if self.closed {
-            return Ok(()); // 幂等：重复回滚无操作
+            return Ok(()); // idempotent: repeated rollback is a no-op
         }
         self.applied.clear();
         self.staged.clear();
@@ -233,14 +250,14 @@ impl RouteTransaction for InMemoryRouteTransaction {
     }
 }
 
-/// 内存事件源（契约测试用）：按序吐出事件后关闭。
+/// In-memory event source (for contract tests): emits events in order, then closes.
 #[derive(Debug, Default)]
 pub struct InMemoryNetworkEvents {
     queue: VecDeque<NetworkEvent>,
 }
 
 impl InMemoryNetworkEvents {
-    /// 构造内存事件源
+    /// Construct an in-memory event source
     pub fn new(events: Vec<NetworkEvent>) -> Self {
         Self {
             queue: events.into(),
@@ -279,16 +296,16 @@ mod tests {
 
     #[test]
     fn packet_and_socket_inputs_modeled_separately() {
-        // 验收：packet/socket 输入分别建模——穷尽匹配必须分别处理两类
+        // Acceptance: packet/socket inputs modeled separately -- exhaustive matching must handle both kinds
         fn describe(input: &CapturedInput) -> &'static str {
             match input {
                 CapturedInput::Packet(p) => {
-                    // 包输入携带整包字节 + IP 元数据
+                    // Packet input carries whole packet bytes + IP metadata
                     assert!(!p.packet.is_empty());
                     "packet"
                 }
                 CapturedInput::Socket(s) => {
-                    // 套接字输入直接携带五元组，无需解包
+                    // Socket input carries the 5-tuple directly, no unpacking needed
                     assert_eq!(s.transport, TransportProtocol::Tcp);
                     "socket"
                 }
@@ -314,13 +331,13 @@ mod tests {
         };
         assert!(port.recv()?.is_some());
         assert!(port.recv()?.is_some());
-        assert!(port.recv()?.is_none(), "端口关闭后返回 None");
+        assert!(port.recv()?.is_none(), "closed port returns None");
         Ok(())
     }
 
     #[test]
     fn socket_handle_is_opaque_no_os_types() -> anyhow::Result<()> {
-        // 句柄是 u64 不透明值——不是 RawFd、不含平台结构
+        // The handle is an opaque u64 -- not a RawFd, no platform structs
         let h = SocketHandle::new(42);
         assert_eq!(h.as_u64(), 42);
         struct MarkingBypass {
@@ -330,7 +347,7 @@ mod tests {
             fn bypass(&self, socket: SocketHandle) -> Result<()> {
                 let mut marked = self.marked.borrow_mut();
                 if !marked.contains(&socket.as_u64()) {
-                    marked.push(socket.as_u64()); // 幂等
+                    marked.push(socket.as_u64()); // idempotent
                 }
                 Ok(())
             }
@@ -339,7 +356,7 @@ mod tests {
             marked: std::cell::RefCell::new(vec![]),
         };
         bypass.bypass(h)?;
-        bypass.bypass(h)?; // 重复标记无副作用
+        bypass.bypass(h)?; // repeated mark has no side effect
         assert_eq!(*bypass.marked.borrow(), vec![42]);
         Ok(())
     }
@@ -363,15 +380,15 @@ mod tests {
         assert_eq!(events.recv(), Some(NetworkEvent::ConnectivityLost));
         assert_eq!(events.recv(), Some(NetworkEvent::ConnectivityRestored));
         assert_eq!(events.recv(), Some(NetworkEvent::SystemDnsChanged));
-        assert_eq!(events.recv(), None, "事件流关闭");
+        assert_eq!(events.recv(), None, "event stream closed");
     }
 
     #[test]
     fn route_transaction_minimal_semantics() -> anyhow::Result<()> {
         let mut tx = InMemoryRouteTransaction::default();
-        // 未 apply 的回滚 = 无操作，且关闭事务
+        // Rolling back without apply = no-op, and closes the transaction
         tx.rollback()?;
-        // 关闭后 prepare/apply 拒绝
+        // prepare/apply rejected after close
         assert!(tx.prepare(vec![SystemChange::new("r1", "spec")]).is_err());
 
         let mut tx = InMemoryRouteTransaction::default();
@@ -379,12 +396,15 @@ mod tests {
             SystemChange::new("route:default:tun0", "via 10.0.0.1"),
             SystemChange::new("nft:rillane/0", "udp dport 53 tproxy"),
         ])?;
-        assert!(tx.applied().is_empty(), "prepare 阶段系统零改动");
+        assert!(
+            tx.applied().is_empty(),
+            "prepare stage leaves the system unchanged"
+        );
         tx.apply()?;
         assert_eq!(tx.applied().len(), 2);
-        tx.rollback()?; // 撤销全部
+        tx.rollback()?; // undo all
         assert!(tx.applied().is_empty());
-        tx.rollback()?; // 幂等
+        tx.rollback()?; // idempotent
         Ok(())
     }
 }

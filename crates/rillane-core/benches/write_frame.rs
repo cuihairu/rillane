@@ -1,11 +1,13 @@
-//! P3-5 performance-io.md §5：mesh 帧写两段 vs vectored 对照基准（明文回环 TcpStream）。
+//! P3-5 performance-io.md §5: mesh two-segment frame write vs vectored comparison benchmark
+//! (plaintext loopback TcpStream).
 //!
-//! 两写法均镜像 mesh_transport 的帧格式 `[len: u32 BE][payload]`：
-//! - `two_segment`：R2 前行为——`write_all(len_be)` + `write_all(payload)`；
-//! - `vectored`：R2 行为——两段 IoSlice 一次 `write_vectored` 提交 + 短写推进
-//!   （与 mesh_transport::write_frame 同构；函数私有，此处镜像以测 syscall 模式）。
+//! Both approaches mirror the mesh_transport frame format `[len: u32 BE][payload]`:
+//! - `two_segment`: pre-R2 behavior -- `write_all(len_be)` + `write_all(payload)`;
+//! - `vectored`: R2 behavior -- two IoSlice segments submitted in one `write_vectored` call
+//!   + short-write advancement (isomorphic with mesh_transport::write_frame; the function
+//!   is private, mirrored here to measure the syscall pattern).
 //!
-//! 本地实跑、噪声不判 CI（§5/§7.5）。
+//! Run locally; noise is not a CI gate (§5/§7.5).
 
 use std::sync::OnceLock;
 
@@ -20,8 +22,8 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Runtime::new().expect("tokio runtime"))
 }
 
-/// 建一对回环 TCP；返回 (writer, reader_task 句柄前的 reader)。
-/// reader 持续读丢弃，直到 writer 半关后 read_to_end 收敛。
+/// Create a loopback TCP pair; return (writer, reader before the reader_task handle).
+/// The reader keeps reading and discarding until read_to_end converges after the writer half-closes.
 async fn pair() -> std::io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -37,7 +39,7 @@ async fn run_frames(payload_len: usize, two_segment: bool) -> std::io::Result<()
     let payload = vec![0u8; payload_len];
 
     let reader = tokio::spawn(async move {
-        // 总量 = FRAMES_PER_ITER × (4 + payload)；读满即收敛，不等半关
+        // total = FRAMES_PER_ITER * (4 + payload); converge once fully read, no half-close wait
         let total = FRAMES_PER_ITER * (4 + payload_len);
         let mut got = 0usize;
         let mut buf = vec![0u8; 64 * 1024];
@@ -60,7 +62,7 @@ async fn run_frames(payload_len: usize, two_segment: bool) -> std::io::Result<()
             w.write_all(&len_be).await?;
             w.write_all(&payload).await?;
         } else {
-            // 镜像 mesh_transport::write_frame：两段 IoSlice + 短写推进
+            // Mirror mesh_transport::write_frame: two IoSlice segments + short-write advancement
             let parts: [&[u8]; 2] = [&len_be, &payload];
             let (mut si, mut so) = (0usize, 0usize);
             while si < parts.len() {

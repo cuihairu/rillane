@@ -1,11 +1,11 @@
-//! DNS 处理模块
+//! DNS handling module
 //!
-//! 提供跨平台的 DNS 服务，包括：
-//! - DNS 查询代理
-//! - DNS 缓存
-//! - DNS 劫持
-//! - 自定义 DNS 规则
-//! - DoH/DoT 支持
+//! Provides cross-platform DNS services, including:
+//! - DNS query proxying
+//! - DNS caching
+//! - DNS hijacking
+//! - Custom DNS rules
+//! - DoH/DoT support
 
 use std::{
     collections::HashMap,
@@ -19,66 +19,66 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-/// DNS 配置
+/// DNS config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsConfig {
-    /// DNS 模式
+    /// DNS mode
     pub mode: DnsMode,
-    /// DNS 服务器列表
+    /// DNS server list
     pub servers: Vec<DnsServer>,
-    /// 缓存配置
+    /// Cache config
     pub cache: Option<DnsCacheConfig>,
-    /// 过滤规则
+    /// Filter rules
     pub filters: Vec<DnsFilterRule>,
-    /// 是否启用 DNS
+    /// Whether DNS is enabled
     pub enabled: bool,
-    /// 本地监听端口
+    /// Local listening port
     pub local_port: u16,
-    /// 本地监听地址
+    /// Local listening address
     pub local_address: IpAddr,
-    /// 超时时间
+    /// Timeout
     pub timeout: Duration,
-    /// 重试次数
+    /// Retry count
     pub retries: u32,
 }
 
-/// DNS 模式
+/// DNS mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum DnsMode {
-    /// 直连模式
+    /// Direct mode
     Direct,
-    /// 代理模式
+    /// Proxy mode
     #[default]
     Proxy,
-    /// 混合模式
+    /// Hybrid mode
     Hybrid,
-    /// 劫持模式
+    /// Hijack mode
     Hijack,
 }
 
-/// DNS 服务器
+/// DNS server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsServer {
-    /// 服务器名称
+    /// Server name
     pub name: String,
-    /// 服务器地址
+    /// Server address
     pub address: SocketAddr,
-    /// 服务器类型
+    /// Server type
     pub server_type: DnsServerType,
-    /// 优先级
+    /// Priority
     pub priority: u8,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
-    /// 权重 (用于负载均衡)
+    /// Weight (for load balancing)
     pub weight: u8,
-    /// TLS 配置 (DoT/DoH)
+    /// TLS config (DoT/DoH)
     pub tls_config: Option<TlsConfig>,
 }
 
 impl DnsServer {
-    /// 创建新的 DNS 服务器
+    /// Creates a new DNS server
     pub fn new(name: String, address: SocketAddr, server_type: DnsServerType) -> Self {
         Self {
             name,
@@ -91,54 +91,54 @@ impl DnsServer {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: u8) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 设置权重
+    /// Sets the weight
     pub fn with_weight(mut self, weight: u8) -> Self {
         self.weight = weight;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 设置 TLS 配置
+    /// Sets the TLS config
     pub fn with_tls(mut self, tls_config: TlsConfig) -> Self {
         self.tls_config = Some(tls_config);
         self
     }
 
-    /// 验证配置
+    /// Validates the config
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() {
-            return Err(anyhow!("DNS 服务器名称不能为空"));
+            return Err(anyhow!("DNS server name must not be empty"));
         }
 
-        // 验证 TLS 配置
+        // Validate the TLS config
         if matches!(self.server_type, DnsServerType::Dot | DnsServerType::Doh)
             && self.tls_config.is_none()
         {
-            return Err(anyhow!("DoT/DoH 服务器需要 TLS 配置"));
+            return Err(anyhow!("DoT/DoH server requires a TLS config"));
         }
 
         Ok(())
     }
 }
 
-/// DNS 服务器类型
+/// DNS server type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsServerType {
-    /// 传统 DNS (UDP)
+    /// Conventional DNS (UDP)
     Udp,
-    /// 传统 DNS (TCP)
+    /// Conventional DNS (TCP)
     Tcp,
     /// DNS over TLS
     Dot,
@@ -149,7 +149,7 @@ pub enum DnsServerType {
 }
 
 impl DnsServerType {
-    /// 获取默认端口
+    /// Returns the default port
     pub fn default_port(&self) -> u16 {
         match self {
             DnsServerType::Udp => 53,
@@ -160,7 +160,7 @@ impl DnsServerType {
         }
     }
 
-    /// 检查是否加密
+    /// Checks whether encrypted
     pub fn is_encrypted(&self) -> bool {
         matches!(
             self,
@@ -168,31 +168,31 @@ impl DnsServerType {
         )
     }
 
-    /// 检查是否使用 HTTP
+    /// Checks whether it uses HTTP
     pub fn uses_http(&self) -> bool {
         matches!(self, DnsServerType::Doh)
     }
 }
 
-/// TLS 配置
+/// TLS config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TlsConfig {
-    /// 服务器名称 (SNI)
+    /// Server name (SNI)
     pub server_name: String,
-    /// CA 证书路径
+    /// CA certificate path
     pub ca_cert_path: Option<String>,
-    /// 客户端证书路径
+    /// Client certificate path
     pub client_cert_path: Option<String>,
-    /// 客户端私钥路径
+    /// Client private key path
     pub client_key_path: Option<String>,
-    /// 验证服务器证书
+    /// Verify the server certificate
     pub verify_cert: bool,
-    /// TLS 版本
+    /// TLS version
     pub min_version: Option<TlsVersion>,
 }
 
 impl TlsConfig {
-    /// 创建新的 TLS 配置
+    /// Creates a new TLS config
     pub fn new(server_name: String) -> Self {
         Self {
             server_name,
@@ -204,33 +204,33 @@ impl TlsConfig {
         }
     }
 
-    /// 设置 CA 证书
+    /// Sets the CA certificate
     pub fn with_ca_cert<S: Into<String>>(mut self, path: S) -> Self {
         self.ca_cert_path = Some(path.into());
         self
     }
 
-    /// 设置客户端证书
+    /// Sets the client certificate
     pub fn with_client_cert<S: Into<String>>(mut self, cert: S, key: S) -> Self {
         self.client_cert_path = Some(cert.into());
         self.client_key_path = Some(key.into());
         self
     }
 
-    /// 启用/禁用证书验证
+    /// Enables/disables certificate verification
     pub fn with_verify_cert(mut self, verify: bool) -> Self {
         self.verify_cert = verify;
         self
     }
 
-    /// 设置最小 TLS 版本
+    /// Sets the minimum TLS version
     pub fn with_min_version(mut self, version: TlsVersion) -> Self {
         self.min_version = Some(version);
         self
     }
 }
 
-/// TLS 版本
+/// TLS version
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsVersion {
@@ -240,24 +240,24 @@ pub enum TlsVersion {
     V1_3,
 }
 
-/// DNS 缓存配置
+/// DNS cache config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsCacheConfig {
-    /// 最大缓存条目数
+    /// Maximum number of cache entries
     pub max_entries: usize,
-    /// 缓存 TTL (秒)
+    /// Cache TTL (seconds)
     pub default_ttl: u64,
-    /// 最小 TTL (秒)
+    /// Minimum TTL (seconds)
     pub min_ttl: u64,
-    /// 最大 TTL (秒)
+    /// Maximum TTL (seconds)
     pub max_ttl: u64,
-    /// 是否启用负缓存
+    /// Whether negative caching is enabled
     pub enable_negative_cache: bool,
-    /// 负缓存 TTL (秒)
+    /// Negative cache TTL (seconds)
     pub negative_ttl: u64,
-    /// 是否持久化缓存
+    /// Whether to persist the cache
     pub persistent: bool,
-    /// 缓存文件路径
+    /// Cache file path
     pub cache_file: Option<String>,
 }
 
@@ -276,25 +276,25 @@ impl Default for DnsCacheConfig {
     }
 }
 
-/// DNS 过滤规则
+/// DNS filter rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsFilterRule {
-    /// 规则名称
+    /// Rule name
     pub name: String,
-    /// 域名模式
+    /// Domain pattern
     pub pattern: DomainPattern,
-    /// 动作
+    /// Action
     pub action: DnsFilterAction,
-    /// 优先级
+    /// Priority
     pub priority: i32,
-    /// 是否启用
+    /// Whether enabled
     pub enabled: bool,
-    /// 记录日志
+    /// Whether to log
     pub log: bool,
 }
 
 impl DnsFilterRule {
-    /// 创建新的过滤规则
+    /// Creates a new filter rule
     pub fn new(name: String, pattern: DomainPattern, action: DnsFilterAction) -> Self {
         Self {
             name,
@@ -306,25 +306,25 @@ impl DnsFilterRule {
         }
     }
 
-    /// 设置优先级
+    /// Sets the priority
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
         self
     }
 
-    /// 启用/禁用
+    /// Enables/disables
     pub fn with_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// 设置日志
+    /// Sets logging
     pub fn with_log(mut self, log: bool) -> Self {
         self.log = log;
         self
     }
 
-    /// 检查是否匹配域名
+    /// Checks whether the domain matches
     pub fn matches(&self, domain: &str) -> bool {
         if !self.enabled {
             return false;
@@ -334,24 +334,24 @@ impl DnsFilterRule {
     }
 }
 
-/// 域名模式 (复用 filter.rs 中的定义)
+/// Domain pattern (reuses the definition in filter.rs)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainPattern {
-    /// 完全匹配
+    /// Exact match
     Exact { domain: String },
-    /// 后缀匹配
+    /// Suffix match
     Suffix { suffix: String },
-    /// 正则表达式
+    /// Regular expression
     Regex { pattern: String },
-    /// 域名列表
+    /// Domain list
     List { domains: Vec<String> },
-    /// 通配符
+    /// Wildcard
     Wildcard { pattern: String },
 }
 
 impl DomainPattern {
-    /// 检查是否匹配域名
+    /// Checks whether the domain matches
     pub fn matches(&self, domain: &str) -> bool {
         match self {
             DomainPattern::Exact { domain: d } => d == domain,
@@ -378,57 +378,57 @@ impl DomainPattern {
     }
 }
 
-/// DNS 过滤动作
+/// DNS filter action
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsFilterAction {
-    /// 允许
+    /// Allow
     Allow,
-    /// 拒绝
+    /// Deny
     Deny,
-    /// 重定向到其他域名
+    /// Redirect to another domain
     Redirect { domain: String },
-    /// 修改应答
+    /// Modify the response
     Modify {
-        /// 替换的 IP 地址
+        /// IP addresses to replace
         replace_ips: Vec<IpAddr>,
-        /// 添加的 IP 地址
+        /// IP addresses to add
         add_ips: Vec<IpAddr>,
-        /// 删除的 IP 地址
+        /// IP addresses to remove
         remove_ips: Vec<IpAddr>,
     },
-    /// 阻塞 (返回 NXDOMAIN)
+    /// Block (return NXDOMAIN)
     Block,
 }
 
-/// DNS 记录类型
+/// DNS record type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsRecordType {
-    /// A 记录
+    /// A record
     A,
-    /// AAAA 记录
+    /// AAAA record
     Aaaa,
-    /// CNAME 记录
+    /// CNAME record
     Cname,
-    /// MX 记录
+    /// MX record
     Mx,
-    /// TXT 记录
+    /// TXT record
     Txt,
-    /// NS 记录
+    /// NS record
     Ns,
-    /// SOA 记录
+    /// SOA record
     Soa,
-    /// PTR 记录
+    /// PTR record
     Ptr,
-    /// SRV 记录
+    /// SRV record
     Srv,
-    /// 所有记录
+    /// All records
     All,
 }
 
 impl DnsRecordType {
-    /// 从数值解析
+    /// Parses from a numeric value
     pub fn from_u16(value: u16) -> Self {
         match value {
             1 => DnsRecordType::A,
@@ -445,7 +445,7 @@ impl DnsRecordType {
         }
     }
 
-    /// 转换为数值
+    /// Converts to a numeric value
     pub fn as_u16(&self) -> u16 {
         match self {
             DnsRecordType::A => 1,
@@ -461,31 +461,31 @@ impl DnsRecordType {
         }
     }
 
-    /// 检查是否为 IP 地址类型
+    /// Checks whether it is an IP address type
     pub fn is_ip_type(&self) -> bool {
         matches!(self, DnsRecordType::A | DnsRecordType::Aaaa)
     }
 }
 
-/// DNS 记录
+/// DNS record
 #[derive(Debug, Clone)]
 pub struct DnsRecord {
-    /// 域名
+    /// Domain
     pub domain: String,
-    /// 记录类型
+    /// Record type
     pub record_type: DnsRecordType,
     /// TTL
     pub ttl: u32,
-    /// 数据
+    /// Data
     pub data: DnsRecordData,
-    /// 创建时间
+    /// Creation time
     pub created_at: Instant,
-    /// 过期时间
+    /// Expiration time
     pub expires_at: Option<Instant>,
 }
 
 impl DnsRecord {
-    /// 创建新的 DNS 记录
+    /// Creates a new DNS record
     pub fn new(domain: String, record_type: DnsRecordType, ttl: u32, data: DnsRecordData) -> Self {
         let expires_at = if ttl > 0 {
             Some(Instant::now() + Duration::from_secs(ttl as u64))
@@ -503,7 +503,7 @@ impl DnsRecord {
         }
     }
 
-    /// 检查是否过期
+    /// Checks whether it has expired
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
             Instant::now() > expires_at
@@ -512,7 +512,7 @@ impl DnsRecord {
         }
     }
 
-    /// 刷新 TTL
+    /// Refreshes the TTL
     pub fn refresh_ttl(&mut self, ttl: u32) {
         self.ttl = ttl;
         self.expires_at = if ttl > 0 {
@@ -522,7 +522,7 @@ impl DnsRecord {
         };
     }
 
-    /// 获取字符串表示
+    /// Returns the string representation
     pub fn as_string(&self) -> String {
         match &self.data {
             DnsRecordData::A(addr) => addr.to_string(),
@@ -550,104 +550,104 @@ impl DnsRecord {
     }
 }
 
-/// DNS 记录数据
+/// DNS record data
 #[derive(Debug, Clone)]
 pub enum DnsRecordData {
-    /// A 记录
+    /// A record
     A(Ipv4Addr),
-    /// AAAA 记录
+    /// AAAA record
     Aaaa(Ipv6Addr),
-    /// CNAME 记录
+    /// CNAME record
     Cname(String),
-    /// MX 记录
+    /// MX record
     Mx { preference: u16, exchange: String },
-    /// TXT 记录
+    /// TXT record
     Txt(Vec<u8>),
-    /// NS 讲录
+    /// NS record
     Ns(String),
-    /// SOA 记录 (简化)
+    /// SOA record (simplified)
     Ptr(String),
-    /// SRV 记录
+    /// SRV record
     Srv {
         priority: u16,
         weight: u16,
         port: u16,
         target: String,
     },
-    /// 未知类型
+    /// Unknown type
     Unknown(Vec<u8>),
 }
 
-/// DNS 查询
+/// DNS query
 #[derive(Debug, Clone)]
 pub struct DnsQuery {
-    /// 查询 ID
+    /// Query ID
     pub id: u16,
-    /// 域名
+    /// Domain
     pub domain: String,
-    /// 记录类型
+    /// Record type
     pub record_type: DnsRecordType,
-    /// 查询类型
+    /// Query type
     pub query_type: DnsQueryType,
-    /// 客户端 IP
+    /// Client IP
     pub client_ip: IpAddr,
-    /// 查询时间
+    /// Query time
     pub timestamp: Instant,
 }
 
-/// DNS 查询类型
+/// DNS query type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsQueryType {
-    /// 标准查询
+    /// Standard query
     Standard,
-    /// 反向查询
+    /// Inverse query
     Inverse,
-    /// 递归查询
+    /// Recursive query
     Recursive,
 }
 
-/// DNS 应答
+/// DNS response
 #[derive(Debug, Clone)]
 pub struct DnsResponse {
-    /// 对应的查询
+    /// The corresponding query
     pub query_id: u16,
-    /// 响应码
+    /// Response code
     pub response_code: DnsResponseCode,
-    /// 记录列表
+    /// Record list
     pub records: Vec<DnsRecord>,
-    /// 权威记录
+    /// Authoritative records
     pub authority_records: Vec<DnsRecord>,
-    /// 额外记录
+    /// Additional records
     pub additional_records: Vec<DnsRecord>,
     /// TTL
     pub ttl: u32,
-    /// 响应时间
+    /// Response time
     pub response_time: Duration,
-    /// 服务器地址
+    /// Server address
     pub server: SocketAddr,
 }
 
-/// DNS 响应码
+/// DNS response code
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsResponseCode {
-    /// 成功
+    /// Success
     NoError,
-    /// 格式错误
+    /// Format error
     FormErr,
-    /// 服务器失败
+    /// Server failure
     ServFail,
-    /// 域名不存在
+    /// Domain does not exist
     NXDomain,
-    /// 不支持的操作
+    /// Unsupported operation
     NotImp,
-    /// 拒绝查询
+    /// Query refused
     Refused,
-    /// 其他错误
+    /// Other error
     Other(u8),
 }
 
 impl DnsResponseCode {
-    /// 从数值解析
+    /// Parses from a numeric value
     pub fn from_u8(code: u8) -> Self {
         match code {
             0 => DnsResponseCode::NoError,
@@ -660,7 +660,7 @@ impl DnsResponseCode {
         }
     }
 
-    /// 转换为数值
+    /// Converts to a numeric value
     pub fn as_u8(&self) -> u8 {
         match self {
             DnsResponseCode::NoError => 0,
@@ -673,34 +673,34 @@ impl DnsResponseCode {
         }
     }
 
-    /// 检查是否为成功
+    /// Checks whether it is a success
     pub fn is_success(&self) -> bool {
         matches!(self, DnsResponseCode::NoError)
     }
 }
 
-/// DNS 统计信息
+/// DNS statistics
 #[derive(Debug, Clone)]
 pub struct DnsStats {
-    /// 总查询数
+    /// Total query count
     pub total_queries: u64,
-    /// 缓存命中数
+    /// Cache hit count
     pub cache_hits: u64,
-    /// 缓存未命中数
+    /// Cache miss count
     pub cache_misses: u64,
-    /// 过滤命中数
+    /// Filter hit count
     pub filter_hits: u64,
-    /// 成功响应数
+    /// Successful response count
     pub successful_responses: u64,
-    /// 失败响应数
+    /// Failed response count
     pub failed_responses: u64,
-    /// 平均响应时间 (毫秒)
+    /// Average response time (ms)
     pub average_response_time_ms: f64,
-    /// 各服务器查询数
+    /// Query count per server
     pub server_queries: HashMap<String, u64>,
-    /// 各记录类型查询数
+    /// Query count per record type
     pub record_type_queries: HashMap<DnsRecordType, u64>,
-    /// 最后更新时间
+    /// Last update time
     pub last_updated: Instant,
 }
 
@@ -722,17 +722,17 @@ impl Default for DnsStats {
 }
 
 impl DnsStats {
-    /// 创建新的统计
+    /// Creates new statistics
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 更新统计
+    /// Updates the statistics
     pub fn update(&mut self) {
         self.last_updated = Instant::now();
     }
 
-    /// 记录查询
+    /// Records a query
     pub fn record_query(&mut self, query: &DnsQuery) {
         self.total_queries += 1;
         *self
@@ -741,23 +741,23 @@ impl DnsStats {
             .or_insert(0) += 1;
     }
 
-    /// 记录缓存命中
+    /// Records a cache hit
     pub fn record_cache_hit(&mut self) {
         self.cache_hits += 1;
     }
 
-    /// 记录缓存未命中
+    /// Records a cache miss
     pub fn record_cache_miss(&mut self) {
         self.cache_misses += 1;
     }
 
-    /// 记录过滤命中
+    /// Records a filter hit
     pub fn record_filter_hit(&mut self, _rule_name: &str) {
         self.filter_hits += 1;
-        // 这里可以扩展为按规则名统计
+        // This could be extended to track stats per rule name
     }
 
-    /// 记录响应
+    /// Records a response
     pub fn record_response(&mut self, response: &DnsResponse) {
         if response.response_code.is_success() {
             self.successful_responses += 1;
@@ -765,11 +765,11 @@ impl DnsStats {
             self.failed_responses += 1;
         }
 
-        // 记录服务器查询
+        // Record the server query
         let server_key = response.server.to_string();
         *self.server_queries.entry(server_key).or_insert(0) += 1;
 
-        // 更新平均响应时间
+        // Update the average response time
         let response_time_ms = response.response_time.as_millis() as f64;
         self.average_response_time_ms = (self.average_response_time_ms
             * (self.successful_responses - 1) as f64
@@ -777,7 +777,7 @@ impl DnsStats {
             / self.successful_responses as f64;
     }
 
-    /// 获取缓存命中率
+    /// Returns the cache hit rate
     pub fn cache_hit_rate(&self) -> f64 {
         if self.cache_hits + self.cache_misses == 0 {
             0.0
@@ -786,7 +786,7 @@ impl DnsStats {
         }
     }
 
-    /// 获取成功率
+    /// Returns the success rate
     pub fn success_rate(&self) -> f64 {
         if self.successful_responses + self.failed_responses == 0 {
             0.0
@@ -797,108 +797,108 @@ impl DnsStats {
     }
 }
 
-/// DNS 处理器抽象
+/// DNS handler abstraction
 #[async_trait]
 pub trait DnsHandler: Send + Sync + fmt::Debug {
-    /// 获取 DNS 配置
+    /// Returns the DNS config
     fn config(&self) -> &DnsConfig;
 
-    /// 获取统计信息
+    /// Returns the statistics
     fn stats(&self) -> DnsStats;
 
-    /// 启动 DNS 服务
+    /// Starts the DNS service
     async fn start(&self) -> Result<()>;
 
-    /// 停止 DNS 服务
+    /// Stops the DNS service
     async fn stop(&self) -> Result<()>;
 
-    /// 处理 DNS 查询
+    /// Handles a DNS query
     async fn handle_query(&self, query: DnsQuery) -> Result<DnsResponse>;
 
-    /// 添加 DNS 服务器
+    /// Adds a DNS server
     async fn add_server(&self, server: DnsServer) -> Result<()>;
 
-    /// 删除 DNS 服务器
+    /// Removes a DNS server
     async fn remove_server(&self, name: &str) -> Result<()>;
 
-    /// 添加过滤规则
+    /// Adds a filter rule
     async fn add_filter_rule(&self, rule: DnsFilterRule) -> Result<()>;
 
-    /// 删除过滤规则
+    /// Removes a filter rule
     async fn remove_filter_rule(&self, name: &str) -> Result<()>;
 
-    /// 清空缓存
+    /// Clears the cache
     async fn clear_cache(&self) -> Result<()>;
 
-    /// 强制刷新缓存
+    /// Force-flushes the cache
     async fn flush_cache(&self) -> Result<()>;
 
-    /// 监控 DNS 事件
+    /// Monitors DNS events
     async fn monitor_events(&self) -> Result<Box<dyn DnsMonitor>>;
 }
 
-/// DNS 监控器
+/// DNS monitor
 #[async_trait]
 pub trait DnsMonitor: Send + Sync {
-    /// 获取下一个事件
+    /// Returns the next event
     async fn next_event(&mut self) -> Result<DnsEvent>;
 }
 
-/// DNS 事件
+/// DNS event
 #[derive(Debug, Clone)]
 pub enum DnsEvent {
-    /// 查询事件
+    /// Query event
     Query(DnsQuery),
-    /// 响应事件
+    /// Response event
     Response(DnsResponse),
-    /// 缓存事件
+    /// Cache event
     Cache { domain: String, action: CacheAction },
-    /// 过滤事件
+    /// Filter event
     Filter {
         rule_name: String,
         domain: String,
         action: DnsFilterAction,
     },
-    /// 错误事件
+    /// Error event
     Error(String),
 }
 
-/// 缓存动作
+/// Cache action
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheAction {
-    /// 添加到缓存
+    /// Added to the cache
     Add,
-    /// 从缓存删除
+    /// Removed from the cache
     Remove,
-    /// 缓存过期
+    /// Cache expired
     Expire,
-    /// 缓存刷新
+    /// Cache refreshed
     Refresh,
 }
 
-/// 便捷函数
+/// Convenience functions
 pub fn parse_dns_server(s: &str) -> Result<DnsServer> {
     if let Some((name, addr_str)) = s.split_once('=') {
         let address: SocketAddr = addr_str
             .parse()
-            .with_context(|| format!("无效的 DNS 服务器地址: {}", addr_str))?;
+            .with_context(|| format!("Invalid DNS server address: {}", addr_str))?;
 
-        // 根据端口猜测服务器类型
+        // Guess the server type from the port
         let server_type = match address.port() {
             53 => DnsServerType::Udp,
             853 => DnsServerType::Dot,
             443 => DnsServerType::Doh,
             784 => DnsServerType::Doq,
-            _ => DnsServerType::Udp, // 默认
+            _ => DnsServerType::Udp, // default
         };
 
         Ok(DnsServer::new(name.to_string(), address, server_type))
     } else {
-        Err(anyhow!("无效的 DNS 服务器格式: {}", s))
+        Err(anyhow!("Invalid DNS server format: {}", s))
     }
 }
 
-/// 默认的 DNS 服务器
+/// Default DNS servers
 pub fn default_dns_servers() -> Vec<DnsServer> {
     vec![
         DnsServer::new(
@@ -919,7 +919,7 @@ pub fn default_dns_servers() -> Vec<DnsServer> {
     ]
 }
 
-/// 默认的过滤规则
+/// Default filter rules
 pub fn default_dns_filters() -> Vec<DnsFilterRule> {
     vec![
         DnsFilterRule::new(
@@ -939,42 +939,42 @@ pub fn default_dns_filters() -> Vec<DnsFilterRule> {
     ]
 }
 
-/// DNS 处理器工厂
+/// DNS handler factory
 pub struct DnsHandlerFactory;
 
 impl DnsHandlerFactory {
-    /// 创建平台特定的 DNS 处理器
+    /// Creates a platform-specific DNS handler
     pub async fn create(config: DnsConfig) -> Result<Box<dyn DnsHandler>> {
-        info!(target: "rillane::dns", mode = ?config.mode, "创建 DNS 处理器");
+        info!(target: "rillane::dns", mode = ?config.mode, "creating DNS handler");
 
         #[cfg(target_os = "linux")]
         {
-            // TODO: 平台特定实现待完成
-            Err(anyhow!("Linux DNS 处理器待实现"))
+            // TODO: platform-specific implementation pending
+            Err(anyhow!("Linux DNS handler not yet implemented"))
         }
 
         #[cfg(target_os = "macos")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("macOS DNS 处理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("macOS DNS handler not yet implemented"));
         }
 
         #[cfg(target_os = "windows")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("Windows DNS 处理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("Windows DNS handler not yet implemented"));
         }
 
         #[cfg(target_os = "android")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("Android DNS 处理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("Android DNS handler not yet implemented"));
         }
 
         #[cfg(target_os = "ios")]
         {
-            // TODO: 平台特定实现待完成
-            return Err(anyhow!("iOS DNS 处理器待实现"));
+            // TODO: platform-specific implementation pending
+            return Err(anyhow!("iOS DNS handler not yet implemented"));
         }
 
         #[cfg(not(any(
@@ -985,7 +985,7 @@ impl DnsHandlerFactory {
             target_os = "ios"
         )))]
         {
-            return Err(anyhow!("不支持的平台"));
+            return Err(anyhow!("Unsupported platform"));
         }
     }
 }
