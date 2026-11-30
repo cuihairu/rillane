@@ -1,82 +1,110 @@
-//! 流媒体可用性与地区检测决策面（RIL-145 代码面首段交付）：结果分类、
-//! TTL 缓存、作业配额/取消、自动选组迟滞——**OS-free**（时钟可注入、
-//! 证据可注入），Linux 验证席确定性可测。
+//! Streaming availability and region detection decision surface (first code
+//! delivery of RIL-145): result classification, TTL caching, job quota /
+//! cancellation, auto-switch hysteresis — **OS-free** (clock injectable,
+//! evidence injectable), deterministically testable on the Linux verification
+//! seat.
 //!
-//! 边界（诚实注记，与 RIL-059 具名缺口同链）：
-//! - **出口拨号 HTTP 探测执行器已落地**（`rillane-platform::streaming_exec`：
-//!   经选定出口的已装配 `FlowOutput` 合成 duplex 流走既有 forward 路径
-//!   发真实 HTTP/1.1 GET，抽取证据后完成 [`StreamingProbeService::complete`]
-//!   进分类与缓存）。EgressConnector 现状仍是纯流转发面（无「拨号并测」
-//!   形态，RIL-059 证据已具名），故探测是真实 HTTP 往返而非握手 RTT；
-//! - **真服务验证归机批次**（Netflix/Disney 等真端点、地区/阻断证据抽取
-//!   规则按真响应钉）；本模块的分类判据（标记命中/阻断证据）由服务
-//!   登记表显式声明，无一硬编码服务名；执行器侧缺省规则不虚构证据；
-//! - 控制面端点与 CLI 归后续批次（本模块快照面已备好展示字段，运行态
-//!   经 `Runtime::get_streaming()` 暴露）。
+//! Boundaries (honest notes, on the same chain as the named RIL-059 gap):
+//! - **The egress-dial HTTP probe executor has landed**
+//!   (`rillane-platform::streaming_exec`: composes a duplex stream over the
+//!   assembled `FlowOutput` of the chosen egress, sends a real HTTP/1.1 GET
+//!   through the existing forward path, extracts evidence, then completes
+//!   [`StreamingProbeService::complete`] for classification and caching). The
+//!   EgressConnector is still a pure stream-forwarding surface (no "dial and
+//!   measure" form; the RIL-059 evidence names this), so the probe is a real
+//!   HTTP round-trip rather than a handshake RTT;
+//! - **Real-service verification belongs to a machine batch** (real endpoints
+//!   such as Netflix/Disney, region/blocking evidence extraction rules pinned
+//!   against real responses); this module's classification criteria (marker
+//!   hits / blocking evidence) are explicitly declared by the service registry
+//!   — not a single hardcoded service name; the executor's default rules
+//!   invent no evidence;
+//! - Control-plane endpoints and CLI belong to a later batch (this module's
+//!   snapshot surface already has display fields, exposed at runtime via
+//!   `Runtime::get_streaming()`).
 //!
-//! 验收语义落点：
-//! - **状态分开**：未检测/检测中/可用/受限/未知/失败/过期七态显式
-//!   （[`StreamingStatus`]），不互相冒充；
-//! - **HTTP 200 ≠ 播放**：200 且无播放判据标记且无阻断证据 =
-//!   [`ProbeVerdict::Unknown`]——分类器结构上不允许「200 即可用」；
-//! - **不收密码/不装证书/不承诺解锁**：服务登记表只有检测端点与判据
-//!   标记，无任何凭据字段（构造上不可能携带账号证据）；
-//! - **自动选组显式启用 + 迟滞**：[`AutoSwitchPolicy::enabled`] 缺省
-//!   false（门关死）；切换需连续确认阈值，退出需连续失败阈值——且
-//!   决策是建议面（只影响新流），不断言无逢迁移；
-//! - **检测流量单计**：作业记录独立携带 probe 字节数，与业务计量
-//!   分账（快照面分字段展示）。
+//! Acceptance semantics:
+//! - **States kept distinct**: seven explicit states — untested / running /
+//!   available / restricted / unknown / failed / expired ([`StreamingStatus`]),
+//!   none impersonating another;
+//! - **HTTP 200 ≠ playback**: 200 with no playback marker hit and no blocking
+//!   evidence = [`ProbeVerdict::Unknown`] — the classifier structurally cannot
+//!   say "200 means available";
+//! - **No passwords collected / no certificates installed / no unlocking
+//!   promised**: the service registry holds only check endpoints and criteria
+//!   markers, no credential fields whatsoever (structurally incapable of
+//!   carrying account evidence);
+//! - **Auto-switch explicitly enabled + hysteresis**:
+//!   [`AutoSwitchPolicy::enabled`] defaults to false (gate hard-off);
+//!   switching requires a confirmation streak threshold and leaving requires
+//!   a failure streak threshold — and the decision is advisory only (affects
+//!   new streams), asserting nothing about in-flight migrations;
+//! - **Probe traffic accounted separately**: each job record carries its
+//!   probe byte count independently, split from business metering (shown in
+//!   separate snapshot fields).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 稳定原因码：服务未登记（探测范围闭合——登记表之外不可探测）
+/// Stable reason code: service not registered (probe scope is closed —
+/// nothing outside the registry can be probed)
 pub const CODE_STREAMING_SERVICE_UNKNOWN: &str = "streaming.service.unknown";
-/// 稳定原因码：同（服务，出口）作业已在运行（重复提交显式拒绝）
+/// Stable reason code: a (service, egress) job is already running (duplicate
+/// submission explicitly rejected)
 pub const CODE_STREAMING_PROBE_RUNNING: &str = "streaming.probe.running";
-/// 稳定原因码：并发作业配额已满
+/// Stable reason code: the concurrent job quota is full
 pub const CODE_STREAMING_QUOTA_EXCEEDED: &str = "streaming.limit.quota";
-/// 稳定原因码：作业 ID 未知（完成/取消回报的显式缺席）
+/// Stable reason code: unknown job ID (explicit absence on completion /
+/// cancellation reports)
 pub const CODE_STREAMING_JOB_UNKNOWN: &str = "streaming.job.unknown";
 
-/// 单条流媒体探测结论（分类器产出；缓存以它为事实源）
+/// A single streaming probe verdict (classifier output; the cache treats it as
+/// the source of truth)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeVerdict {
-    /// 可用：200 且播放判据标记命中且无阻断证据；region = 服务响应披露
-    /// 的地区线索（None = 响应未披露——不猜）
+    /// Available: 200 with a playback marker hit and no blocking evidence;
+    /// region = the region hint disclosed by the service response (None = the
+    /// response did not disclose one — no guessing)
     Available { region: Option<String> },
-    /// 受限：有播放阻断证据（代理/VPN 判定、DRM、区域限制文案、403/451）
+    /// Restricted: playback-blocking evidence present (proxy/VPN verdict,
+    /// DRM, region-restriction text, 403/451)
     Restricted { reason: String },
-    /// 未知：证据不足（典型：200 但既无判据也无阻断——HTTP 200 不等于
-    /// 播放）
+    /// Unknown: insufficient evidence (typically 200 with neither criteria
+    /// markers nor blocking evidence — HTTP 200 does not mean playback)
     Unknown,
-    /// 检测失败：网络/超时/5xx——非服务侧可用性证据，不得解读为受限
+    /// Probe failed: network/timeout/5xx — not service-side availability
+    /// evidence and must not be read as restricted
     Failed { code: String },
 }
 
-/// 执行器回报的原始证据（分类器唯一输入；字段全部来自真响应，无推断值）
+/// Raw evidence reported by the executor (the classifier's only input; all
+/// fields come from real responses, no inferred values)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeEvidence {
-    /// HTTP 状态码（None = 连接/超时层失败）
+    /// HTTP status code (None = connection/timeout-level failure)
     pub http_status: Option<u16>,
-    /// 响应中命中的播放判据标记（服务登记表 expect_markers 的子集）
+    /// Playback criterion markers hit in the response (a subset of the
+    /// service registry's expect_markers)
     pub markers_hit: Vec<String>,
-    /// 响应披露的地区线索（执行器按服务规则抽取——真服务规则归机批次）
+    /// Region hint disclosed by the response (extracted by the executor per
+    /// service rules — real-service rules belong to the machine batch)
     pub region_hint: Option<String>,
-    /// 播放阻断证据（代理/VPN 判定、DRM、区域限制文案命中）
+    /// Playback-blocking evidence (proxy/VPN verdict, DRM, region-restriction
+    /// text hit)
     pub block_indicators: Vec<String>,
 }
 
-/// 结果分类（验收「HTTP200 不等于播放」的结构性落点）
+/// Result classification (the structural landing for "HTTP 200 ≠ playback")
 pub fn classify(evidence: &ProbeEvidence, expect_markers: &[String]) -> ProbeVerdict {
     let Some(status) = evidence.http_status else {
         return ProbeVerdict::Failed {
             code: "streaming.exec.no_response".into(),
         };
     };
-    // 阻断证据优先于判据：200 + 判据命中但带阻断 = 受限（不可用冒充不得）
+    // Blocking evidence outranks criteria: 200 + marker hit + blocking =
+    // restricted (must not masquerade as available)
     if !evidence.block_indicators.is_empty() {
         return ProbeVerdict::Restricted {
             reason: evidence.block_indicators.join(","),
@@ -106,38 +134,43 @@ pub fn classify(evidence: &ProbeEvidence, expect_markers: &[String]) -> ProbeVer
             region: evidence.region_hint.clone(),
         };
     }
-    // 200 裸态（无判据无阻断）与其余状态码：证据不足即未知，不猜
+    // Bare 200 (no criteria, no blocking) and all other status codes:
+    // insufficient evidence means unknown, no guessing
     ProbeVerdict::Unknown
 }
 
-/// 缓存视角的七态（验收「未检测/未知/受限/失败/过期分开」）
+/// The four states from the cache's perspective (acceptance: untested /
+/// running / fresh / expired kept distinct)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamingStatus {
-    /// 未检测：无缓存条目且无在跑作业
+    /// Untested: no cache entry and no running job
     Untested,
-    /// 检测中：作业在跑（此前结果如有则被作业覆盖展示——重探期间不冒充
-    /// 旧值新鲜）
+    /// Running: a job is in flight (any previous result is covered by the job
+    /// in the display — re-probing must not present the stale value as fresh)
     Running,
-    /// 有新鲜结论（TTL 内）
+    /// Fresh verdict (within TTL)
     Fresh(ProbeVerdict),
-    /// 过期：有历史结论但 TTL 已过界（与失败分开——不是探测失败，是
-    /// 证据老化）
+    /// Expired: a historical verdict exists but the TTL has passed (distinct
+    /// from failure — not a probe failure, just evidence aging)
     Expired,
 }
 
-/// 服务登记表条目（闭合登记——探测范围只来自操作员声明；**无凭据
-/// 字段**：构造上不可能携带账号/证书证据）
+/// Service registry entry (closed registry — probe scope comes only from
+/// operator declaration; **no credential fields**: structurally incapable of
+/// carrying account/certificate evidence)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamingService {
-    /// 服务名（登记键）
+    /// Service name (registry key)
     pub name: String,
-    /// 检测端点（选定出口的 HTTP GET 目标）
+    /// Check endpoints (HTTP GET targets through the chosen egress)
     pub check_urls: Vec<String>,
-    /// 播放判据标记（响应中出现即视为播放证据）
+    /// Playback criterion markers (presence in the response counts as
+    /// playback evidence)
     pub expect_markers: Vec<String>,
 }
 
-/// 缓存条目：结论 + 探测时刻 + 独立计量的探测字节（检测流量单计）
+/// Cache entry: verdict + probe time + independently accounted probe bytes
+/// (probe traffic kept separate)
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheEntry {
     verdict: ProbeVerdict,
@@ -146,7 +179,7 @@ struct CacheEntry {
     probe_bytes_down: u64,
 }
 
-/// 在跑作业记录（取消与快照观察面）
+/// Running job record (cancellation and snapshot observation surface)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningJob {
     pub job_id: u64,
@@ -154,24 +187,27 @@ pub struct RunningJob {
     pub exit: String,
 }
 
-/// 流媒体探测决策服务：闭合服务登记 + (服务, 出口) 缓存 + 作业配额
-/// 与取消。同步决策面；出口拨号执行器（`rillane-platform::streaming_exec`）
-/// 完成后经 [`StreamingProbeService::complete`] 进分类与缓存。
+/// Streaming probe decision service: closed service registry + (service,
+/// egress) cache + job quota and cancellation. A synchronous decision surface;
+/// the egress-dial executor (`rillane-platform::streaming_exec`) feeds results
+/// into classification and caching via [`StreamingProbeService::complete`].
 pub struct StreamingProbeService {
     services: BTreeMap<String, StreamingService>,
     results: BTreeMap<(String, String), CacheEntry>,
     running: BTreeMap<u64, RunningJob>,
-    /// 并发作业配额（验收「取消配额」；探测字节预算归底层 ProbeService
-    /// 字节面，本层只管作业数）
+    /// Concurrent job quota (acceptance: cancellation + quota; the probe byte
+    /// budget belongs to the underlying ProbeService byte surface — this layer
+    /// only counts jobs)
     max_active: usize,
-    /// 结果 TTL
+    /// Result TTL
     ttl: Duration,
     next_job_id: AtomicU64,
     now_unix_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl StreamingProbeService {
-    /// 空服务（时钟取真系统钟；测试用 [`with_now`](Self::with_now) 注入）
+    /// Empty service set (clock defaults to the real system clock; tests
+    /// inject via [`with_now`](Self::with_now))
     pub fn new(services: Vec<StreamingService>, max_active: usize, ttl: Duration) -> Self {
         Self {
             services: services.into_iter().map(|s| (s.name.clone(), s)).collect(),
@@ -189,18 +225,19 @@ impl StreamingProbeService {
         }
     }
 
-    /// 注入时钟（测试用）
+    /// Inject a clock (for tests)
     pub fn with_now(mut self, now: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.now_unix_ms = now;
         self
     }
 
-    /// 登记服务校验（提交入口的范围闭合面）
+    /// Check whether a service is registered (the scope-closure face of the
+    /// submission entry)
     pub fn service_registered(&self, name: &str) -> bool {
         self.services.contains_key(name)
     }
 
-    /// 服务判据标记（分类用）
+    /// Service criterion markers (for classification)
     pub fn expect_markers(&self, name: &str) -> Vec<String> {
         self.services
             .get(name)
@@ -208,7 +245,8 @@ impl StreamingProbeService {
             .unwrap_or_default()
     }
 
-    /// 服务检测端点（执行器按序拨号——首个取得 HTTP 响应者为准）
+    /// Service check endpoints (the executor dials in order — the first to
+    /// obtain an HTTP response wins)
     pub fn check_urls(&self, name: &str) -> Vec<String> {
         self.services
             .get(name)
@@ -216,8 +254,9 @@ impl StreamingProbeService {
             .unwrap_or_default()
     }
 
-    /// 提交探测作业：服务必须登记、同（服务,出口）不得重复在跑、并发
-    /// 配额内。返回作业 ID。
+    /// Submit a probe job: the service must be registered, the same
+    /// (service, egress) pair must not already be running, and the concurrent
+    /// quota must have room. Returns the job ID.
     pub fn submit(&mut self, service: &str, exit: &str) -> Result<u64, String> {
         if !self.service_registered(service) {
             return Err(CODE_STREAMING_SERVICE_UNKNOWN.into());
@@ -244,8 +283,9 @@ impl StreamingProbeService {
         Ok(job_id)
     }
 
-    /// 执行器完成回报：分类 + 入缓存 + 探测字节单计入账。未知作业
-    /// 显式拒绝（不冒充完成）。
+    /// Executor completion report: classify + insert into the cache +
+    /// independently account the probe bytes. Unknown jobs are explicitly
+    /// rejected (never impersonating completion).
     pub fn complete(
         &mut self,
         job_id: u64,
@@ -269,14 +309,16 @@ impl StreamingProbeService {
         Ok(verdict)
     }
 
-    /// 取消在跑作业（验收「取消」）：作业移除，既有缓存条目原样保留
-    /// （取消不是失败——不伪造 Failed 结论）。未知 ID 返回 false。
+    /// Cancel a running job (acceptance: "cancellation"): the job is removed
+    /// and any existing cache entry is kept as-is (cancellation is not a
+    /// failure — never fabricates a Failed verdict). Unknown IDs return false.
     pub fn cancel(&mut self, job_id: u64) -> bool {
         self.running.remove(&job_id).is_some()
     }
 
-    /// 查询（服务, 出口）现状：未检测/检测中/新鲜/过期四态显式。取消
-    /// 后回到既有缓存状态（取消不产结论）。
+    /// Query the current state of (service, egress): untested / running /
+    /// fresh / expired are explicit. After cancellation it falls back to the
+    /// existing cache state (cancellation produces no verdict).
     pub fn status(&self, service: &str, exit: &str) -> StreamingStatus {
         if self
             .running
@@ -296,13 +338,14 @@ impl StreamingProbeService {
         }
     }
 
-    /// 在跑作业快照（取消/观察面）
+    /// Snapshot of running jobs (cancellation/observation surface)
     pub fn running_jobs(&self) -> Vec<RunningJob> {
         self.running.values().cloned().collect()
     }
 
-    /// 独立探测流量入账快照（验收「检测流量单计」）：(服务, 出口) →
-    /// (上行字节, 下行字节)；与业务计量分账，绝不并入。
+    /// Independent probe-traffic accounting snapshot (acceptance: probe
+    /// traffic accounted separately): (service, egress) → (uplink bytes,
+    /// downlink bytes); split from business metering, never merged.
     pub fn probe_bytes(&self, service: &str, exit: &str) -> Option<(u64, u64)> {
         self.results
             .get(&(service.to_string(), exit.to_string()))
@@ -310,27 +353,32 @@ impl StreamingProbeService {
     }
 }
 
-/// 自动选组迟滞决策（验收「自动选组需显式启用与迟滞」）
+/// Auto-switch hysteresis decision (acceptance: auto-switch requires explicit
+/// enabling and hysteresis)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoSwitchPolicy {
-    /// 显式启用门：false（缺省）时决策恒 Stay——自动选组默认关死
+    /// Explicit enable gate: when false (the default) the decision is always
+    /// Stay — auto-switching is hard-off by default
     pub enabled: bool,
-    /// 切换迟滞：连续 N 次「可用」确认才建议切换
+    /// Switch hysteresis: N consecutive "available" confirmations before a
+    /// switch is suggested
     pub confirmations_needed: u32,
-    /// 退出迟滞：连续 M 次「不可用」（受限/未知/失败）才建议切走
+    /// Leave hysteresis: M consecutive "unavailable" (restricted/unknown/
+    /// failed) results before a leave is suggested
     pub failures_needed: u32,
 }
 
-/// 迟滞建议（**建议面**——只影响新流的路由选择，不断言存量流无逢迁移）
+/// Hysteresis suggestion (**advisory only** — influences routing choices for
+/// new streams, asserting nothing about in-flight migration of existing ones)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchDecision {
-    /// 维持现状（含：未启用/阈值未到）
+    /// Keep the status quo (covers: not enabled / threshold not reached)
     Stay,
-    /// 建议切换到该出口（新流生效）
+    /// Suggest switching to this egress (takes effect on new streams)
     SwitchTo(String),
 }
 
-/// 迟滞计数状态（逐出口独立维护）
+/// Hysteresis counting state (maintained independently per egress)
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AutoSwitchState {
     consecutive_available: u32,
@@ -338,7 +386,8 @@ pub struct AutoSwitchState {
 }
 
 impl AutoSwitchPolicy {
-    /// 建议门（enabled=false 时连参数都不该被装配读取——恒 Stay）
+    /// Suggestion gate (when enabled=false, the assembly should not even read
+    /// the parameters — always Stay)
     pub fn decide(&self, state: &mut AutoSwitchState, verdict: &ProbeVerdict) -> SwitchDecision {
         if !self.enabled {
             return SwitchDecision::Stay;
@@ -359,7 +408,8 @@ impl AutoSwitchPolicy {
                 state.consecutive_unavailable += 1;
                 state.consecutive_available = 0;
                 if state.consecutive_unavailable >= self.failures_needed {
-                    // 切走的目标由路由面按优先序定——本层只表达「该走」
+                    // The leave target is chosen by the routing surface by
+                    // priority — this layer only expresses "should leave"
                     SwitchDecision::SwitchTo(String::new())
                 } else {
                     SwitchDecision::Stay
@@ -401,12 +451,13 @@ mod tests {
         s
     }
 
-    // ---- 分类器：HTTP 200 不等于播放 ----
+    // ---- Classifier: HTTP 200 does not mean playback ----
 
     #[test]
     fn streaming_classifier_never_treats_bare_200_as_available() {
         let markers = vec!["playable".to_string()];
-        // 200 + 判据命中 → 可用（地区来自披露线索，不猜）
+        // 200 + marker hit → available (region from the disclosed hint, no
+        // guessing)
         assert_eq!(
             classify(
                 &ProbeEvidence {
@@ -421,7 +472,8 @@ mod tests {
                 region: Some("us-east".into())
             }
         );
-        // 200 裸态（无判据无阻断）→ 未知——HTTP 200 结构上不等播放
+        // Bare 200 (no criteria, no blocking) → unknown — HTTP 200 is
+        // structurally not playback
         assert_eq!(
             classify(
                 &ProbeEvidence {
@@ -432,7 +484,8 @@ mod tests {
             ),
             ProbeVerdict::Unknown
         );
-        // 200 + 判据命中但带阻断证据 → 受限（阻断优先于判据，可用不冒充）
+        // 200 + marker hit + blocking evidence → restricted (blocking
+        // outranks criteria, never masquerading as available)
         assert!(matches!(
             classify(
                 &ProbeEvidence {
@@ -445,7 +498,8 @@ mod tests {
             ),
             ProbeVerdict::Restricted { .. }
         ));
-        // 403/451 无判据 → 受限（地区/法律阻断）；5xx → 失败；无响应 → 失败
+        // 403/451 with no markers → restricted (region/legal blocking); 5xx
+        // → failed; no response → failed
         assert!(matches!(
             classify(
                 &ProbeEvidence {
@@ -472,27 +526,28 @@ mod tests {
         ));
     }
 
-    // ---- 作业生命周期：未检测/检测中/新鲜/过期/取消分开 ----
+    // ---- Job lifecycle: untested / running / fresh / expired / cancelled
+    // kept distinct ----
 
     #[test]
     fn streaming_status_lifecycle_states_are_distinct() {
         let mut s = make_service();
-        // 未检测
+        // Untested
         assert_eq!(s.status("svc-a", "exit-1"), StreamingStatus::Untested);
-        // 未登记服务提交拒绝（范围闭合）
+        // Unregistered service submission rejected (scope closed)
         assert_eq!(
             s.submit("no-such", "exit-1").unwrap_err(),
             CODE_STREAMING_SERVICE_UNKNOWN
         );
-        // 提交 → 检测中
+        // Submit → running
         let job = s.submit("svc-a", "exit-1").unwrap();
         assert_eq!(s.status("svc-a", "exit-1"), StreamingStatus::Running);
-        // 重复提交同 (服务,出口) 拒绝
+        // Duplicate submission of the same (service, egress) rejected
         assert_eq!(
             s.submit("svc-a", "exit-1").unwrap_err(),
             CODE_STREAMING_PROBE_RUNNING
         );
-        // 完成 → 新鲜结论 + 探测字节单计入账
+        // Complete → fresh verdict + probe bytes accounted separately
         let v = s
             .complete(
                 job,
@@ -512,7 +567,7 @@ mod tests {
             StreamingStatus::Fresh(ProbeVerdict::Available { region: None })
         );
         assert_eq!(s.probe_bytes("svc-a", "exit-1"), Some((512, 4096)));
-        // 未知作业回报显式拒绝
+        // Unknown job report explicitly rejected
         assert_eq!(
             s.complete(job, &ProbeEvidence::default(), 0, 0)
                 .unwrap_err(),
@@ -541,17 +596,21 @@ mod tests {
             StreamingStatus::Fresh(_)
         ));
 
-        // TTL 过界 → 过期（不是失败——证据老化单独成态）：换新注入钟
-        // 并推到 TTL 之外
+        // Past TTL → expired (not failure — evidence aging is its own state):
+        // install a fresh injected clock and push beyond the TTL
         let (now, c) = fixed_now(1_000_000);
         s = s.with_now(now);
         c.store(1_000_000 + 3_600_000 + 1, Ordering::SeqCst);
         assert_eq!(s.status("svc-b", "exit-2"), StreamingStatus::Expired);
 
-        // 取消：作业消失、旧缓存原样（取消不是失败）
+        // Cancellation: the job disappears, the old cache stays intact
+        // (cancellation is not failure)
         let job2 = s.submit("svc-b", "exit-2").unwrap();
         assert!(s.cancel(job2));
-        assert!(!s.cancel(job2), "重复取消显式 false");
+        assert!(
+            !s.cancel(job2),
+            "duplicate cancellation is explicitly false"
+        );
         assert_eq!(s.status("svc-b", "exit-2"), StreamingStatus::Expired);
         assert!(s.running_jobs().is_empty());
     }
@@ -561,17 +620,18 @@ mod tests {
         let mut s = make_service(); // max_active = 2
         let j1 = s.submit("svc-a", "exit-1").unwrap();
         let j2 = s.submit("svc-a", "exit-2").unwrap();
-        // 配额满
+        // Quota full
         assert_eq!(
             s.submit("svc-b", "exit-3").unwrap_err(),
             CODE_STREAMING_QUOTA_EXCEEDED
         );
-        // 取消释放配额
+        // Cancellation frees quota
         assert!(s.cancel(j2));
         let j3 = s.submit("svc-b", "exit-3").unwrap();
         assert_eq!(s.running_jobs().len(), 2);
 
-        // 同服务双出口缓存独立（选定出口各自成键）
+        // Same service, two egresses: caches independent (each chosen egress
+        // is its own key)
         s.complete(
             j1,
             &ProbeEvidence {
@@ -604,11 +664,12 @@ mod tests {
             s.status("svc-b", "exit-3"),
             StreamingStatus::Fresh(ProbeVerdict::Restricted { .. })
         ));
-        // 出口键不串扰：svc-a 的 exit-2 仍无结论
+        // Egress keys do not cross-contaminate: svc-a's exit-2 still has no
+        // verdict
         assert_eq!(s.status("svc-a", "exit-2"), StreamingStatus::Untested);
     }
 
-    // ---- 自动选组：显式启用 + 迟滞 ----
+    // ---- Auto-switch: explicit enabling + hysteresis ----
 
     #[test]
     fn streaming_auto_switch_disabled_is_hard_off() {
@@ -618,7 +679,7 @@ mod tests {
             failures_needed: 1,
         };
         let mut st = AutoSwitchState::default();
-        // 门关死：无论结论多好都 Stay
+        // Gate hard-off: Stay no matter how good the verdict
         for _ in 0..5 {
             assert_eq!(
                 policy.decide(&mut st, &ProbeVerdict::Available { region: None }),
@@ -626,7 +687,7 @@ mod tests {
             );
         }
         policy.enabled = true;
-        // 启用后阈值 1：一次可用即建议切换
+        // With threshold 1 after enabling: one available suggests a switch
         assert_eq!(
             policy.decide(&mut st, &ProbeVerdict::Available { region: None }),
             SwitchDecision::SwitchTo("probe-selected".into())
@@ -641,19 +702,20 @@ mod tests {
             failures_needed: 2,
         };
         let mut st = AutoSwitchState::default();
-        // 可用 ×2 不够（迟滞）
+        // Available ×2 is not enough (hysteresis)
         for _ in 0..2 {
             assert_eq!(
                 policy.decide(&mut st, &ProbeVerdict::Available { region: None }),
                 SwitchDecision::Stay
             );
         }
-        // 第 3 次确认 → 建议切换（新流生效）
+        // 3rd confirmation → switch suggested (effective on new streams)
         assert_eq!(
             policy.decide(&mut st, &ProbeVerdict::Available { region: None }),
             SwitchDecision::SwitchTo("probe-selected".into())
         );
-        // 一次失败重置连续确认；再两次失败（阈值 2）→ 建议切走
+        // One failure resets the confirmation streak; two more failures
+        // (threshold 2) → leave suggested
         assert_eq!(
             policy.decide(&mut st, &ProbeVerdict::Failed { code: "x".into() }),
             SwitchDecision::Stay
@@ -666,9 +728,9 @@ mod tests {
                 }
             ),
             SwitchDecision::SwitchTo(String::new()),
-            "连续失败达阈值 → 建议切走（目标由路由面定）"
+            "failure streak reaching the threshold → leave suggested (target chosen by the routing surface)"
         );
-        // 未知也算不可用方向
+        // Unknown also counts toward the unavailable direction
         let mut st2 = AutoSwitchState::default();
         assert_eq!(
             policy.decide(&mut st2, &ProbeVerdict::Unknown),

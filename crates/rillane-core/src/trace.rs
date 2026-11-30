@@ -1,56 +1,66 @@
-//! 诊断与事件 Schema（RIL-051，debug-and-mcp.md §3.2/§8）：真实连接轨迹
-//! 的类型化契约——`FlowTrace`（每 TCP 会话/UDP association 一条）+
-//! `TraceEvent`（序号/单调时间/墙钟/代际/原因码/证据类型）。
+//! Diagnostics and event schema (RIL-051, debug-and-mcp.md §3.2/§8): the
+//! typed contract for real connection traces — one [`FlowTrace`] per TCP
+//! session / UDP association, plus [`TraceEvent`] (sequence / monotonic time /
+//! wall clock / generation / reason code / evidence type).
 //!
-//! 验收口径落点：
-//! - **四种证据互不混淆**：事件逐条携带 [`crate::outbound::EvidenceKind`]
-//!   （预测/观测/推断/未知），每变体机器口径恒定且两两不同，不存在
-//!   "未知当观测"；
-//! - **schema 版本与兼容规则明确**：当前版本 [`TRACE_SCHEMA_VERSION`]，
-//!   兼容规则只有一条——主版本一致才可读（更高/更低主版本按
-//!   [`CODE_TRACE_SCHEMA_UNSUPPORTED`] 拒绝，静默降级会混淆语义）；
-//!   同主版本内新增字段视为可容忍演进，读取方不得因未知字段失败
-//!   （与 RIL-026 质量样本同口径：schema 即字段面 + 机器码，JSON 形态
-//!   在查询服务 RIL-055 冻结）；
-//! - **ID 三件套**：`flow_id`（每会话/关联稳定）、`attempt_id`（每次
-//!   拨号）、generation（计划代际）全部显式字段，不靠聚合键反推；
-//! - **时间成对**：单调时钟（耗时计算）与墙钟（跨进程对齐）逐事件
-//!   携带，由调用方注入（本模块不依赖时钟）；
-//! - **终态冻结**：关闭/失败事件经 [`FlowTrace::close`] 写入后轨迹不可
-//!   再追加——关闭后的轨迹是冻结事实；读取方校验
-//!   （[`FlowTrace::validate`]）钉住序号连续与非终态关闭；
-//! - **采集边界在类型上预备**：`detail` 必须已脱敏（与 RIL-097
-//!   `OpenError::context` 同纪律），载荷/HTTP 内容不在 schema 里——
-//!   没有字段可填就没有东西可泄（RIL-052 采集器/RIL-057 脱敏视图
-//!   在此契约上继续收窄）。
+//! Acceptance requirements:
+//! - **Four evidence kinds never conflated**: each event carries a
+//!   [`crate::outbound::EvidenceKind`] (predicted/observed/inferred/unknown);
+//!   each variant has a distinct, constant machine code — no "unknown treated
+//!   as observed";
+//! - **Schema version and compatibility rules are explicit**: current version
+//!   [`TRACE_SCHEMA_VERSION`], with exactly one compatibility rule — only equal
+//!   major versions are readable (higher/lower major versions are rejected via
+//!   [`CODE_TRACE_SCHEMA_UNSUPPORTED`]; silent downgrade would confuse
+//!   semantics). Fields added within the same major version count as tolerable
+//!   evolution; readers must not fail on unknown fields (same convention as
+//!   RIL-026 quality samples: schema = field surface + machine codes, JSON
+//!   shape frozen in the RIL-055 query service);
+//! - **ID trio**: `flow_id` (stable per session/association), `attempt_id`
+//!   (per dial attempt), and generation (plan generation) are all explicit
+//!   fields, never inferred from aggregate keys;
+//! - **Time in pairs**: each event carries both the monotonic clock (for
+//!   duration calculations) and wall clock (for cross-process alignment),
+//!   injected by the caller (this module does not depend on a clock);
+//! - **Terminal state frozen**: once a close/failure event is written via
+//!   [`FlowTrace::close`], no further events can be appended — a closed trace
+//!   is a frozen fact. Reader validation ([`FlowTrace::validate`]) enforces
+//!   contiguous sequence numbers and terminal close;
+//! - **Collection boundary prepared at the type level**: `detail` must already
+//!   be redacted (same discipline as RIL-097 `OpenError::context`); payload and
+//!   HTTP content are not in the schema — no field to fill means nothing to
+//!   leak (RIL-052 collector / RIL-057 redacted view continue to narrow this
+//!   contract).
 
 use std::fmt;
 
 use crate::outbound::EvidenceKind;
 
-/// Schema 版本（读取兼容规则：主版本一致才可读）
+/// Schema version (read compatibility: only equal major versions are readable)
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
 
-/// 稳定原因码：轨迹 schema 主版本不受支持（读取方拒绝）
+/// Stable reason code: trace schema major version unsupported (reader rejects)
 pub const CODE_TRACE_SCHEMA_UNSUPPORTED: &str = "trace.schema.unsupported";
-/// 稳定原因码：flow_id/代际空白
+/// Stable reason code: blank flow_id/generation
 pub const CODE_TRACE_FLOW_ID_INVALID: &str = "trace.flow_id.invalid";
-/// 稳定原因码：事件序号断裂或非终态关闭（校验失败）
+/// Stable reason code: broken event sequence or non-terminal close (validation
+/// failure)
 pub const CODE_TRACE_SEQ_BROKEN: &str = "trace.seq.broken";
-/// 稳定原因码：已关闭轨迹继续追加事件
+/// Stable reason code: event appended to an already closed trace
 pub const CODE_TRACE_CLOSED: &str = "trace.closed";
 
-/// 事件采集路径层（TCP 会话与 UDP association 起止语义在类型上分侧）
+/// Event collection path layer (TCP session and UDP association start/end
+/// semantics are split at the type level)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowOrigin {
-    /// TCP 流会话
+    /// TCP stream session
     Stream,
-    /// UDP 数据报关联
+    /// UDP datagram association
     Association,
 }
 
 impl FlowOrigin {
-    /// 机器口径（恒定字符串）
+    /// Machine code (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             FlowOrigin::Stream => "stream",
@@ -59,34 +69,39 @@ impl FlowOrigin {
     }
 }
 
-/// 事件阶段：接管 → 身份 → DNS/嗅探 → 规则 → 计划 → 拨号尝试 →
-/// 实际出口 → 传输统计 → 关闭/失败（debug-and-mcp.md §3.2 顺序）
+/// Event stage: takeover → identity → DNS/sniff → rule → plan → dial attempt →
+/// actual egress → transfer stats → close/failure (debug-and-mcp.md §3.2 order)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceStage {
-    /// 接管（TUN/代理入口开始观察到该流）
+    /// Takeover (TUN/proxy ingress starts observing this flow)
     Takeover,
-    /// 上下文/本机身份（进程归因等；平台不支持时为 Unknown 证据）
+    /// Context/local identity (process attribution, etc.; Unknown evidence
+    /// when the platform cannot provide it)
     Identity,
-    /// DNS 解析或缓存命中
+    /// DNS resolution or cache hit
     Dns,
-    /// 目标嗅探（与 DNS 分列：来源不同不能混写）
+    /// Target sniffing (separate from DNS: different origins must not be
+    /// conflated)
     Sniff,
-    /// 规则/场景求值
+    /// Rule/scenario evaluation
     Rule,
-    /// RoutePlan 形成（计划出口——预测证据）
+    /// RoutePlan formed (planned egress — predicted evidence)
     Plan,
-    /// 候选/拨号尝试（必须携带 [`TraceEvent::attempt`]）
+    /// Candidate/dial attempt (must carry [`TraceEvent::attempt`])
     Attempt,
-    /// 实际出口（选中 ≠ 连通；连通 ≠ 远端应用成功）
+    /// Actual egress (selected ≠ connected; connected ≠ remote application
+    /// success)
     Egress,
-    /// 传输统计（字节数/阶段耗时；无测量证据的阶段不造数）
+    /// Transfer stats (bytes/stage durations; no fabricated evidence for
+    /// stages without measurements)
     Transfer,
-    /// 关闭/失败（原因码区分正常关闭与失败；终态）
+    /// Close/failure (reason code distinguishes normal close from failure;
+    /// terminal)
     Close,
 }
 
 impl TraceStage {
-    /// 机器口径（恒定字符串）
+    /// Machine code (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             TraceStage::Takeover => "takeover",
@@ -103,13 +118,15 @@ impl TraceStage {
     }
 }
 
-/// 稳定流 ID：每 TCP 会话/UDP association 一个（不能把入口/出口聚合键
-/// 当真实 flow ID——RIL-055 的查询契约以此为锚）
+/// Stable flow ID: one per TCP session/UDP association (an ingress/egress
+/// aggregate key must not be used as a real flow ID — the RIL-055 query
+/// contract is anchored on this)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FlowId(String);
 
 impl FlowId {
-    /// 构造（空白拒绝——诊断必须能定位会话）
+    /// Construct (blank rejected — diagnostics must be able to locate a
+    /// session)
     pub fn new(id: impl Into<String>) -> Result<Self, TraceError> {
         let id = id.into();
         if id.trim().is_empty() {
@@ -118,7 +135,7 @@ impl FlowId {
         Ok(FlowId(id))
     }
 
-    /// 机器口径
+    /// Machine code
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -130,53 +147,58 @@ impl fmt::Display for FlowId {
     }
 }
 
-/// 拨号尝试 ID：同会话内 A 失败后 B 重试时递增（与 RIL-097
-/// `OpenContext::attempt_id` 同源口径）
+/// Dial attempt ID: increments within a session when B retries after A fails
+/// (same convention as RIL-097 `OpenContext::attempt_id`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttemptId(pub u32);
 
-/// 单条轨迹事件：序号、单调时间、墙钟、原因码与证据类型逐条携带
-/// （debug-and-mcp.md §3.2）。`detail` 必须已脱敏。
+/// A single trace event: carries sequence, monotonic time, wall clock, reason
+/// code, and evidence type per event (debug-and-mcp.md §3.2). `detail` must
+/// already be redacted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEvent {
-    /// 会话内单调递增序号（从 0 连续，不跳不重——校验在
-    /// [`FlowTrace::validate`]）
+    /// Monotonically increasing sequence within a session (contiguous from 0,
+    /// no gaps or duplicates — validated in [`FlowTrace::validate`])
     pub seq: u64,
-    /// 事件阶段
+    /// Event stage
     pub stage: TraceStage,
-    /// 拨号尝试 ID（仅 [`TraceStage::Attempt`] 事件携带）
+    /// Dial attempt ID (only [`TraceStage::Attempt`] events carry this)
     pub attempt: Option<AttemptId>,
-    /// 稳定原因码（机器判定，不靠文案匹配）
+    /// Stable reason code (machine-determined, not matched against message
+    /// text)
     pub code: &'static str,
-    /// 证据类型（预测/观测/推断/未知互不混淆）
+    /// Evidence type (predicted/observed/inferred/unknown never conflated)
     pub evidence: EvidenceKind,
-    /// 单调时钟（毫秒；耗时计算用）
+    /// Monotonic clock (milliseconds; for duration calculations)
     pub monotonic_ms: u64,
-    /// 墙钟（毫秒时间戳；跨进程对齐用）
+    /// Wall clock (millisecond timestamp; for cross-process alignment)
     pub wall_ms: u64,
-    /// 已脱敏的人读上下文（载荷/HTTP 内容不在 schema 中）
+    /// Redacted human-readable context (payload/HTTP content not in schema)
     pub detail: String,
 }
 
-/// 一条真实连接轨迹：稳定 flow ID + 起止语义 + 代际 + 事件序列。
-/// 追加经 [`FlowTrace::push`]（自动分配连续序号），终态经
-/// [`FlowTrace::close`]（之后不可再追加——关闭后的轨迹是冻结事实）。
+/// One real connection trace: stable flow ID + start/end semantics +
+/// generation + event sequence. Events are appended via [`FlowTrace::push`]
+/// (auto-assigns contiguous sequence numbers); the terminal state is written
+/// via [`FlowTrace::close`] (after which no further appends are allowed — a
+/// closed trace is a frozen fact).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowTrace {
-    /// 稳定流 ID
+    /// Stable flow ID
     pub flow: FlowId,
-    /// 流/关联起止语义
+    /// Flow/association start/end semantics
     pub origin: FlowOrigin,
-    /// 计划代际 ID（RIL-006；事件不再逐条重复代际）
+    /// Planned generation ID (RIL-006; events no longer repeat the generation)
     pub generation: String,
-    /// 事件序列
+    /// Event sequence
     pub events: Vec<TraceEvent>,
-    /// 是否已到终态（关闭/失败事件已写入）
+    /// Whether the terminal state has been reached (close/failure event written)
     pub closed: bool,
 }
 
 impl FlowTrace {
-    /// 新建轨迹（空白 flow ID/代际拒绝——诊断必须能定位会话与代际）
+    /// New trace (blank flow ID/generation rejected — diagnostics must be able
+    /// to locate both the session and its generation)
     pub fn new(
         flow: FlowId,
         origin: FlowOrigin,
@@ -195,8 +217,9 @@ impl FlowTrace {
         })
     }
 
-    /// 追加事件：序号由本结构分配（连续递增），已关闭轨迹拒绝追加
-    #[allow(clippy::too_many_arguments)] // 参数即 schema：序号外的每列都必须逐事件显式
+    /// Append an event: sequence assigned by this structure (contiguous
+    /// increment), rejected for a closed trace
+    #[allow(clippy::too_many_arguments)] // The parameters ARE the schema: every column besides seq must be explicit per event
     pub fn push(
         &mut self,
         stage: TraceStage,
@@ -224,8 +247,8 @@ impl FlowTrace {
         Ok(seq)
     }
 
-    /// 追加终态关闭/失败事件并冻结轨迹。此后任何 `push` 报
-    /// [`CODE_TRACE_CLOSED`]。
+    /// Append a terminal close/failure event and freeze the trace. Any later
+    /// `push` reports [`CODE_TRACE_CLOSED`].
     pub fn close(
         &mut self,
         code: &'static str,
@@ -247,8 +270,9 @@ impl FlowTrace {
         Ok(())
     }
 
-    /// 读取方校验：序号从 0 连续、不重复；已关闭轨迹的最后一个事件
-    /// 必须是关闭/失败。跨边界（IPC/持久化）读取都应过这道闸。
+    /// Reader validation: sequences contiguous from 0 and unique; a closed
+    /// trace's last event must be close/failure. Reads across boundaries
+    /// (IPC/persistence) should all pass through this gate.
     pub fn validate(&self) -> Result<(), TraceError> {
         for (idx, event) in self.events.iter().enumerate() {
             if event.seq != idx as u64 {
@@ -262,26 +286,28 @@ impl FlowTrace {
     }
 }
 
-/// Schema 兼容规则：主版本一致才可读。同主版本内的新增字段视为可
-/// 容忍演进（读取方不得因未知字段失败）；更高/更低主版本一律按
-/// [`CODE_TRACE_SCHEMA_UNSUPPORTED`] 拒绝——静默降级会混淆语义。
+/// Schema compatibility rule: only equal major versions are readable. Fields
+/// added within the same major version count as tolerable evolution (readers
+/// must not fail on unknown fields); higher/lower major versions are always
+/// rejected via [`CODE_TRACE_SCHEMA_UNSUPPORTED`] — silent downgrade would
+/// confuse semantics.
 pub fn schema_supported(wire_version: u32) -> bool {
     wire_version == TRACE_SCHEMA_VERSION
 }
 
-/// 轨迹 schema 错误（稳定码 + 已脱敏上下文）
+/// Trace schema error (stable code + redacted context)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceError {
-    /// 失败阶段
+    /// Failure stage
     pub stage: &'static str,
-    /// 稳定原因码
+    /// Stable reason code
     pub code: &'static str,
-    /// 已脱敏的人读上下文
+    /// Redacted human-readable context
     pub context: String,
 }
 
 impl TraceError {
-    /// 构造失败。`context` 必须已脱敏。
+    /// Construct an error. `context` must already be redacted.
     pub fn new(stage: &'static str, code: &'static str, context: impl Into<String>) -> Self {
         TraceError {
             stage,
@@ -290,7 +316,7 @@ impl TraceError {
         }
     }
 
-    /// 稳定原因码
+    /// Stable reason code
     pub fn code(&self) -> &'static str {
         self.code
     }
@@ -334,7 +360,7 @@ impl TraceError {
 mod tests {
     use super::*;
 
-    /// 稳定码与 schema 版本口径
+    /// Stable codes and schema version convention
     #[test]
     fn trace_codes_and_schema_version_are_stable() {
         assert_eq!(TRACE_SCHEMA_VERSION, 1);
@@ -344,15 +370,18 @@ mod tests {
         assert_eq!(CODE_TRACE_CLOSED, "trace.closed");
     }
 
-    /// 兼容规则只有一条：主版本一致才可读
+    /// Exactly one compatibility rule: only equal major versions are readable
     #[test]
     fn schema_compatibility_rule_is_major_exact() {
         assert!(schema_supported(1));
-        assert!(!schema_supported(2), "更高主版本拒绝——静默降级混淆语义");
-        assert!(!schema_supported(0), "更低主版本拒绝");
+        assert!(
+            !schema_supported(2),
+            "higher major version rejected — silent downgrade confuses semantics"
+        );
+        assert!(!schema_supported(0), "lower major version rejected");
     }
 
-    /// flow ID/代际空白拒绝；合法构造放行
+    /// Blank flow ID/generation rejected; valid construction allowed
     #[test]
     fn flow_id_and_generation_reject_blank() {
         assert!(FlowId::new("").is_err());
@@ -368,10 +397,11 @@ mod tests {
         assert_eq!(trace.origin.as_str(), "association");
         assert_eq!(trace.events.len(), 0);
         assert!(!trace.closed);
-        assert!(trace.validate().is_ok(), "空轨迹合法");
+        assert!(trace.validate().is_ok(), "empty trace is valid");
     }
 
-    /// 序号自动分配且连续；关闭事件计入序列并冻结；关闭后追加拒绝
+    /// Sequence assigned automatically and contiguously; close event counts in
+    /// the sequence and freezes the trace; post-close append rejected
     #[test]
     fn push_assigns_contiguous_seq_and_close_freezes() {
         let mut trace =
@@ -432,7 +462,7 @@ mod tests {
             trace.events.last().unwrap().stage,
             TraceStage::Close
         ));
-        assert_eq!(trace.events.len(), 4, "close 事件计入事件序列");
+        assert_eq!(trace.events.len(), 4, "close event counts in the sequence");
         assert!(trace.validate().is_ok());
         let err = trace
             .push(
@@ -449,7 +479,8 @@ mod tests {
         assert_eq!(err.stage, "push");
     }
 
-    /// 校验器抓序号断裂与非终态关闭（跨边界读取的闸）
+    /// Validator catches sequence gaps and non-terminal close (gate for reads
+    /// across boundaries)
     #[test]
     fn validate_catches_seq_gaps_and_bad_close() {
         let mut trace =
@@ -465,7 +496,8 @@ mod tests {
                 "",
             )
             .unwrap();
-        // 手工破坏序号连续性（模拟跨边界损坏）
+        // Manually break sequence contiguity (simulating cross-boundary
+        // corruption)
         trace.events[0].seq = 5;
         let err = trace.validate().unwrap_err();
         assert_eq!(err.code(), CODE_TRACE_SEQ_BROKEN);
@@ -483,17 +515,17 @@ mod tests {
                 "",
             )
             .unwrap();
-        honest.closed = true; // 标记关闭但最后一个事件不是 Close
+        honest.closed = true; // marked closed but last event is not Close
         let err = honest.validate().unwrap_err();
         assert_eq!(
             err.code(),
             CODE_TRACE_SEQ_BROKEN,
-            "关闭轨迹必须以关闭事件收尾"
+            "a closed trace must end with a close event"
         );
     }
 
-    /// 四种证据互不混淆：机器口径恒定且两两不同；阶段机器口径覆盖
-    /// 全部变体
+    /// Four evidence kinds never conflated: constant, pairwise-distinct machine
+    /// codes; stage machine codes cover all variants
     #[test]
     fn evidence_and_stage_machine_codes_cover_all_variants() {
         let kinds = [
@@ -505,7 +537,11 @@ mod tests {
         for (i, (kind, code)) in kinds.iter().enumerate() {
             assert_eq!(kind.as_str(), *code);
             for (_, other) in kinds.iter().skip(i + 1) {
-                assert_ne!(kind.as_str(), *other, "证据口径两两不同");
+                assert_ne!(
+                    kind.as_str(),
+                    *other,
+                    "evidence codes are pairwise distinct"
+                );
             }
         }
 
@@ -526,8 +562,9 @@ mod tests {
         }
     }
 
-    /// "A 失败 B 成功可追踪"的 schema 形状：Attempt 事件携带 attempt_id，
-    /// 计划与执行差异可表达（计划出口 vs 实际出口分属 Plan/Egress 阶段）
+    /// Schema shape for "A fails, B succeeds is traceable": Attempt events
+    /// carry attempt_id, and plan/execution differences are expressible (planned
+    /// egress vs actual egress belong to Plan/Egress stages)
     #[test]
     fn fallback_shape_expressible_in_schema() {
         let mut trace =
@@ -586,10 +623,11 @@ mod tests {
             .iter()
             .filter(|e| e.stage == TraceStage::Attempt)
             .collect();
-        assert_eq!(attempts.len(), 2, "两次拨号尝试各自成事件");
+        assert_eq!(attempts.len(), 2, "each dial attempt is its own event");
         assert_eq!(attempts[0].attempt, Some(AttemptId(0)));
         assert_eq!(attempts[1].attempt, Some(AttemptId(1)));
-        // 计划（预测）与执行（观测）证据类型分立——选中 A ≠ 实际走 A
+        // Plan (predicted) and execution (observed) evidence are separate —
+        // selecting A ≠ actually using A
         let plan = trace
             .events
             .iter()
@@ -602,7 +640,8 @@ mod tests {
             .find(|e| e.stage == TraceStage::Egress)
             .unwrap();
         assert_eq!(egress.evidence, EvidenceKind::Observed);
-        // 耗时可由成对时间计算（单调时钟逐事件携带）
+        // Duration is derivable from paired timestamps (monotonic clock carried
+        // per event)
         assert!(egress.monotonic_ms > plan.monotonic_ms);
     }
 }

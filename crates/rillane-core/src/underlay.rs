@@ -1,22 +1,30 @@
-//! 拨号与传输组合边界（RIL-099 / io-and-accounting.md §1、§4、§7）。
+//! Dialing and transport composition boundary (RIL-099 /
+//! io-and-accounting.md §1, §4, §7).
 //!
-//! 一次合法路径（例：VLESS over WS over TLS）是**协议要求的固定顺序**，
-//! 不是任意 middleware 排列：Dialer 建 TCP → TLS → WS → 协议目标握手 →
-//! 业务通道。本模块冻结三条边界：
+//! One legal path (e.g. VLESS over WS over TLS) is a **protocol-required
+//! fixed order**, not an arbitrary middleware permutation: the dialer opens
+//! TCP -> TLS -> WS -> protocol-target handshake -> business channel. This
+//! module freezes three boundaries:
 //!
-//! - [`UnderlayDialer`] 是**唯一**开 socket 的入口——DNS、接口绑定、
-//!   平台旁路（SO_MARK / VPN protect）都在打开底层 socket 时施加，
-//!   不能等协议包装后补救；传输层与协议类拿到的永远是已连接流，
-//!   结构上无法复制 DNS/旁路逻辑；
-//! - [`TransportStack`] 用**显式语法表**校验 TLS/WS/gRPC/HTTPUpgrade
-//!   的排列：非法排列在装配期拒绝（`underlay.stack.*`），不做拨号期
-//!   才发现的隐式回退；QUIC/WireGuard 是 [`TransportClass::NativeChannel`]
-//!   ——可持有原生资源（QUIC endpoint / 隧道），**不被强制转换**为
-//!   普通字节流 wrapper；
-//! - [`PlatformBypass`] 把旁路做成可注入端口：外部库自建 socket 也须
-//!   能施加平台旁路（`apply_raw` 直达原始句柄）；声明
-//!   [`BypassCapability::CannotInject`] 的组件与「旁路必选」策略组合
-//!   时在装配期明确拒绝（无法注入即无法保证防环）。
+//! - [`UnderlayDialer`] is the **only** entry point that opens a socket —
+//!   DNS, interface binding, and platform bypass (SO_MARK / VPN protect)
+//!   are all applied when the underlying socket is opened, they cannot be
+//!   patched in after protocol wrapping; transport layers and protocol
+//!   classes always receive an already-connected stream and structurally
+//!   cannot duplicate DNS/bypass logic;
+//! - [`TransportStack`] validates TLS/WS/gRPC/HTTPUpgrade permutations with
+//!   an **explicit grammar table**: illegal permutations are rejected at
+//!   assembly time (`underlay.stack.*`), with no implicit fallback
+//!   discovered only at dial time; QUIC/WireGuard are
+//!   [`TransportClass::NativeChannel`] — they may hold native resources
+//!   (QUIC endpoint / tunnel) and are **not forced to convert** into plain
+//!   byte-stream wrappers;
+//! - [`PlatformBypass`] makes bypass an injectable port: sockets opened by
+//!   external libraries must also be able to receive platform bypass
+//!   (`apply_raw` reaches the raw handle); a component declaring
+//!   [`BypassCapability::CannotInject`] combined with a "bypass required"
+//!   policy is explicitly rejected at assembly time (without injection,
+//!   loop prevention cannot be guaranteed).
 
 use std::fmt;
 
@@ -25,70 +33,83 @@ use async_trait::async_trait;
 use crate::outbound::{EvidenceKind, OpenContext, OpenError, OpenStage};
 
 // ---------------------------------------------------------------------------
-// 稳定原因码
+// Stable reason codes
 // ---------------------------------------------------------------------------
 
-/// 传输栈含未知承载名（装配期静态拒绝）
+/// Transport stack contains an unknown carrier name (statically rejected at
+/// assembly time)
 pub const CODE_STACK_UNKNOWN: &str = "underlay.stack.unknown_layer";
-/// 传输栈排列违反协议要求顺序（装配期静态拒绝）
+/// Transport stack permutation violates the protocol-required order
+/// (statically rejected at assembly time)
 pub const CODE_STACK_ORDER: &str = "underlay.stack.bad_order";
-/// 同一承载在栈内重复（装配期静态拒绝）
+/// The same carrier appears twice in the stack (statically rejected at
+/// assembly time)
 pub const CODE_STACK_DUP: &str = "underlay.stack.duplicate_layer";
-/// 原生资源承载（QUIC/WireGuard）被塞进字节流 wrapper 栈
+/// A native-resource carrier (QUIC/WireGuard) was forced into a byte-stream
+/// wrapper stack
 pub const CODE_STACK_NATIVE: &str = "underlay.stack.native";
-/// 栈内声明的承载在装配注册表缺失
+/// A carrier declared in the stack is missing from the assembly registry
 pub const CODE_STACK_UNREGISTERED: &str = "underlay.stack.unregistered";
-/// 组件声明无法注入旁路，与「旁路必选」策略组合（装配期拒绝——
-/// 无法注入即无法保证防环）
+/// A component declares it cannot inject bypass and is combined with a
+/// "bypass required" policy (rejected at assembly — without injection,
+/// loop prevention cannot be guaranteed)
 pub const CODE_BYPASS_UNINJECTABLE: &str = "underlay.bypass.uninjectable";
-/// 拨号目标非法（空主机/超长）
+/// Invalid dial target (empty/oversized host)
 pub const CODE_DIAL_TARGET: &str = "underlay.dial.target_invalid";
 
 // ---------------------------------------------------------------------------
-// 平台旁路
+// Platform bypass
 // ---------------------------------------------------------------------------
 
-/// 原始 socket 句柄（Unix fd / Windows SOCKET）。外部库自建的 socket
-/// 经此句柄交给旁路端口——旁路在 socket 打开时施加，不留包装后补救。
+/// Raw socket handle (Unix fd / Windows SOCKET). Sockets opened by external
+/// libraries are handed to the bypass port through this handle — bypass is
+/// applied when the socket opens, leaving no patch-up after wrapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawSocketHandle(pub i64);
 
-/// 旁路施加结果（诚实口径）：配置了就必须说清发生了什么，
-/// 降级不是成功也不是静默。
+/// Bypass application result (honest accounting): when configured, it must
+/// say exactly what happened — degradation is neither success nor silence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BypassOutcome {
-    /// 已施加（携带旁路机制名，如 `so_mark` / `vpn_protect`）
+    /// Applied (carries the bypass mechanism name, e.g. `so_mark` /
+    /// `vpn_protect`)
     Applied {
-        /// 旁路机制名（稳定口径）
+        /// Bypass mechanism name (stable wording)
         kind: &'static str,
     },
-    /// 未配置旁路（策略允许缺省——零差异语义）
+    /// No bypass configured (policy allows the default — zero-difference
+    /// semantics)
     NotConfigured,
-    /// 配置了但施加失败降级（携带已脱敏原因；行为语义由实现声明，
-    /// 结果必须如实上报——不冒充 Applied）
+    /// Configured but application failed and degraded (carries the redacted
+    /// reason; behavioral semantics are declared by the implementation,
+    /// the result must be reported truthfully — never passed off as Applied)
     Degraded {
-        /// 已脱敏降级原因
+        /// Redacted degradation reason
         reason: String,
     },
 }
 
-/// 旁路注入能力（组件级声明，装配期校验依据）。
+/// Bypass injection capability (declared per component, used for
+/// assembly-time validation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassCapability {
-    /// 不开 socket（纯包装层）——旁路面不适用
+    /// Opens no socket (a pure wrapper layer) — the bypass face does not
+    /// apply
     NotApplicable,
-    /// 自建 socket 且自己施加旁路（标准拨号器）
+    /// Opens its own socket and applies bypass itself (the standard dialer)
     InjectsAtDial,
-    /// 自建 socket 但可接受外部注入（[`PlatformBypass::apply_raw`] 直达
-    /// 原始句柄——外部库适配路径）
+    /// Opens its own socket but accepts external injection
+    /// ([`PlatformBypass::apply_raw`] reaches the raw handle — the path for
+    /// adapting external libraries)
     AcceptsRawInjection,
-    /// 自建 socket 且既不自施加也不可注入——「旁路必选」策略下
-    /// 装配期拒绝（无法保证防环）
+    /// Opens its own socket and neither applies bypass itself nor accepts
+    /// injection — rejected at assembly under a "bypass required" policy
+    /// (loop prevention cannot be guaranteed)
     CannotInject,
 }
 
 impl BypassCapability {
-    /// 机器口径（恒定字符串）
+    /// Machine wording (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             BypassCapability::NotApplicable => "not_applicable",
@@ -99,41 +120,47 @@ impl BypassCapability {
     }
 }
 
-/// 平台旁路端口：把「防环」做成可注入能力。拨号器在 socket 打开时
-/// 施加；外部库自建的 socket 由适配器拿原始句柄补施加——
-/// 「若库自行打开 socket，适配器必须证明这些 socket 能执行平台旁路」。
+/// Platform bypass port: turns "loop prevention" into an injectable
+/// capability. The dialer applies it as the socket opens; sockets opened by
+/// external libraries are patched via the raw handle by the adapter — "if a
+/// library opens its own sockets, the adapter must prove those sockets can
+/// apply platform bypass".
 pub trait PlatformBypass: Send + Sync {
-    /// 旁路机制名（稳定诊断口径，如 `so_mark` / `vpn_protect`）
+    /// Bypass mechanism name (stable diagnostic wording, e.g. `so_mark` /
+    /// `vpn_protect`)
     fn kind(&self) -> &'static str;
 
-    /// 对已存在的原始 socket 施加旁路。`Err` 携带已脱敏原因
-    /// （降级语义由调用方决定，本端口只如实报告）。
+    /// Apply bypass to an already-existing raw socket. `Err` carries the
+    /// redacted reason (degradation semantics are decided by the caller,
+    /// this port only reports truthfully).
     fn apply_raw(&self, handle: RawSocketHandle) -> Result<(), String>;
 }
 
-/// 旁路策略（装配期输入）：`required` = 本平台防环依赖旁路
-/// （TUN include 路由 / 移动 VPN protect 场景）。
+/// Bypass policy (assembly-time input): `required` = loop prevention on
+/// this platform depends on bypass (TUN include routing / mobile VPN protect
+/// scenarios).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BypassPolicy {
-    /// 旁路是否必选
+    /// Whether bypass is required
     pub required: bool,
 }
 
 impl BypassPolicy {
-    /// 旁路必选（防环依赖）
+    /// Bypass required (loop prevention depends on it)
     pub fn required() -> Self {
         Self { required: true }
     }
 
-    /// 旁路可选（缺省零差异）
+    /// Bypass optional (default zero-difference)
     pub fn optional() -> Self {
         Self { required: false }
     }
 }
 
-/// 装配期旁路兼容检查：旁路必选时，任何自建 socket 但
-/// [`BypassCapability::CannotInject`] 的组件都明确拒绝——
-/// 在装配期给出确定性诊断，不留拨号期才发现的防环缺口。
+/// Assembly-time bypass compatibility check: when bypass is required, any
+/// component that opens sockets with [`BypassCapability::CannotInject`] is
+/// explicitly rejected — giving a deterministic diagnostic at assembly
+/// rather than leaving a loop-prevention gap to be found at dial time.
 pub fn check_bypass_compat(
     dialer: &dyn UnderlayDialer,
     transports: &[&dyn StreamTransport],
@@ -169,21 +196,24 @@ pub fn check_bypass_compat(
 }
 
 // ---------------------------------------------------------------------------
-// 底层拨号
+// Underlay dialing
 // ---------------------------------------------------------------------------
 
-/// 拨号目标：主机可能是 IP 字面量或域名——**解析是拨号器平台实现的
-/// 职责**；本契约只携带目标，不在传输/协议层重复 DNS。
+/// Dial target: the host may be an IP literal or a domain name — **DNS
+/// resolution is the dialer's platform-implementation responsibility**;
+/// this contract only carries the target and does not duplicate DNS at the
+/// transport/protocol layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DialTarget {
-    /// 主机（IP 字面量或域名；非空、≤256 字节）
+    /// Host (IP literal or domain name; non-empty, <=256 bytes)
     pub host: String,
-    /// 端口
+    /// Port
     pub port: u16,
 }
 
 impl DialTarget {
-    /// 构造目标（空主机/超长拒绝——诊断面确定性）
+    /// Construct a target (empty/oversized host rejected — deterministic
+    /// diagnostic face)
     pub fn new(host: impl Into<String>, port: u16) -> Option<Self> {
         let host = host.into();
         if host.is_empty() || host.len() > 256 {
@@ -193,11 +223,14 @@ impl DialTarget {
     }
 }
 
-/// 拨号结果：已连接的底层字节流 + 旁路施加的诚实记录。
+/// Dial result: the connected underlying byte stream + an honest record of
+/// bypass application.
 pub struct DialOutcome {
-    /// 已连接底层流（唯一由拨号器产出的初始 IO——传输栈从这里开始包装）
+    /// Connected underlay stream (the only initial IO produced by the
+    /// dialer — the transport stack starts wrapping from here)
     pub io: Box<dyn crate::outbound::StreamIo>,
-    /// 旁路施加结果（诚实口径：Applied/NotConfigured/Degraded 不混淆）
+    /// Bypass application result (honest accounting: Applied /
+    /// NotConfigured / Degraded are never confused)
     pub bypass: BypassOutcome,
 }
 
@@ -209,19 +242,23 @@ impl fmt::Debug for DialOutcome {
     }
 }
 
-/// 底层拨号契约：**唯一**允许打开 socket 的入口。DNS、接口绑定、
-/// 平台旁路都在这里落地（平台端口实现）；传输与协议层拿到的永远是
-/// 已连接流。建立只做一次尝试，回退归会话执行器（RIL-097 同口径）。
+/// Underlay dialing contract: the **only** entry allowed to open a socket.
+/// DNS, interface binding, and platform bypass all land here (implemented
+/// by the platform port); the transport and protocol layers always receive
+/// an already-connected stream. Establishment makes just one attempt;
+/// fallback belongs to the session executor (same accounting as RIL-097).
 #[async_trait]
 pub trait UnderlayDialer: Send + Sync {
-    /// 实现名（稳定诊断口径）
+    /// Implementation name (stable diagnostic wording)
     fn name(&self) -> &'static str;
 
-    /// 旁路注入能力声明（装配期校验依据）
+    /// Bypass injection capability declaration (used for assembly-time
+    /// validation)
     fn bypass_capability(&self) -> BypassCapability;
 
-    /// 拨号到 `target`。`bypass` 为 `Some` 时在打开 socket 时施加；
-    /// 施加失败按实现声明的降级语义处理，但 [`BypassOutcome`] 必须如实。
+    /// Dial `target`. When `bypass` is `Some`, apply it as the socket opens;
+    /// an application failure follows the implementation's declared
+    /// degradation semantics, but [`BypassOutcome`] must be truthful.
     async fn dial(
         &self,
         target: &DialTarget,
@@ -230,8 +267,9 @@ pub trait UnderlayDialer: Send + Sync {
     ) -> Result<DialOutcome, OpenError>;
 }
 
-/// 拨号目标静态校验助手：非法目标在拨号前以预测证据拒绝
-/// （确定性诊断面，供实现共用）。
+/// Static dial-target validation helper: invalid targets are rejected
+/// before dialing with predicted evidence (a deterministic diagnostic
+/// surface shared by implementations).
 pub fn check_dial_target(target: &DialTarget) -> Result<(), OpenError> {
     if target.host.is_empty() || target.host.len() > 256 {
         return Err(OpenError::new(
@@ -246,23 +284,26 @@ pub fn check_dial_target(target: &DialTarget) -> Result<(), OpenError> {
 }
 
 // ---------------------------------------------------------------------------
-// 传输组合
+// Transport composition
 // ---------------------------------------------------------------------------
 
-/// 承载类别：字节流 wrapper 可进 [`TransportStack`] 排列；原生通道
-/// （QUIC/WireGuard）持有自己的资源与拨号面，**不被强制转换**为普通
-/// TCP wrapper（Hysteria2 自己持有 QUIC 会话、WireGuard 持有隧道——
-/// 向上提供通道能力，不强迫所有协议走相同的字节流套娃）。
+/// Carrier class: byte-stream wrappers may join a [`TransportStack`]
+/// permutation; native channels (QUIC/WireGuard) hold their own resources
+/// and dial face and are **not forced to convert** into plain TCP wrappers
+/// (Hysteria2 holds its own QUIC session, WireGuard holds its tunnel —
+/// they provide a channel capability upward, protocols are not forced down
+/// one identical byte-stream nesting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportClass {
-    /// 字节流承载（可参与传输栈排列）
+    /// Byte-stream carrier (may join a transport stack permutation)
     StreamStack,
-    /// 原生资源承载（自持拨号/隧道；不参与栈排列）
+    /// Native-resource carrier (self-held dial/tunnel; does not join a
+    /// stack permutation)
     NativeChannel,
 }
 
 impl TransportClass {
-    /// 机器口径（恒定字符串）
+    /// Machine wording (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             TransportClass::StreamStack => "stream_stack",
@@ -271,24 +312,28 @@ impl TransportClass {
     }
 }
 
-/// 合法字节流承载名（内层优先）：排列语法的数据面，显式冻结——
-/// 新承载加入必须扩展此表并给出合法位置，而不是靠实现宽容。
+/// Legal byte-stream carrier names (innermost first): the data surface of
+/// the permutation grammar, explicitly frozen — adding a carrier requires
+/// extending this table with its legal position, not relying on
+/// implementation leniency.
 pub const STREAM_TRANSPORTS: &[&str] = &["tls", "ws", "grpc", "httpupgrade"];
 
-/// 原生承载名（[`TransportClass::NativeChannel`] 的稳定口径）。
+/// Native carrier names (the stable wording of
+/// [`TransportClass::NativeChannel`]).
 pub const NATIVE_TRANSPORTS: &[&str] = &["quic", "wireguard"];
 
-/// 装配期组合错误：静态、确定性、稳定码。发生在任何拨号之前。
+/// Assembly-time composition error: static, deterministic, with stable
+/// codes. Happens before any dial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionError {
-    /// 稳定原因码（机器判定）
+    /// Stable reason code (machine decision)
     pub code: &'static str,
-    /// 已脱敏人读细节
+    /// Redacted human-readable detail
     pub detail: String,
 }
 
 impl CompositionError {
-    /// 构造装配错误
+    /// Construct a composition error
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
@@ -305,24 +350,28 @@ impl fmt::Display for CompositionError {
 
 impl std::error::Error for CompositionError {}
 
-/// 传输栈：**协议要求的固定排列**（内层优先——`["tls", "ws"]` 表示
-/// Dialer 建 TCP → TLS → WS）。装配期用显式语法表校验：
+/// Transport stack: a **protocol-required fixed permutation** (innermost
+/// first — `["tls", "ws"]` means the dialer opens TCP -> TLS -> WS).
+/// Validated at assembly time with an explicit grammar table:
 ///
-/// - 合法排列恰是：`[]`（raw）、单层 `tls|ws|grpc|httpupgrade`、
-///   以及 `tls` 打底的 `tls→ws|grpc|httpupgrade`；
-/// - `tls` 永远直接坐在底层拨号上（TLS over WS 之类内层翻转不是
-///   支持的排列——协议顺序是要求，不是可自由组合的 middleware）;
-/// - 同层重复拒绝；未知承载名拒绝（原生承载走
-///   [`TransportClass::NativeChannel`]，不进栈）。
+/// - the legal permutations are exactly: `[]` (raw), a single layer
+///   `tls|ws|grpc|httpupgrade`, and `tls`-based `tls->ws|grpc|httpupgrade`;
+/// - `tls` always sits directly on the underlay dial (inner flips such as
+///   TLS over WS are not supported — protocol order is a requirement, not
+///   freely composable middleware);
+/// - repeated layers are rejected; unknown carrier names are rejected
+///   (native carriers go through [`TransportClass::NativeChannel`], they
+///   do not enter the stack).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportStack {
     layers: Vec<&'static str>,
 }
 
 impl TransportStack {
-    /// 构造并校验（装配期静态拒绝——非法排列不做拨号期隐式处理）
+    /// Construct and validate (statically rejected at assembly — illegal
+    /// permutations get no implicit dial-time handling)
     pub fn build(layers: &[&'static str]) -> Result<Self, CompositionError> {
-        // 未知承载名（含原生承载——它们不是 wrapper）
+        // Unknown carrier names (including native carriers — they are not wrappers)
         for (i, name) in layers.iter().enumerate() {
             if !STREAM_TRANSPORTS.contains(name) {
                 let hint = if NATIVE_TRANSPORTS.contains(name) {
@@ -336,7 +385,7 @@ impl TransportStack {
                 ));
             }
         }
-        // 同层重复
+        // Repeated layers
         for (i, name) in layers.iter().enumerate() {
             if layers[..i].contains(name) {
                 return Err(CompositionError::new(
@@ -345,7 +394,8 @@ impl TransportStack {
                 ));
             }
         }
-        // 排列语法：tls 只能打底；其余承载要么单层、要么直接坐在 tls 上
+        // Permutation grammar: tls may only be the base; every other carrier
+        // is either a single layer or sits directly on tls
         let legal = matches!(
             layers,
             [] | ["tls"]
@@ -368,17 +418,18 @@ impl TransportStack {
         })
     }
 
-    /// 空 = raw 直连（无承载包装）
+    /// Empty = raw direct connection (no carrier wrapping)
     pub fn raw() -> Self {
         Self { layers: Vec::new() }
     }
 
-    /// 已校验的排列（内层优先，只读）
+    /// Validated permutation (innermost first, read-only)
     pub fn layers(&self) -> &[&'static str] {
         &self.layers
     }
 
-    /// 按注册表解析栈内承载；缺一个即装配失败（声明与实现必须一致）
+    /// Resolve the stack's carriers through a registry; a single missing
+    /// carrier fails assembly (declaration and implementation must agree)
     pub fn resolve<'a>(
         &self,
         registry: impl Fn(&'static str) -> Option<&'a dyn StreamTransport>,
@@ -397,21 +448,24 @@ impl TransportStack {
     }
 }
 
-/// 字节流承载契约：包装**已连接**的底层流。wrap 输入永远是上一层的
-/// 输出（初始层输入是拨号器产物）——承载类型上没有拨号/解析入口，
-/// DNS 与旁路逻辑无处复制。
+/// Byte-stream carrier contract: wraps an **already-connected** underlay
+/// stream. A wrap input is always the previous layer's output (the first
+/// layer's input is the dialer's product) — the carrier type has no
+/// dial/resolve entry, so DNS and bypass logic have nowhere to be copied.
 #[async_trait]
 pub trait StreamTransport: Send + Sync {
-    /// 实现名（稳定口径，[`STREAM_TRANSPORTS`] 之一）
+    /// Implementation name (stable wording, one of [`STREAM_TRANSPORTS`])
     fn name(&self) -> &'static str;
 
-    /// 承载类别（原生承载不参与栈排列）
+    /// Carrier class (native carriers do not join stack permutations)
     fn class(&self) -> TransportClass;
 
-    /// 旁路注入能力（纯包装层 = [`BypassCapability::NotApplicable`]）
+    /// Bypass injection capability (a pure wrapper layer =
+    /// [`BypassCapability::NotApplicable`])
     fn bypass_capability(&self) -> BypassCapability;
 
-    /// 包装已连接流。失败按传输阶段报告（RIL-097 [`OpenError`] 口径）。
+    /// Wrap an already-connected stream. Failures are reported at the
+    /// transport stage (RIL-097 [`OpenError`] accounting).
     async fn wrap(
         &self,
         io: Box<dyn crate::outbound::StreamIo>,
@@ -419,16 +473,19 @@ pub trait StreamTransport: Send + Sync {
     ) -> Result<Box<dyn crate::outbound::StreamIo>, OpenError>;
 }
 
-/// 按栈序串联承载（内层优先）：输入拨号器产物，输出协议适配器要的
-/// 已包装流。任一层失败即止——**不跳过、不回退**（回退归会话执行器）。
+/// Chain carriers in stack order (innermost first): the input is the
+/// dialer's product, the output is the wrapped stream the protocol adapter
+/// wants. Any layer failure stops the chain — **no skipping, no fallback**
+/// (fallback belongs to the session executor).
 pub async fn wrap_chain(
     transports: &[&dyn StreamTransport],
     mut io: Box<dyn crate::outbound::StreamIo>,
     ctx: &OpenContext,
 ) -> Result<Box<dyn crate::outbound::StreamIo>, OpenError> {
     for transport in transports {
-        // 原生承载不进链（装配期本应拦下——这里是拨号期最后防线，
-        // 预测证据：不产生任何 IO 动作）
+        // Native carriers do not enter the chain (assembly should have
+        // blocked them — this is the last line of defense at dial time,
+        // with predicted evidence: no IO action produced)
         if transport.class() != TransportClass::StreamStack {
             return Err(OpenError::new(
                 OpenStage::Transport,
@@ -450,45 +507,57 @@ pub async fn wrap_chain(
 mod tests {
     use super::*;
 
-    /// 合法排列恰是语法表成员；layers 保序
+    /// Legal permutations are exactly the grammar-table members; layers
+    /// keep their order
     #[test]
     fn legal_stack_grammar() {
-        assert!(TransportStack::build(&[]).is_ok(), "raw 直连合法");
+        assert!(
+            TransportStack::build(&[]).is_ok(),
+            "raw direct connection is legal"
+        );
         for name in STREAM_TRANSPORTS {
-            assert!(TransportStack::build(&[name]).is_ok(), "单层 {name} 合法");
+            assert!(
+                TransportStack::build(&[name]).is_ok(),
+                "single layer {name} is legal"
+            );
         }
         for name in ["ws", "grpc", "httpupgrade"] {
             assert!(
                 TransportStack::build(&["tls", name]).is_ok(),
-                "tls 打底 + {name} 合法"
+                "tls base + {name} is legal"
             );
         }
-        let stack = TransportStack::build(&["tls", "ws"]).expect("合法栈");
-        assert_eq!(stack.layers(), &["tls", "ws"], "内层优先保序");
+        let stack = TransportStack::build(&["tls", "ws"]).expect("valid stack");
+        assert_eq!(
+            stack.layers(),
+            &["tls", "ws"],
+            "innermost first, order kept"
+        );
         let empty: &[&str] = &[];
         assert_eq!(TransportStack::raw().layers(), empty);
     }
 
-    /// 非法排列装配期即拒：tls 内层翻转、重复层、未知/原生承载
+    /// Illegal permutations rejected at assembly: tls inner flip, repeated
+    /// layer, unknown/native carrier
     #[test]
     fn illegal_stack_grammar_rejected() {
-        // TLS over WS——内层翻转不是支持的排列
+        // TLS over WS — an inner flip that is not a supported permutation
         let err = TransportStack::build(&["ws", "tls"]).unwrap_err();
         assert_eq!(err.code, CODE_STACK_ORDER);
         assert!(err.to_string().contains("ws -> tls"));
-        // 三层无对应语法
+        // Three layers have no grammar entry
         assert_eq!(
             TransportStack::build(&["tls", "ws", "grpc"])
                 .unwrap_err()
                 .code,
             CODE_STACK_ORDER
         );
-        // grpc 与 ws 平级拼接
+        // grpc and ws side by side
         assert_eq!(
             TransportStack::build(&["grpc", "ws"]).unwrap_err().code,
             CODE_STACK_ORDER
         );
-        // 同层重复
+        // Repeated layer
         assert_eq!(
             TransportStack::build(&["tls", "tls"]).unwrap_err().code,
             CODE_STACK_DUP
@@ -497,21 +566,21 @@ mod tests {
             TransportStack::build(&["ws", "ws"]).unwrap_err().code,
             CODE_STACK_DUP
         );
-        // 未知承载名
+        // Unknown carrier name
         let err = TransportStack::build(&["smtp"]).unwrap_err();
         assert_eq!(err.code, CODE_STACK_UNKNOWN);
-        // 原生承载不是 wrapper——单独报错口径
+        // Native carrier is not a wrapper — its own error wording
         let err = TransportStack::build(&["quic"]).unwrap_err();
         assert_eq!(err.code, CODE_STACK_UNKNOWN);
         assert!(err.detail.contains("native resources"), "{}", err.detail);
     }
 
-    /// 拨号目标静态校验：空/超长拒绝
+    /// Static dial-target validation: empty/oversized rejected
     #[test]
     fn dial_target_validation() {
         assert!(DialTarget::new("", 443).is_none());
         assert!(DialTarget::new("a".repeat(257), 443).is_none());
-        let t = DialTarget::new("example.com", 443).expect("合法目标");
+        let t = DialTarget::new("example.com", 443).expect("valid target");
         assert_eq!((t.host.as_str(), t.port), ("example.com", 443));
         let err = check_dial_target(&DialTarget {
             host: String::new(),
@@ -520,11 +589,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, CODE_DIAL_TARGET);
         assert_eq!(err.stage, OpenStage::Dial);
-        assert!(!err.retryable, "静态目标错误不可重试");
+        assert!(!err.retryable, "static target error is not retryable");
     }
 
-    /// 旁路能力口径与策略检查（旁路可选时 CannotInject 放行；必选时
-    /// 拨号器/承载任一 CannotInject 都在装配期拒绝——零拨号）
+    /// Bypass capability wording and policy check (CannotInject passes when
+    /// bypass is optional; when required, either dialer or carrier with
+    /// CannotInject is rejected at assembly — zero dials)
     #[test]
     fn bypass_capability_and_policy() {
         assert_eq!(BypassCapability::NotApplicable.as_str(), "not_applicable");
@@ -545,18 +615,18 @@ mod tests {
                 _ctx: &OpenContext,
                 _bypass: Option<&dyn PlatformBypass>,
             ) -> Result<DialOutcome, OpenError> {
-                panic!("装配检查不拨号");
+                panic!("assembly checks must not dial");
             }
         }
 
-        // 旁路可选：CannotInject 也放行（无防环依赖）
+        // Bypass optional: CannotInject also passes (no loop-prevention dependency)
         assert!(check_bypass_compat(
             &FixedDialer(BypassCapability::CannotInject),
             &[],
             BypassPolicy::optional()
         )
         .is_ok());
-        // 旁路必选：拨号器 CannotInject 即拒
+        // Bypass required: dialer with CannotInject rejected
         let err = check_bypass_compat(
             &FixedDialer(BypassCapability::CannotInject),
             &[],
@@ -565,7 +635,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, CODE_BYPASS_UNINJECTABLE);
         assert!(err.detail.contains("fixed-dialer"));
-        // 旁路必选：承载 CannotInject 即拒（携带承载名）
+        // Bypass required: carrier with CannotInject rejected (carries the
+        // carrier name)
         struct BlindTransport;
         #[async_trait]
         impl StreamTransport for BlindTransport {
@@ -583,7 +654,7 @@ mod tests {
                 _io: Box<dyn crate::outbound::StreamIo>,
                 _ctx: &OpenContext,
             ) -> Result<Box<dyn crate::outbound::StreamIo>, OpenError> {
-                panic!("装配检查不包装");
+                panic!("assembly checks must not wrap");
             }
         }
         let err = check_bypass_compat(
@@ -594,7 +665,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, CODE_BYPASS_UNINJECTABLE);
         assert!(err.detail.contains("blind-ws"));
-        // 合法组合：拨号器自施加 + 纯包装层
+        // Legal combination: dialer self-applies + pure wrapper layers
         assert!(check_bypass_compat(
             &FixedDialer(BypassCapability::InjectsAtDial),
             &[&BlindTransport],

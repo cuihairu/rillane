@@ -1,20 +1,25 @@
-//! `SessionLedger`：FlowSession 的单写入口（udp-session-table.md §6）。
-//! UDP 语义包装：包级记账 + O7 退化规则（Failed 会话收到新包即恢复 Active，
-//! 因 UDP 链路故障被视为可退化而非终态）。
+//! `SessionLedger`: the single-writer entry for FlowSession
+//! (udp-session-table.md §6). UDP semantic wrapper: packet-level accounting +
+//! O7 degradation rule (a Failed session receiving a new packet returns to
+//! Active, since UDP link failures are treated as degradable rather than
+//! terminal).
 
 use crate::udp::metrics::Dir;
 use crate::{FailureType, FlowId, FlowSession, RouteDecision, SessionStatus, SessionUsage};
 use std::sync::{Mutex, RwLock};
 
-/// 会话台账：包装 [`FlowSession`]，提供锁内短临界区的单写者语义。
+/// Session ledger: wraps [`FlowSession`] with single-writer semantics over a
+/// short critical section inside the lock.
 pub struct SessionLedger {
     session: RwLock<FlowSession>,
-    /// 会话当前绑定的逻辑链（P0-2 接线；None = 直连/未 attach）
+    /// Logical chain currently bound to this session (P0-2 wiring; None =
+    /// direct / not attached)
     chain_id: Mutex<Option<String>>,
 }
 
 impl SessionLedger {
-    /// FlowSession::new 会丢弃 target 参数，这里以占位目标构造
+    /// FlowSession::new discards the target parameter, so build with a
+    /// placeholder target
     pub fn create(id: FlowId) -> Self {
         let placeholder = crate::FlowTarget {
             host: String::new(),
@@ -27,7 +32,8 @@ impl SessionLedger {
         }
     }
 
-    /// 数据包记账；同时执行 O7 恢复（Initializing/Failed/Idle → Active）。
+    /// Packet accounting; also performs the O7 recovery
+    /// (Initializing/Failed/Idle -> Active).
     pub fn on_packet(&self, dir: Dir, bytes: usize) {
         let mut s = self.session.write().unwrap();
         match dir {
@@ -44,7 +50,8 @@ impl SessionLedger {
         }
     }
 
-    /// 粘滞决策重建时回写路由（沿用 FlowSession 的 route_history 语义）
+    /// Write back the route when a sticky decision is rebuilt (following
+    /// FlowSession's route_history semantics)
     pub fn on_route_changed(&self, decision: &RouteDecision) {
         let mut s = self.session.write().unwrap();
         s.update_route(
@@ -53,13 +60,16 @@ impl SessionLedger {
         );
     }
 
-    /// 记录会话当前所在链（决策变更时由表调用）
+    /// Record the chain the session currently sits on (called by the table on
+    /// decision changes)
     pub fn attach_chain(&self, chain_id: &str) {
         *self.chain_id.lock().unwrap() = Some(chain_id.to_string());
     }
 
-    /// 链路故障：若与本会话相关，记录 Route 失败并返回需吊销映射的失败节点
-    /// 列表；无关链路返回 None（表侧据此跳过本会话的映射吊销）。
+    /// Link failure: if it involves this session, record a Route failure and
+    /// return the failed-node list whose mappings need revoking; an unrelated
+    /// chain returns None (the table then skips mapping revocation for this
+    /// session).
     pub fn on_link_failure(&self, chain_id: &str, failed_nodes: &[String]) -> Option<Vec<String>> {
         let bound = self.chain_id.lock().unwrap().clone();
         match bound {
@@ -67,17 +77,18 @@ impl SessionLedger {
                 self.on_error(FailureType::Route);
                 Some(failed_nodes.to_vec())
             }
-            // 未 attach 链的会话（直连）不在链故障范围内
+            // Sessions with no attached chain (direct) are outside the scope
+            // of chain failures
             _ => None,
         }
     }
 
-    /// 通用错误记账（发送失败/超时分类后调用）
+    /// Generic error accounting (called after send-failure/timeout classification)
     pub fn on_error(&self, failure_type: FailureType) {
         self.session.write().unwrap().record_failure(failure_type);
     }
 
-    /// 用量读出（表快照 / /flows 渲染用）
+    /// Usage readout (for table snapshot / `/flows` rendering)
     pub fn usage(&self) -> SessionUsage {
         self.session.read().unwrap().usage.clone()
     }
@@ -86,7 +97,7 @@ impl SessionLedger {
         self.session.read().unwrap().status.clone()
     }
 
-    /// 当前路径（快照渲染；FlowSession::current_path 透传）
+    /// Current path (snapshot rendering; FlowSession::current_path passthrough)
     pub fn current_path(&self) -> Vec<String> {
         self.session.read().unwrap().current_path.clone()
     }

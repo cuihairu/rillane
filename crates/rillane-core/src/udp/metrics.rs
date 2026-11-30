@@ -1,4 +1,5 @@
-//! 表级指标与快照（指标命名对齐 udp-dataplane.md §5.3 / udp-session-table.md §7）。
+//! Table-level metrics and snapshots (metric naming aligned with
+//! udp-dataplane.md §5.3 / udp-session-table.md §7).
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -6,17 +7,17 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DropReason {
-    /// 全局会话满（拒新不逐旧）
+    /// Global session limit reached (reject new, never evict old)
     SessionLimit,
-    /// 会话内映射上界异常触发（正常路径为 LRU 逐出）
+    /// Per-session mapping cap exceeded (normal path is LRU eviction)
     MappingLimit,
-    /// 绑定已回收（teardown 竞态中的迟包）
+    /// Binding already reclaimed (late packet in a teardown race)
     NoBinding,
-    /// 表关停
+    /// Table shutting down
     ShuttingDown,
-    /// 上行发送失败（映射随即吊销，下一包重新关联）
+    /// Upstream send failed (mapping revoked right away, next packet re-associates)
     SendFailed,
-    /// 会话下行通道满（UDP 无背压，丢包计数）
+    /// Session downlink channel full (UDP has no backpressure, dropped + counted)
     DownlinkFull,
 }
 
@@ -24,11 +25,11 @@ pub enum DropReason {
 pub enum ExpireReason {
     Idle,
     Lifetime,
-    /// force_revoke（ASSOCIATE 控制连接关闭等）
+    /// force_revoke (ASSOCIATE control connection closed, etc.)
     Revoked,
 }
 
-/// 方向记账（ledger / 映射计数共用）
+/// Direction accounting (shared by ledger / mapping counting)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
     Up,
@@ -43,7 +44,8 @@ pub struct TableMetrics {
     pub reroutes: AtomicU64,
     dropped: [AtomicU64; DROP_KINDS],
     expired: [AtomicU64; EXPIRE_KINDS],
-    /// 表级中继字节（P0-5 §2.5：与 per-mapping 计数同点顺带累加，渲染零扫描）
+    /// Table-level relay bytes (P0-5 §2.5: accumulated in passing at the same
+    /// point as per-mapping counting, rendering needs no scan)
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
 }
@@ -91,7 +93,8 @@ impl TableMetrics {
         self.expired[expire_idx(r)].load(Ordering::Relaxed)
     }
 
-    /// 表级字节累加（P0-5 §2.5：count_up/count_down 调用处顺带）
+    /// Table-level byte accumulation (P0-5 §2.5: done alongside
+    /// count_up/count_down call sites)
     pub fn count_bytes(&self, dir: Dir, n: usize) {
         let c = match dir {
             Dir::Up => &self.bytes_up,
@@ -109,7 +112,8 @@ impl TableMetrics {
     }
 }
 
-/// 每会话快照（`/flows` 与 `rillanectl stats` 用；脱敏在控制面渲染层做）
+/// Per-session snapshot (used by `/flows` and `rillanectl stats`; sanitizing
+/// is done in the control-plane rendering layer)
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSnapshot {
     pub client: String,
@@ -124,14 +128,15 @@ pub struct SessionSnapshot {
     pub reconnect_count: u32,
 }
 
-/// 表快照（`UdpSessionTable::snapshot`）
+/// Table snapshot (`UdpSessionTable::snapshot`)
 #[derive(Debug, Clone, Serialize)]
 pub struct TableSnapshot {
     pub sessions_active: usize,
     pub sessions_total: u64,
     pub mappings_active: i64,
     pub reroutes: u64,
-    /// 表级中继字节（P0-5 §2.5；字段序对齐 udp-observability.md §9-1）
+    /// Table-level relay bytes (P0-5 §2.5; field order aligned with
+    /// udp-observability.md §9-1)
     pub bytes_up: u64,
     pub bytes_down: u64,
     pub dropped: std::collections::BTreeMap<String, u64>,
@@ -139,8 +144,8 @@ pub struct TableSnapshot {
     pub sessions: Vec<SessionSnapshot>,
 }
 
-/// 入站 ASSOCIATE 指标快照（P0-5 §2.3/§9-1 ingress 段；
-/// 字段名 = `UdpIngressMetrics` 原子量既有名，勿改）。
+/// Inbound ASSOCIATE metrics snapshot (P0-5 §2.3/§9-1 ingress section;
+/// field names = existing `UdpIngressMetrics` atomic names, do not change).
 #[derive(Debug, Clone, Serialize)]
 pub struct UdpIngressSnapshot {
     pub associates_active: i64,

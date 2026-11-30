@@ -1,36 +1,50 @@
-//! fake-ip 地址池（G1-10，todo.md）：DNS 面为域名分配段内稳定假地址，
-//! 出站面按假地址反查原域名回填路由。
+//! Fake-IP address pool (G1-10, todo.md): the DNS side assigns stable fake
+//! addresses in the range to domains; the outbound side reverse-looks-up the
+//! original domain by fake address to backfill routing.
 //!
-//! 语义：
-//! - 同域名恒得同一假地址（forward 表稳定命中，进程生命周期内有效）；
-//! - 池按游标顺序分配，耗尽回绕（counter 取模容量）；回绕后旧域名条目
-//!   保留在 forward 表（同域名仍命中旧地址），reverse 表被新域名覆盖
-//!   ——极端长跑下 reverse 可能指向较新域名，属已登记的回绕语义；
-//! - `in_range` 判定地址是否属本池（入站改写前的快速门槛），
-//!   `reverse` 反查原域名（命中即改写 target host）。
+//! Semantics:
+//! - The same domain always gets the same fake address (stable forward-table hits,
+//!   valid for the process lifetime);
+//! - Addresses are allocated in cursor order and wrap on exhaustion (counter modulo
+//!   capacity); after wrapping, old domain entries stay in the forward table (the
+//!   same domain still hits its old address), while the reverse table is overwritten
+//!   by the new domain. In extreme long runs reverse may point to a newer domain;
+//!   this is the documented wrap-around semantics;
+//! - `in_range` checks whether an address belongs to this pool (a fast gate before
+//!   inbound rewriting); `reverse` looks up the original domain (a hit rewrites the
+//!   target host).
 //!
-//! **双栈（RIL-142）**：v4 池之外可挂独立 v6 池（[`FakeIpTable::with_v6_cidr`]，
-//! 配置 `network.dns.fake_ip.range6` 在场时装配）——AAAA 查询按 v6 池段
-//! 稳定假地址应答，两族各自独立分配/反查/钉住（地址空间不相交，forward
-//! 表按域名共享但记录带族地址；同域名 A 与 AAAA 各得各族稳定地址）。
-//! v6 池缺席时 v6 分配显式 [`FakeIpError::NoV6Pool`]（DNS 面回真实解析，
-//! 存量零差异）。[`reverse_host`] 统一漏斗自动认两族（入站 target 字符串
-//! 解析为 IPv4/IPv6 均可反查）——入站改写调用面零改动。
+//! **Dual-stack (RIL-142)**: an independent v6 pool can be attached alongside the
+//! v4 pool ([`FakeIpTable::with_v6_cidr`], wired up when the
+//! `network.dns.fake_ip.range6` config key is present) -- AAAA queries are answered
+//! with stable fake addresses from the v6 range, with allocation, reverse lookup,
+//! and pinning independent per family (address spaces do not overlap; the forward
+//! table is shared by domain but records family-specific addresses; A and AAAA for
+//! the same domain each get a stable address in their own family). With no v6 pool,
+//! v6 allocation returns explicit [`FakeIpError::NoV6Pool`] (the DNS side falls back
+//! to real resolution, no change for existing setups). [`reverse_host`] is the
+//! unified funnel that recognizes both families (inbound target strings parse as
+//! either IPv4 or IPv6), so inbound rewriting call sites need no changes.
 //!
-//! **生命周期与解析上下文（RIL-020）**：会话可对在用的假地址 `pin`
-//! 钉住（活跃流持有引用）——钉住的地址分配面**永不转手**：回绕分配
-//! 跳过钉住条目，全部钉住耗尽时显式 `Exhausted`（不偷活跃会话的地址
-//! ——验收「旧会话引用不被提前复用」）。钉住期间绑定冻结：域名与
-//! 代际上下文都不被后续分配改写；`release` 后恢复可回收。`reverse`
-//! 是纯域名视图（既有回填路径零差异）；`reverse_with_context` 返回
-//! [`ResolutionContext`]（域名 + 分配时所在配置代际），调用方据此在
-//! 正确代际上做路由裁决（RIL-006 计划契约的消费侧入口）。历史遗留
-//! `alloc`（不感知钉住、无上下文）保留为存量入口，RIL-020 后新接面
-//! 一律走 [`FakeIpTable::alloc_with_generation`]（v6 面走
-//! [`FakeIpTable::alloc_v6_with_generation`]）。
+//! **Lifetime and resolution context (RIL-020)**: a session can `pin` a fake address
+//! in use (held by an active flow) -- pinned addresses are never handed off by the
+//! allocator: wrap-around allocation skips pinned entries, and when all addresses
+//! are pinned it fails explicitly with `Exhausted` (it never steals an active
+//! session's address -- acceptance: "old session references are not reused early").
+//! While pinned, the binding is frozen: neither the domain nor the generation
+//! context is rewritten by later allocations; `release` makes it reclaimable again.
+//! `reverse` is a pure domain view (existing backfill paths are unchanged);
+//! `reverse_with_context` returns [`ResolutionContext`] (domain plus the
+//! configuration generation at allocation time), so callers can make routing
+//! decisions in the correct generation (the consumer entry point for the RIL-006
+//! plan contract). The legacy `alloc` (pin-unaware, no context) remains as an
+//! existing entry point; all new integrations after RIL-020 use
+//! [`FakeIpTable::alloc_with_generation`] (v6 uses
+//! [`FakeIpTable::alloc_v6_with_generation`]).
 //!
-//! 分配与命中同走一把互斥锁（检查+插入原子，双表不漂移）——分配是
-//! 每域名一次的低频路径，反查是每流一次，锁窗为纯内存操作。
+//! Allocation and lookups share one mutex (check + insert is atomic, so the two
+//! tables cannot drift) -- allocation is a low-frequency path (once per domain),
+//! reverse lookup once per flow, and the lock window only covers in-memory work.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -39,43 +53,48 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-/// 解析上下文（RIL-020）：一条假地址绑定携带的裁决凭据——域名 + 分配
-/// （或最近一次未钉住重解析）时所在的配置代际身份。路由面据此在正确
-/// 代际上建计划（RIL-006 `RoutePlan::generation`），代际缺失（空串 =
-/// 存量路径未挂代际源）显式呈现，不伪造。
+/// Resolution context (RIL-020): the decision credentials carried by a fake
+/// address binding -- domain plus the identity of the configuration generation at
+/// allocation (or the most recent unpinned re-resolution) time. The routing side
+/// builds plans in the correct generation (RIL-006 `RoutePlan::generation`);
+/// a missing generation (empty string = legacy path without a generation source)
+/// is represented explicitly, never fabricated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolutionContext {
-    /// 绑定域名（小写规范化）
+    /// Bound domain (lowercase-normalized)
     pub domain: String,
-    /// 分配时所在配置代际（空串 = 未挂代际源）
+    /// Config generation at allocation time (empty string = no generation source)
     pub generation_id: String,
 }
 
-/// 假地址分配错误（RIL-020/RIL-142）：文案可演进，`code()` 恒定。
+/// Fake address allocation error (RIL-020/RIL-142): message wording may evolve,
+/// `code()` is stable.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FakeIpError {
-    /// 池满且全部地址被活跃会话钉住——不偷在用地址，显式失败
-    ///（DNS 面对应对答 SERVFAIL，绝不把活跃会话的地址转手新域名）。
+    /// Pool full with every address pinned by active sessions -- never steal an
+    /// in-use address, fail explicitly (the DNS side answers SERVFAIL; an active
+    /// session's address is never handed to a new domain).
     #[error(
-        "fake-ip 池满（容量 {capacity}）且全部地址被活跃会话钉住，拒绝为 {domain:?} 转手在用地址"
+        "fake-ip pool full (capacity {capacity}) and every address pinned by active sessions; refusing to hand an in-use address to {domain:?}"
     )]
     Exhausted {
-        /// 触发分配的域名
+        /// Domain that triggered the allocation
         domain: String,
-        /// 池容量（地址数）
+        /// Pool capacity (address count)
         capacity: u64,
     },
-    /// v6 池未配置（`range6` 缺席）却请求 v6 分配——调用方（DNS 引擎）
-    /// 据此回真实解析（存量零差异路径），不伪造地址。
-    #[error("fake-ip v6 池未配置（range6 缺席），拒绝 v6 分配：{domain:?}")]
+    /// v6 allocation requested while no v6 pool is configured (`range6` absent) --
+    /// the caller (DNS engine) falls back to real resolution on this
+    /// (legacy zero-difference path), never fabricating an address.
+    #[error("fake-ip v6 pool not configured (range6 absent), refusing v6 allocation: {domain:?}")]
     NoV6Pool {
-        /// 触发分配的域名
+        /// Domain that triggered the allocation
         domain: String,
     },
 }
 
 impl FakeIpError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             FakeIpError::Exhausted { .. } => "fake_ip.pool.exhausted",
@@ -84,7 +103,8 @@ impl FakeIpError {
     }
 }
 
-/// 单地址绑定：域名 + 代际上下文 + 钉住标记（RIL-020 升级自裸域名）。
+/// Single-address binding: domain + generation context + pinned flag
+/// (RIL-020 upgrade from a bare domain).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Binding {
     domain: String,
@@ -92,23 +112,26 @@ struct Binding {
     pinned: bool,
 }
 
-/// 地址族（RIL-142）：v4/v6 各自独立的池定界与游标；forward/reverse
-/// 表共享（键分别为域名/IpAddr——族由地址自身承载，不相交）。
+/// Address family (RIL-142): v4/v6 each have their own pool bounds and cursor;
+/// the forward/reverse tables are shared (keyed by domain/IpAddr respectively --
+/// the family is carried by the address itself, so the spaces do not overlap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
     V4,
     V6,
 }
 
-/// v6 池定界与游标（RIL-142）：与 v4 池同构（base/host_bits/cursor）。
+/// v6 pool bounds and cursor (RIL-142): structurally identical to the v4 pool
+/// (base/host_bits/cursor).
 struct V6Pool {
     base: u128,
     host_bits: u32,
     cursor: AtomicU64,
 }
 
-/// fake-ip 池：`base`/`host_bits` 定界（v4），可选 v6 池（RIL-142），
-/// `forward`/`reverse` 双向表（两族共享，键族明确）。
+/// Fake-IP pool: `base`/`host_bits` bound it (v4), with an optional v6 pool
+/// (RIL-142) and `forward`/`reverse` bidirectional tables (shared by both families
+/// with explicit key families).
 pub struct FakeIpTable {
     base: u32,
     host_bits: u32,
@@ -118,28 +141,31 @@ pub struct FakeIpTable {
 }
 
 struct PoolState {
-    /// forward 键 =（域名, 族）——A/AAAA 交错查询各得各族稳定地址
-    /// （RIL-142：单键会被后查族覆盖，破坏「同域名每族恒同地址」）。
+    /// forward key = (domain, family) -- interleaved A/AAAA queries each get a
+    /// stable address in their own family (RIL-142: a single key would be
+    /// overwritten by the later-queried family, breaking "same domain, same
+    /// address per family").
     forward: HashMap<(String, u8), IpAddr>,
     reverse: HashMap<IpAddr, Binding>,
 }
 
 impl FakeIpTable {
-    /// 从 CIDR（如 `198.18.0.0/15`）构建。仅认 IPv4；前缀 ≤30（池至少
-    /// 4 个地址）。v6 池经 [`FakeIpTable::with_v6_cidr`] 追加。
+    /// Build from a CIDR (e.g. `198.18.0.0/15`). IPv4 only; prefix <= 30 (pool
+    /// has at least 4 addresses). Attach a v6 pool via
+    /// [`FakeIpTable::with_v6_cidr`].
     pub fn from_cidr(cidr: &str) -> Result<Self, String> {
         let (ip_part, prefix_part) = cidr
             .split_once('/')
-            .ok_or_else(|| format!("fake-ip 段缺前缀长度：{cidr:?}"))?;
+            .ok_or_else(|| format!("fake-ip range missing prefix length: {cidr:?}"))?;
         let ip: Ipv4Addr = ip_part
             .parse()
-            .map_err(|_| format!("fake-ip 段地址非法：{ip_part:?}"))?;
+            .map_err(|_| format!("fake-ip range has an invalid address: {ip_part:?}"))?;
         let prefix: u32 = prefix_part
             .parse()
-            .map_err(|_| format!("fake-ip 段前缀非法：{prefix_part:?}"))?;
+            .map_err(|_| format!("fake-ip range has an invalid prefix: {prefix_part:?}"))?;
         if prefix == 0 || prefix > 30 {
             return Err(format!(
-                "fake-ip 段前缀须在 1..=30（池至少 4 地址）：{cidr:?}"
+                "fake-ip range prefix must be within 1..=30 (pool has at least 4 addresses): {cidr:?}"
             ));
         }
         let host_bits = 32 - prefix;
@@ -155,26 +181,29 @@ impl FakeIpTable {
         })
     }
 
-    /// 追加 v6 池（RIL-142）：合法 IPv6 CIDR、前缀 1..=126（池至少 4
-    /// 地址）。仅 v4 表可调用（一次性装配；重复调用报错）。
+    /// Attach a v6 pool (RIL-142): a valid IPv6 CIDR, prefix 1..=126 (pool has
+    /// at least 4 addresses). Callable only once on a v4 table (repeat calls
+    /// error).
     pub fn with_v6_cidr(mut self, cidr: &str) -> Result<Self, String> {
         if self.v6.is_some() {
-            return Err("fake-ip v6 池已配置（不可重复装配）".to_string());
+            return Err(
+                "fake-ip v6 pool already configured (cannot be attached twice)".to_string(),
+            );
         }
         let (ip_part, prefix_part) = cidr
             .split_once('/')
-            .ok_or_else(|| format!("fake-ip v6 段缺前缀长度：{cidr:?}"))?;
+            .ok_or_else(|| format!("fake-ip v6 range missing prefix length: {cidr:?}"))?;
         let ip: Ipv6Addr = ip_part
             .trim()
             .parse()
-            .map_err(|_| format!("fake-ip v6 段地址非法：{ip_part:?}"))?;
+            .map_err(|_| format!("fake-ip v6 range has an invalid address: {ip_part:?}"))?;
         let prefix: u32 = prefix_part
             .trim()
             .parse()
-            .map_err(|_| format!("fake-ip v6 段前缀非法：{prefix_part:?}"))?;
+            .map_err(|_| format!("fake-ip v6 range has an invalid prefix: {prefix_part:?}"))?;
         if prefix == 0 || prefix > 126 {
             return Err(format!(
-                "fake-ip v6 段前缀须在 1..=126（池至少 4 地址）：{cidr:?}"
+                "fake-ip v6 range prefix must be within 1..=126 (pool has at least 4 addresses): {cidr:?}"
             ));
         }
         let host_bits = 128 - prefix;
@@ -199,7 +228,7 @@ impl FakeIpTable {
         }
     }
 
-    /// 族定界参数（base u128 统一表示、host_bits、容量）。
+    /// Family bounds as parameters (base in unified u128 form, host_bits, capacity).
     fn family_params(&self, family: Family) -> (u128, u32, u64) {
         match family {
             Family::V4 => (
@@ -208,7 +237,10 @@ impl FakeIpTable {
                 1u64 << self.host_bits,
             ),
             Family::V6 => {
-                let v6 = self.v6.as_ref().expect("v6 池在场（调用方已检）");
+                let v6 = self
+                    .v6
+                    .as_ref()
+                    .expect("v6 pool present (checked by caller)");
                 (
                     v6.base,
                     v6.host_bits,
@@ -225,23 +257,25 @@ impl FakeIpTable {
     fn family_cursor(&self, family: Family) -> &AtomicU64 {
         match family {
             Family::V4 => &self.cursor,
-            Family::V6 => &self.v6.as_ref().expect("v6 池在场").cursor,
+            Family::V6 => &self.v6.as_ref().expect("v6 pool present").cursor,
         }
     }
 
     fn make_addr(&self, family: Family, offset: u128) -> IpAddr {
         match family {
-            Family::V4 => IpAddr::V4(Ipv4Addr::from(u32::try_from(offset).expect("v4 偏移"))),
+            Family::V4 => IpAddr::V4(Ipv4Addr::from(u32::try_from(offset).expect("v4 offset"))),
             Family::V6 => IpAddr::V6(Ipv6Addr::from(offset)),
         }
     }
 
-    /// 地址是否属本池（网络位相同即在内，含网络地址本身）。
+    /// Whether the address belongs to this pool (same network bits, including
+    /// the network address itself).
     pub fn in_range(&self, ip: &Ipv4Addr) -> bool {
         (u32::from(*ip) & Self::mask(self.host_bits)) == self.base
     }
 
-    /// 地址是否属本池任一族（RIL-142：v6 池缺席时 v6 地址恒 false）。
+    /// Whether the address belongs to either family of this pool (RIL-142: a v6
+    /// address is always false when no v6 pool is attached).
     pub fn in_range_ip(&self, ip: &IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => self.in_range(v4),
@@ -259,10 +293,11 @@ impl FakeIpTable {
         }
     }
 
-    /// 域名分配稳定假地址（存量入口，不感知钉住）：已分配直接命中；
-    /// 未分配按游标取池内下一地址（回绕），写入双向表。域名统一小写
-    /// （DNS 大小写不敏感口径）。RIL-020 后新接面一律走
-    /// [`FakeIpTable::alloc_with_generation`]。
+    /// Assign a stable fake address for a domain (legacy entry point, pin-unaware):
+    /// already-assigned domains hit directly; otherwise take the next address from
+    /// the cursor (wrapping around) and write both tables. Domains are normalized to
+    /// lowercase (DNS is case-insensitive). All new integrations after RIL-020 use
+    /// [`FakeIpTable::alloc_with_generation`].
     pub fn alloc(&self, domain: &str) -> Ipv4Addr {
         let key = domain.to_ascii_lowercase();
         let mut state = self.state.lock().expect("fake-ip pool lock");
@@ -286,13 +321,16 @@ impl FakeIpTable {
         ip
     }
 
-    /// 域名分配稳定假地址并挂解析上下文（RIL-020 入口）：
-    /// - 同域名再分配：已钉住 → 绑定**冻结**（地址与代际上下文原样返回，
-    ///   活跃会话所见不变——验收「旧会话引用不被提前复用」）；未钉住 →
-    ///   地址不变、代际上下文刷新为本次分配的代际；
-    /// - 新域名：从游标起逐位扫描，**跳过钉住地址**；命中空闲或未钉住
-    ///   （可回收）地址即占用。全部地址钉住 → `Exhausted`（不偷在用
-    ///   地址，DNS 面对应对答 SERVFAIL）。
+    /// Assign a stable fake address for a domain with resolution context
+    /// (RIL-020 entry point):
+    /// - Re-allocating an existing domain: if pinned, the binding is **frozen**
+    ///   (address and generation context are returned unchanged -- acceptance:
+    ///   "old session references are not reused early"); if unpinned, the address
+    ///   is unchanged but the generation context is refreshed to this allocation;
+    /// - New domain: scan from the cursor, **skipping pinned addresses**; occupy the
+    ///   first free or unpinned (reclaimable) address found. If all addresses are
+    ///   pinned, return `Exhausted` (never steal an in-use address; the DNS side
+    ///   answers SERVFAIL).
     pub fn alloc_with_generation(
         &self,
         domain: &str,
@@ -300,15 +338,16 @@ impl FakeIpTable {
     ) -> Result<Ipv4Addr, FakeIpError> {
         match self.alloc_family(domain, generation_id, Family::V4)? {
             IpAddr::V4(ip) => Ok(ip),
-            IpAddr::V6(_) => unreachable!("v4 族分配恒回 v4 地址"),
+            IpAddr::V6(_) => unreachable!("v4-family allocation always returns a v4 address"),
         }
     }
 
-    /// 域名分配稳定假 v6 地址并挂解析上下文（RIL-142）：语义与
-    /// [`FakeIpTable::alloc_with_generation`] 同（族独立——v6 池独立游标
-    /// 与定界；钉住/冻结/耗尽按 v6 池判定）。v6 池未配置（`range6`
-    /// 缺席）→ 显式 [`FakeIpError::NoV6Pool`]（调用方回真实解析，
-    /// 不伪造地址）。
+    /// Assign a stable fake v6 address for a domain with resolution context
+    /// (RIL-142): semantics match [`FakeIpTable::alloc_with_generation`] (families
+    /// are independent -- the v6 pool has its own cursor and bounds; pinning,
+    /// freezing, and exhaustion are judged within the v6 pool). With no v6 pool
+    /// configured (`range6` absent), return explicit [`FakeIpError::NoV6Pool`]
+    /// (callers fall back to real resolution, never fabricating an address).
     pub fn alloc_v6_with_generation(
         &self,
         domain: &str,
@@ -321,12 +360,13 @@ impl FakeIpTable {
         }
         match self.alloc_family(domain, generation_id, Family::V6)? {
             IpAddr::V6(ip) => Ok(ip),
-            IpAddr::V4(_) => unreachable!("v6 族分配恒回 v6 地址"),
+            IpAddr::V4(_) => unreachable!("v6-family allocation always returns a v6 address"),
         }
     }
 
-    /// 族通用分配核（RIL-142 自 v4 逻辑泛化；扫描/钉住跳过/冻结语义
-    /// 与 RIL-020 逐字一致，两族各自独立游标与定界）。
+    /// Family-generic allocation core (RIL-142, generalized from the v4 logic;
+    /// scanning, pin skipping, and freezing semantics match RIL-020 verbatim,
+    /// with each family having its own cursor and bounds).
     fn alloc_family(
         &self,
         domain: &str,
@@ -337,24 +377,27 @@ impl FakeIpTable {
         let mut state = self.state.lock().expect("fake-ip pool lock");
         let fkey = (key.clone(), family as u8);
         if let Some(ip) = state.forward.get(&fkey).copied() {
-            let binding = state.reverse.get_mut(&ip).expect("双表一致");
+            let binding = state.reverse.get_mut(&ip).expect("tables stay consistent");
             if !binding.pinned {
-                // 未钉住重解析：地址稳定，代际上下文随最新解析刷新
+                // Unpinned re-resolution: address stays stable, generation context
+                // refreshed to the latest resolution
                 binding.generation_id = generation_id.to_string();
             }
             return Ok(ip);
         }
         let (base, _host_bits, capacity) = self.family_params(family);
-        // 从游标起逐位扫描（跳过钉住条目）；cursor 只在落定后前移
+        // Scan from the cursor (skipping pinned entries); advance the cursor only
+        // once an address is settled on
         let start = self.family_cursor(family).load(Ordering::Relaxed);
         for step in 0..capacity {
             let offset = (start + step) % capacity;
             let addr = self.make_addr(family, base.wrapping_add(u128::from(offset)));
             match state.reverse.get(&addr) {
-                Some(b) if b.pinned => continue, // 活跃会话在用：永不转手
+                Some(b) if b.pinned => continue, // in use by an active session: never handed off
                 Some(_) => {
-                    // 未钉住可回收地址：既有回绕语义（forward 里旧域名
-                    // 条目保留——同域名仍命中旧地址，reverse 归新域名）
+                    // Unpinned reclaimable address: existing wrap semantics (the old
+                    // domain entry stays in forward -- that domain still hits its old
+                    // address -- while reverse is assigned to the new domain)
                     state.forward.insert(fkey, addr);
                     state.reverse.insert(
                         addr,
@@ -369,7 +412,7 @@ impl FakeIpTable {
                     return Ok(addr);
                 }
                 None => {
-                    // 空闲地址：直接占用
+                    // Free address: occupy it directly
                     state.forward.insert(fkey, addr);
                     state.reverse.insert(
                         addr,
@@ -391,14 +434,15 @@ impl FakeIpTable {
         })
     }
 
-    /// 钉住地址（活跃流持有引用时调用）：钉住期间分配面永不转手该
-    /// 地址、绑定冻结（域名与代际上下文不被改写）。地址不在池内返回
-    /// false（幂等重钉 true）。
+    /// Pin an address (call when an active flow holds a reference): while pinned,
+    /// the allocator never hands off the address and the binding is frozen (domain
+    /// and generation context are not rewritten). Returns false if the address is
+    /// not in the pool (idempotent re-pin returns true).
     pub fn pin(&self, ip: &Ipv4Addr) -> bool {
         self.pin_ip(&IpAddr::V4(*ip))
     }
 
-    /// 族通用钉住（RIL-142）。
+    /// Family-generic pin (RIL-142).
     pub fn pin_ip(&self, ip: &IpAddr) -> bool {
         let mut state = self.state.lock().expect("fake-ip pool lock");
         match state.reverse.get_mut(ip) {
@@ -410,12 +454,13 @@ impl FakeIpTable {
         }
     }
 
-    /// 解除钉住（会话排空后调用）：地址恢复可回收；不在池内 no-op。
+    /// Release a pin (call after the session drains): the address becomes
+    /// reclaimable again; a no-op if it is not in the pool.
     pub fn release(&self, ip: &Ipv4Addr) {
         self.release_ip(&IpAddr::V4(*ip))
     }
 
-    /// 族通用解除钉住（RIL-142）。
+    /// Family-generic unpin (RIL-142).
     pub fn release_ip(&self, ip: &IpAddr) {
         if let Some(binding) = self
             .state
@@ -428,12 +473,13 @@ impl FakeIpTable {
         }
     }
 
-    /// 假地址反查原域名（入站改写用；未分配/非池内返回 None）。
+    /// Reverse-look-up a fake address back to its origin domain (for inbound
+    /// rewriting; returns None if unallocated/out-of-pool).
     pub fn reverse(&self, ip: &Ipv4Addr) -> Option<String> {
         self.reverse_ip(&IpAddr::V4(*ip))
     }
 
-    /// 族通用反查（RIL-142）。
+    /// Family-generic reverse lookup (RIL-142).
     pub fn reverse_ip(&self, ip: &IpAddr) -> Option<String> {
         self.state
             .lock()
@@ -443,14 +489,16 @@ impl FakeIpTable {
             .map(|b| b.domain.clone())
     }
 
-    /// 假地址反查解析上下文（RIL-020）：域名 + 分配时所在配置代际。
-    /// 钉住地址的上下文在钉住期间冻结——活跃会话所见恒定；非池内/
-    /// 未分配返回 None（调用方不得由此臆造域名关联）。
+    /// Reverse-look-up a fake address with its resolution context (RIL-020):
+    /// domain plus the config generation at allocation time. A pinned address's
+    /// context is frozen while pinned -- what active sessions see stays constant;
+    /// out-of-pool/unallocated returns None (callers must not fabricate a domain
+    /// association from that).
     pub fn reverse_with_context(&self, ip: &Ipv4Addr) -> Option<ResolutionContext> {
         self.reverse_with_context_ip(&IpAddr::V4(*ip))
     }
 
-    /// 族通用上下文反查（RIL-142）。
+    /// Family-generic context reverse lookup (RIL-142).
     pub fn reverse_with_context_ip(&self, ip: &IpAddr) -> Option<ResolutionContext> {
         self.state
             .lock()
@@ -463,27 +511,29 @@ impl FakeIpTable {
             })
     }
 
-    /// 池内已分配域名数（观测面；两族合计）。
+    /// Number of domains allocated in the pool (observability; both families combined).
     pub fn len(&self) -> usize {
         self.state.lock().expect("fake-ip pool lock").forward.len()
     }
 
-    /// 池是否为空（观测面）。
+    /// Whether the pool is empty (observability).
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// 例外域名表（RIL-142）：全标签后缀匹配（小写规范化）——`example.com`
-/// 命中 `example.com` 与 `a.example.com`，不命中 `notexample.com`。命中
-/// 例外的 A/AAAA 查询跳过池分配、照常真实解析（虚拟应答不覆盖显式
-/// 例外面）。空表恒不命中（存量零差异）。
+/// Exception domain table (RIL-142): full-label suffix matching (lowercase
+/// normalized) -- `example.com` matches `example.com` and `a.example.com`, but not
+/// `notexample.com`. A/AAAA queries that hit an exception skip pool allocation and
+/// resolve for real as usual (synthetic answers never override the explicit
+/// exception set). An empty table never matches (no change for existing setups).
 pub struct FakeIpExceptions {
     suffixes: Vec<String>,
 }
 
 impl FakeIpExceptions {
-    /// 从配置例外表构建（裸域名后缀；空白/前后点规范化剔除）。
+    /// Build from the config exception list (bare domain suffixes; blanks and
+    /// leading/trailing dots are normalized away).
     pub fn new(entries: &[String]) -> Self {
         Self {
             suffixes: entries
@@ -494,7 +544,8 @@ impl FakeIpExceptions {
         }
     }
 
-    /// 例外命中（全标签后缀，大小写不敏感；尾点多标签根容错）。
+    /// Exception match (full-label suffix, case-insensitive; trailing-dot and
+    /// multi-label roots tolerated).
     pub fn matches(&self, domain: &str) -> bool {
         let d = domain.trim_end_matches('.').to_ascii_lowercase();
         self.suffixes
@@ -502,23 +553,26 @@ impl FakeIpExceptions {
             .any(|e| d == *e || d.ends_with(&format!(".{e}")))
     }
 
-    /// 条目数（观测面）。
+    /// Number of entries (observability).
     pub fn len(&self) -> usize {
         self.suffixes.len()
     }
 
-    /// 是否为空（观测面）。
+    /// Whether empty (observability).
     pub fn is_empty(&self) -> bool {
         self.suffixes.is_empty()
     }
 }
 
-/// 入站 target 回填（G1-10）：host 为本池假地址（RIL-142 起 IPv4/IPv6
-/// 皆认）时反查原域名；host 为域名或池外地址返回 None（原样放行）。
-/// 入站面用它把 DNS 面分配的假地址还原成域名，路由按域名规则命中。
+/// Inbound target backfill (G1-10): when `host` is a fake address from this pool
+/// (both IPv4 and IPv6 recognized since RIL-142), reverse-look-up the origin domain;
+/// if `host` is a domain or an out-of-pool address, return None (pass through
+/// unchanged). The inbound side uses it to restore the domain from a fake address
+/// assigned by DNS, so routing rules can match by domain.
 pub fn reverse_host(table: &FakeIpTable, host: &str) -> Option<String> {
     let trimmed = host.trim_matches(|c| c == '[' || c == ']');
-    // v6 字面量须带冒号（纯数字串是 v4）；解析失败按域名放行
+    // A v6 literal contains a colon (an all-numeric string is v4); if parsing
+    // fails, pass through as a domain
     let ip: IpAddr = trimmed.parse().ok()?;
     if !table.in_range_ip(&ip) {
         return None;
@@ -532,299 +586,360 @@ mod tests {
 
     #[test]
     fn from_cidr_parses_and_bounds() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("should build");
         assert!(t.in_range(&Ipv4Addr::new(198, 18, 0, 1)));
         assert!(t.in_range(&Ipv4Addr::new(198, 19, 255, 255)));
         assert!(!t.in_range(&Ipv4Addr::new(198, 20, 0, 0)));
         assert!(!t.in_range(&Ipv4Addr::new(192, 168, 1, 1)));
 
-        assert!(FakeIpTable::from_cidr("198.18.0.0").is_err(), "缺前缀");
-        assert!(FakeIpTable::from_cidr("198.18.0.0/x").is_err(), "前缀非法");
-        assert!(FakeIpTable::from_cidr("host/24").is_err(), "地址非法");
-        assert!(FakeIpTable::from_cidr("198.18.0.0/0").is_err(), "前缀 0 拒");
+        assert!(
+            FakeIpTable::from_cidr("198.18.0.0").is_err(),
+            "missing prefix"
+        );
+        assert!(
+            FakeIpTable::from_cidr("198.18.0.0/x").is_err(),
+            "invalid prefix"
+        );
+        assert!(
+            FakeIpTable::from_cidr("host/24").is_err(),
+            "invalid address"
+        );
+        assert!(
+            FakeIpTable::from_cidr("198.18.0.0/0").is_err(),
+            "prefix 0 rejected"
+        );
         assert!(
             FakeIpTable::from_cidr("198.18.0.0/31").is_err(),
-            "前缀 >30 拒"
+            "prefix >30 rejected"
         );
-        assert!(FakeIpTable::from_cidr("::1/64").is_err(), "IPv6 拒");
+        assert!(FakeIpTable::from_cidr("::1/64").is_err(), "IPv6 rejected");
     }
 
     #[test]
     fn alloc_is_stable_and_reversible() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("should build");
         let a = t.alloc("Example.COM");
         let b = t.alloc("example.com");
-        assert_eq!(a, b, "同域名（大小写不敏感）恒同地址");
+        assert_eq!(
+            a, b,
+            "same domain (case-insensitive) always gets the same address"
+        );
         assert!(t.in_range(&a));
         assert_eq!(
             t.reverse(&a).as_deref(),
             Some("example.com"),
-            "反查还原原域名"
+            "reverse restores the origin domain"
         );
         assert_eq!(t.len(), 1);
 
         let c = t.alloc("other.example");
-        assert_ne!(a, c, "异域名异地址");
+        assert_ne!(a, c, "different domains get different addresses");
         assert_eq!(t.reverse(&c).as_deref(), Some("other.example"));
-        assert_eq!(t.reverse(&Ipv4Addr::new(8, 8, 8, 8)), None, "池外反查 None");
+        assert_eq!(
+            t.reverse(&Ipv4Addr::new(8, 8, 8, 8)),
+            None,
+            "out-of-pool reverse returns None"
+        );
     }
 
     #[test]
     fn alloc_walks_pool_then_wraps() {
-        // /30 池恰 4 地址：连续分配 5 次触发回绕（第 5 个复用第 1 个地址）
-        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("应可构建");
+        // A /30 pool has exactly 4 addresses: five allocations trigger wrapping
+        // (the 5th reuses the 1st address)
+        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("should build");
         let first = t.alloc("d1");
         let mut seen = vec![first];
         for i in 2..=4 {
             seen.push(t.alloc(&format!("d{i}")));
         }
         for (i, ip) in seen.iter().enumerate() {
-            assert!(t.in_range(ip), "d{} 越池", i + 1);
+            assert!(t.in_range(ip), "d{} out of pool", i + 1);
         }
         let unique: std::collections::HashSet<_> = seen.iter().collect();
-        assert_eq!(unique.len(), 4, "池满前地址互异");
+        assert_eq!(
+            unique.len(),
+            4,
+            "addresses are distinct before the pool fills"
+        );
         let wrapped = t.alloc("d5");
-        assert_eq!(wrapped, first, "回绕复用首地址");
+        assert_eq!(wrapped, first, "wrap reuses the first address");
     }
 
     #[test]
     fn reverse_host_rewrites_only_pool_ips() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("should build");
         let ip = t.alloc("backfill.example");
         let ip_str = ip.to_string();
 
         assert_eq!(
             reverse_host(&t, &ip_str).as_deref(),
             Some("backfill.example"),
-            "池内假地址回填域名"
+            "in-pool fake address backfills the domain"
         );
-        assert_eq!(reverse_host(&t, "example.com"), None, "域名原样放行");
-        assert_eq!(reverse_host(&t, "8.8.8.8"), None, "池外 IP 原样放行");
-        assert_eq!(reverse_host(&t, "not an ip"), None, "非地址原样放行");
+        assert_eq!(
+            reverse_host(&t, "example.com"),
+            None,
+            "domain passes through"
+        );
+        assert_eq!(
+            reverse_host(&t, "8.8.8.8"),
+            None,
+            "out-of-pool IP passes through"
+        );
+        assert_eq!(
+            reverse_host(&t, "not an ip"),
+            None,
+            "non-address passes through"
+        );
     }
 
-    /// RIL-020 验收「旧会话引用不被提前复用」：钉住的地址在回绕分配
-    /// 中永不转手，绑定（域名+代际）冻结；未钉住地址照常回收。
+    /// RIL-020 acceptance "old session references are not reused early": a pinned
+    /// address is never handed off during wrap allocation, and the binding
+    /// (domain + generation) is frozen; unpinned addresses are reclaimed as usual.
     #[test]
     fn pinned_binding_survives_wrap_and_freezes() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("should build");
         let g1 = "gen-0001";
         let ip1 = t
             .alloc_with_generation("live.example", g1)
-            .expect("首次分配");
-        assert!(t.pin(&ip1), "钉住在用地址");
+            .expect("first allocation");
+        assert!(t.pin(&ip1), "pin the in-use address");
 
-        // 回绕分配压满全池：d2/d3 占其余 3 地址中未钉住的（d4 落定后
-        // 池里只剩钉住的 ip1 不可用）
+        // Fill the whole pool via wrap allocation: d2/d3 take unpinned ones among
+        // the remaining 3 addresses (after d4 settles, only the pinned ip1 is left
+        // unavailable)
         let mut others = Vec::new();
         for i in 2..=4 {
             others.push(
                 t.alloc_with_generation(&format!("d{i}"), g1)
-                    .expect("未钉满前可分配"),
+                    .expect("allocatable before all pinned"),
             );
         }
         assert!(
             others.iter().all(|ip| *ip != ip1),
-            "钉住地址不被转手: {others:?}"
+            "pinned address is not handed off: {others:?}"
         );
-        // 钉住绑定冻结：域名与代际不被改写
+        // Pinned binding frozen: domain and generation stay unchanged
         assert_eq!(
             t.reverse_with_context(&ip1),
             Some(ResolutionContext {
                 domain: "live.example".to_string(),
                 generation_id: g1.to_string(),
             }),
-            "活跃会话所见恒定"
+            "active sessions see a constant binding"
         );
 
-        // release 后地址恢复可回收
+        // After release the address becomes reclaimable
         t.release(&ip1);
         let reuser = t
             .alloc_with_generation("next.example", g1)
-            .expect("释放后可回收");
-        assert_eq!(reuser, ip1, "释放后被新域名回收");
+            .expect("reclaimable after release");
+        assert_eq!(reuser, ip1, "reclaimed by a new domain after release");
         assert_eq!(
             t.reverse_with_context(&ip1).map(|c| c.domain),
             Some("next.example".to_string()),
-            "回收后 reverse 归新域名"
+            "after reclaim, reverse maps to the new domain"
         );
     }
 
-    /// RIL-020 验收：池满且全部钉住 → 显式 Exhausted（不偷在用地址，
-    /// 稳定原因码机器口径可断言）。
+    /// RIL-020 acceptance: pool full with everything pinned -> explicit Exhausted
+    /// (never steal an in-use address; the stable reason code is machine-assertable).
     #[test]
     fn exhausted_when_all_addresses_pinned() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("should build");
         let g = "gen-exhaust";
         let mut ips = Vec::new();
         for i in 1..=4 {
             let ip = t
                 .alloc_with_generation(&format!("d{i}"), g)
-                .expect("池内分配");
+                .expect("in-pool allocation");
             t.pin(&ip);
             ips.push(ip);
         }
         let err = t
             .alloc_with_generation("d5", g)
-            .expect_err("全钉住须拒绝分配");
+            .expect_err("all pinned must reject allocation");
         let FakeIpError::Exhausted { domain, capacity } = &err else {
-            panic!("须为 Exhausted: {err:?}")
+            panic!("must be Exhausted: {err:?}")
         };
         assert_eq!(domain, "d5");
         assert_eq!(*capacity, 4);
         assert_eq!(err.code(), "fake_ip.pool.exhausted");
-        // 已钉住地址的绑定不受失败分配影响
+        // Pinned bindings are unaffected by the failed allocation
         assert_eq!(
             t.reverse(&ips[0]).as_deref(),
             Some("d1"),
-            "钉住绑定不受 Exhausted 分配影响"
+            "pinned binding unaffected by the Exhausted allocation"
         );
     }
 
-    /// RIL-020 解析上下文：同域名未钉住重解析刷新代际；钉住后重解析
-    /// 冻结（地址与代际均不动）；同代际分配返回同地址（stable）。
+    /// RIL-020 resolution context: an unpinned re-resolution refreshes the
+    /// generation; once pinned, re-resolution is frozen (neither address nor
+    /// generation moves); same-generation allocation returns the same address
+    /// (stable).
     #[test]
     fn context_refreshes_only_while_unpinned() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("should build");
         let ip = t
             .alloc_with_generation("ctx.example", "gen-a")
-            .expect("分配");
-        // 未钉住：重解析刷新代际，地址不变
+            .expect("allocation");
+        // Unpinned: re-resolution refreshes the generation, address unchanged
         let again = t
             .alloc_with_generation("ctx.example", "gen-b")
-            .expect("重分配");
-        assert_eq!(ip, again, "同域名恒同地址");
+            .expect("re-allocation");
+        assert_eq!(ip, again, "same domain always gets the same address");
         assert_eq!(
             t.reverse_with_context(&ip).map(|c| c.generation_id),
             Some("gen-b".to_string()),
-            "未钉住重解析刷新代际"
+            "unpinned re-resolution refreshes the generation"
         );
-        // 钉住后：重解析冻结，代际保持
+        // Pinned: re-resolution is frozen, generation stays
         t.pin(&ip);
         let _ = t
             .alloc_with_generation("ctx.example", "gen-c")
-            .expect("重分配");
+            .expect("re-allocation");
         assert_eq!(
             t.reverse_with_context(&ip),
             Some(ResolutionContext {
                 domain: "ctx.example".to_string(),
                 generation_id: "gen-b".to_string(),
             }),
-            "钉住期间绑定冻结（代际不随重解析漂移）"
+            "binding frozen while pinned (generation does not drift on re-resolution)"
         );
         t.release(&ip);
     }
 
-    /// RIL-020 验收「未知域名来源不误关联进程」的反面守卫：非池内/
-    /// 未分配地址反查恒 None——调用方拿不到任何域名凭据，不可能把
-    /// 未知目标臆造到某个域名的会话上。
+    /// RIL-020 acceptance negative guard "unknown domain origins are not linked to
+    /// processes": reverse lookup of out-of-pool/unallocated addresses is always
+    /// None -- callers get no domain credentials and cannot fabricate an unknown
+    /// target onto some domain's session.
     #[test]
     fn reverse_context_never_invents_unknown_domains() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/30").expect("should build");
         let known = t
             .alloc_with_generation("known.example", "gen-k")
-            .expect("分配");
+            .expect("allocation");
         let unknown: Ipv4Addr = "203.0.113.9".parse().unwrap();
-        assert_eq!(t.reverse_with_context(&unknown), None, "池外无凭据");
-        // 池内未分配地址同样 None（in_range 但未入表；known 落首槽，次槽空闲）
+        assert_eq!(
+            t.reverse_with_context(&unknown),
+            None,
+            "no credentials out of pool"
+        );
+        // In-pool but unallocated is also None (in_range but not in the tables;
+        // known takes the first slot, the next is free)
         let in_range_unallocated = Ipv4Addr::from(u32::from(known).wrapping_add(1));
         assert!(t.in_range(&in_range_unallocated));
         assert_eq!(
             t.reverse_with_context(&in_range_unallocated),
             None,
-            "池内未分配无凭据"
+            "no credentials for unallocated in-pool addresses"
         );
     }
 
-    /// RIL-142 双栈：v6 池独立分配/反查/钉住，与 v4 池互不相交；
-    /// reverse_host 统一漏斗认两族（含方括号 v6 字面量）。
+    /// RIL-142 dual-stack: the v6 pool allocates/reverse-looks-up/pins
+    /// independently and does not overlap the v4 pool; reverse_host is the unified
+    /// funnel recognizing both families (including bracketed v6 literals).
     #[test]
     fn v6_pool_allocates_isolates_and_reverse_hosts() {
         let t = FakeIpTable::from_cidr("198.18.0.0/30")
-            .expect("v4 池")
+            .expect("v4 pool")
             .with_v6_cidr("fd6e:fd93:5d8f::/126")
-            .expect("v6 池");
+            .expect("v6 pool");
 
-        // v6 分配稳定 + 全在 v6 池段
+        // v6 allocation is stable and stays within the v6 range
         let a6 = t
             .alloc_v6_with_generation("dual.example", "g")
-            .expect("v6 分配");
+            .expect("v6 allocation");
         let a6_again = t
             .alloc_v6_with_generation("DUAL.EXAMPLE", "g")
-            .expect("同域名（大小写不敏感）");
-        assert_eq!(a6, a6_again, "v6 同域名恒同地址");
-        assert!(t.in_range_ip(&IpAddr::V6(a6)), "v6 落 v6 池段");
+            .expect("same domain (case-insensitive)");
+        assert_eq!(a6, a6_again, "v6 same domain always gets the same address");
+        assert!(
+            t.in_range_ip(&IpAddr::V6(a6)),
+            "v6 falls in the v6 pool range"
+        );
         assert!(
             !t.in_range_ip(&IpAddr::V6("fe80::1".parse().unwrap())),
-            "池外 v6 不入界"
+            "out-of-pool v6 is out of bounds"
         );
         assert_eq!(
             t.reverse_ip(&IpAddr::V6(a6)).as_deref(),
             Some("dual.example"),
-            "v6 反查还原域名"
+            "v6 reverse restores the domain"
         );
 
-        // v4 分配照常且与 v6 互不相交（族隔离）
+        // v4 allocation works as usual and stays disjoint from v6 (family isolation)
         let a4 = t
             .alloc_with_generation("dual.example", "g")
-            .expect("v4 分配");
-        assert!(t.in_range(&a4), "v4 落 v4 池段");
-        assert_ne!(IpAddr::from(a4), IpAddr::from(a6), "两族地址空间不相交");
+            .expect("v4 allocation");
+        assert!(t.in_range(&a4), "v4 falls in the v4 pool range");
+        assert_ne!(
+            IpAddr::from(a4),
+            IpAddr::from(a6),
+            "family address spaces are disjoint"
+        );
         assert_eq!(
             t.reverse_with_context_ip(&IpAddr::V4(a4)).map(|c| c.domain),
             Some("dual.example".to_string()),
-            "v4 反查不受 v6 绑定影响"
+            "v4 reverse is unaffected by the v6 binding"
         );
         assert_eq!(
             t.reverse_with_context_ip(&IpAddr::V6(a6)).map(|c| c.domain),
             Some("dual.example".to_string()),
-            "v6 反查不受 v4 绑定影响"
+            "v6 reverse is unaffected by the v4 binding"
         );
 
-        // reverse_host 漏斗：v6 字面量（带方括号）回填域名；池外 v6 放行
+        // reverse_host funnel: a bracketed v6 literal backfills the domain;
+        // out-of-pool v6 passes through
         assert_eq!(
             reverse_host(&t, &format!("[{a6}]")).as_deref(),
             Some("dual.example"),
-            "带括号 v6 字面量回填"
+            "bracketed v6 literal backfills the domain"
         );
-        assert_eq!(reverse_host(&t, "fe80::1"), None, "非池 v6 原样放行");
+        assert_eq!(
+            reverse_host(&t, "fe80::1"),
+            None,
+            "out-of-pool v6 passes through"
+        );
     }
 
-    /// RIL-142：v6 池缺席时 v6 分配显式 `NoV6Pool`（稳定码机器口径；
-    /// DNS 引擎据此回真实解析）；v6 反查恒 None（不臆造）。
+    /// RIL-142: with no v6 pool, v6 allocation returns explicit `NoV6Pool`
+    /// (stable machine-facing code; the DNS engine falls back to real resolution
+    /// on this); v6 reverse lookup is always None (nothing fabricated).
     #[test]
     fn v6_absent_alloc_is_explicit_no_v6() {
-        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("应可构建");
+        let t = FakeIpTable::from_cidr("198.18.0.0/15").expect("should build");
         let err = t
             .alloc_v6_with_generation("v6.example", "g")
-            .expect_err("v6 池缺席须显式拒绝");
+            .expect_err("missing v6 pool must reject explicitly");
         let FakeIpError::NoV6Pool { domain } = &err else {
-            panic!("须为 NoV6Pool: {err:?}")
+            panic!("must be NoV6Pool: {err:?}")
         };
         assert_eq!(domain, "v6.example");
         assert_eq!(err.code(), "fake_ip.pool.no_v6");
         assert_eq!(
             t.reverse_ip(&IpAddr::V6("fd00::1".parse().unwrap())),
             None,
-            "无 v6 池反查恒 None"
+            "reverse without a v6 pool is always None"
         );
         assert!(
             FakeIpTable::from_cidr("198.18.0.0/30")
                 .unwrap()
                 .with_v6_cidr("fd00::/127")
                 .is_err(),
-            "v6 前缀 >126 拒（池至少 4 地址）"
+            "v6 prefix >126 rejected (pool has at least 4 addresses)"
         );
         assert!(
             FakeIpTable::from_cidr("198.18.0.0/30")
                 .unwrap()
                 .with_v6_cidr("fd00::")
                 .is_err(),
-            "v6 缺前缀拒"
+            "v6 missing prefix rejected"
         );
     }
 
-    /// RIL-142 例外表：全标签后缀匹配（大小写/尾点容错）；空表恒否。
+    /// RIL-142 exception table: full-label suffix matching (case/trailing-dot
+    /// tolerant); an empty table is always false.
     #[test]
     fn exceptions_match_full_label_suffixes() {
         let x = FakeIpExceptions::new(&[
@@ -832,52 +947,59 @@ mod tests {
             "  .internal. ".to_string(),
             "".to_string(),
         ]);
-        assert!(x.matches("example.com"), "全等命中");
-        assert!(x.matches("a.Example.COM."), "子域命中（尾点容错）");
-        assert!(x.matches("x.internal"), "规范化剔除空白与前后点");
-        assert!(!x.matches("notexample.com"), "非全标签不命中");
-        assert!(!x.matches("other.dev"), "缺席不命中");
-        assert_eq!(x.len(), 2, "空条目剔除");
+        assert!(x.matches("example.com"), "exact match");
+        assert!(
+            x.matches("a.Example.COM."),
+            "subdomain match (trailing-dot tolerated)"
+        );
+        assert!(
+            x.matches("x.internal"),
+            "normalization strips blanks and surrounding dots"
+        );
+        assert!(!x.matches("notexample.com"), "not a full label, no match");
+        assert!(!x.matches("other.dev"), "absent, no match");
+        assert_eq!(x.len(), 2, "empty entries stripped");
         assert!(
             !FakeIpExceptions::new(&[]).matches("anything.example"),
-            "空表恒不命中"
+            "empty table never matches"
         );
     }
 
-    /// RIL-142：v6 池钉住/回绕/耗尽语义与 v4 逐字一致（族独立判定）。
+    /// RIL-142: v6 pool pinning/wrapping/exhaustion semantics mirror v4 verbatim
+    /// (judged independently per family).
     #[test]
     fn v6_pin_wrap_and_exhaustion_mirror_v4() {
-        // /126 池恰 4 地址
+        // A /126 pool has exactly 4 addresses
         let t = FakeIpTable::from_cidr("198.18.0.0/30")
-            .expect("v4 池（哨兵，不参与）")
+            .expect("v4 pool (sentinel, not participating)")
             .with_v6_cidr("fd6e:fd93:5d8f::/126")
-            .expect("v6 池");
+            .expect("v6 pool");
         let g = "gen-v6";
         let mut ips = Vec::new();
         for i in 1..=4 {
             let ip = t
                 .alloc_v6_with_generation(&format!("d{i}.example"), g)
-                .expect("v6 池内分配");
+                .expect("v6 in-pool allocation");
             t.pin_ip(&IpAddr::V6(ip));
             ips.push(ip);
         }
         let err = t
             .alloc_v6_with_generation("d5.example", g)
-            .expect_err("v6 全钉住须拒绝");
+            .expect_err("v6 all pinned must reject");
         let FakeIpError::Exhausted { capacity, .. } = &err else {
-            panic!("须为 Exhausted: {err:?}")
+            panic!("must be Exhausted: {err:?}")
         };
-        assert_eq!(*capacity, 4, "v6 池容量独立计数");
+        assert_eq!(*capacity, 4, "v6 pool capacity counted independently");
         assert!(
             ips.iter()
                 .all(|ip| t.reverse_ip(&IpAddr::V6(*ip)).is_some()),
-            "钉住 v6 绑定不受 Exhausted 分配影响"
+            "pinned v6 bindings unaffected by the Exhausted allocation"
         );
-        // release 首地址后可回收
+        // Reclaimable after releasing the first address
         t.release_ip(&IpAddr::V6(ips[0]));
         let reuser = t
             .alloc_v6_with_generation("next.example", g)
-            .expect("释放后可回收");
-        assert_eq!(reuser, ips[0], "v6 回收复用释放地址");
+            .expect("reclaimable after release");
+        assert_eq!(reuser, ips[0], "v6 reclaim reuses the released address");
     }
 }

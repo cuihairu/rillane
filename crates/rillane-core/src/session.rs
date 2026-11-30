@@ -1,25 +1,38 @@
-//! 会话执行器统一接线（RIL-098）：接入确认 → 出口尝试（计划内回退，
-//! 选路唯一入口是 [`crate::executor::SessionExecutor`]，不在此复刻候选
-//! 序列）→ 成功回复 → 双向转发 → 半关闭/取消/回收的一条权威执行路径。
+//! Unified session executor wiring (RIL-098): the single authoritative path
+//! from ingress confirmation → egress attempts (in-plan fallback; the only
+//! routing entry is [`crate::executor::SessionExecutor`], not replicated
+//! here) → success reply → bidirectional forwarding → half-close/cancel/
+//! reclaim.
 //!
-//! 验收口径落点：
-//! - **TCP 与 UDP 不同生命周期**：流走两阶段 `PendingStream::accept` 配对
-//!   双向字节泵；关联走 `PendingAssociation::accept` 配对数据报泵
-//!   （固定/多目标绑定逐报文校验、报文上限显式拒绝、控制链关闭回收）；
-//! - **A 失败 B 成功可追踪**：回退对账在 `EstablishedSession::attempts`
-//!   （每次尝试的节点/端点/结果），本模块不另行记录；
-//! - **业务交换后不盲目重放**：成功回复一旦发出、字节一旦开始交换，
-//!   任何失败都按 [`SessionRunError::TransferFailed`] 终止——**不再发起
-//!   第二次出口建立**（失败边界显式，重连是新会话的新决策）；
-//! - **背压**：双向泵按有界分片（[`CHUNK`]]）读一写一，未写出前不读下
-//!   一片，无内部队列；半关闭按 TCP 语义驱动对侧 `shutdown_write`；
-//! - **取消**：建立期取消直接返回、不回复客户端（调用方丢弃
-//!   PendingStream 关闭资源——不重复回复）；搬运期取消按稳定码
-//!   `session.cancelled` 终止，同样不重放；
-//! - **生命周期埋点**（RIL-053，[`crate::session_trace`]）：可选
-//!   `SessionTracer` 贯穿每条退出路径——规则/计划（预测）、尝试对账
-//!   （逐条 attempt_id）、实际出口/映射、首字节（上/下行分立）、终态
-//!   关闭（关闭码区分正常/取消/失败/回收）；缺少测量证据不造数。
+//! Acceptance semantics:
+//! - **TCP and UDP have distinct lifecycles**: streams go through the
+//!   two-phase `PendingStream::accept` paired with a bidirectional byte pump;
+//!   associations go through `PendingAssociation::accept` paired with a
+//!   datagram pump (per-datagram target-binding validation, explicit rejection
+//!   of oversized datagrams, reclaim when the control link closes);
+//! - **A fails, B succeeds is traceable**: fallback reconciliation lives in
+//!   `EstablishedSession::attempts` (node/endpoint/result per attempt); this
+//!   module records nothing additional;
+//! - **No blind replay after business exchange**: once the success reply is
+//!   sent and bytes have started flowing, any failure terminates with
+//!   [`SessionRunError::TransferFailed`] — **no second egress establishment is
+//!   attempted** (explicit failure boundary; reconnection is a fresh decision
+//!   for a new session);
+//! - **Backpressure**: the bidirectional pump reads and writes one bounded
+//!   chunk ([`CHUNK`]) at a time — no next chunk is read before the current
+//!   one is written out; no internal queue; half-close drives the peer's
+//!   `shutdown_write` per TCP semantics;
+//! - **Cancellation**: cancellation during establishment returns directly
+//!   without replying to the client (the caller drops the PendingStream to
+//!   close resources — no duplicate reply); cancellation during transfer
+//!   terminates with the stable code `session.cancelled`, likewise without
+//!   replay;
+//! - **Lifecycle instrumentation** (RIL-053, [`crate::session_trace`]): an
+//!   optional `SessionTracer` threads through every exit path — rule/plan
+//!   (predicted), attempt reconciliation (per attempt_id), actual
+//!   egress/mapping, first byte (up/down separately), terminal close (close
+//!   code distinguishes normal/cancel/failure/reclaim); no data is invented
+//!   where measurement evidence is missing.
 
 use std::fmt;
 use std::sync::Arc;
@@ -39,27 +52,29 @@ use crate::session_trace::{
     CODE_STREAM_CLOSED,
 };
 
-/// 稳定原因码：搬运期调用方取消（不重放）
+/// Stable reason code: caller cancelled during transfer (no replay)
 pub const CODE_SESSION_CANCELLED: &str = "session.cancelled";
-/// 稳定原因码：搬运期 IO 失败（业务交换已发生，不重放）
+/// Stable reason code: IO failure during transfer (business exchange already
+/// happened, no replay)
 pub const CODE_SESSION_TRANSFER: &str = "session.transfer";
 
-/// 有界分片：泵每轮至多读写的字节数（背压的量化口径）
+/// Bounded chunk: max bytes the pump reads/writes per turn (the quantitative
+/// form of backpressure)
 pub const CHUNK: usize = 16 * 1024;
-/// 搬运期取消令牌的轮询间隔（毫秒）
+/// Poll interval for the transfer-phase cancel token (milliseconds)
 pub const CANCEL_POLL_MS: u64 = 100;
 
-/// 搬运失败的方向
+/// Direction of a transfer failure
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferDirection {
-    /// 客户端 → 出口
+    /// Client → egress
     ClientToEgress,
-    /// 出口 → 客户端
+    /// Egress → client
     EgressToClient,
 }
 
 impl TransferDirection {
-    /// 机器口径
+    /// Machine-readable form
     pub fn as_str(self) -> &'static str {
         match self {
             TransferDirection::ClientToEgress => "client_to_egress",
@@ -68,32 +83,36 @@ impl TransferDirection {
     }
 }
 
-/// 会话运行失败（显式声明业务交换边界：Rejected/ReplyFailed 发生在
-/// 业务字节之前；TransferFailed/Cancelled 发生之后——两者都不得重放）
+/// Session run failure (explicitly declaring the business-exchange boundary:
+/// Rejected/ReplyFailed happen before business bytes; TransferFailed/Cancelled
+/// after — none of them may be replayed)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionRunError {
-    /// 接入被拒：出口建立失败已映射为协议错误回复（对账在
-    /// attempts——A 失败可见）
+    /// Ingress rejected: egress establishment failure mapped to a protocol
+    /// error reply (reconciliation lives in attempts — A's failure is visible)
     Rejected {
-        /// 稳定原因码（最近一次真实出口码；静态耗尽无拨号时为计划码，
-        /// 与协议回复同源）
+        /// Stable reason code (the most recent real egress code; a plan code
+        /// when statically exhausted with no dial, same source as the protocol
+        /// reply)
         code: &'static str,
-        /// 尝试次数
+        /// Number of attempts
         attempts: usize,
     },
-    /// 成功回复失败（出口已在 accept 内就地释放）
+    /// Success reply failed (egress already released in-place within accept)
     ReplyFailed(InboundError),
-    /// 业务搬运期失败——不得重放到其它出口
+    /// Failure during business transfer — must not be replayed to another
+    /// egress
     TransferFailed {
-        /// 失败方向
+        /// Failure direction
         direction: TransferDirection,
-        /// 稳定原因码
+        /// Stable reason code
         code: &'static str,
-        /// 已交换的业务字节数（双向）
+        /// Business bytes already exchanged (both directions)
         client_to_egress: u64,
         egress_to_client: u64,
     },
-    /// 调用方取消（建立期零字节；搬运期携带已交换字节，同样不重放）
+    /// Caller cancelled (zero bytes during establishment; carries exchanged
+    /// bytes during transfer; never replayed either way)
     Cancelled {
         client_to_egress: u64,
         egress_to_client: u64,
@@ -134,21 +153,25 @@ impl fmt::Display for SessionRunError {
 
 impl std::error::Error for SessionRunError {}
 
-/// 泵实测统计（含首字节时刻——网页阶段耗时区分 HTTP TTFB 与首个下行
-/// 字节的量化面：两个方向的首字节流逝独立可算）
+/// Pump-measured stats (including first-byte timestamps — the quantitative
+/// surface that separates web-phase HTTP TTFB from the first downstream byte:
+/// first-byte elapsed time is independently computable per direction)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamPumpStats {
     pub client_to_egress: u64,
     pub egress_to_client: u64,
     pub client_closed: bool,
     pub egress_closed: bool,
-    /// 首个上行字节距泵启动的单调流逝（毫秒；None = 未观测到上行字节）
+    /// Monotonic elapsed time from pump start to the first upstream byte
+    /// (milliseconds; None = no upstream byte observed)
     pub first_up_ms: Option<u64>,
-    /// 首个下行字节距泵启动的单调流逝（毫秒；None = 未观测到下行字节）
+    /// Monotonic elapsed time from pump start to the first downstream byte
+    /// (milliseconds; None = no downstream byte observed)
     pub first_down_ms: Option<u64>,
 }
 
-/// 数据报泵实测统计（首报文时刻 + 显式拒绝计数）
+/// Datagram pump measured stats (first-datagram timestamps + explicit
+/// rejection counts)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatagramPumpStats {
     pub client_to_egress: u64,
@@ -158,65 +181,80 @@ pub struct DatagramPumpStats {
     pub reclaimed_by_control: bool,
     pub client_closed: bool,
     pub egress_closed: bool,
-    /// 首个上行报文距泵启动的单调流逝（毫秒；None = 未观测到）
+    /// Monotonic elapsed time from pump start to the first upstream datagram
+    /// (milliseconds; None = not observed)
     pub first_up_ms: Option<u64>,
-    /// 首个下行报文距泵启动的单调流逝（毫秒；None = 未观测到）
+    /// Monotonic elapsed time from pump start to the first downstream
+    /// datagram (milliseconds; None = not observed)
     pub first_down_ms: Option<u64>,
 }
 
-/// 流会话转发报告：已建立会话（含回退对账）+ 业务字节统计与半关闭状态。
+/// Stream session forwarding report: established session (with fallback
+/// reconciliation) plus business-byte stats and half-close state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamForwardReport {
-    /// 已建立会话（计划节点 + 实际端点 + 尝试对账冻结）
+    /// Established session (plan node + actual endpoint + frozen attempt
+    /// reconciliation)
     pub session: EstablishedSession,
-    /// 客户端 → 出口业务字节
+    /// Client → egress business bytes
     pub client_to_egress: u64,
-    /// 出口 → 客户端业务字节
+    /// Egress → client business bytes
     pub egress_to_client: u64,
-    /// 客户端读侧是否正常关闭（EOF → 出口写侧半关闭）
+    /// Whether the client read side closed normally (EOF → egress write side
+    /// half-closed)
     pub client_closed: bool,
-    /// 出口读侧是否正常关闭（EOF → 客户端写侧半关闭）
+    /// Whether the egress read side closed normally (EOF → client write side
+    /// half-closed)
     pub egress_closed: bool,
-    /// 首个上行字节流逝（毫秒；None = 未观测到）
+    /// First upstream byte elapsed (milliseconds; None = not observed)
     pub first_up_ms: Option<u64>,
-    /// 首个下行字节流逝（毫秒；None = 未观测到）
+    /// First downstream byte elapsed (milliseconds; None = not observed)
     pub first_down_ms: Option<u64>,
 }
 
-/// 关联会话转发报告：绑定校验与回收语义显式可见。
+/// Association session forwarding report: binding validation and reclaim
+/// semantics explicitly visible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatagramForwardReport {
-    /// 已建立会话（含回退对账）
+    /// Established session (with fallback reconciliation)
     pub session: EstablishedSession,
-    /// 客户端 → 出口数据报数（仅合法目标）
+    /// Client → egress datagram count (legal targets only)
     pub client_to_egress: u64,
-    /// 出口 → 客户端数据报数
+    /// Egress → client datagram count
     pub egress_to_client: u64,
-    /// 超过报文上限被显式拒绝的报文数（不静默截断）
+    /// Datagrams explicitly rejected for exceeding the size cap (never
+    /// silently truncated)
     pub rejected_too_large: u64,
-    /// 目标不在绑定集合内被拒绝的报文数（固定目标不得旁落）
+    /// Datagrams rejected because the target is not in the binding set (a
+    /// fixed target never leaks elsewhere)
     pub rejected_target: u64,
-    /// 是否因控制链关闭而回收（SOCKS5 UDP 控制连接结束 → 按契约回收）
+    /// Whether reclaimed due to control-link close (SOCKS5 UDP control
+    /// connection ended → reclaimed per contract)
     pub reclaimed_by_control: bool,
-    /// 客户端中继读侧是否关闭
+    /// Whether the client relay read side closed
     pub client_closed: bool,
-    /// 出口读侧是否关闭
+    /// Whether the egress read side closed
     pub egress_closed: bool,
-    /// 首个上行报文流逝（毫秒；None = 未观测到）
+    /// First upstream datagram elapsed (milliseconds; None = not observed)
     pub first_up_ms: Option<u64>,
-    /// 首个下行报文流逝（毫秒；None = 未观测到）
+    /// First downstream datagram elapsed (milliseconds; None = not observed)
     pub first_down_ms: Option<u64>,
 }
 
-/// 流会话权威路径：出口建立（计划内回退，复用执行器唯一选路）→
-/// 成功回复 → 双向转发。失败按 [`SessionRunError`] 声明业务交换边界。
+/// Authoritative stream-session path: egress establishment (in-plan fallback,
+/// reusing the executor's single routing) → success reply → bidirectional
+/// forwarding. Failures declare the business-exchange boundary via
+/// [`SessionRunError`].
 ///
-/// 建立失败且非取消时，拒绝回复经 `RejectCause::Egress` 携带**最近一次
-/// 真实拨号错误**（稳定码/阶段/证据原样透传）；取消时不回复——调用方
-/// 丢弃 `PendingStream` 即关闭资源（取消不重复回复）。
+/// On establishment failure that is not a cancellation, the reject reply
+/// carries the **most recent real dial error** through `RejectCause::Egress`
+/// (stable code/stage/evidence passed through unchanged); on cancellation
+/// there is no reply — the caller drops `PendingStream` to close resources
+/// (no duplicate reply on cancellation).
 ///
-/// `tracer`（RIL-053）可选：传入即记录规则/计划/尝试对账/实际出口/
-/// 传输首字节/关闭事件——每条退出路径（含失败）都以终态关闭事件收口。
+/// `tracer` (RIL-053) is optional: when supplied it records rule/plan/attempt
+/// reconciliation/actual egress/transfer first bytes/close events — every
+/// exit path (including failures) ends with a terminal close event.
 pub async fn run_stream_session(
     executor: &SessionExecutor,
     pending: &mut PendingStream,
@@ -227,7 +265,8 @@ pub async fn run_stream_session(
     mut tracer: Option<&mut SessionTracer>,
 ) -> Result<StreamForwardReport, SessionRunError> {
     let cancel = ctx.cancel.clone();
-    // 埋点：规则命中与计划形成（预测证据——选中 ≠ 连通）
+    // Instrumentation: rule hit and plan formation (predicted evidence —
+    // selected != connected)
     if let Some(t) = tracer.as_deref_mut() {
         t.rule(plan);
         t.plan(plan);
@@ -239,7 +278,8 @@ pub async fn run_stream_session(
         Ok(channel) => channel,
         Err(failure) => {
             if failure.plan.code() == crate::outbound::CODE_OPEN_CANCELLED {
-                // 取消/截止：不回复，调用方丢弃 pending 关闭资源
+                // Cancelled/deadline: no reply; the caller drops pending to
+                // close resources
                 if let Some(t) = tracer.as_deref_mut() {
                     t.attempts(failure.attempts());
                     t.close(
@@ -254,8 +294,9 @@ pub async fn run_stream_session(
                 });
             }
             let attempts = failure.attempts().len();
-            // 拒绝码与协议回复同源：最近一次真实出口码；静态耗尽（无拨号）
-            // 才退回计划码
+            // Reject code shares the same source as the protocol reply: the
+            // most recent real egress code; only static exhaustion (no dial)
+            // falls back to the plan code
             let code = match &failure.last_open_error {
                 Some(open_err) => open_err.code,
                 None => failure.code(),
@@ -272,7 +313,8 @@ pub async fn run_stream_session(
                         .map_err(SessionRunError::ReplyFailed)?;
                 }
                 None => {
-                    // 静态跳过/耗尽（无真实拨号错误）：按计划口径已脱敏拒绝
+                    // Static skip/exhaustion (no real dial error): reject
+                    // already sanitized per the plan's terms
                     pending
                         .reject(RejectCause::Policy(failure.plan.to_string()))
                         .await
@@ -283,7 +325,8 @@ pub async fn run_stream_session(
         }
     };
     let (session, opened) = (established.session, established.stream);
-    // 埋点：尝试对账 + 实际出口（观测证据——A 失败 B 成功逐条可解释）
+    // Instrumentation: attempt reconciliation + actual egress (observed
+    // evidence — A fails and B succeeds explainable per attempt)
     if let Some(t) = tracer.as_deref_mut() {
         t.attempts(session.attempts());
         t.egress(
@@ -292,7 +335,8 @@ pub async fn run_stream_session(
             false,
         );
     }
-    // 接入确认：成功回复失败 → 出口已在 accept 内就地释放（无泄漏）
+    // Ingress confirm: on success-reply failure the egress has already been
+    // released in-place within accept (no leak)
     let accepted = match pending.accept(opened).await {
         Ok(accepted) => accepted,
         Err(err) => {
@@ -312,8 +356,8 @@ pub async fn run_stream_session(
     let stats = pump_stream(&mut *client, &mut *egress_io, &cancel).await;
     match stats {
         Ok(s) => {
-            // 埋点：首字节（上/下行分立——TTFB 与首个下行字节可区分）+
-            // 终态关闭
+            // Instrumentation: first byte (up/down separately — TTFB
+            // distinguishable from the first downstream byte) + terminal close
             if let Some(t) = tracer.as_deref_mut() {
                 if let Some(elapsed) = s.first_up_ms {
                     t.transfer_first(TransferDirection::ClientToEgress, elapsed);
@@ -376,16 +420,21 @@ pub async fn run_stream_session(
     }
 }
 
-/// 关联会话权威路径：数据报出口建立 → 准入回复（中继地址）→ 数据报泵。
-/// 逐报文校验目标绑定与上限（显式拒绝计数，不静默截断/旁落）；
-/// 控制链关闭即回收。搬运期失败/取消不重放（同流会话口径）。
+/// Authoritative association-session path: datagram egress establishment →
+/// admission reply (relay address) → datagram pump. Each datagram is checked
+/// against the target binding and the size cap (explicit rejection counting,
+/// never silently truncated or leaked); a closed control link means reclaim.
+/// Transfer-phase failure/cancellation is not replayed (same semantics as
+/// stream sessions).
 ///
-/// `client_endpoint` 是出口 → 客户端方向数据报的回程元组（客户端中继
-/// 适配器按它投递）；`client_relay` 是客户端中继 IO（RIL-096 保持
-/// 适配器持有，此处只借用泵送）。`tracer`（RIL-053）可选：关联生命
-/// 周期同流会话埋点——出口事件为映射建立（association.mapped），关闭
-/// 事件区分控制链回收（association.reclaimed）与正常关闭。
-#[allow(clippy::too_many_arguments)] // 参数即契约：执行器/准入/计划/出口/绑定/取消/回程/埋点各占其一
+/// `client_endpoint` is the return tuple for egress → client datagrams (the
+/// client relay adapter delivers by it); `client_relay` is the client relay
+/// IO (RIL-096 keeps adapter ownership; only borrowed here for pumping).
+/// `tracer` (RIL-053) is optional: association lifecycle instrumentation
+/// matches stream sessions — the egress event is mapping establishment
+/// (association.mapped), and close events distinguish control-link reclaim
+/// (association.reclaimed) from a normal close.
+#[allow(clippy::too_many_arguments)] // parameters are the contract: executor/admission/plan/egress/binding/cancel/return-path/instrumentation one each
 pub async fn run_association_session(
     executor: &SessionExecutor,
     pending: &mut PendingAssociation,
@@ -425,7 +474,8 @@ pub async fn run_association_session(
                 });
             }
             let attempts = failure.attempts().len();
-            // 同流会话口径：最近一次真实出口码，静态耗尽才退回计划码
+            // Same semantics as stream sessions: the most recent real egress
+            // code; only static exhaustion falls back to the plan code
             let code = match &failure.last_open_error {
                 Some(open_err) => open_err.code,
                 None => failure.code(),
@@ -455,7 +505,8 @@ pub async fn run_association_session(
     let max_datagram_len = association.max_datagram_len();
     let (_, egress_binding, mut egress_io) = association.into_parts();
 
-    // 埋点：尝试对账 + 映射建立（切网重建的对照面）
+    // Instrumentation: attempt reconciliation + mapping establishment (the
+    // contrast surface for rebuilding after a network switch)
     if let Some(t) = tracer.as_deref_mut() {
         t.attempts(session.attempts());
         t.egress(
@@ -465,7 +516,8 @@ pub async fn run_association_session(
         );
     }
 
-    // 准入：回复中继地址；回复失败 → 控制链已在 accept 内就地释放
+    // Admission: reply with the relay address; on reply failure the control
+    // link has already been released in-place within accept
     let ingress = match pending.accept(relay).await {
         Ok(ingress) => ingress,
         Err(err) => {
@@ -493,8 +545,10 @@ pub async fn run_association_session(
     .await;
     match stats {
         Ok(s) => {
-            // 埋点：首报文 + 终态（回收 = 切网的内核可见面；关闭 detail
-            // 携带显式拒绝计数——超限/旁落逐报文计数不静默）
+            // Instrumentation: first datagram + terminal state (reclaim = the
+            // kernel-visible face of a network switch; the close detail
+            // carries explicit rejection counts — oversized/mis-targeted
+            // datagrams counted per-datagram, never silently)
             if let Some(t) = tracer.as_deref_mut() {
                 if let Some(elapsed) = s.first_up_ms {
                     t.transfer_first(TransferDirection::ClientToEgress, elapsed);
@@ -568,9 +622,12 @@ pub async fn run_association_session(
     }
 }
 
-/// 双向字节泵：有界分片读一写一（未写出前不读下一片——背压），
-/// 单侧 EOF 驱动对侧半关闭，双侧 EOF 结束，取消按轮询间隔响应。
-/// 首字节时刻按方向实测（距泵启动流逝——TTFB 与首个下行字节分立）。
+/// Bidirectional byte pump: reads and writes one bounded chunk at a time (no
+/// next chunk is read before the current one is written out — backpressure);
+/// a single-side EOF drives half-close on the peer, both-side EOF ends the
+/// pump, and cancellation is honored within the polling interval. First-byte
+/// timestamps are measured per direction (elapsed from pump start — TTFB and
+/// the first downstream byte kept separate).
 async fn pump_stream(
     client: &mut dyn ClientChannel,
     egress: &mut dyn StreamIo,
@@ -652,8 +709,10 @@ async fn pump_stream(
     }
 }
 
-/// 数据报泵：逐报文校验上限与目标绑定（显式计数拒绝），控制链关闭
-/// 即回收。首报文时刻按方向实测（距泵启动流逝）。
+/// Datagram pump: validates each datagram against the size cap and target
+/// binding (explicit rejection counting); a closed control link means
+/// reclaim. First-datagram timestamps are measured per direction (elapsed
+/// from pump start).
 #[allow(clippy::too_many_arguments)]
 async fn pump_association(
     client_relay: &mut dyn DatagramIo,
@@ -695,21 +754,26 @@ async fn pump_association(
         if control.is_closed() {
             return settle!(true, false, false);
         }
-        // biased 检测序：客户端上行先于出口下行、出口先于取消轮询——
-        // 内核泵不引入随机源（tokio 非 biased select 逐次随机洗牌分支，
-        // 同输入不同服务序不可重放；显式定序让计数/回收时序可离线重放，
-        // 慢分支无饥饿面——数据报到达是事件驱动的，非持续就绪）
+        // Biased check order: client upstream before egress downstream,
+        // egress before the cancel poll — the kernel-facing pump introduces
+        // no random source (tokio's non-biased select randomly shuffles
+        // branches each round, making identical inputs produce
+        // unreproducible service orders; explicit ordering makes counting/
+        // reclaim timing offline-replayable, and slow branches cannot starve —
+        // datagram arrival is event-driven, not continuously ready)
         tokio::select! {
             biased;
             r = client_relay.recv() => match r {
                 Ok(Some((target, payload))) => {
                     if payload.len() > max_datagram_len {
-                        // 超限显式失败（计数可见），不静默截断
+                        // Oversized: explicit counted rejection, never silent
+                        // truncation
                         too_large += 1;
                         continue;
                     }
                     if !binding.allows(&target) {
-                        // 固定目标不得旁落 / 多目标白名单外
+                        // A fixed target never leaks elsewhere / outside the
+                        // multi-target allowlist
                         wrong_target += 1;
                         continue;
                     }
@@ -723,8 +787,10 @@ async fn pump_association(
                     c2e += 1;
                 }
                 Ok(None) => {
-                    // 控制链已关闭 → 按回收口径结束（关闭与客户端关闭同时
-                    // 发生也归回收——控制链关闭是关联生命的终点）
+                    // Control link closed → end with reclaim semantics (even
+                    // when the client closed simultaneously it counts as
+                    // reclaim — a closed control link is the end of the
+                    // association's life)
                     if control.is_closed() {
                         return settle!(true, false, false);
                     }
@@ -746,8 +812,10 @@ async fn pump_association(
                     e2c += 1;
                 }
                 Ok(None) => {
-                    // 出口读侧结束：控制链若已关闭仍归回收（关联生命
-                    // 终点与客户侧口径一致——不因观察到关闭的一侧而异）
+                    // Egress read side ended: if the control link is already
+                    // closed this is still reclaim (the association's end is
+                    // defined consistently with the client side — not
+                    // dependent on which side was observed closing first)
                     if control.is_closed() {
                         return settle!(true, false, false);
                     }
@@ -757,14 +825,16 @@ async fn pump_association(
                     return Err(transfer_err(TransferDirection::EgressToClient, e, c2e, e2c));
                 }
             },
-            // 取消轮询殿后（biased 序末位）：有报文先服务报文；闲时
-            // 靠它唤醒再做循环顶取消检查
+            // Cancel poll comes last (bottom of biased order): datagrams are
+            // serviced first when available; when idle it wakes us to do the
+            // cancel check at the top of the loop
             _ = tokio::time::sleep(Duration::from_millis(CANCEL_POLL_MS)) => continue,
         }
     }
 }
 
-/// 搬运期失败统一口径：稳定码 + 方向 + 已交换字节（不重放的失败边界）
+/// Unified transfer-failure semantics: stable code + direction + exchanged
+/// bytes (the failure boundary beyond which no replay happens)
 fn transfer_err(
     direction: TransferDirection,
     err: OpenError,
@@ -785,8 +855,9 @@ fn transfer_err(
     }
 }
 
-/// 客户端侧搬运失败：`ClientChannel` 的错误是 [`InboundError`]，同样按
-/// 稳定码 + 方向 + 已交换字节收敛（取消映射会话取消，其余按搬运失败）。
+/// Client-side transfer failure: `ClientChannel` errors are [`InboundError`],
+/// likewise collapsed to stable code + direction + exchanged bytes (cancellation
+/// maps to session cancellation; the rest to transfer failure).
 fn client_transfer_err(
     direction: TransferDirection,
     err: InboundError,
@@ -812,7 +883,7 @@ mod tests {
     use super::*;
     use crate::executor::{AttemptRecord, PlanExecError};
 
-    /// 稳定码与口径常量
+    /// Stable codes and semantics constants
     #[test]
     fn session_codes_are_stable() {
         assert_eq!(CODE_SESSION_CANCELLED, "session.cancelled");
@@ -821,7 +892,8 @@ mod tests {
         assert_eq!(CANCEL_POLL_MS, 100);
     }
 
-    /// 失败边界口径：搬运失败携带方向/码/已交换字节；取消区分于失败
+    /// Failure boundary semantics: transfer failure carries direction/code/
+    /// exchanged bytes; cancellation distinguished from failure
     #[test]
     fn transfer_err_maps_codes_and_boundaries() {
         let e = transfer_err(
@@ -859,10 +931,11 @@ mod tests {
                 client_to_egress: 1,
                 egress_to_client: 2,
             },
-            "出口侧取消映射会话取消而非失败"
+            "egress-side cancellation maps to session cancellation, not failure"
         );
 
-        // 客户端侧错误（InboundError）同口径：取消 → Cancelled，其余 → TransferFailed
+        // Client-side errors (InboundError) use the same mapping: cancel →
+        // Cancelled, the rest → TransferFailed
         let ce = client_transfer_err(
             TransferDirection::EgressToClient,
             InboundError::new(
@@ -896,11 +969,11 @@ mod tests {
                 client_to_egress: 4,
                 egress_to_client: 5,
             },
-            "客户端侧取消同样映射会话取消"
+            "client-side cancellation likewise maps to session cancellation"
         );
     }
 
-    /// 方向机器口径
+    /// Direction machine-readable form
     #[test]
     fn direction_as_str_stable() {
         assert_eq!(
@@ -913,7 +986,8 @@ mod tests {
         );
     }
 
-    /// 编译期锚：AttemptRecord 是回退对账的唯一载体（本模块不另行记录）
+    /// Compile-time anchor: AttemptRecord is the sole vehicle for fallback
+    /// reconciliation (this module records nothing additional)
     #[test]
     fn attempts_come_from_established_session_only() {
         let rec = AttemptRecord {

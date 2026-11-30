@@ -1,9 +1,11 @@
-//! UDP 会话表：一级全局表（DashMap）+ 会话内目标映射 + 粘滞决策缓存。
-//! 实现口径：`docs/design/udp-session-table-api.md`（§3 接口 / §5 并发契约），
-//! 设计依据：`docs/design/udp-session-table.md` §3-§5。
+//! UDP session table: one global table (DashMap) + per-session target mappings
+//! + sticky decision cache.
+//! Implementation basis: `docs/design/udp-session-table-api.md` (§3 interface /
+//! §5 concurrency contract); design basis: `docs/design/udp-session-table.md`
+//! §3-§5.
 //!
-//! 锁序（严格）：DashMap shard（短暂） → mappings Mutex → decision RwLock → ledger；
-//! 所有 IO（relay 收发）在锁外执行。
+//! Lock order (strict): DashMap shard (brief) → mappings Mutex → decision
+//! RwLock → ledger; all IO (relay send/recv) runs outside locks.
 
 use crate::udp::clock::Clock;
 use crate::udp::config::UdpSessionConfig;
@@ -26,29 +28,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch};
 
-/// 上行投递结果（api 文档 §3.2）
+/// Uplink delivery result (api doc §3.2)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpResult {
-    /// 已交由映射 relay 发送
+    /// Handed to the mapped relay for sending
     Sent,
-    /// 无映射（或无会话）——调用方走慢路径 resolve + associate + bind
+    /// No mapping (or no session) — the caller takes the slow path:
+    /// resolve + associate + bind
     Miss,
-    /// 已丢弃（含原因，已计数）
+    /// Dropped (with reason, counted)
     Dropped { reason: DropReason },
 }
 
-/// 会话解析失败（api 文档 §3.3）
+/// Session resolution failure (api doc §3.3)
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
-    /// 全局会话满：拒新不逐旧
-    #[error("udp 会话表已满（{0}），拒绝新会话")]
+    /// Global session table full: reject new, never evict existing
+    #[error("udp session table full ({0}), rejecting new sessions")]
     CapacityLimited(usize),
-    /// 路由决策失败
-    #[error("路由决策失败: {0}")]
+    /// Route decision failed
+    #[error("route decision failed: {0}")]
     Route(#[from] anyhow::Error),
 }
 
-/// bind_mapping 结果：命中已有映射复用（不重建），或新建并启动 forwarder
+/// bind_mapping result: reuse an existing mapping on hit (no rebuild), or
+/// create one and start the forwarder
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindOutcome {
     Created,
@@ -63,26 +67,32 @@ pub struct UdpSessionTable {
     pub(crate) sessions: DashMap<UdpSessionKey, Arc<UdpSessionInner>>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
-    /// 关联面轨迹接线（RIL-083 第四段）：采集器在 Runtime build 后段才
-    /// 存在，装配走 attach_trace_wiring（attach_chain_events 同先例）；
-    /// 装配前诞生的会话无轨迹，不回填
+    /// Association-plane trace wiring (RIL-083 part four): the collector only
+    /// exists after the late Runtime build phase, so assembly goes through
+    /// attach_trace_wiring (same precedent as attach_chain_events); sessions
+    /// born before assembly have no trace and are never backfilled
     pub(crate) trace_wiring: std::sync::OnceLock<Arc<UdpTraceWiring>>,
 }
 
-/// 错误分类（udp-relay-path.md §3.6）：发送失败 → FailureType 记账。
-/// ConnectionRefused → Timeout（§3.2：目标端口未开，映射保留待空闲回收）。
+/// Error classification (udp-relay-path.md §3.6): send failure → FailureType
+/// bookkeeping. ConnectionRefused → Timeout (§3.2: target port closed, mapping
+/// kept pending idle reclamation).
 pub fn classify_failure(e: &anyhow::Error) -> FailureType {
     let s = format!("{e:#}").to_lowercase();
     if s.contains("timeout") || s.contains("timed out") || s.contains("refused") {
         FailureType::Timeout
     } else if s.contains("mtu") {
-        // wg MTU 超限：包本身丢弃（R8），映射保留待空闲回收（§3.6 Timeout 行）
+        // wg MTU overflow: the packet itself is dropped (R8), mapping kept
+        // pending idle reclamation (§3.6 Timeout row)
         FailureType::Timeout
     } else if s.contains("route")
         || s.contains("unreachable")
         || s.contains("dns")
         || s.contains("resolve")
         || s.contains("allowed_ips")
+        // i18n-keep: matches error text still produced by not-yet-translated
+        // modules (clash/runtime_builder); removal would change classification
+        // for those sources. Translated sources match via "resolve".
         || s.contains("解析")
     {
         FailureType::Route
@@ -91,8 +101,9 @@ pub fn classify_failure(e: &anyhow::Error) -> FailureType {
     }
 }
 
-/// 决策对应的逻辑链标识（P0-1 约定；runtime 侧 ChainManager 的 chain_id
-/// 须映射到同一字符串口径，见 udp-relay-path.md §4.2）
+/// Logical chain id for a decision (P0-1 convention; the runtime-side
+/// ChainManager chain_id must map to the same string convention, see
+/// udp-relay-path.md §4.2)
 pub fn chain_id_of(decision: &RouteDecision) -> String {
     match &decision.path {
         crate::RoutePath::Direct { node } => format!("direct:{node}"),
@@ -135,7 +146,8 @@ impl UdpSessionTable {
         &self.metrics
     }
 
-    /// 关停信号（reclaimer 与 forwarder 观测；置位后 forward_up 直接丢弃）
+    /// Shutdown signal (observed by the reclaimer and forwarders; once set,
+    /// forward_up drops directly)
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -148,20 +160,24 @@ impl UdpSessionTable {
         self.clock.now_epoch()
     }
 
-    /// 查找已有会话；不存在返回 None（不隐式创建——创建只走 resolve 的容量门）
+    /// Look up an existing session; returns None when absent (never implicitly
+    /// created — creation only goes through resolve's capacity gate)
     pub fn get(&self, key: &UdpSessionKey) -> Option<Arc<UdpSessionInner>> {
         self.sessions.get(key).map(|e| Arc::clone(e.value()))
     }
 
-    /// 解析（或按容量门创建）会话并保证粘滞决策就绪（api 文档 §3.3）。
-    /// 会话满：返回 CapacityLimited，绝不逐出存活会话。
+    /// Resolve (or create under the capacity gate) a session and guarantee the
+    /// sticky decision is ready (api doc §3.3). Table full: returns
+    /// CapacityLimited, never evicting live sessions.
     pub async fn resolve(
         self: &Arc<Self>,
         key: &UdpSessionKey,
         target: &FlowTarget,
     ) -> Result<SessionRef, ResolveError> {
         if self.is_shutdown() {
-            return Err(ResolveError::Route(anyhow::anyhow!("udp 会话表已关停")));
+            return Err(ResolveError::Route(anyhow::anyhow!(
+                "udp session table is shut down"
+            )));
         }
         let inner = match self.sessions.get(key) {
             Some(e) => Arc::clone(e.value()),
@@ -171,7 +187,8 @@ impl UdpSessionTable {
             table: Arc::clone(self),
             inner,
         };
-        // 粘滞决策：缓存命中直接用；失效（链路故障置 None）则重路由
+        // Sticky decision: cache hit is used directly; invalidated (link failure
+        // sets None) triggers reroute
         r.ensure_decision(target).await?;
         Ok(r)
     }
@@ -181,8 +198,10 @@ impl UdpSessionTable {
         key: &UdpSessionKey,
     ) -> Result<Arc<UdpSessionInner>, ResolveError> {
         use dashmap::mapref::entry::Entry;
-        // 容量门在 entry 之前：entry 持分片写锁期间不得调 len()/iter()（DashMap 死锁）
-        // 并发窗口下允许极小超卖（分片 map 的软门语义）
+        // Capacity gate before entry: len()/iter() must not be called while
+        // entry holds the shard write lock (DashMap deadlock)
+        // A tiny oversell is allowed under the concurrent window (soft-gate
+        // semantics of a sharded map)
         let active = self.sessions.len();
         if active >= self.config.max_sessions {
             self.metrics.drop_inc(DropReason::SessionLimit);
@@ -192,8 +211,9 @@ impl UdpSessionTable {
             Entry::Occupied(e) => Ok(Arc::clone(e.get())),
             Entry::Vacant(slot) => {
                 let id = FlowId::new();
-                // RIL-083 第四段：takeover 随会话诞生落轨（采集器准入锚点）。
-                // 接线装配前 = 无轨迹（生产装配序 attach 先于任何流量），不回填。
+                // RIL-083 part four: takeover lands on the trace at session birth
+                // (collector admission anchor). Pre-wiring = no trace (production
+                // assembly order puts attach before any traffic); no backfill.
                 let trace = self
                     .trace_wiring
                     .get()
@@ -220,7 +240,8 @@ impl UdpSessionTable {
         }
     }
 
-    /// 上行快路径（api 文档 §3.2）：命中映射即发，未命中由调用方走慢路径。
+    /// Uplink fast path (api doc §3.2): send on mapping hit; on miss the caller
+    /// takes the slow path.
     pub async fn forward_up(
         self: &Arc<Self>,
         key: &UdpSessionKey,
@@ -249,13 +270,15 @@ impl UdpSessionTable {
         send_via_mapping(&inner, &mapping, target, data, self.now(), &self.metrics).await
     }
 
-    /// 强制吊销会话（ASSOCIATE 控制连接关闭 / 管理指令）。关下行、再摘映射、
-    /// 后计数（teardown 顺序，udp-session-table.md §5.2）。返回会话是否存在。
+    /// Force-revoke a session (ASSOCIATE control connection closed / admin
+    /// command). Shut the downlink, then detach mappings, then count (teardown
+    /// order, udp-session-table.md §5.2). Returns whether the session existed.
     pub fn force_revoke(&self, key: &UdpSessionKey) -> bool {
         match self.sessions.remove(key) {
             Some((_, inner)) => {
-                // RIL-083 第四段：显式吊销即终态（控制链关闭/协议会话收口
-                // /管理吊销共用本路径——先于空闲回收的 reclaimed 语义）
+                // RIL-083 part four: explicit revoke is terminal (control link
+                // closed / protocol session wrap-up / admin revoke share this
+                // path — reclaimed semantics ahead of idle reclamation)
                 if let Some(t) = &inner.trace {
                     t.close_revoked("revoked by control/session teardown");
                 }
@@ -271,13 +294,14 @@ impl UdpSessionTable {
         }
     }
 
-    /// 链路故障同步处理：决策缓存失效 + 相关会话映射吊销。
-    /// 返回吊销的映射数（观测用）。`attach_chain_events` 的 pump 逐事件调用本方法。
+    /// Link-failure synchronous handling: invalidate the decision cache + revoke
+    /// affected sessions' mappings. Returns the number of revoked mappings (for
+    /// observation). `attach_chain_events`' pump calls this per event.
     pub fn handle_chain_failure(&self, event: &ChainFailureEvent) -> usize {
         let mut revoked_total = 0usize;
         for item in self.sessions.iter() {
             let inner = item.value();
-            // 决策是否骑在故障链上
+            // Whether the decision rides on the failed chain
             let invalidated = {
                 let d = inner.decision.read().unwrap();
                 matches!(&*d, Some(dec) if chain_id_of(dec) == event.chain_id)
@@ -289,8 +313,9 @@ impl UdpSessionTable {
                 .ledger
                 .on_link_failure(&event.chain_id, &event.failed_nodes)
             {
-                // 会话粘滞单链：链故障即吊销该会话全部映射（设计 R2；
-                // 未受影响会话由 ledger 的链绑定门禁隔离）
+                // Session sticky to one chain: a chain failure revokes all of
+                // the session's mappings (design R2; unaffected sessions are
+                // isolated by the ledger's chain binding gate)
                 let mut map = inner.mappings.lock().unwrap();
                 let revoked = map.len();
                 for (_, m) in map.drain() {
@@ -308,20 +333,23 @@ impl UdpSessionTable {
         revoked_total
     }
 
-    /// 装配关联面轨迹接线（RIL-083 第四段；Runtime start() 与 TCP 面
-    /// TracedFlowOutput 同一装配点调用）。重复调用以首装为准——热更新
-    /// 重建整个 Runtime 与表，同表二次装配是编程错误面，幂等不覆盖。
+    /// Attach association-plane trace wiring (RIL-083 part four; called at the
+    /// same assembly point as Runtime start() and the TCP-plane
+    /// TracedFlowOutput). Repeat calls keep the first install — hot reload
+    /// rebuilds the whole Runtime and table, so a second install on the same
+    /// table is a programming-error surface; idempotent, never overwritten.
     pub fn attach_trace_wiring(
         self: &Arc<Self>,
         collector: Arc<std::sync::Mutex<crate::collector::FlowCollector>>,
         generation: &str,
     ) {
-        let wiring =
-            UdpTraceWiring::new(collector, generation).expect("UDP 轨迹代际不得为空（编程错误）");
+        let wiring = UdpTraceWiring::new(collector, generation)
+            .expect("UDP trace generation must not be empty (programming error)");
         let _ = self.trace_wiring.set(Arc::new(wiring));
     }
 
-    /// 订阅链路故障事件流（runtime 接线点；测试直接调 handle_chain_failure）
+    /// Subscribe to the chain failure event stream (runtime wiring point; tests
+    /// call handle_chain_failure directly)
     pub fn attach_chain_events(self: &Arc<Self>, mut rx: mpsc::Receiver<ChainFailureEvent>) {
         let table = Arc::clone(self);
         tokio::spawn(async move {
@@ -331,7 +359,7 @@ impl UdpSessionTable {
         });
     }
 
-    /// 表快照（/flows 与 rillanectl stats 渲染）
+    /// Table snapshot (rendered by /flows and rillanectl stats)
     pub fn snapshot(&self) -> TableSnapshot {
         let now = self.now();
         let mut sessions = Vec::with_capacity(self.sessions.len());
@@ -385,7 +413,7 @@ impl UdpSessionTable {
     }
 }
 
-/// 上行发送共用路径（forward_up 与 SessionRef::send_up 共用）
+/// Shared uplink send path (used by forward_up and SessionRef::send_up)
 pub(crate) async fn send_via_mapping(
     inner: &Arc<UdpSessionInner>,
     mapping: &Arc<MappingShared>,
@@ -400,27 +428,32 @@ pub(crate) async fn send_via_mapping(
     match mapping.relay.send_to(target, &data).await {
         Ok(()) => {
             mapping.count_up(data.len());
-            // P0-5 §2.5：表级字节与 per-mapping 同点顺带累加（渲染零扫描）
+            // P0-5 §2.5: table-level bytes accumulate alongside per-mapping at
+            // the same point (zero-scan rendering)
             metrics.count_bytes(Dir::Up, data.len());
             mapping.consecutive_errors.store(0, Ordering::Relaxed);
             UpResult::Sent
         }
         Err(e) => {
-            // 错误分类契约（udp-relay-path.md §3.6）：分类记账 + 分级 teardown
+            // Error classification contract (udp-relay-path.md §3.6): classify
+            // and bookkeep + tiered teardown
             let ft = classify_failure(&e);
             match &ft {
                 FailureType::Route => {
-                    // 路由不可达：映射关闭 + 决策缓存清除（触发重路由）
+                    // Route unreachable: mapping closed + decision cache cleared
+                    // (triggers reroute)
                     mapping.close();
                     *inner.decision.write().unwrap() = None;
                 }
                 FailureType::Timeout => {
-                    // 目标不可达/超时：映射保留待空闲回收（游戏服务器
-                    // "不回首个包"的探测不被 ICMP 立即拆映射）
+                    // Target unreachable/timeout: mapping kept pending idle
+                    // reclamation (game servers that "don't answer the first
+                    // packet" are not torn down immediately by ICMP probes)
                     mapping.consecutive_errors.store(0, Ordering::Relaxed);
                 }
                 FailureType::Connection => {
-                    // 传输 IO 错误：连续 ≥3 次触发映射重建
+                    // Transport IO error: >=3 consecutive failures rebuild the
+                    // mapping
                     let n = mapping.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
                     if n >= 3 {
                         mapping.close();
@@ -445,7 +478,8 @@ fn close_all_mappings(inner: &Arc<UdpSessionInner>) -> usize {
     n
 }
 
-/// 会话句柄：resolve 返回给中继路径（socks5 handler / egress 接线）。
+/// Session handle: returned by resolve to the relay path (socks5 handler /
+/// egress wiring).
 pub struct SessionRef {
     pub(crate) table: Arc<UdpSessionTable>,
     pub(crate) inner: Arc<UdpSessionInner>,
@@ -468,12 +502,13 @@ impl SessionRef {
         &self.table
     }
 
-    /// 当前粘滞决策（None = 已失效待重路由）
+    /// Current sticky decision (None = invalidated, awaiting reroute)
     pub fn decision(&self) -> Option<Arc<RouteDecision>> {
         self.inner.decision.read().unwrap().clone()
     }
 
-    /// 保证决策就绪：缓存命中直接用；否则路由 + 回写 + 链绑定。
+    /// Guarantee a decision is ready: cache hit is used directly; otherwise
+    /// route + write back + chain binding.
     pub(crate) async fn ensure_decision(
         &self,
         target: &FlowTarget,
@@ -495,21 +530,25 @@ impl SessionRef {
         );
         let prev_decisions = self.inner.decisions.fetch_add(1, Ordering::Relaxed);
         if prev_decisions > 0 {
-            // 非首次决策 = 链路失效后的重路由（指标口径：udp_reroutes_total）
+            // Not the first decision = reroute after link invalidation (metric
+            // basis: udp_reroutes_total)
             self.table.metrics.reroutes.fetch_add(1, Ordering::Relaxed);
         }
         self.inner.ledger.on_route_changed(&decision);
         self.inner.ledger.attach_chain(&chain_id_of(&decision));
         *self.inner.decision.write().unwrap() = Some(Arc::clone(&decision));
-        // RIL-083 第四段：决策产出/重路由如实落轨（rule 原因在场才发）
+        // RIL-083 part four: decision production/reroute honestly lands on the
+        // trace (only sent when a rule reason is present)
         if let Some(t) = &self.inner.trace {
             t.decision(&decision);
         }
         Ok(decision)
     }
 
-    /// 绑定目标映射：命中即复用（同一粘滞键不重建）；未命中创建映射并启动
-    /// forwarder task（下行收包 → downlink 通道）。映射超上界先逐最久空闲。
+    /// Bind a target mapping: reuse on hit (same sticky key is never rebuilt);
+    /// on miss create the mapping and start the forwarder task (downlink
+    /// packets → downlink channel). Over the upper bound, evict the
+    /// longest-idle first.
     pub async fn bind_mapping(
         &self,
         target: &FlowTarget,
@@ -522,7 +561,8 @@ impl SessionRef {
                 return Ok(BindOutcome::Reused);
             }
         }
-        // 映射创建前需要决策就绪（决策失效时此处触发重路由）
+        // A decision must be ready before creating the mapping (an invalidated
+        // decision triggers reroute here)
         self.ensure_decision(target).await?;
 
         let (close_tx, close_rx) = watch::channel(false);
@@ -539,12 +579,13 @@ impl SessionRef {
         });
 
         let mut map = self.inner.mappings.lock().unwrap();
-        // 双检：并发绑定同目标只保留先到者（Reused，不重建）
+        // Double check: concurrent binds of the same target keep only the first
+        // arrival (Reused, no rebuild)
         if map.contains_key(&fkey) {
             drop(map);
             return Ok(BindOutcome::Reused);
         }
-        // 上界：溢出逐最久空闲（设计 §4.2 LRU）
+        // Upper bound: on overflow evict the longest-idle (design §4.2 LRU)
         if map.len() >= self.table.config.max_mappings {
             let victim = map
                 .iter()
@@ -566,13 +607,14 @@ impl SessionRef {
             .metrics
             .mappings_active
             .fetch_add(1, Ordering::Relaxed);
-        // RIL-083 第四段：association.mapped——映射建成即观测事实
-        //（Reused 复用不发，首绑时已发；决策此时必已产出）
+        // RIL-083 part four: association.mapped — a built mapping is an observed
+        // fact (Reused does not re-emit; already sent on first bind; a decision
+        // must exist by now)
         if let (Some(t), Some(decision)) = (&self.inner.trace, self.decision()) {
             t.mapped(&egress_node_of(&decision), &target.host, target.port);
         }
 
-        // forwarder task（表侧持有，udp-relay-path.md §4）
+        // forwarder task (held table-side, udp-relay-path.md §4)
         let fwd = ForwarderTask {
             inner: Arc::clone(&self.inner),
             mapping,
@@ -591,7 +633,8 @@ impl SessionRef {
         self.inner.mappings.lock().unwrap().contains_key(&fkey)
     }
 
-    /// 上行发送（快路径；Miss 时调用方决定是否重新 associate + bind）
+    /// Uplink send (fast path; on Miss the caller decides whether to re-
+    /// associate + bind)
     pub async fn send_up(&self, target: &FlowTarget, data: Bytes) -> UpResult {
         if self.table.is_shutdown() {
             self.table.metrics.drop_inc(DropReason::ShuttingDown);
@@ -617,15 +660,16 @@ impl SessionRef {
         }
     }
 
-    /// 取走下行接收端（入站 handler 一次性持有；None = 已被取走）
+    /// Take the downlink receiver (held once by the inbound handler; None =
+    /// already taken)
     pub async fn take_downlink_rx(&self) -> Option<mpsc::Receiver<DownlinkPacket>> {
         self.inner.downlink_rx.lock().await.take()
     }
 }
 
-/// 每映射一个的下行 forwarder：relay.recv → 会话 downlink 通道。
-/// 满即丢（UDP 无背压）+ DownlinkFull 计数；关闭信号或 relay 错误时退出并
-/// 吊销映射。全部 IO 在锁外。
+/// Per-mapping downlink forwarder: relay.recv → session downlink channel.
+/// Drops when full (UDP has no backpressure) + DownlinkFull counting; exits and
+/// revokes its mapping on shutdown signal or relay error. All IO outside locks.
 struct ForwarderTask {
     inner: Arc<UdpSessionInner>,
     mapping: Arc<MappingShared>,
@@ -641,8 +685,9 @@ impl ForwarderTask {
         let mut buf = vec![0u8; 65535];
         loop {
             tokio::select! {
-                // close 信号只发一次 true，发送端 drop 也会触发 changed 的 Err——
-                // 任一情况都意味着本映射应退出
+                // The close signal sends true only once, but a dropped sender
+                // also triggers changed()'s Err — either case means this mapping
+                // should exit
                 _ = self.close_rx.changed() => break,
                 r = self.mapping.relay.recv_from(&mut buf) => match r {
                     Ok((from, n)) => {
@@ -650,7 +695,8 @@ impl ForwarderTask {
                         self.inner.touch(now);
                         self.mapping.touch(now);
                         self.mapping.count_down(n);
-                        // P0-5 §2.5：表级字节与 per-mapping 同点顺带累加
+                        // P0-5 §2.5: table-level bytes accumulate alongside
+                        // per-mapping at the same point
                         self.metrics.count_bytes(Dir::Down, n);
                         self.inner.ledger.on_packet(Dir::Down, n);
                         let pkt = DownlinkPacket { target: from, data: Bytes::copy_from_slice(&buf[..n]) };
@@ -664,14 +710,16 @@ impl ForwarderTask {
                         }
                     }
                     Err(e) => {
-                        // 上游链路错误：记账 + 吊销自身映射，映射级故障不上抛会话
+                        // Upstream link error: bookkeep + revoke own mapping;
+                        // mapping-level failures never propagate to the session
                         self.inner.ledger.on_error(classify_failure(&e));
                         break;
                     }
                 },
             }
         }
-        // teardown：关闭信号（防重复）→ 从表内摘除 → 计数
+        // teardown: shutdown signal (guarded against repeats) → detach from the
+        // table → count
         self.mapping.close();
         {
             let mut map = self.inner.mappings.lock().unwrap();
@@ -680,7 +728,8 @@ impl ForwarderTask {
                 if Arc::ptr_eq(&m, &self.mapping) {
                     self.metrics.mappings_active.fetch_sub(1, Ordering::Relaxed);
                 } else {
-                    // 已被 LRU/吊销替换：把别人的映射放回去不动计数
+                    // Already replaced by LRU/revoke: put the other mapping back
+                    // without touching counters
                     map.insert(fkey, m);
                 }
             }

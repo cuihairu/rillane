@@ -1,17 +1,26 @@
-//! TrafficMeter 权威业务计数（RIL-101 / io-and-accounting.md §5）。
+//! TrafficMeter authoritative business accounting (RIL-101 /
+//! io-and-accounting.md §5).
 //!
-//! 业务字节在**语义等价的业务通道边界**设唯一权威计数器：会话总量
-//! 按**客户端→目标 / 目标→客户端**定义（[`TrafficDirection`]）——
-//! API 里不存在 socket 读写方向，计数不随读写翻转。入口/出口是同一
-//! 业务流量的**归属视图**（相加不是总使用量）；底层加密/握手开销
-//! 单独记录（不并入业务）；A 建连失败后回退 B：A 记 attempt 失败与
-//! 真实底层开销，业务归属 B，**会话总量只累计一次**；probe/prewarm
-//! 在构造期分类（[`TrafficOrigin`]）与用户业务分别汇总；共享多路
-//! 复用资源的公共开销计入共享面并**明确标记不可精确归因**（不伪造
-//! 每流精度）。计数语义显式：部分写只累加实际字节，重试是 attempt
-//! 层的事（不重复统计业务总量），零长度 UDP 仍计一条报文
-//! （[`SessionMeter::record_datagram`]），**发送成功不证明对端已
-//! 收到**（本面没有「远端已收」字段）。
+//! Business bytes have a single authoritative counter at the **boundary of
+//! the semantically equivalent business channel**: session totals are
+//! defined as **client→target / target→client** ([`TrafficDirection`]) —
+//! there is no socket read/write direction in the API, and counts do not
+//! flip with read/write. Ingress/egress are **attribution views** of the
+//! same business traffic (their sum is not the total usage); underlying
+//! encryption/handshake overhead is recorded separately (not folded into
+//! business); after A fails to connect and falls back to B, A records the
+//! failed attempt and its real underlay overhead while business is
+//! attributed to B, with the **session total counted only once**;
+//! probe/prewarm traffic is classified at construction ([`TrafficOrigin`])
+//! and aggregated apart from user traffic; the common overhead of shared
+//! multiplexed resources is charged to the shared face and **explicitly
+//! marked as not precisely attributable** (no per-stream precision is
+//! fabricated). Accounting semantics are explicit: partial writes add only
+//! the actual bytes, retries are an attempt-level matter (the business
+//! total is not double-counted), and a zero-length UDP datagram still
+//! counts as one message ([`SessionMeter::record_datagram`]); **a successful
+//! send does not prove the peer received it** (this face has no "remote
+//! received" field).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,30 +28,33 @@ use std::sync::Mutex;
 
 use crate::resources::ResourceError;
 
-/// 有界尝试追踪上限（回退循环受 RoutePlan 约束——超限只计聚合，
-/// 不无限占内存）
+/// Bounded attempt-tracking cap (the fallback loop is bounded by RoutePlan —
+/// beyond the cap only aggregates are counted, never unbounded memory)
 pub const MAX_TRACKED_ATTEMPTS: usize = 64;
 
-/// 稳定原因码：会话身份非法（空）
+/// Stable reason code: invalid (empty) session identity
 pub const CODE_METER_SESSION: &str = "meter.session.invalid";
-/// 稳定原因码：承载归属已定（A 失败 B 承载——二次归属即拒）
+/// Stable reason code: carrier already settled (A failed, B carried — a
+/// second attribution is rejected)
 pub const CODE_METER_CARRIER: &str = "meter.carrier.settled";
-/// 稳定原因码：归属到未知尝试（必须先有该 attempt 的真实观测）
+/// Stable reason code: attribution to an unknown attempt (a real
+/// observation of that attempt must come first)
 pub const CODE_METER_ATTEMPT: &str = "meter.attempt.unknown";
 
-/// 业务方向（语义口径）：统一按客户端→目标 / 目标→客户端定义。
-/// **没有 socket 读写方向**——读还是写不进入类型面，计数不随
-/// 读写方向翻转。
+/// Business direction (semantic accounting): uniformly defined as
+/// client->target / target->client. **There is no socket read/write
+/// direction** — whether an operation reads or writes does not enter the
+/// type surface, and counts do not flip with read/write direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrafficDirection {
-    /// 客户端 → 目标（上行）
+    /// Client -> target (uplink)
     ClientToTarget,
-    /// 目标 → 客户端（下行）
+    /// Target -> client (downlink)
     TargetToClient,
 }
 
 impl TrafficDirection {
-    /// 机器口径（恒定字符串）
+    /// Machine wording (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             TrafficDirection::ClientToTarget => "client_to_target",
@@ -51,19 +63,20 @@ impl TrafficDirection {
     }
 }
 
-/// 流量来源分类：probe/prewarm 与用户业务分别汇总，互不入账。
+/// Traffic origin classification: probe/prewarm and user business are
+/// aggregated apart, neither booked into the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrafficOrigin {
-    /// 用户业务（缺省）
+    /// User business (default)
     User,
-    /// 系统主动探测
+    /// System-initiated probe
     Probe,
-    /// 连接预热
+    /// Connection prewarm
     Prewarm,
 }
 
 impl TrafficOrigin {
-    /// 机器口径（恒定字符串）
+    /// Machine wording (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             TrafficOrigin::User => "user",
@@ -73,18 +86,19 @@ impl TrafficOrigin {
     }
 }
 
-/// 归属视图：入口/出口是**同一业务流量**的两个归属视角——相加不是
-/// 总使用量（总使用量只看会话权威量）。
+/// Attribution view: ingress/egress are two attribution angles on **the
+/// same business traffic** — their sum is not the total usage (total usage
+/// looks only at the authoritative session total).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AttributionView {
-    /// 入口归属（业务经入口进来）
+    /// Ingress attribution (business came in through the inbound)
     Inbound,
-    /// 出口归属（业务经出口出去）
+    /// Egress attribution (business went out through the outbound)
     Outbound,
 }
 
 impl AttributionView {
-    /// 机器口径（恒定字符串）
+    /// Machine wording (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             AttributionView::Inbound => "inbound",
@@ -93,56 +107,64 @@ impl AttributionView {
     }
 }
 
-/// 会话权威总量快照（不可变视图）。业务量只在此处权威；底层开销、
-/// 共享开销与丢弃是**分立字段**，任何汇总都不得把它们并入业务。
+/// Authoritative session totals snapshot (immutable view). Business volume
+/// is authoritative only here; underlay overhead, shared overhead and drops
+/// are **separate fields** and no aggregation may fold them into business.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionTotals {
-    /// 会话身份
+    /// Session identity
     pub session_id: String,
-    /// 流量来源分类
+    /// Traffic origin classification
     pub origin: TrafficOrigin,
-    /// 客户端→目标业务字节
+    /// Client->target business bytes
     pub client_to_target_bytes: u64,
-    /// 客户端→目标报文数（零长报文也计一条）
+    /// Client->target datagrams (zero-length datagrams count too)
     pub client_to_target_datagrams: u64,
-    /// 目标→客户端业务字节
+    /// Target->client business bytes
     pub target_to_client_bytes: u64,
-    /// 目标→客户端报文数（零长报文也计一条）
+    /// Target->client datagrams (zero-length datagrams count too)
     pub target_to_client_datagrams: u64,
-    /// 底层开销字节（拨号/握手/加密封装——单独记录，不并入业务；
-    /// 含失败尝试的真实开销）
+    /// Underlay overhead bytes (dial/handshake/encryption wrapping —
+    /// recorded separately, not folded into business; includes the real
+    /// overhead of failed attempts)
     pub underlay_bytes: u64,
-    /// 共享资源公共开销（多路复用等——**不可精确归因**，显式分立，
-    /// 不伪造每流精度）
+    /// Shared-resource common overhead (multiplexing, etc. — **not
+    /// precisely attributable**, explicitly kept separate, no fabricated
+    /// per-stream precision)
     pub shared_overhead_bytes: u64,
-    /// 显式丢弃的报文数（丢弃与写入语义分立，不冒充业务量）
+    /// Explicitly dropped datagrams (drops are kept distinct from writes,
+    /// never passed off as business volume)
     pub dropped_datagrams: u64,
-    /// 实际承载业务的尝试（A 失败 B 承载——只记 B）
+    /// The attempt actually carrying business (A failed, B carried — only B
+    /// is recorded)
     pub carrier_attempt: Option<u32>,
-    /// 失败的尝试列表（真实面照实记录）
+    /// Failed attempts (the real face is recorded as-is)
     pub failed_attempts: Vec<u32>,
-    /// 逐尝试底层开销明细（有界 ≤ [`MAX_TRACKED_ATTEMPTS`]——
-    /// 失败 A 的真实开销在明细里可对账）
+    /// Per-attempt underlay detail (bounded by [`MAX_TRACKED_ATTEMPTS`] —
+    /// the real overhead of failed A can be reconciled in the detail)
     pub attempt_underlay: Vec<(u32, u64)>,
-    /// 超出追踪上限的尝试数（聚合仍入 [`Self::underlay_bytes`]，
-    /// 明细不再展开——诚实可见）
+    /// Attempts beyond the tracking cap (their overhead still enters
+    /// [`Self::underlay_bytes`] as an aggregate, the detail is not expanded
+    /// — honestly visible)
     pub attempt_overflow: u64,
 }
 
 impl SessionTotals {
-    /// 业务总量（两方向字节之和）——**唯一的会话权威业务量**；
-    /// 入口/出口归属视图相加不得当总使用量。
+    /// Business total (sum of bytes in both directions) — **the only
+    /// authoritative business volume for the session**; adding the
+    /// ingress/egress attribution views must not be treated as total usage.
     pub fn business_bytes(&self) -> u64 {
         self.client_to_target_bytes + self.target_to_client_bytes
     }
 
-    /// 业务报文总量（零长报文也计）
+    /// Business datagram total (zero-length datagrams count)
     pub fn business_datagrams(&self) -> u64 {
         self.client_to_target_datagrams + self.target_to_client_datagrams
     }
 
-    /// 归属视图：入口/出口看到的是**同一份**权威业务量（视图 = 归属
-    /// 投影；两者相加 = 双倍计数——没有「总量 = in + out」这回事）
+    /// Attribution view: ingress/egress see **the same** authoritative
+    /// business volume (a view = projection by attribution; adding the two
+    /// = double counting — there is no such thing as "total = in + out")
     pub fn attribution(&self, view: AttributionView) -> u64 {
         match view {
             AttributionView::Inbound | AttributionView::Outbound => self.business_bytes(),
@@ -150,22 +172,26 @@ impl SessionTotals {
     }
 }
 
-/// 尝试维度账（有界：超 [`MAX_TRACKED_ATTEMPTS`] 只计聚合，明细
-/// 不再展开——溢出计数诚实可见）。
+/// Attempt-dimension ledger (bounded: beyond [`MAX_TRACKED_ATTEMPTS`] only
+/// aggregates are counted and the detail is not expanded — the overflow
+/// count stays honestly visible).
 #[derive(Debug, Default)]
 struct AttemptLedger {
-    /// 已观测的尝试（登记即可归属；明细有界）
+    /// Observed attempts (registration is enough for attribution; the
+    /// detail is bounded)
     known: Vec<u32>,
-    /// 逐尝试底层开销明细（只含 `known` 内的尝试）
+    /// Per-attempt underlay detail (only attempts within `known`)
     underlay: BTreeMap<u32, u64>,
     failed: Vec<u32>,
-    /// 超界尝试数（其开销只进聚合原子量，不进明细）
+    /// Over-cap attempts (their overhead goes only into the aggregate
+    /// atomic, not the detail)
     overflow: u64,
     carrier: Option<u32>,
 }
 
 impl AttemptLedger {
-    /// 登记尝试（有界：超出上限只计溢出，明细不膨胀）
+    /// Register an attempt (bounded: beyond the cap only overflow is
+    /// counted, the detail does not grow)
     fn note_attempt(&mut self, attempt_id: u32) {
         if self.known.contains(&attempt_id) {
             return;
@@ -178,9 +204,11 @@ impl AttemptLedger {
     }
 }
 
-/// 会话计量器：业务通道边界的**唯一权威计数器**（有界维度——只带
-/// session/attempt/方向/来源四个固定维度，无域名/路径等高基数信息）。
-/// 线程安全（会话跨任务搬运）；快照口径见 [`Self::totals`]。
+/// Session meter: the **only authoritative counter** at the business-channel
+/// boundary (bounded dimensions — only the four fixed dimensions of
+/// session/attempt/direction/origin, no high-cardinality data like domains
+/// or paths). Thread-safe (sessions travel across tasks); see
+/// [`Self::totals`] for the snapshot accounting.
 #[derive(Debug)]
 pub struct SessionMeter {
     session_id: String,
@@ -196,9 +224,10 @@ pub struct SessionMeter {
 }
 
 impl SessionMeter {
-    /// 构造（会话身份非空——空身份返回 `None` 即
-    /// [`CODE_METER_SESSION`] 面；来源在构造期分类、此后不可变——
-    /// probe/prewarm 不会中途混进用户账）
+    /// Construct (non-empty session identity — an empty identity returns
+    /// `None`, the [`CODE_METER_SESSION`] face; the origin is classified at
+    /// construction and immutable afterwards — probe/prewarm can never
+    /// mix into the user account mid-session)
     pub fn new(session_id: impl Into<String>, origin: TrafficOrigin) -> Option<Self> {
         let session_id = session_id.into();
         if session_id.is_empty() {
@@ -218,24 +247,27 @@ impl SessionMeter {
         })
     }
 
-    /// 会话身份
+    /// Session identity
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
 
-    /// 流量来源（构造期分类，不可变）
+    /// Traffic origin (classified at construction, immutable)
     pub fn origin(&self) -> TrafficOrigin {
         self.origin
     }
 
-    /// 记录业务字节（业务通道边界——**唯一权威入口**，流语义）。
+    /// Record business bytes (business-channel boundary — **the only
+    /// authoritative entry point**, stream semantics).
     ///
-    /// - `bytes` 是**实际过账的字节数**：部分写只累加实际值（写 3 记 3，
-    ///   调用方按真实面给数），不按缓冲区名义长度记；
-    /// - 重试是 attempt 层的事——业务量只在本边界过账一次，不因
-    ///   回退重试重复统计；
-    /// - 语义 = 本地成功写入/读取；**发送成功不证明对端已收到**——
-    ///   本面没有「远端已收」字段，任何实现不得把 Written 记成 Acked。
+    /// - `bytes` is the **actually booked byte count**: a partial write
+    ///   adds only the actual value (write 3, record 3, the caller supplies
+    ///   the true figure), not the nominal buffer length;
+    /// - retries are an attempt-level matter — business volume is booked
+    ///   once at this boundary, never double-counted because of fallback;
+    /// - semantics = a successful local write/read; **a successful send
+    ///   does not prove the peer received it** — this face has no "remote
+    ///   received" field, no implementation may record Written as Acked.
     pub fn record_business(&self, direction: TrafficDirection, bytes: u64) {
         match direction {
             TrafficDirection::ClientToTarget => {
@@ -247,8 +279,9 @@ impl SessionMeter {
         }
     }
 
-    /// 记录一条数据报（报文语义）：零长度报文**仍计一条**——
-    /// 字节为 0 不吞报文计数；字节照实累加（0 就是 0）。
+    /// Record one datagram (message semantics): a zero-length datagram
+    /// **still counts as one** — zero bytes does not swallow the message
+    /// count; bytes are added as-is (zero means zero).
     pub fn record_datagram(&self, direction: TrafficDirection, bytes: u64) {
         match direction {
             TrafficDirection::ClientToTarget => {
@@ -262,39 +295,46 @@ impl SessionMeter {
         }
     }
 
-    /// 记录显式丢弃的报文（丢弃与写入分立——不冒充任何方向的业务量）
+    /// Record explicitly dropped datagrams (drops are kept separate from
+    /// writes — never passed off as business volume in any direction)
     pub fn record_drop(&self, datagrams: u64) {
         self.dropped_datagrams
             .fetch_add(datagrams.max(1), Ordering::Relaxed);
     }
 
-    /// 记录一次尝试的真实底层开销（拨号/握手/加密封装字节——
-    /// 单独记录，永不并入业务量；失败尝试也照实记录其真实开销）
+    /// Record the real underlay overhead of one attempt (dial/handshake/
+    /// encryption wrapping bytes — recorded separately, never folded into
+    /// business volume; failed attempts also record their real overhead
+    /// as-is)
     pub fn record_underlay(&self, attempt_id: u32, bytes: u64) {
         self.underlay_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let mut ledger = self.attempts.lock().expect("meter 账本锁");
+        let mut ledger = self.attempts.lock().expect("meter ledger lock");
         ledger.note_attempt(attempt_id);
         if ledger.known.contains(&attempt_id) {
             *ledger.underlay.entry(attempt_id).or_insert(0) += bytes;
         }
-        // 溢出尝试：开销已在聚合原子量里，明细不再展开（诚实口径）
+        // Overflow attempts: overhead is already in the aggregate atomic,
+        // the detail is not expanded (honest accounting)
     }
 
-    /// 标记尝试失败（A 失败——真实底层开销已由 [`Self::record_underlay`]
-    /// 照实记录，业务量不受影响）
+    /// Mark an attempt failed (A failed — the real underlay overhead has
+    /// been recorded as-is by [`Self::record_underlay`], business volume is
+    /// unaffected)
     pub fn mark_attempt_failed(&self, attempt_id: u32) {
-        let mut ledger = self.attempts.lock().expect("meter 账本锁");
+        let mut ledger = self.attempts.lock().expect("meter ledger lock");
         ledger.note_attempt(attempt_id);
         if ledger.known.contains(&attempt_id) && !ledger.failed.contains(&attempt_id) {
             ledger.failed.push(attempt_id);
         }
     }
 
-    /// 归属实际承载业务的尝试（A 失败后回退 B——业务归属 B，只记
-    /// 一次）。二次归属拒绝（[`CODE_METER_CARRIER`]）；归属到无任何
-    /// 真实观测的尝试拒绝（[`CODE_METER_ATTEMPT`]——不得虚构承载）。
+    /// Attribute the attempt actually carrying business (A fails, then B
+    /// carries — business is attributed to B, recorded only once). A
+    /// second attribution is rejected ([`CODE_METER_CARRIER`]); attribution
+    /// to an attempt with no real observation is rejected
+    /// ([`CODE_METER_ATTEMPT`] — no fabricated carrier).
     pub fn attribute_carrier(&self, attempt_id: u32) -> Result<(), ResourceError> {
-        let mut ledger = self.attempts.lock().expect("meter 账本锁");
+        let mut ledger = self.attempts.lock().expect("meter ledger lock");
         if let Some(held) = ledger.carrier {
             return Err(ResourceError::new(
                 CODE_METER_CARRIER,
@@ -311,17 +351,20 @@ impl SessionMeter {
         Ok(())
     }
 
-    /// 记录共享资源公共开销（多路复用连接的公共封装等——**不可精确
-    /// 归因**：计入共享面并显式标记，不摊分、不伪造每流精度）
+    /// Record shared-resource common overhead (common wrapping of a
+    /// multiplexed connection, etc. — **not precisely attributable**:
+    /// charged to the shared face and explicitly marked, not apportioned,
+    /// no fabricated per-stream precision)
     pub fn record_shared_overhead(&self, bytes: u64) {
         self.shared_overhead_bytes
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// 权威总量快照（各原子字段独立读取——快照是近似一致视图，
-    /// 统计面不阻塞转发）
+    /// Authoritative totals snapshot (each atomic is read independently —
+    /// the snapshot is an approximately consistent view, the accounting
+    /// face never blocks forwarding)
     pub fn totals(&self) -> SessionTotals {
-        let ledger = self.attempts.lock().expect("meter 账本锁");
+        let ledger = self.attempts.lock().expect("meter ledger lock");
         SessionTotals {
             session_id: self.session_id.clone(),
             origin: self.origin,
@@ -340,48 +383,51 @@ impl SessionMeter {
     }
 }
 
-/// 来源账本：按 [`TrafficOrigin`] 分别汇总各会话快照——probe/prewarm
-/// 与用户业务**分桶展示**，任何桶都不互相吸收。
+/// Origin ledger: aggregates session snapshots by [`TrafficOrigin`] —
+/// probe/prewarm and user business are **shown in separate buckets**, and
+/// no bucket absorbs another.
 #[derive(Debug, Default)]
 pub struct OriginLedger {
     buckets: Mutex<BTreeMap<&'static str, (u64, u64, u64)>>,
 }
 
 impl OriginLedger {
-    /// 汇入一份会话快照（业务字节 / 底层开销 / 共享开销分列入桶）
+    /// Absorb one session snapshot (business bytes / underlay overhead /
+    /// shared overhead go into separate entries of the bucket)
     pub fn absorb(&self, totals: &SessionTotals) {
-        let mut buckets = self.buckets.lock().expect("来源账本锁");
+        let mut buckets = self.buckets.lock().expect("origin ledger lock");
         let entry = buckets.entry(totals.origin.as_str()).or_insert((0, 0, 0));
         entry.0 += totals.business_bytes();
         entry.1 += totals.underlay_bytes;
         entry.2 += totals.shared_overhead_bytes;
     }
 
-    /// 某来源的业务总量（probe 桶的字节永远不会出现在 user 桶）
+    /// Business total for an origin (bytes in the probe bucket never show
+    /// up in the user bucket)
     pub fn business_of(&self, origin: TrafficOrigin) -> u64 {
         self.buckets
             .lock()
-            .expect("来源账本锁")
+            .expect("origin ledger lock")
             .get(origin.as_str())
             .map(|b| b.0)
             .unwrap_or(0)
     }
 
-    /// 某来源的底层开销总量
+    /// Underlay overhead total for an origin
     pub fn underlay_of(&self, origin: TrafficOrigin) -> u64 {
         self.buckets
             .lock()
-            .expect("来源账本锁")
+            .expect("origin ledger lock")
             .get(origin.as_str())
             .map(|b| b.1)
             .unwrap_or(0)
     }
 
-    /// 某来源的共享开销总量
+    /// Shared overhead total for an origin
     pub fn shared_of(&self, origin: TrafficOrigin) -> u64 {
         self.buckets
             .lock()
-            .expect("来源账本锁")
+            .expect("origin ledger lock")
             .get(origin.as_str())
             .map(|b| b.2)
             .unwrap_or(0)
@@ -392,14 +438,15 @@ impl OriginLedger {
 mod tests {
     use super::*;
 
-    /// 会话身份非空；方向/来源/归属视图机器口径恒定
+    /// Non-empty session identity; direction/origin/attribution-view machine
+    /// wording is constant
     #[test]
     fn meter_basics_and_vocab() {
         assert!(
             SessionMeter::new("", TrafficOrigin::User).is_none(),
-            "空身份拒绝"
+            "empty identity rejected"
         );
-        let m = SessionMeter::new("s-1", TrafficOrigin::User).expect("合法");
+        let m = SessionMeter::new("s-1", TrafficOrigin::User).expect("valid");
         assert_eq!(m.session_id(), "s-1");
         assert_eq!(m.origin(), TrafficOrigin::User);
         assert_eq!(
@@ -410,103 +457,142 @@ mod tests {
         assert_eq!(AttributionView::Inbound.as_str(), "inbound");
     }
 
-    /// 部分写只累加实际字节；零长 UDP 计报文；丢弃与写入分立
+    /// Partial writes add only actual bytes; zero-length UDP counts as a
+    /// datagram; drops are separate from writes
     #[test]
     fn partial_writes_zero_datagrams_and_drops() {
-        let m = SessionMeter::new("s-2", TrafficOrigin::User).expect("合法");
-        // 部分写：写 3 记 3（调用方按实际过账，不按名义长度）
+        let m = SessionMeter::new("s-2", TrafficOrigin::User).expect("valid");
+        // Partial write: write 3, record 3 (the caller books the actual
+        // figure, not the nominal length)
         m.record_business(TrafficDirection::ClientToTarget, 3);
         m.record_business(TrafficDirection::ClientToTarget, 5);
         let t = m.totals();
         assert_eq!(t.client_to_target_bytes, 8);
-        assert_eq!(t.client_to_target_datagrams, 0, "流语义不产生报文计数");
-        // 零长 UDP 仍是一条报文
+        assert_eq!(
+            t.client_to_target_datagrams, 0,
+            "stream semantics produce no datagram count"
+        );
+        // Zero-length UDP is still one datagram
         m.record_datagram(TrafficDirection::TargetToClient, 0);
         let t = m.totals();
         assert_eq!(t.target_to_client_bytes, 0);
-        assert_eq!(t.target_to_client_datagrams, 1, "零长报文计数不吞");
-        // 报文字节照实累加
+        assert_eq!(
+            t.target_to_client_datagrams, 1,
+            "zero-length datagram count not swallowed"
+        );
+        // Datagram bytes are added as-is
         m.record_datagram(TrafficDirection::TargetToClient, 140);
         let t = m.totals();
         assert_eq!(t.target_to_client_bytes, 140);
         assert_eq!(t.target_to_client_datagrams, 2);
-        // 丢弃分立：不冒充业务量（零数丢弃也至少计一条——保守面）
+        // Drops are separate: never passed off as business volume (a zero
+        // drop still counts at least one — conservative face)
         m.record_drop(2);
         m.record_drop(0);
         let t = m.totals();
-        assert_eq!(t.dropped_datagrams, 3, "2 + 零数至少计 1");
-        assert_eq!(t.business_bytes(), 148, "丢弃不进业务量");
+        assert_eq!(t.dropped_datagrams, 3, "2 + zero counts at least 1");
+        assert_eq!(
+            t.business_bytes(),
+            148,
+            "drops do not enter business volume"
+        );
     }
 
-    /// A 失败 B 承载：attempt 失败与真实底层开销照实记录；业务量只计
-    /// 一次（不因重试翻倍）；二次归属/未知归属拒绝；逐尝试明细可对账
+    /// A fails, B carries: attempt failure and real underlay overhead are
+    /// recorded as-is; business volume counted once (not doubled by retry);
+    /// second/unknown attributions are rejected; per-attempt detail can be
+    /// reconciled
     #[test]
     fn failover_counts_business_once() {
-        let m = SessionMeter::new("s-3", TrafficOrigin::User).expect("合法");
-        // A 尝试：真实底层开销 + 失败
+        let m = SessionMeter::new("s-3", TrafficOrigin::User).expect("valid");
+        // Attempt A: real underlay overhead + failure
         m.record_underlay(0, 120);
         m.mark_attempt_failed(0);
-        // B 尝试：真实底层开销 + 承载
+        // Attempt B: real underlay overhead + carrier
         m.record_underlay(1, 90);
-        m.attribute_carrier(1).expect("归属 B");
-        // 业务字节过账一次（业务通道边界——不是按 attempt 重复计）
+        m.attribute_carrier(1).expect("attribute to B");
+        // Business bytes booked once (business-channel boundary — not once
+        // per attempt)
         m.record_business(TrafficDirection::ClientToTarget, 512);
         let t = m.totals();
-        assert_eq!(t.business_bytes(), 512, "业务总量只累计一次");
-        assert_eq!(t.carrier_attempt, Some(1), "业务归属 B");
-        assert_eq!(t.failed_attempts, vec![0], "A 的失败照实记录");
-        assert_eq!(t.underlay_bytes, 210, "A+B 真实底层开销分立记录");
-        assert_eq!(t.client_to_target_bytes, 512, "业务与底层分立——不混账");
+        assert_eq!(t.business_bytes(), 512, "business total counted only once");
+        assert_eq!(t.carrier_attempt, Some(1), "business attributed to B");
+        assert_eq!(t.failed_attempts, vec![0], "A's failure recorded as-is");
+        assert_eq!(
+            t.underlay_bytes, 210,
+            "A+B real underlay recorded separately"
+        );
+        assert_eq!(
+            t.client_to_target_bytes, 512,
+            "business and underlay kept apart"
+        );
         assert_eq!(
             t.attempt_underlay,
             vec![(0, 120), (1, 90)],
-            "逐尝试明细可对账（A 的失败开销可追溯）"
+            "per-attempt detail can be reconciled (A's failed overhead traceable)"
         );
         assert_eq!(t.attempt_overflow, 0);
 
-        // 二次归属拒绝
+        // Second attribution rejected
         let err = m.attribute_carrier(0).unwrap_err();
         assert_eq!(err.code, CODE_METER_CARRIER);
-        // 未知尝试归属拒绝（不得虚构承载）
-        let m2 = SessionMeter::new("s-4", TrafficOrigin::User).expect("合法");
+        // Attribution to an unknown attempt rejected (no fabricated carrier)
+        let m2 = SessionMeter::new("s-4", TrafficOrigin::User).expect("valid");
         let err = m2.attribute_carrier(9).unwrap_err();
         assert_eq!(err.code, CODE_METER_ATTEMPT);
     }
 
-    /// 归属视图：入口/出口是同一业务量的投影——相加 = 双倍，不是总量
+    /// Attribution views: ingress/egress are projections of the same
+    /// business volume — adding them doubles it, it is not the total
     #[test]
     fn attribution_views_are_not_additive() {
-        let m = SessionMeter::new("s-5", TrafficOrigin::User).expect("合法");
+        let m = SessionMeter::new("s-5", TrafficOrigin::User).expect("valid");
         m.record_business(TrafficDirection::ClientToTarget, 100);
         m.record_business(TrafficDirection::TargetToClient, 40);
         let t = m.totals();
         let inbound = t.attribution(AttributionView::Inbound);
         let outbound = t.attribution(AttributionView::Outbound);
-        assert_eq!(inbound, 140, "入口视图 = 同一权威业务量");
-        assert_eq!(outbound, 140, "出口视图 = 同一权威业务量");
+        assert_eq!(
+            inbound, 140,
+            "inbound view = the same authoritative business volume"
+        );
+        assert_eq!(
+            outbound, 140,
+            "outbound view = the same authoritative business volume"
+        );
         assert_ne!(
             inbound + outbound,
             t.business_bytes(),
-            "两端相加不是总使用量"
+            "the two ends added together are not the total usage"
         );
         assert_eq!(t.business_bytes(), 140);
     }
 
-    /// 共享开销分立显式标记：不摊分进业务、不伪造每流精度
+    /// Shared overhead stays explicitly separate: not apportioned into
+    /// business, no fabricated per-stream precision
     #[test]
     fn shared_overhead_stays_separate() {
-        let m = SessionMeter::new("s-6", TrafficOrigin::User).expect("合法");
+        let m = SessionMeter::new("s-6", TrafficOrigin::User).expect("valid");
         m.record_business(TrafficDirection::ClientToTarget, 200);
         m.record_shared_overhead(37);
         let t = m.totals();
-        assert_eq!(t.business_bytes(), 200, "共享开销不并入业务");
-        assert_eq!(t.shared_overhead_bytes, 37, "共享开销显式分立");
+        assert_eq!(
+            t.business_bytes(),
+            200,
+            "shared overhead not folded into business"
+        );
+        assert_eq!(
+            t.shared_overhead_bytes, 37,
+            "shared overhead explicitly separate"
+        );
     }
 
-    /// 尝试追踪有界：超限只计聚合不崩；溢出数诚实可见；聚合总量完整
+    /// Attempt tracking is bounded: beyond the cap only aggregates are
+    /// counted without failure; the overflow count is honestly visible;
+    /// aggregate totals remain complete
     #[test]
     fn attempt_ledger_is_bounded() {
-        let m = SessionMeter::new("s-7", TrafficOrigin::User).expect("合法");
+        let m = SessionMeter::new("s-7", TrafficOrigin::User).expect("valid");
         let extra = 10u32;
         for i in 0..(MAX_TRACKED_ATTEMPTS as u32 + extra) {
             m.record_underlay(i, 1);
@@ -515,39 +601,44 @@ mod tests {
         assert_eq!(
             t.underlay_bytes,
             MAX_TRACKED_ATTEMPTS as u64 + u64::from(extra),
-            "聚合总量完整（含溢出部分）"
+            "aggregate total complete (including the overflow part)"
         );
-        assert_eq!(t.attempt_underlay.len(), MAX_TRACKED_ATTEMPTS, "明细有界");
-        assert_eq!(t.attempt_overflow, u64::from(extra), "溢出可见");
-        // 溢出尝试不可归属（无明细观测面）
+        assert_eq!(
+            t.attempt_underlay.len(),
+            MAX_TRACKED_ATTEMPTS,
+            "detail is bounded"
+        );
+        assert_eq!(t.attempt_overflow, u64::from(extra), "overflow visible");
+        // Overflow attempts cannot be attributed (no detail observation face)
         let overflow_id = MAX_TRACKED_ATTEMPTS as u32 + 1;
         assert_eq!(
             m.attribute_carrier(overflow_id).unwrap_err().code,
             CODE_METER_ATTEMPT,
-            "溢出尝试无明细——归属拒绝"
+            "overflow attempt has no detail — attribution rejected"
         );
     }
 
-    /// 来源分桶：probe/prewarm 与用户业务分别汇总、互不吸收
+    /// Origin buckets: probe/prewarm and user business are aggregated
+    /// apart, no bucket absorbs another
     #[test]
     fn origins_are_aggregated_apart() {
         let ledger = OriginLedger::default();
-        let user = SessionMeter::new("u-1", TrafficOrigin::User).expect("合法");
+        let user = SessionMeter::new("u-1", TrafficOrigin::User).expect("valid");
         user.record_business(TrafficDirection::ClientToTarget, 1000);
-        let probe = SessionMeter::new("p-1", TrafficOrigin::Probe).expect("合法");
+        let probe = SessionMeter::new("p-1", TrafficOrigin::Probe).expect("valid");
         probe.record_business(TrafficDirection::ClientToTarget, 64);
         probe.record_underlay(0, 8);
-        let warm = SessionMeter::new("w-1", TrafficOrigin::Prewarm).expect("合法");
+        let warm = SessionMeter::new("w-1", TrafficOrigin::Prewarm).expect("valid");
         warm.record_shared_overhead(12);
         ledger.absorb(&user.totals());
         ledger.absorb(&probe.totals());
         ledger.absorb(&warm.totals());
         assert_eq!(ledger.business_of(TrafficOrigin::User), 1000);
-        assert_eq!(ledger.business_of(TrafficOrigin::Probe), 64, "probe 分桶");
+        assert_eq!(ledger.business_of(TrafficOrigin::Probe), 64, "probe bucket");
         assert_eq!(
             ledger.business_of(TrafficOrigin::Prewarm),
             0,
-            "prewarm 无业务字节"
+            "prewarm has no business bytes"
         );
         assert_eq!(ledger.underlay_of(TrafficOrigin::Probe), 8);
         assert_eq!(ledger.shared_of(TrafficOrigin::Prewarm), 12);

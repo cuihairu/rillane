@@ -506,7 +506,7 @@ fn replay(
     arrivals: &[(u64, TrafficClass, u64)],
     fair: bool,
 ) -> (Vec<u64>, Vec<u64>, Option<usize>) {
-    let mut sched = FairScheduler::new(replay_shape()).expect("合法形状");
+    let mut sched = FairScheduler::new(replay_shape()).expect("valid shape");
     let mut queue: VecDeque<(TrafficClass, u64, u64)> = VecDeque::new();
     let mut next = 0usize;
     let mut game_waits = Vec::new();
@@ -620,7 +620,7 @@ fn scheduling_policy_replay_reports_conditions() {
     assert_eq!(fair_solo_done, fifo_solo_done, "吞吐完成轮次一致");
 
     // —— 无收益条件：游戏 RTT 已达标 → 预算自动下移（不为延迟类过度占用）——
-    let mut sched = FairScheduler::new(replay_shape()).expect("合法形状");
+    let mut sched = FairScheduler::new(replay_shape()).expect("valid shape");
     let init = sched.latency_budget();
     let mut applied_sum = 0i64;
     while sched.latency_budget() > replay_shape().latency_budget_min {
@@ -642,7 +642,7 @@ fn scheduling_policy_replay_reports_conditions() {
     assert!(over > 0, "超标时预算上移: {over}");
 
     // —— 场景切换回退：缺数据驻留现役（不盲换）——
-    let scorer = ScenarioScorer::new(ScenarioProfile::gaming("game")).expect("合法画像");
+    let scorer = ScenarioScorer::new(ScenarioProfile::gaming("game")).expect("valid profile");
     let thin = ScoreInputs::new(
         "node-a",
         vec![QualitySample::latency(
@@ -692,7 +692,7 @@ fn scheduling_policy_replay_reports_conditions() {
         SwitchDecision::Stay {
             reason: StayReason::NoCandidates,
         } => {}
-        other => panic!("无候选应驻留现役: {other:?}"),
+        other => panic!("no candidates should stay with incumbent: {other:?}"),
     }
     let thin_b = ScoreInputs::new(
         "node-b",

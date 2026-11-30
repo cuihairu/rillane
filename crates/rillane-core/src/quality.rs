@@ -1,48 +1,54 @@
-//! 类型化质量样本（RIL-026 / C25）：metric/source/target/count/time/
-//! validity 全字段的类型化样本——握手耗时、往返时延、连接失败率、
-//! 真实丢包率、吞吐是**不同的量**，不再共用一个裸 f32。
+//! Typed quality samples (RIL-026 / C25): typed samples with fields for
+//! metric/source/target/count/time/validity — handshake duration, round-trip
+//! time, connection failure rate, real packet loss, and throughput are
+//! **distinct quantities** and no longer share one raw f32.
 //!
-//! 三条验收语义：
-//! 1. **连接失败率不再名为丢包率**——`ConnectionFailureRatio` 是独立
-//!    指标；旧口径把拨号失败率记在 packet_loss 字段上的（如 mesh
-//!    `LinkState::packet_loss_rate` 的拨号来源数据），经
-//!    [`QualitySample::migrate_legacy_loss`] 按测量来源改名迁移。
-//! 2. **未知/过期不当零**——比率样本分母为 0 是「未知」（稳定原因码
-//!    `quality.unknown`），超过有效期是「过期」（`quality.expired`）；
-//!    取值接口显式报错，绝不静默回 0.0。本类型不实现 `Default`——
-//!    「无测量 = 0.0 = 完美」正是要消灭的反模式。
-//! 3. **真实丢包说明测量对端**——`PacketLossRatio` 样本必须携带测量
-//!    对端（`quality.peer.missing` 拒绝缺失），说明是哪条链路、对谁
-//!    测的丢包。
+//! Three acceptance semantics:
+//! 1. **Connection failure rate is no longer named packet loss** —
+//!    `ConnectionFailureRatio` is its own metric; legacy sources that recorded
+//!    dial failure rate on the `packet_loss` field (e.g. mesh
+//!    `LinkState::packet_loss_rate` dial-sourced data) are renamed/migrated by
+//!    measurement source via [`QualitySample::migrate_legacy_loss`].
+//! 2. **Unknown/expired is not zero** — a ratio sample with denominator 0 is
+//!    "unknown" (stable reason code `quality.unknown`); past its validity
+//!    window is "expired" (`quality.expired`); the value interface reports
+//!    these explicitly and never silently returns 0.0. This type implements no
+//!    `Default` — "no measurement = 0.0 = perfect" is exactly the anti-pattern
+//!    being eliminated.
+//! 3. **Real packet loss names the measured peer** — `PacketLossRatio` samples
+//!    must carry the measured peer (`quality.peer.missing` rejects a missing
+//!    one), saying which link and against whom the loss was measured.
 //!
-//! 接线边界：rillane-mesh 不依赖本 crate——旧字段迁移在消费方
-//! （RIL-027 场景评分）通过本模块的构造/迁移入口完成；本模块只承载
-//! 契约与语义。
+//! Wiring boundary: rillane-mesh does not depend on this crate — legacy field
+//! migration happens on the consumer side (RIL-027 scenario scoring) via this
+//! module's constructor/migration entry points; this module carries only the
+//! contract and semantics.
 
-/// 稳定原因码：样本超过有效期（过期不当零）。
+/// Stable reason code: sample past its validity window (expired is not zero).
 pub const CODE_QUALITY_EXPIRED: &str = "quality.expired";
-/// 稳定原因码：无测量/分母为零（未知不当零）。
+/// Stable reason code: no measurement / zero denominator (unknown is not zero).
 pub const CODE_QUALITY_UNKNOWN: &str = "quality.unknown";
-/// 稳定原因码：丢包样本缺测量对端说明。
+/// Stable reason code: packet-loss sample missing a measured-peer statement.
 pub const CODE_QUALITY_PEER_MISSING: &str = "quality.peer.missing";
 
-/// 质量指标类型（RIL-026）。`as_str()` 是机器口径，恒定。
+/// Quality metric type (RIL-026). `as_str()` is the machine code, constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QualityMetric {
-    /// 握手耗时（毫秒）
+    /// Handshake duration (milliseconds)
     HandshakeMs,
-    /// 往返时延（毫秒）
+    /// Round-trip time (milliseconds)
     RttMs,
-    /// 连接失败率：拨号/握手失败次数 ÷ 尝试次数——**不是丢包率**
+    /// Connection failure rate: dial/handshake failures / attempts — **not a
+    /// packet loss rate**
     ConnectionFailureRatio,
-    /// 真实丢包率：必须说明测量对端（[`QualitySample::measured_peer`]）
+    /// Real packet loss rate: must name the measured peer ([`QualitySample::measured_peer`])
     PacketLossRatio,
-    /// 吞吐（Mbps）
+    /// Throughput (Mbps)
     ThroughputMbps,
 }
 
 impl QualityMetric {
-    /// 机器口径（恒定字符串）
+    /// Machine code (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             QualityMetric::HandshakeMs => "handshake_ms",
@@ -54,22 +60,23 @@ impl QualityMetric {
     }
 }
 
-/// 样本来源（RIL-026）：说明测量手段——同名字段的语义随来源变化
-///（拨号来源的"失败率"不是丢包）。`as_str()` 是机器口径，恒定。
+/// Sample source (RIL-026): states how a measurement was taken — semantics of
+/// a same-named field vary by source (a "failure rate" sourced from dials is
+/// not packet loss). `as_str()` is the machine code, constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleSource {
-    /// 主动探活（url-test 等显式探测）
+    /// Active probing (url-test and explicit probes)
     Probe,
-    /// 拨号结果（真实连接的成功/失败）
+    /// Dial outcome (success/failure of real connections)
     DialOutcome,
-    /// Mesh 链路测量（对端协作口径）
+    /// Mesh link measurement (peer-cooperative basis)
     MeshLink,
-    /// 用户/配置显式给出
+    /// Explicit user/config value
     Manual,
 }
 
 impl SampleSource {
-    /// 机器口径（恒定字符串）
+    /// Machine code (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             SampleSource::Probe => "probe",
@@ -80,33 +87,37 @@ impl SampleSource {
     }
 }
 
-/// 样本值（RIL-026）：类型随指标而定；比率显式分子/分母。
+/// Sample value (RIL-026): type follows the metric; ratios carry explicit
+/// numerator/denominator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleValue {
-    /// 时延类样本（p50/p95 毫秒聚合）
+    /// Latency samples (p50/p95 millisecond aggregation)
     Latency {
-        /// 中位时延
+        /// Median latency
         p50_ms: u32,
-        /// 95 分位时延
+        /// 95th percentile latency
         p95_ms: u32,
     },
-    /// 比率样本（分子/分母显式——分母 0 = 未知，不当零）
+    /// Ratio samples (explicit numerator/denominator — denominator 0 = unknown,
+    /// not zero)
     Ratio {
-        /// 分子（如失败次数/丢包次数）
+        /// Numerator (e.g. failure count / lost packet count)
         numerator: u32,
-        /// 分母（如尝试次数/发送总数；0 表示无测量）
+        /// Denominator (e.g. attempt count / total sent; 0 means no
+        /// measurement)
         denominator: u32,
     },
-    /// 吞吐样本（Mbps；0 为显式测得的零吞吐，非缺失）
+    /// Throughput samples (Mbps; 0 is an explicitly measured zero throughput,
+    /// not missing)
     Throughput {
-        /// 吞吐值
+        /// Throughput value
         mbps: u32,
     },
 }
 
 impl SampleValue {
-    /// 比率值：非比率样本或分母为 0（无测量）返回 None——调用方必须
-    /// 把 None 当「未知」处理，不当零
+    /// Ratio value: returns None for non-ratio samples or denominator 0 (no
+    /// measurement) — the caller must treat None as "unknown", not zero
     pub fn ratio(&self) -> Option<f64> {
         match self {
             SampleValue::Ratio {
@@ -118,39 +129,42 @@ impl SampleValue {
     }
 }
 
-/// 样本状态（RIL-026 验收「未知/过期不当零」）：取值前必须先判状态。
+/// Sample status (RIL-026 acceptance "unknown/expired is not zero"): the status
+/// must be checked before reading a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleStatus {
-    /// 有效期内，可直接使用
+    /// Within the validity window, safe to use
     Current,
-    /// 超过有效期——显式过期，不当零
+    /// Past the validity window — explicitly expired, not zero
     Expired {
-        /// 超期毫秒数
+        /// Milliseconds past expiry
         age_ms: u64,
     },
-    /// 无有效测量（分母 0 或样本本身不成立）——显式未知，不当零
+    /// No valid measurement (zero denominator or the sample itself is not
+    /// valid) — explicitly unknown, not zero
     Unknown,
 }
 
-/// 质量样本错误（RIL-026）：文案可演进，`code()` 恒定。
+/// Quality sample error (RIL-026): message text may evolve, `code()` is
+/// constant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum QualitySampleError {
-    /// 样本超过有效期
-    #[error("{CODE_QUALITY_EXPIRED}: 样本已过期 {age_ms}ms，不当零使用")]
+    /// Sample past its validity window
+    #[error("{CODE_QUALITY_EXPIRED}: sample expired {age_ms}ms, must not be used as zero")]
     Expired {
-        /// 超期毫秒数
+        /// Milliseconds past expiry
         age_ms: u64,
     },
-    /// 无有效测量（分母 0 / 非比率取值）
-    #[error("{CODE_QUALITY_UNKNOWN}: 样本无有效测量值，不当零使用")]
+    /// No valid measurement (denominator 0 / non-ratio value read)
+    #[error("{CODE_QUALITY_UNKNOWN}: sample has no valid measurement, must not be used as zero")]
     Unknown,
-    /// 丢包样本缺测量对端说明
-    #[error("{CODE_QUALITY_PEER_MISSING}: 丢包样本必须说明测量对端")]
+    /// Packet-loss sample missing a measured-peer statement
+    #[error("{CODE_QUALITY_PEER_MISSING}: a packet-loss sample must state the measured peer")]
     MissingPeer,
 }
 
 impl QualitySampleError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine basis)
     pub fn code(&self) -> &'static str {
         match self {
             QualitySampleError::Expired { .. } => CODE_QUALITY_EXPIRED,
@@ -160,11 +174,12 @@ impl QualitySampleError {
     }
 }
 
-/// 类型化质量样本（RIL-026 / C25）：metric/source/target/count/time/
-/// validity 全字段。构造入口只经 [`QualitySample::latency`] /
-/// [`QualitySample::connection_failures`] / [`QualitySample::packet_loss`]
-/// / [`QualitySample::throughput`] / [`QualitySample::migrate_legacy_loss`]——
-/// 不实现 `Default`，杜绝「无测量默认 0.0」。
+/// Typed quality sample (RIL-026 / C25): all fields for
+/// metric/source/target/count/time/validity. Construction entry points are
+/// only [`QualitySample::latency`] / [`QualitySample::connection_failures`] /
+/// [`QualitySample::packet_loss`] / [`QualitySample::throughput`] /
+/// [`QualitySample::migrate_legacy_loss`] — `Default` is not implemented,
+/// ruling out "unmeasured defaults to 0.0".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualitySample {
     metric: QualityMetric,
@@ -178,7 +193,7 @@ pub struct QualitySample {
 }
 
 impl QualitySample {
-    /// 时延类样本（握手/RTT）
+    /// Latency samples (handshake/RTT)
     #[allow(clippy::too_many_arguments)]
     pub fn latency(
         metric: QualityMetric,
@@ -192,7 +207,7 @@ impl QualitySample {
     ) -> Self {
         debug_assert!(
             matches!(metric, QualityMetric::HandshakeMs | QualityMetric::RttMs),
-            "latency 构造只接受时延类指标"
+            "the latency constructor only accepts latency metrics"
         );
         Self {
             metric,
@@ -206,8 +221,10 @@ impl QualitySample {
         }
     }
 
-    /// 连接失败率样本（RIL-026 验收：连接失败率不再名为丢包率）——
-    /// 拨号/探活失败次数与尝试次数显式携带；attempts = 0 视为未知样本。
+    /// Connection failure rate samples (RIL-026 acceptance: connection failure
+    /// rate is no longer named packet loss) — dial/probe failure count and
+    /// attempt count carried explicitly; attempts = 0 is treated as an unknown
+    /// sample.
     pub fn connection_failures(
         source: SampleSource,
         target: impl Into<String>,
@@ -231,8 +248,9 @@ impl QualitySample {
         }
     }
 
-    /// 真实丢包率样本（RIL-026 验收：真实丢包说明测量对端）——
-    /// `measured_peer` 必填（为空返回 None），说明哪条链路对谁测量。
+    /// Real packet loss rate samples (RIL-026 acceptance: real packet loss
+    /// names the measured peer) — `measured_peer` is required (returns None
+    /// when empty), saying which link against whom was measured.
     pub fn packet_loss(
         measured_peer: impl Into<String>,
         target: impl Into<String>,
@@ -260,7 +278,7 @@ impl QualitySample {
         })
     }
 
-    /// 吞吐样本（Mbps；0 为显式测得的零吞吐）
+    /// Throughput samples (Mbps; 0 is an explicitly measured zero throughput)
     pub fn throughput(
         source: SampleSource,
         target: impl Into<String>,
@@ -281,11 +299,14 @@ impl QualitySample {
         }
     }
 
-    /// 当前指标迁移（RIL-026 验收）：旧口径的裸 `packet_loss_rate` f32
-    /// 按测量来源改名迁移——拨号/探活来源是**连接失败率**（不再名为
-    /// 丢包率）；Mesh 链路来源保留丢包率但**必须**说明测量对端（缺失
-    /// 返回 [`QualitySampleError::MissingPeer`]，不猜语义）。比率以万分
-    /// 比显式化（denominator = 10_000），未知来源拒绝。
+    /// Migrate the current metric (RIL-026 acceptance): the legacy bare
+    /// `packet_loss_rate` f32 is renamed/migrated by measurement source —
+    /// dial/probe sources are a **connection failure rate** (no longer named
+    /// packet loss); mesh-link sources keep the packet loss rate but **must**
+    /// state the measured peer (a missing one returns
+    /// [`QualitySampleError::MissingPeer`], never guessing semantics). Ratios
+    /// are made explicit in ten-thousandths (denominator = 10_000); unknown
+    /// sources are rejected.
     pub fn migrate_legacy_loss(
         legacy_packet_loss_rate: f32,
         measured_by: SampleSource,
@@ -331,55 +352,58 @@ impl QualitySample {
         }
     }
 
-    /// 指标类型
+    /// Metric type
     pub fn metric(&self) -> QualityMetric {
         self.metric
     }
 
-    /// 测量来源
+    /// Measurement source
     pub fn source(&self) -> SampleSource {
         self.source
     }
 
-    /// 被测对象
+    /// Measured target
     pub fn target(&self) -> &str {
         &self.target
     }
 
-    /// 测量对端（丢包样本必带；其余为 None——缺失显式）
+    /// Measured peer (required for packet-loss samples; None otherwise —
+    /// absence is explicit)
     pub fn measured_peer(&self) -> Option<&str> {
         self.measured_peer.as_deref()
     }
 
-    /// 参与样本数
+    /// Number of samples participating
     pub fn count(&self) -> u32 {
         self.count
     }
 
-    /// 观测时间（Unix 毫秒）
+    /// Observation time (Unix milliseconds)
     pub fn observed_at_unix_ms(&self) -> u64 {
         self.observed_at_unix_ms
     }
 
-    /// 有效期窗口（毫秒，自观测时刻起）
+    /// Validity window (milliseconds, from the observation instant)
     pub fn lifetime_ms(&self) -> u64 {
         self.lifetime_ms
     }
 
-    /// 原始样本值
+    /// Raw sample value
     pub fn value(&self) -> &SampleValue {
         &self.value
     }
 
-    /// 状态判定（RIL-026 验收「未知/过期不当零」）：超过有效期是显式
-    /// 过期；比率分母为 0 是显式未知；都绝不表现为 0.0。
+    /// Status determination (RIL-026 acceptance "unknown/expired is not zero"):
+    /// past the validity window is explicit expiry; a ratio denominator of 0 is
+    /// explicit unknown; neither ever appears as 0.0.
     pub fn status(&self, now_unix_ms: u64) -> SampleStatus {
         if let SampleValue::Ratio { denominator: 0, .. } = self.value {
             return SampleStatus::Unknown;
         }
         let observed = self.observed_at_unix_ms;
         if now_unix_ms < observed {
-            // 时钟回拨按仍有效处理（不因时钟抖动丢弃样本）
+            // A backwards clock is treated as still valid (samples are not
+            // discarded due to clock jitter)
             return SampleStatus::Current;
         }
         let age = now_unix_ms - observed;
@@ -392,8 +416,9 @@ impl QualitySample {
         }
     }
 
-    /// 比率取值（RIL-026 验收：不当零）：过期/未知显式报错，只有有效
-    /// 期内且分母非零才返回值。
+    /// Ratio read (RIL-026 acceptance "not zero"): expiry/unknown report
+    /// explicitly; the value is returned only within the validity window with a
+    /// non-zero denominator.
     pub fn ratio_value(&self, now_unix_ms: u64) -> Result<f64, QualitySampleError> {
         match self.status(now_unix_ms) {
             SampleStatus::Expired { age_ms } => Err(QualitySampleError::Expired { age_ms }),
@@ -423,7 +448,7 @@ mod tests {
         assert_eq!(
             sample.metric().as_str(),
             "connection_failure_ratio",
-            "连接失败率不再名为丢包率"
+            "connection failure rate is no longer named packet loss"
         );
         assert_eq!(sample.source().as_str(), "dial_outcome");
         assert_eq!(sample.target(), "node-a");
@@ -433,7 +458,7 @@ mod tests {
 
     #[test]
     fn unknown_and_expired_not_zero() {
-        // 分母 0（无测量）= 未知，不是 0.0
+        // denominator 0 (no measurement) = unknown, not 0.0
         let sample =
             QualitySample::connection_failures(SampleSource::Probe, "node-a", 0, 0, T0, LIFETIME);
         assert_eq!(sample.status(T0), SampleStatus::Unknown);
@@ -442,24 +467,25 @@ mod tests {
             CODE_QUALITY_UNKNOWN
         );
 
-        // 超期 = 显式过期，不是 0.0
+        // past expiry = explicit expiry, not 0.0
         let sample =
             QualitySample::connection_failures(SampleSource::Probe, "node-a", 1, 4, T0, LIFETIME);
         assert_eq!(sample.status(T0).clone(), SampleStatus::Current);
         let late = T0 + LIFETIME + 5_000;
         match sample.status(late) {
             SampleStatus::Expired { age_ms } => assert_eq!(age_ms, 5_000),
-            other => panic!("应为 Expired，实际 {other:?}"),
+            other => panic!("expected Expired, got {other:?}"),
         }
         assert_eq!(
             sample.ratio_value(late).unwrap_err().code(),
             CODE_QUALITY_EXPIRED
         );
 
-        // 有效期边界：恰好等于 lifetime 仍有效（age > lifetime 才过期）
+        // validity boundary: exactly equal to lifetime is still valid (only age
+        // > lifetime expires)
         assert_eq!(sample.status(T0 + LIFETIME), SampleStatus::Current);
 
-        // 非比率样本取比率 = 未知
+        // non-ratio sample read as a ratio = unknown
         let latency = QualitySample::latency(
             QualityMetric::RttMs,
             SampleSource::Probe,
@@ -485,10 +511,10 @@ mod tests {
 
     #[test]
     fn real_packet_loss_states_measured_peer() {
-        // 缺测量对端：构造直接拒绝
+        // missing measured peer: construction rejects outright
         assert!(QualitySample::packet_loss("", "node-a", 1, 100, T0, LIFETIME).is_none());
 
-        // 带对端：样本说明对谁测的
+        // with peer: the sample names who was measured against
         let sample =
             QualitySample::packet_loss("mesh-peer-7", "node-a", 1, 100, T0, LIFETIME).unwrap();
         assert_eq!(sample.metric().as_str(), "packet_loss_ratio");
@@ -498,7 +524,8 @@ mod tests {
 
     #[test]
     fn legacy_loss_migrates_by_source() {
-        // 拨号来源的旧 packet_loss_rate → 连接失败率（改名迁移）
+        // legacy packet_loss_rate from a dial source → connection failure
+        // rate (renamed migration)
         let migrated = QualitySample::migrate_legacy_loss(
             0.25,
             SampleSource::DialOutcome,
@@ -511,11 +538,11 @@ mod tests {
         assert_eq!(
             migrated.metric().as_str(),
             "connection_failure_ratio",
-            "拨号失败率迁移后不再名为丢包率"
+            "dial failure rate migrates without being named packet loss"
         );
         assert_eq!(migrated.ratio_value(T0).unwrap(), 0.25);
 
-        // 探活来源同理
+        // same for probe sources
         let migrated = QualitySample::migrate_legacy_loss(
             0.1,
             SampleSource::Probe,
@@ -527,7 +554,8 @@ mod tests {
         .unwrap();
         assert_eq!(migrated.metric().as_str(), "connection_failure_ratio");
 
-        // Mesh 链路来源保留丢包率，但必须说明测量对端
+        // mesh-link sources keep the packet loss rate but must state the
+        // measured peer
         let migrated = QualitySample::migrate_legacy_loss(
             0.02,
             SampleSource::MeshLink,
@@ -539,7 +567,7 @@ mod tests {
         assert_eq!(
             migrated.unwrap_err().code(),
             CODE_QUALITY_PEER_MISSING,
-            "真实丢包必须说明测量对端"
+            "real packet loss must state the measured peer"
         );
         let migrated = QualitySample::migrate_legacy_loss(
             0.02,
@@ -553,7 +581,7 @@ mod tests {
         assert_eq!(migrated.metric().as_str(), "packet_loss_ratio");
         assert_eq!(migrated.measured_peer(), Some("mesh-peer-3"));
 
-        // 越界值收敛到 [0,1]
+        // out-of-bounds values clamp to [0,1]
         let migrated = QualitySample::migrate_legacy_loss(
             7.5,
             SampleSource::DialOutcome,
@@ -565,7 +593,7 @@ mod tests {
         .unwrap();
         assert_eq!(migrated.ratio_value(T0).unwrap(), 1.0);
 
-        // 未知来源拒绝（不猜语义）
+        // unknown sources rejected (no semantic guessing)
         assert_eq!(
             QualitySample::migrate_legacy_loss(0.1, SampleSource::Manual, "x", None, T0, LIFETIME)
                 .unwrap_err()
@@ -576,7 +604,8 @@ mod tests {
 
     #[test]
     fn throughput_zero_is_explicit_measurement_not_missing() {
-        // 吞吐 0 是显式测得（与「未知」区分）；状态仍按有效期判定
+        // throughput 0 is an explicit measurement (distinct from "unknown");
+        // status still follows the validity window
         let sample = QualitySample::throughput(SampleSource::Probe, "node-a", 0, 1, T0, LIFETIME);
         assert_eq!(sample.status(T0), SampleStatus::Current);
         assert_eq!(sample.metric().as_str(), "throughput_mbps");

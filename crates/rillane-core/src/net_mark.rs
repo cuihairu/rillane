@@ -1,13 +1,17 @@
-//! 出站 fwmark（networking.md §2 direct 出口自环盲区正解半边①）。
+//! Outbound fwmark (networking.md §2, correct solution half 1 for the direct
+//! egress self-loop blind spot).
 //!
-//! TUN include 路由会把 rillane 自身 direct 出站拽回 TUN（auto-bypass 是捕获面
-//! 排除，救不了内核路由面）——出站 TCP socket 打 `SO_MARK` + 配套
-//! `ip rule fwmark` 逃逸规则（半边②：rillane-platform LinuxRouteManager，
-//! 批3 R3）实现逃逸。
+//! TUN include routes pull rillane's own direct outbound traffic back into the
+//! TUN (auto-bypass excludes the capture surface but cannot fix the kernel
+//! routing surface) — marking the outbound TCP socket with `SO_MARK` plus the
+//! matching `ip rule fwmark` escape rule (half 2: rillane-platform
+//! LinuxRouteManager, batch 3 R3) achieves the escape.
 //!
-//! **缺省 0 = 不打 mark**（零差异）；`set_egress_fwmark` 启动期一次。
-//! mark ≠ 0 但 `SO_MARK` 设置失败（缺 CAP_NET_ADMIN/非 Linux）→ 降级直连
-//! （warn 一次，行为同缺省——不因逃逸功能自爆启动）。
+//! **Default 0 = no mark** (zero difference); `set_egress_fwmark` is called
+//! once at startup. A non-zero mark whose `SO_MARK` setup fails (missing
+//! CAP_NET_ADMIN / non-Linux) → downgrade to a plain direct connection (warn
+//! once, behavior identical to the default — the escape feature never blows
+//! up startup).
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -25,18 +29,20 @@ static CONNECT_GATES: std::sync::Mutex<
 #[cfg(target_os = "linux")]
 static MARK_DOWNGRADE_WARNED: AtomicBool = AtomicBool::new(false);
 
-/// 设出站 fwmark（0 = 不打；启动期一次，测试可复位）。
+/// Set the outbound fwmark (0 = do not mark; once at startup, resettable in
+/// tests).
 pub fn set_egress_fwmark(mark: u32) {
     EGRESS_FWMARK.store(mark, Ordering::Relaxed);
 }
 
-/// 当前出站 fwmark（0 = 不打）。
+/// Current outbound fwmark (0 = not marked).
 pub fn egress_fwmark() -> u32 {
     EGRESS_FWMARK.load(Ordering::Relaxed)
 }
 
-/// SO_MARK 设置失败的降级警告（进程级一次；TCP/UDP 共用，语义同一：
-/// 逃逸需 CAP_NET_ADMIN，降级不因逃逸功能自爆）。
+/// Downgrade warning for a failed SO_MARK setup (once per process; shared by
+/// TCP/UDP with identical semantics: escaping requires CAP_NET_ADMIN, and
+/// downgrading never lets the escape feature blow things up).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn warn_mark_downgrade(error: std::io::Error) {
     #[cfg(target_os = "linux")]
@@ -47,7 +53,7 @@ fn warn_mark_downgrade(error: std::io::Error) {
         {
             tracing::warn!(
                 error = %error,
-                "SO_MARK 设置失败，降级普通 socket（逃逸需 CAP_NET_ADMIN）"
+                "SO_MARK setup failed, downgrading to a plain socket (escape requires CAP_NET_ADMIN)"
             );
         }
     }
@@ -55,14 +61,18 @@ fn warn_mark_downgrade(error: std::io::Error) {
     let _ = error;
 }
 
-/// 出站 UDP socket 统一入口（RIL-020 DNS 上游旁路面）：绑定本地地址并
-/// 按 [`egress_fwmark`] 纪律打 SO_MARK——TUN include 路由下 DNS 上游
-/// 查询不被拽回隧道（DNS 不进代理环的 socket 侧落地）。
+/// Unified entry for outbound UDP sockets (RIL-020 DNS upstream bypass
+/// surface): binds the local address and applies SO_MARK per the
+/// [`egress_fwmark`] discipline — under TUN include routes, DNS upstream
+/// queries are not pulled back into the tunnel (the socket-side landing that
+/// keeps DNS out of the proxy loop).
 ///
-/// - `mark == 0` 或非 Linux：普通 bind（存量零差异）；
-/// - `mark != 0`（Linux）：socket2 建 socket → `set_mark` → bind；
-///   set_mark 失败（缺 CAP_NET_ADMIN）→ warn 一次降级普通 bind；
-/// - 返回 std socket（已 nonblocking，调用方 `tokio::from_std` 收编）。
+/// - `mark == 0` or non-Linux: plain bind (zero behavioral difference);
+/// - `mark != 0` (Linux): create socket with socket2 → `set_mark` → bind;
+///   a failed set_mark (missing CAP_NET_ADMIN) → warn once and downgrade to
+///   a plain bind;
+/// - Returns a std socket (already nonblocking; the caller adopts it via
+///   `tokio::from_std`).
 pub fn bind_udp_marked(
     bind: std::net::SocketAddr,
     mark: u32,
@@ -91,12 +101,14 @@ pub fn bind_udp_marked(
     Ok(sock)
 }
 
-/// 单地址出站 TCP 连接，显式携带 mark（RIL-020：DNS DoT 上游旁路面）。
+/// Single-address outbound TCP connection with an explicit mark (RIL-020: DNS
+/// DoT upstream bypass surface).
 ///
-/// - `mark == 0` 或非 Linux：`TcpStream::connect`（零差异）；
-/// - `mark != 0`（Linux）：SO_MARK 建连（set_mark 失败 warn 一次降级
-///   普通 connect；语义对齐 [`connect_tcp`] 单候选路径，含 EINPROGRESS
-///   收敛）。
+/// - `mark == 0` or non-Linux: `TcpStream::connect` (zero difference);
+/// - `mark != 0` (Linux): connect with SO_MARK (a failed set_mark warns once
+///   and downgrades to a plain connect; semantics aligned with the
+///   [`connect_tcp`] single-candidate path, including EINPROGRESS
+///   convergence).
 #[cfg(target_os = "linux")]
 pub async fn connect_tcp_marked(
     addr: std::net::SocketAddr,
@@ -108,7 +120,8 @@ pub async fn connect_tcp_marked(
     connect_addr_marked(addr, mark).await
 }
 
-/// 非 Linux：无 SO_MARK 面，直连（降级语义，行为同 mark 0）。
+/// Non-Linux: no SO_MARK surface, plain connection (downgrade semantics,
+/// behavior identical to mark 0).
 #[cfg(not(target_os = "linux"))]
 pub async fn connect_tcp_marked(
     addr: std::net::SocketAddr,
@@ -117,17 +130,21 @@ pub async fn connect_tcp_marked(
     TcpStream::connect(addr).await
 }
 
-/// 出站 TCP 连接统一入口（direct/proxy 各 connector、mesh 拨号面共用）。
+/// Unified entry for outbound TCP connections (shared by the direct/proxy
+/// connectors and the mesh dialing surface).
 ///
-/// - 解析：`std::net::ToSocketAddrs` 在 `spawn_blocking`；`A: Send + 'static`
-///   （借用调用点需 clone）；
-/// - 多候选：RFC 8305 Happy Eyeballs 竞速（[`order_candidates`] 排序 +
-///   [`connect_racing`] 错峰并发）；单候选直连（免 spawn 开销，行为同前）；
-/// - `egress_fwmark() == 0`：`TcpStream::connect`；
-/// - `mark != 0`（Linux）：socket2 建 socket → `set_mark` → 非阻塞 connect →
-///   注册 tokio → 等 writable → `take_error` 收敛（语义对齐
-///   `connect().await`，含 ECONNREFUSED 等异步错误上抛）；
-/// - `set_mark` 失败（无 CAP_NET_ADMIN）：warn 一次后该地址降级直连。
+/// - Resolution: `std::net::ToSocketAddrs` on `spawn_blocking`;
+///   `A: Send + 'static` (borrowing call sites must clone);
+/// - Multiple candidates: RFC 8305 Happy Eyeballs race ([`order_candidates`]
+///   ordering + [`connect_racing`] staggered concurrency); a single candidate
+///   connects directly (no spawn overhead, same behavior as before);
+/// - `egress_fwmark() == 0`: `TcpStream::connect`;
+/// - `mark != 0` (Linux): create socket with socket2 → `set_mark` →
+///   nonblocking connect → register with tokio → wait for writable →
+///   `take_error` convergence (semantics aligned with `connect().await`,
+///   including propagation of async errors like ECONNREFUSED);
+/// - Failed `set_mark` (no CAP_NET_ADMIN): warn once, then downgrade that
+///   address to a direct connection.
 pub async fn connect_tcp<A>(addr: A) -> std::io::Result<TcpStream>
 where
     A: std::net::ToSocketAddrs + Send + 'static,
@@ -138,20 +155,21 @@ where
         .map_err(std::io::Error::other)??;
     let mut candidates: Vec<std::net::SocketAddr> = addrs.collect();
     if candidates.len() <= 1 {
-        // 单候选/无候选：原语义（无竞速收益，免 spawn 开销）
+        // Single/no candidate: original semantics (no benefit from racing,
+        // avoid spawn overhead)
         return match candidates.pop() {
             Some(a) => connect_one(a).await,
             None => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "解析无地址",
+                "no address resolved",
             )),
         };
     }
     connect_racing(order_candidates(candidates)).await
 }
 
-/// RFC 8305 §5 候选排序：IPv6 优先、双栈交错（v6[0], v4[0], v6[1], v4[1]…）；
-/// 单栈保持解析原序。
+/// RFC 8305 §5 candidate ordering: IPv6 first, dual-stack interleaved
+/// (v6[0], v4[0], v6[1], v4[1]…); single-stack keeps resolution order.
 fn order_candidates(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
     let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
     let mut ordered = Vec::with_capacity(v6.len() + v4.len());
@@ -179,12 +197,15 @@ fn order_candidates(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAdd
     ordered
 }
 
-/// 相邻候选错峰间隔（RFC 8305 §5 建议值 250ms）。
+/// Stagger interval between adjacent candidates (RFC 8305 §5 suggests 250ms).
 const HEAD_START: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Happy Eyeballs 竞速连接（≥2 候选）：首选候选立即发起；后续候选按
-/// `HEAD_START` 错峰补位，或任一在途失败即刻补位（不等错峰）；首个成功者
-/// 胜出返回，其余在途任务经 `abort` 取消（socket 随取消 drop，不再持握手）。
+/// Happy Eyeballs racing connection (≥2 candidates): the first candidate is
+/// started immediately; later candidates fill in staggered by `HEAD_START`,
+/// or immediately when any in-flight candidate fails (no waiting for the
+/// stagger); the first to succeed wins and is returned, while the remaining
+/// in-flight tasks are cancelled via `abort` (sockets dropped with the
+/// cancellation, no handshake held).
 async fn connect_racing(candidates: Vec<std::net::SocketAddr>) -> std::io::Result<TcpStream> {
     let total = candidates.len();
     debug_assert!(total >= 2);
@@ -193,11 +214,12 @@ async fn connect_racing(candidates: Vec<std::net::SocketAddr>) -> std::io::Resul
     let mut started = 0usize;
     let mut finished = 0usize;
     let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(total);
-    // 错峰时点（首选启动后即排程；候选耗尽后不再更新）
+    // Next stagger time (scheduled as soon as the first starts; no longer
+    // updated once candidates are exhausted)
     let mut next_at;
 
-    // 首选候选立即发起
-    let first = pending.next().expect("竞速候选非空");
+    // Start the first candidate immediately
+    let first = pending.next().expect("race has candidates");
     let tx_first = tx.clone();
     let h = tokio::spawn(async move {
         let _ = tx_first.send(connect_one(first).await).await;
@@ -208,7 +230,7 @@ async fn connect_racing(candidates: Vec<std::net::SocketAddr>) -> std::io::Resul
 
     loop {
         tokio::select! {
-            // 错峰到点 → 补位下一候选
+            // Stagger time reached → launch next candidate
             _ = tokio::time::sleep_until(next_at), if started < total => {
                 if let Some(a) = pending.next() {
                     let tx = tx.clone();
@@ -222,14 +244,16 @@ async fn connect_racing(candidates: Vec<std::net::SocketAddr>) -> std::io::Resul
                     }
                 }
             }
-            // 任一候选出结果：成功即胜出；失败即刻补位（不等错峰）；
-            // 全败收敛到末个错误
+            // Any candidate produced a result: a success wins outright; a
+            // failure launches the next immediately (no stagger wait); total
+            // failure converges on the last error
             Some(res) = rx.recv() => {
                 finished += 1;
                 match res {
                     Ok(s) => {
-                        // 胜出：中止仍在途的落选候选（取消其拨号/握手，
-                        // 资源随任务取消释放）。
+                        // Winner: abort the still-in-flight losing candidates
+                        // (their dials/handshakes are cancelled and resources
+                        // released with the tasks).
                         for h in in_flight {
                             h.abort();
                         }
@@ -259,7 +283,8 @@ async fn connect_racing(candidates: Vec<std::net::SocketAddr>) -> std::io::Resul
     }
 }
 
-/// 单地址连接：mark 非零走 SO_MARK 面，否则/非 Linux 走普通连接。
+/// Single-address connection: a non-zero mark uses the SO_MARK surface;
+/// otherwise (and on non-Linux) a plain connection is used.
 #[cfg(target_os = "linux")]
 async fn connect_one(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
     #[cfg(test)]
@@ -336,10 +361,13 @@ async fn connect_addr_marked(addr: std::net::SocketAddr, mark: u32) -> std::io::
         warn_mark_downgrade(e);
         return TcpStream::connect(addr).await;
     }
-    // 非阻塞 connect：进行中与即刻成败都收敛到下方等待；即刻失败（如
-    // ECONNREFUSED）由 connect 冒泡。Linux 恒返 EINPROGRESS(115)——stable 上
-    // kind() 映射为 InProgress（不可命名变体）而非 WouldBlock，须按裸错码收敛，
-    // 否则凡 set_mark 生效的环境每次连接都误报（runner 实录：code 115 冒泡）
+    // Nonblocking connect: in-progress and immediate success/failure all
+    // converge on the wait below; immediate failures (e.g. ECONNREFUSED)
+    // bubble from connect. Linux always returns EINPROGRESS(115) — on stable
+    // kind() maps to InProgress (an unnameable variant) rather than
+    // WouldBlock, so convergence must use the raw error code; otherwise every
+    // connection in an environment where set_mark works would misreport
+    // (runner trace: code 115 bubbled up)
     match sock.connect(&addr.into()) {
         Ok(()) => {}
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
@@ -348,13 +376,16 @@ async fn connect_addr_marked(addr: std::net::SocketAddr, mark: u32) -> std::io::
     }
     let std_stream: std::net::TcpStream = sock.into();
     let stream = TcpStream::from_std(std_stream)?;
-    // 等连接完成（对齐 connect().await 语义），再收割异步错误。
-    // writable 可能先于握手落定触发（内核/时序差），take_error 拿到
-    // InProgress 属「未落定」——继续等下一次可写事件，不当作失败冒泡。
+    // Wait for connection completion (aligned with connect().await semantics),
+    // then harvest the async error. Writable may fire before the handshake
+    // settles (kernel/timing differences); take_error returning InProgress
+    // means "not settled" — keep waiting for the next writable event instead
+    // of bubbling a failure.
     loop {
         stream.writable().await?;
         match stream.take_error()? {
-            // EINPROGRESS：握手未落定，等下一次可写事件再收
+            // EINPROGRESS: handshake not settled, wait for the next writable
+            // event before collecting again
             Some(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => continue,
             Some(e) => return Err(e),
             None => return Ok(stream),
@@ -368,10 +399,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// mark 全局态串行化：egress_fwmark 是进程级单例，并行测试互相改写会把
-    /// plain 路径测成 marked 路径（runner 实录：readable 测试 panic 未复位，
-    /// 同进程 zero_mark/downgrades 连带全军覆没）。凡 `set_egress_fwmark`
-    /// 调用者先取锁；毒化容忍（前测 panic 不拖垮后测）。
+    /// Serialize the mark global state: egress_fwmark is a process-level
+    /// singleton, and parallel tests rewriting each other would test the plain
+    /// path as a marked path (runner trace: a readable test panicked without
+    /// resetting, and the same process's zero_mark/downgrades all fell with
+    /// it). Every `set_egress_fwmark` caller takes the lock first;
+    /// poison-tolerant (an earlier test's panic does not sink later tests).
     fn mark_lock() -> std::sync::MutexGuard<'static, ()> {
         static MARK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         MARK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -381,14 +414,15 @@ mod tests {
     fn set_get_roundtrip_and_reset() {
         let _lk = mark_lock();
         set_egress_fwmark(0);
-        assert_eq!(egress_fwmark(), 0, "缺省 0 不打 mark");
+        assert_eq!(egress_fwmark(), 0, "default 0 means no mark");
         set_egress_fwmark(0x5E45);
         assert_eq!(egress_fwmark(), 0x5E45);
         set_egress_fwmark(0);
     }
 
-    #[allow(clippy::await_holding_lock)] // 测试有意持锁跨 await 串行化 mark 全局态
-    /// mark=0 路径与 TcpStream::connect 等价（回环 echo 写读通）。
+    #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
+    /// The mark=0 path is equivalent to TcpStream::connect (loopback echo
+    /// write/read works).
     #[tokio::test]
     async fn zero_mark_connects_like_plain() {
         let _lk = mark_lock();
@@ -401,7 +435,9 @@ mod tests {
             s.read_exact(&mut buf).await.unwrap();
             s.write_all(&buf).await.unwrap();
         });
-        let mut client = connect_tcp(addr).await.expect("缺省路径应连通");
+        let mut client = connect_tcp(addr)
+            .await
+            .expect("default path should connect");
         client.write_all(b"ping").await.unwrap();
         let mut buf = [0u8; 4];
         client.read_exact(&mut buf).await.unwrap();
@@ -409,8 +445,9 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[allow(clippy::await_holding_lock)] // 测试有意持锁跨 await 串行化 mark 全局态
-    /// mark ≠ 0 但无 CAP_NET_ADMIN（常规测试环境）→ 降级直连，连接仍成功。
+    #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
+    /// A non-zero mark without CAP_NET_ADMIN (the usual test environment) →
+    /// downgrade to a direct connection, which still succeeds.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn marked_connect_downgrades_without_cap() {
@@ -423,24 +460,30 @@ mod tests {
             let mut buf = [0u8; 2];
             s.read_exact(&mut buf).await.unwrap();
         });
-        // root（CAP_NET_ADMIN 在）→ 真打 mark；普通用户 → 降级。两态都应连通
-        let mut client = connect_tcp(addr).await.expect("降级/真打 mark 都应连通");
+        // root (CAP_NET_ADMIN available) → mark really applied; ordinary user
+        // → downgrade. Both states must connect
+        let mut client = connect_tcp(addr)
+            .await
+            .expect("downgrade or real mark should both connect");
         client.write_all(b"ok").await.unwrap();
         server.await.unwrap();
         set_egress_fwmark(0);
     }
 
-    #[allow(clippy::await_holding_lock)] // 测试有意持锁跨 await 串行化 mark 全局态
-    /// mark 生效面读回（root 守卫 + 直接探针）：SO_MARK getsockopt 仅特权可读；
-    /// 能力判定用 setsockopt 探针而非 CapEff——seccomp/权限面可在 cap 齐备下
-    /// 仍拦截 SO_MARK（runner 实录：CapEff bit 12 在、读回恒 0 假阳连红），
-    /// 探针失败 → 降级语义已由上测覆盖；探针成功 → 硬断言读回。
+    #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
+    /// The mark-effective surface read back (root guard + direct probe):
+    /// SO_MARK getsockopt is readable only by privileged processes; capability
+    /// is tested with a setsockopt probe rather than CapEff — seccomp/the
+    /// permission surface can still block SO_MARK even with the cap present
+    /// (runner trace: CapEff bit 12 set, read-back always 0, spurious reds);
+    /// probe failure → the downgrade path is already covered above; probe
+    /// success → hard-assert the read-back.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn marked_connect_sets_mark_readable_as_root() {
         let _lk = mark_lock();
         if unsafe { libc::geteuid() } != 0 {
-            eprintln!("跳过：需 root 验证 SO_MARK 读回");
+            eprintln!("skipped: root required to verify SO_MARK read-back");
             return;
         }
         let probe = socket2::Socket::new(
@@ -451,12 +494,14 @@ mod tests {
         let probe = match probe {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("跳过：无法建探针 socket（{e}）");
+                eprintln!("skipped: cannot create probe socket ({e})");
                 return;
             }
         };
         if let Err(e) = probe.set_mark(0x5E45) {
-            eprintln!("跳过：环境不支持 SO_MARK（{e}），降级路径由上测覆盖");
+            eprintln!(
+                "skipped: environment lacks SO_MARK support ({e}), downgrade path covered above"
+            );
             return;
         }
         drop(probe);
@@ -467,17 +512,20 @@ mod tests {
             let (mut s, _) = listener.accept().await.unwrap();
             let _ = s.read_exact(&mut [0u8; 2]).await;
         });
-        let mut stream = connect_tcp(addr).await.expect("root 下应真打 mark");
-        // 反向查：本端连接 socket 的 SO_MARK 读回
+        let mut stream = connect_tcp(addr)
+            .await
+            .expect("root should really apply the mark");
+        // Reverse check: read back SO_MARK on the local connection socket
         let sock = socket2::SockRef::from(&stream);
-        let got = sock.mark().expect("root 读 SO_MARK 应成功");
-        assert_eq!(got, 0x5E45, "SO_MARK 应生效");
+        let got = sock.mark().expect("root should read SO_MARK successfully");
+        assert_eq!(got, 0x5E45, "SO_MARK should be effective");
         stream.write_all(b"ok").await.unwrap();
         server.await.unwrap();
         set_egress_fwmark(0);
     }
 
-    /// RFC 8305 §5 排序：IPv6 优先、双栈交错，单栈保序。
+    /// RFC 8305 §5 ordering: IPv6 first, dual-stack interleaved, single-stack
+    /// order preserved.
     #[test]
     fn order_candidates_interleaves_v6_first() {
         let v6a: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
@@ -488,23 +536,25 @@ mod tests {
         assert_eq!(
             order_candidates(vec![v4a, v6a, v4b, v6b]),
             vec![v6a, v4a, v6b, v4b],
-            "双栈交错：v6 优先"
+            "dual-stack interleaved: v6 first"
         );
         assert_eq!(
             order_candidates(vec![v4b, v4a]),
             vec![v4b, v4a],
-            "单栈 v4 保持解析原序"
+            "single-stack v4 keeps resolution order"
         );
         assert_eq!(
             order_candidates(vec![v6b, v6a]),
             vec![v6b, v6a],
-            "单栈 v6 保持解析原序"
+            "single-stack v6 keeps resolution order"
         );
     }
 
-    #[allow(clippy::await_holding_lock)] // 测试有意持锁跨 await 串行化 mark 全局态
-    /// 竞速：首选候选快速失败（loopback :1 拒连）→ 即刻补位次选 →
-    /// 次选回环 echo 胜出（失败加速语义，不等 HEAD_START 错峰）。
+    #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
+    /// Racing: the first candidate fails fast (loopback :1 refuses) → the
+    /// second is launched immediately → the second's loopback echo wins
+    /// (failure acceleration semantics, no waiting for the HEAD_START
+    /// stagger).
     #[tokio::test]
     async fn racing_second_candidate_wins_on_first_failure() {
         let _lk = mark_lock();
@@ -520,7 +570,7 @@ mod tests {
         });
         let mut c = connect_racing(vec![refused, echo_addr])
             .await
-            .expect("次选应胜出");
+            .expect("second candidate should win");
         c.write_all(b"hey").await.unwrap();
         let mut buf = [0u8; 3];
         c.read_exact(&mut buf).await.unwrap();
@@ -528,8 +578,9 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[allow(clippy::await_holding_lock)] // 测试有意持锁跨 await 串行化 mark 全局态
-    /// 竞速：全部候选失败 → last_err 收敛（Err 上抛，不挂死）。
+    #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
+    /// Racing: every candidate fails → converge on last_err (Err propagated,
+    /// no hang).
     #[tokio::test]
     async fn racing_all_fail_returns_error() {
         let _lk = mark_lock();
@@ -538,15 +589,19 @@ mod tests {
         let refused_b: std::net::SocketAddr = "127.0.0.1:2".parse().unwrap();
         let err = connect_racing(vec![refused_a, refused_b])
             .await
-            .expect_err("全败应返回 Err");
+            .expect_err("total failure should return Err");
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
-    #[allow(clippy::await_holding_lock)] // 测试有意持锁跨 await 串行化 mark 全局态
-    /// P3（2026-11-03）：胜出后落选在途候选应被 abort（不再持握手/socket）。
-    /// 两候选均经 gate 挂起：先放行 echo（胜出），此时次选确已在途（非因
-    /// 250ms 错峰尚未启动）。胜出返回后、放行次选前断言在途计数归零——
-    /// 若未 abort，次选仍挂起（计数 1），断言即红，可区分 abort 与否。
+    #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
+    /// P3 (2026-11-03): after a winner emerges, losing in-flight candidates
+    /// should be aborted (no handshake/socket still held). Both candidates
+    /// hang on gates: release the echo first (it wins); by then the second is
+    /// genuinely in flight (not merely unlaunched due to the 250ms stagger).
+    /// After the winner returns and before releasing the second, assert the
+    /// in-flight count reaches zero — without abort, the second stays hanging
+    /// (count 1) and the assertion goes red, distinguishing abort from no
+    /// abort.
     #[tokio::test]
     async fn racing_winner_aborts_in_flight_losers() {
         let _lk = mark_lock();
@@ -554,8 +609,10 @@ mod tests {
         gate_clear();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = listener.local_addr().unwrap();
-        // 次选回环地址（未监听 → connect 立即 ECONNREFUSED），经 gate 挂起
-        // 直至胜出后断言，确保胜出瞬间其确在途。
+        // The second candidate is a loopback address with no listener →
+        // connect fails immediately with ECONNREFUSED; it hangs on its gate
+        // until after the winner returns, ensuring it was genuinely in flight
+        // at the moment of winning.
         let hang: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let echo_gate = std::sync::Arc::new(tokio::sync::Notify::new());
         let hang_gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -567,40 +624,43 @@ mod tests {
             let _ = s.read_exact(&mut buf).await;
         });
         let racing = tokio::spawn(connect_racing(vec![echo_addr, hang]));
-        // 等次选也启动（250ms 错峰后已在途），两候选均 gate 挂起。
+        // Wait for the second candidate to launch too (in flight after the
+        // 250ms stagger); both candidates hang on gates.
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         assert_eq!(
             ACTIVE_CONNECTS.load(Ordering::SeqCst),
             2,
-            "两候选应均已启动并挂起于 gate"
+            "both candidates should be launched and hanging on gates"
         );
-        // 放行首选 → 胜出 → abort 落选。
+        // Release the first → wins → aborts the loser.
         echo_gate.notify_waiters();
         let c = tokio::time::timeout(std::time::Duration::from_secs(5), racing)
             .await
-            .expect("首选胜出应在 5s 内返回")
-            .expect("首选应胜出")
-            .expect("首选应胜出");
+            .expect("first-candidate win should return within 5s")
+            .expect("first candidate should win")
+            .expect("first candidate should win");
         drop(c);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        // 关键断言：放行次选前，在途计数须归零——未 abort 则次选仍挂起。
+        // Key assertion: before releasing the second candidate, the in-flight
+        // count must reach zero — without abort the second stays hanging.
         assert_eq!(
             ACTIVE_CONNECTS.load(Ordering::SeqCst),
             0,
-            "落选在途候选应被 abort，连接计数归零"
+            "losing in-flight candidate should be aborted; connection count back to zero"
         );
         hang_gate.notify_waiters();
         server.abort();
         gate_clear();
     }
 
-    /// RIL-020 DNS 上游旁路面：mark=0 普通 bind 零差异，收发走通。
+    /// RIL-020 DNS upstream bypass surface: mark=0 is a plain bind with zero
+    /// behavioral difference; send/receive works.
     #[tokio::test]
     async fn bind_udp_marked_zero_mark_is_plain_usable() {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = server.local_addr().unwrap();
-        let bound =
-            bind_udp_marked("127.0.0.1:0".parse().unwrap(), 0).expect("mark 0 普通 bind 应成功");
+        let bound = bind_udp_marked("127.0.0.1:0".parse().unwrap(), 0)
+            .expect("mark 0 plain bind should succeed");
         let client = tokio::net::UdpSocket::from_std(bound).unwrap();
         client.send_to(b"ping", peer).await.unwrap();
         let mut buf = [0u8; 4];
@@ -608,21 +668,24 @@ mod tests {
         assert_eq!(&buf[..n], b"ping");
     }
 
-    /// RIL-020：mark ≠ 0 须 bind 成功可用——root/CAP 在则真打 mark，
-    /// 否则降级普通 bind（两态都可用，不因逃逸面自爆解析）。
+    /// RIL-020: a non-zero mark must still bind successfully and be usable —
+    /// with root/CAP the mark is really applied, otherwise downgrade to a
+    /// plain bind (both states usable; resolution never blown up by the
+    /// escape surface).
     #[test]
     fn bind_udp_marked_nonzero_usable_in_both_modes() {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = server.local_addr().unwrap();
         let bound = bind_udp_marked("127.0.0.1:0".parse().unwrap(), 0x5E45)
-            .expect("降级/真打 mark 都应 bind 成功");
-        bound.send_to(b"ok", peer).expect("发送可用");
+            .expect("downgrade or real mark should both bind successfully");
+        bound.send_to(b"ok", peer).expect("send usable");
         let mut buf = [0u8; 2];
-        let (n, _) = server.recv_from(&mut buf).expect("对端可收");
+        let (n, _) = server.recv_from(&mut buf).expect("peer can receive");
         assert_eq!(&buf[..n], b"ok");
     }
 
-    /// RIL-020：connect_tcp_marked mark=0 与普通连接等价（回环 echo）。
+    /// RIL-020: connect_tcp_marked with mark=0 is equivalent to a plain
+    /// connection (loopback echo).
     #[tokio::test]
     async fn connect_tcp_marked_zero_mark_plain_usable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -635,7 +698,7 @@ mod tests {
         });
         let mut c = connect_tcp_marked(addr, 0)
             .await
-            .expect("mark 0 普通连接应成功");
+            .expect("mark 0 plain connection should succeed");
         c.write_all(b"hey").await.unwrap();
         let mut buf = [0u8; 3];
         c.read_exact(&mut buf).await.unwrap();
@@ -643,9 +706,10 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// RIL-020：connect_tcp_marked mark ≠ 0 连接可用（root 真打 mark /
-    /// 无 CAP 降级，两态都连通；SO_MARK 读回断言已由 marked_connect_
-    /// sets_mark_readable_as_root 覆盖，此处只钉可用性）。
+    /// RIL-020: connect_tcp_marked with a non-zero mark connects (root really
+    /// applies the mark / no CAP downgrades — both states connect; the SO_MARK
+    /// read-back assertion is covered by marked_connect_
+    /// sets_mark_readable_as_root, only usability is pinned here).
     #[tokio::test]
     async fn connect_tcp_marked_nonzero_usable_in_both_modes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -657,7 +721,7 @@ mod tests {
         });
         let mut c = connect_tcp_marked(addr, 0x5E45)
             .await
-            .expect("降级/真打 mark 都应连通");
+            .expect("downgrade or real mark should both connect");
         c.write_all(b"go").await.unwrap();
         server.await.unwrap();
     }

@@ -1,17 +1,23 @@
-//! 出口建立通道契约（RIL-097 / C24）：把「建立通道」与「业务搬运」分开。
-//! 现有 [`crate::EgressConnector::forward`] 把拨号、握手、转发混在一次调用里，
-//! 调用方既看不到建立失败的阶段，也拿不到协议包装后的 IO 所有权。本模块
-//! 冻结建立期契约：
+//! Egress channel-open contract (RIL-097 / C24): separate "opening the
+//! channel" from "carrying business bytes". The existing
+//! [`crate::EgressConnector::forward`] mixes dialing, handshake, and forwarding
+//! into one call, so callers can neither see which stage failed nor obtain
+//! ownership of the protocol-wrapped IO. This module freezes the open-time
+//! contract:
 //!
-//! - [`OpenContext`] 携带 session/attempt/generation 身份、截止时间与取消，
-//!   **不持有可重新求值的路由器**（io-and-accounting.md §2）——出口只做一次
-//!   建立尝试，回退由会话执行器按 RoutePlan 编排；
-//! - [`OpenedStream`] / [`OpenedAssociation`] 持有协议包装后的 IO 与握手结果，
-//!   加密/分帧状态随 IO 生命周期存在，不泄露给普通复制循环；
-//! - [`OpenError`] 分阶段携带稳定原因码、可重试性、证据类型与脱敏上下文。
+//! - [`OpenContext`] carries session/attempt/generation identity, deadline,
+//!   and cancellation, but **holds no re-evaluable router**
+//!   (io-and-accounting.md §2) — egress makes exactly one open attempt, with
+//!   fallback orchestrated by the session executor via RoutePlan;
+//! - [`OpenedStream`] / [`OpenedAssociation`] hold the protocol-wrapped IO and
+//!   handshake result; encryption/framing state lives with the IO lifetime and
+//!   is not leaked to ordinary copy loops;
+//! - [`OpenError`] carries stage, stable reason code, retryability, evidence
+//!   kind, and sanitized context.
 //!
-//! TCP 有序字节流与 UDP 数据报关联是两种生命周期（C22），类型层面分侧
-//! （[`StreamOutbound`] / [`DatagramOutbound`]），不共用一次 TCP 式路由决策。
+//! TCP ordered byte streams and UDP datagram associations are two lifetimes
+//! (C22), separated at the type level ([`StreamOutbound`] /
+//! [`DatagramOutbound`]); they do not share a TCP-style routing decision.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,22 +28,23 @@ use bytes::Bytes;
 
 use crate::plan::GenerationRef;
 
-/// 建立阶段（稳定机器口径）：失败要能说出发生在哪一步，
-/// 「超时只说明观测阶段，不自动断言故障责任」。
+/// Open stages (stable machine vocabulary): failures must be able to state which
+/// step they occurred at — "timeout only says the observation stage, it does
+/// not automatically assert fault responsibility".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpenStage {
-    /// 底层拨号（DNS/连接/socket 建立）
+    /// Low-level dialing (DNS / connection / socket setup)
     Dial,
-    /// 传输层包装（TLS/WS/gRPC/HTTPUpgrade 等）
+    /// Transport wrapping (TLS/WS/gRPC/HTTPUpgrade etc.)
     Transport,
-    /// 协议握手（认证/加密协商/目标绑定）
+    /// Protocol handshake (auth / crypto negotiation / target binding)
     Handshake,
-    /// 资源池租借
+    /// Resource-pool lease
     Pool,
 }
 
 impl OpenStage {
-    /// 机器口径（恒定字符串）
+    /// Stable machine vocabulary (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             OpenStage::Dial => "dial",
@@ -48,22 +55,23 @@ impl OpenStage {
     }
 }
 
-/// 证据类型：本次失败结论凭什么得出。预测/观测/推断/未知互不混淆
-/// （与 RIL-026 质量样本同口径）。
+/// Evidence kind: what the failure conclusion rests on. Predicted/observed/
+/// inferred/unknown are never conflated (same vocabulary as RIL-026 quality samples).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EvidenceKind {
-    /// 实际观测到的错误（系统调用/协议返回）
+    /// Actually observed error (syscall / protocol return)
     Observed,
-    /// 由观测推断（例如连续多次超时推断节点不可用）
+    /// Inferred from observations (e.g. repeated timeouts imply the node is
+    /// unavailable)
     Inferred,
-    /// 建立前预测（能力表/静态校验）
+    /// Predicted before open (capability table / static validation)
     Predicted,
-    /// 无法确定（外部库无观测点）
+    /// Undeterminable (no observation point in an external library)
     Unknown,
 }
 
 impl EvidenceKind {
-    /// 机器口径（恒定字符串）
+    /// Stable machine vocabulary (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             EvidenceKind::Observed => "observed",
@@ -74,39 +82,41 @@ impl EvidenceKind {
     }
 }
 
-/// 稳定原因码。
+/// Stable reason codes.
 pub const CODE_OPEN_TIMEOUT: &str = "outbound.open.timeout";
-/// 拨号被拒（连接被拒绝/不可达）
+/// Dial refused (connection refused/unreachable)
 pub const CODE_OPEN_REFUSED: &str = "outbound.open.refused";
-/// 传输/协议握手失败
+/// Transport/protocol handshake failure
 pub const CODE_OPEN_HANDSHAKE: &str = "outbound.open.handshake";
-/// 能力不支持该目标/数据报形态（静态拒绝）
+/// Capability does not support this target/datagram shape (statically rejected)
 pub const CODE_OPEN_UNSUPPORTED: &str = "outbound.open.unsupported";
-/// 调用方取消/截止时间已过
+/// Caller cancelled / deadline passed
 pub const CODE_OPEN_CANCELLED: &str = "outbound.open.cancelled";
-/// 资源池无可用租借
+/// Resource pool has no lease available
 pub const CODE_OPEN_POOL_EXHAUSTED: &str = "outbound.open.pool_exhausted";
 
-/// 建立失败（分阶段、可诊断）。不含节点凭证或底层秘密：`context` 由适配器
-/// 自行脱敏后填入（io-and-accounting.md §2「统一 ConnectFailure 不向客户端
-/// 暴露节点凭证或底层秘密」）。
+/// Open failure (staged, diagnosable). Carries no node credentials or
+/// low-level secrets: `context` is filled in by the adapter after its own
+/// sanitization (io-and-accounting.md §2 "unified ConnectFailure never exposes
+/// node credentials or low-level secrets to the client").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenError {
-    /// 失败阶段
+    /// Failure stage
     pub stage: OpenStage,
-    /// 稳定原因码（机器判定，不靠文案匹配）
+    /// Stable reason code (machine-determined, not matched by text)
     pub code: &'static str,
-    /// 可重试性：同一次会话内重试是否有意义。**不代表应当回退**
-    /// （回退由会话执行器按 RoutePlan 决定）
+    /// Retryability: whether retrying within the same session makes sense.
+    /// **Does not imply that fallback should happen** (fallback is decided by
+    /// the session executor via RoutePlan)
     pub retryable: bool,
-    /// 证据类型
+    /// Evidence kind
     pub evidence: EvidenceKind,
-    /// 已脱敏的人读上下文
+    /// Sanitized human-readable context
     pub context: String,
 }
 
 impl OpenError {
-    /// 构造失败。`context` 必须已脱敏。
+    /// Construct the failure. `context` must already be sanitized.
     pub fn new(
         stage: OpenStage,
         code: &'static str,
@@ -123,7 +133,8 @@ impl OpenError {
         }
     }
 
-    /// 超时观测（预测阶段不明责任：evidence 恒 Observed，retryable 由调用方判断）
+    /// Timeout observation (responsibility unclear in the prediction stage:
+    /// evidence is always Observed; retryable is up to the caller)
     pub fn timeout(stage: OpenStage, context: impl Into<String>) -> Self {
         Self::new(
             stage,
@@ -134,7 +145,7 @@ impl OpenError {
         )
     }
 
-    /// 取消/截止时间已过（不可重试：调用方已放弃）
+    /// Cancelled / deadline passed (not retryable: the caller has given up)
     pub fn cancelled(stage: OpenStage) -> Self {
         Self::new(
             stage,
@@ -145,7 +156,7 @@ impl OpenError {
         )
     }
 
-    /// 静态不支持（装配期/建立前预测）
+    /// Static unsupported (predicted at assembly / before open)
     pub fn unsupported(detail: impl Into<String>) -> Self {
         Self::new(
             OpenStage::Handshake,
@@ -173,50 +184,56 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-/// 取消信号：调用方放弃时触发。出口实现必须在建立期检查，
-/// 不得等业务搬运开始才响应取消。
+/// Cancel signal: triggered when the caller gives up. Egress implementations
+/// must check during open, not wait until business forwarding begins to
+/// respond to cancellation.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
-    /// 新建未取消令牌
+    /// Create an uncancelled token
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 请求取消（幂等）
+    /// Request cancellation (idempotent)
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 
-    /// 是否已取消
+    /// Whether it is cancelled
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
 
-/// 建立上下文：身份 + 时间 + 取消 + 拨号策略引用。
+/// Open context: identity + time + cancellation + dial-policy reference.
 ///
-/// **不持有 Router**：出口不得重新求值路由；回退由会话执行器按 RoutePlan
-/// 编排（io-and-accounting.md §2）。`dial_policy` 是不透明引用，出口只透传。
+/// **Holds no Router**: egress must not re-evaluate routing; fallback is
+/// orchestrated by the session executor via RoutePlan (io-and-accounting.md
+/// §2). `dial_policy` is an opaque reference that egress only passes through.
 #[derive(Debug, Clone)]
 pub struct OpenContext {
-    /// 会话身份
+    /// Session identity
     pub session_id: String,
-    /// 尝试序号（同会话内 A 失败后 B 重试时递增，用于诊断对账）
+    /// Attempt number (increments when B retries after A fails within one
+    /// session, for diagnostic reconciliation)
     pub attempt_id: u32,
-    /// 流所绑定的代际（RIL-006；确保出口配置与计划同代）
+    /// Generation the flow is bound to (RIL-006; keeps egress config and plan
+    /// in the same generation)
     pub generation: GenerationRef,
-    /// 绝对截止时间（毫秒时间戳）；None = 无超时
+    /// Absolute deadline (ms timestamp); None = no timeout
     pub deadline_ms: Option<u64>,
-    /// 取消信号
+    /// Cancel signal
     pub cancel: CancelToken,
-    /// 拨号策略不透明引用（平台旁路/接口绑定等由拨号器解释）
+    /// Opaque dial-policy reference (platform bypass / interface binding etc.
+    /// are interpreted by the dialer)
     pub dial_policy: Option<String>,
 }
 
 impl OpenContext {
-    /// 构造上下文（session_id 为空拒绝——诊断必须能定位会话）
+    /// Construct context (empty session_id rejected — diagnostics must be able
+    /// to locate the session)
     pub fn new(session_id: impl Into<String>, generation: GenerationRef) -> Option<Self> {
         let session_id = session_id.into();
         if session_id.is_empty() {
@@ -232,31 +249,34 @@ impl OpenContext {
         })
     }
 
-    /// 设置绝对截止时间
+    /// Set the absolute deadline
     pub fn with_deadline_ms(mut self, deadline_ms: u64) -> Self {
         self.deadline_ms = Some(deadline_ms);
         self
     }
 
-    /// 设置尝试序号
+    /// Set the attempt number
     pub fn with_attempt_id(mut self, attempt_id: u32) -> Self {
         self.attempt_id = attempt_id;
         self
     }
 
-    /// 设置拨号策略引用
+    /// Set the dial-policy reference
     pub fn with_dial_policy(mut self, policy: impl Into<String>) -> Self {
         self.dial_policy = Some(policy.into());
         self
     }
 
-    /// 是否已到期（`now_ms` 由调用方提供，避免本模块依赖时钟）
+    /// Whether expired (`now_ms` is caller-supplied so this module depends on
+    /// no clock)
     pub fn is_expired(&self, now_ms: u64) -> bool {
         matches!(self.deadline_ms, Some(d) if now_ms >= d)
     }
 
-    /// 建立前统一检查：取消与到期都按不可重试失败返回。`now_ms` 由实现方提供
-    /// （时钟不在本模块内：跨平台口径统一 + 可测试）。
+    /// Unified pre-open check: both cancellation and expiry are returned as
+    /// non-retryable failures. `now_ms` is supplied by the implementation (the
+    /// clock is outside this module: consistent cross-platform vocabulary +
+    /// testability).
     pub fn check_openable(&self, now_ms: u64) -> Result<(), OpenError> {
         if self.cancel.is_cancelled() {
             return Err(OpenError::cancelled(OpenStage::Dial));
@@ -268,10 +288,11 @@ impl OpenContext {
     }
 }
 
-/// 已建立的字节流出口：协议包装后的 IO + 握手结果。
+/// An opened byte-stream egress: protocol-wrapped IO + handshake result.
 ///
-/// 协议加密/分帧状态随 `io` 生命周期存在，**不泄露给普通复制循环**——
-/// 调用方只能通过 [`OpenedStream::into_parts`] 取走整体 IO。
+/// Protocol encryption/framing state lives with the `io` lifetime and is
+/// **not leaked to ordinary copy loops** — callers can only take the whole IO
+/// via [`OpenedStream::into_parts`].
 pub struct OpenedStream {
     name: &'static str,
     endpoint: crate::plan::EndpointRef,
@@ -280,7 +301,8 @@ pub struct OpenedStream {
     io: Box<dyn StreamIo>,
 }
 
-/// 已建立的数据报关联：目标绑定形态 + 报文上限 + 源验证与空闲期限。
+/// An opened datagram association: target binding shape + message limit +
+/// source validation and idle deadline.
 pub struct OpenedAssociation {
     name: &'static str,
     endpoint: crate::plan::EndpointRef,
@@ -318,7 +340,7 @@ impl fmt::Debug for OpenedAssociation {
 }
 
 impl OpenedStream {
-    /// 建立结果（由出口适配器在握手成功后调用）
+    /// Open result (called by the egress adapter after a successful handshake)
     pub fn new(
         name: &'static str,
         endpoint: crate::plan::EndpointRef,
@@ -335,34 +357,35 @@ impl OpenedStream {
         }
     }
 
-    /// 出口实现名
+    /// Egress implementation name
     pub fn name(&self) -> &'static str {
         self.name
     }
 
-    /// 实际对端端点
+    /// Actual peer endpoint
     pub fn endpoint(&self) -> &crate::plan::EndpointRef {
         &self.endpoint
     }
 
-    /// 实际传输（`tls` / `ws` / `grpc` / `h2` / `raw` 等，稳定口径）
+    /// Actual transport (`tls` / `ws` / `grpc` / `h2` / `raw` etc., stable vocabulary)
     pub fn transport(&self) -> &'static str {
         self.transport
     }
 
-    /// 握手耗时（毫秒）
+    /// Handshake duration (ms)
     pub fn handshake_ms(&self) -> u64 {
         self.handshake_ms
     }
 
-    /// 取走 IO（唯一消费入口：协议状态随 IO 走，不单独暴露分帧器）
+    /// Take the IO (the sole consuming entry: protocol state goes with the
+    /// IO; the framer is never exposed separately)
     pub fn into_parts(self) -> (crate::plan::EndpointRef, &'static str, Box<dyn StreamIo>) {
         (self.endpoint, self.transport, self.io)
     }
 }
 
 impl OpenedAssociation {
-    /// 建立结果
+    /// Open result
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &'static str,
@@ -386,65 +409,68 @@ impl OpenedAssociation {
         }
     }
 
-    /// 出口实现名
+    /// Egress implementation name
     pub fn name(&self) -> &'static str {
         self.name
     }
 
-    /// 实际对端端点
+    /// Actual peer endpoint
     pub fn endpoint(&self) -> &crate::plan::EndpointRef {
         &self.endpoint
     }
 
-    /// 实际传输
+    /// Actual transport
     pub fn transport(&self) -> &'static str {
         self.transport
     }
 
-    /// 握手耗时（毫秒）
+    /// Handshake duration (ms)
     pub fn handshake_ms(&self) -> u64 {
         self.handshake_ms
     }
 
-    /// 目标绑定形态（固定单目标 / 多目标映射）
+    /// Target binding shape (fixed single target / multi-target mapping)
     pub fn targets(&self) -> &TargetBinding {
         &self.targets
     }
 
-    /// 单报文上限（字节）：超过必须显式失败，不得静默截断
+    /// Single-message limit (bytes): exceeding it must fail explicitly, never
+    /// silently truncate
     pub fn max_datagram_len(&self) -> usize {
         self.max_datagram_len
     }
 
-    /// 空闲回收期限（毫秒）；None = 不因空闲回收
+    /// Idle reclamation deadline (ms); None = never reclaimed for idleness
     pub fn idle_timeout_ms(&self) -> Option<u64> {
         self.idle_timeout_ms
     }
 
-    /// 取走 IO
+    /// Take the IO
     pub fn into_parts(self) -> (crate::plan::EndpointRef, TargetBinding, Box<dyn DatagramIo>) {
         (self.endpoint, self.targets, self.io)
     }
 }
 
-/// 数据报目标绑定形态（io-and-accounting.md §3）：固定目标与多目标映射
-/// 生命周期不同，不得把多目标塞进一次 TCP 式路由决策。
+/// Datagram target binding shape (io-and-accounting.md §3): fixed target and
+/// multi-target mapping have different lifetimes; multi-target must not be
+/// squeezed into one TCP-style routing decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetBinding {
-    /// 固定单目标（如 SOCKS5 UDP ASSOCIATE 绑定的单一对端）
+    /// Fixed single target (e.g. the single peer bound by SOCKS5 UDP ASSOCIATE)
     Fixed {
-        /// 目标端点
+        /// Target endpoint
         target: crate::plan::EndpointRef,
     },
-    /// 多目标映射（每个目标独立保持出口粘性）
+    /// Multi-target mapping (egress stickiness kept independently per target)
     Multi {
-        /// 已允许的目标集合（空白 = 由实现自行准入）
+        /// Allowed target set (empty = admission is up to the implementation)
         allowed: Vec<crate::plan::EndpointRef>,
     },
 }
 
 impl TargetBinding {
-    /// 是否允许发往该目标（Fixed 须精确匹配；Multi 空集合表示实现自决）
+    /// Whether sending to this target is allowed (Fixed requires an exact
+    /// match; an empty Multi set means the implementation decides)
     pub fn allows(&self, target: &crate::plan::EndpointRef) -> bool {
         match self {
             TargetBinding::Fixed { target: fixed } => fixed == target,
@@ -453,47 +479,50 @@ impl TargetBinding {
     }
 }
 
-/// 字节流 IO（协议包装后的整体句柄）。实现方持有加密/分帧状态，
-/// 上层只做字节搬运。
+/// Byte-stream IO (whole handle after protocol wrapping). Implementations
+/// hold encryption/framing state; upper layers only move bytes.
 #[async_trait]
 pub trait StreamIo: Send + Sync {
-    /// 写入全部字节（部分写由实现内部处理，返回实际写入字节数）
+    /// Write all bytes (partial writes handled internally; returns the bytes
+    /// actually written)
     async fn write_all(&mut self, data: Bytes) -> Result<usize, OpenError>;
 
-    /// 读取至多 `max` 字节；Ok(None) = 对端正常关闭
+    /// Read at most `max` bytes; Ok(None) = peer closed normally
     async fn read(&mut self, max: usize) -> Result<Option<Bytes>, OpenError>;
 
-    /// 半关闭写侧（TCP 语义）
+    /// Half-close the write side (TCP semantics)
     async fn shutdown_write(&mut self) -> Result<(), OpenError>;
 }
 
-/// 数据报 IO：单报文写入/读取 + 目标标识（多目标映射必须回带目标）。
+/// Datagram IO: single-message write/read + target identity (multi-target
+/// mappings must carry the target back).
 #[async_trait]
 pub trait DatagramIo: Send + Sync {
-    /// 发送一条数据报（超过 `max_datagram_len` 必须显式失败）
+    /// Send one datagram (exceeding `max_datagram_len` must fail explicitly)
     async fn send(
         &mut self,
         target: &crate::plan::EndpointRef,
         payload: Bytes,
     ) -> Result<(), OpenError>;
 
-    /// 接收一条数据报（返回来源目标与载荷）
+    /// Receive one datagram (returns the source target and payload)
     async fn recv(&mut self) -> Result<Option<(crate::plan::EndpointRef, Bytes)>, OpenError>;
 }
 
-/// 字节流出口建立契约（RIL-097）。
+/// Byte-stream egress open contract (RIL-097).
 ///
-/// 建立只做一次尝试：失败即返回 [`OpenError`]，**不得在内部重试或改选
-/// 其它出口**——回退归会话执行器（io-and-accounting.md §2）。
+/// Opening makes exactly one attempt: on failure return [`OpenError`], and it
+/// **must not retry internally or switch to another egress** — fallback
+/// belongs to the session executor (io-and-accounting.md §2).
 #[async_trait]
 pub trait StreamOutbound: Send + Sync {
-    /// 实现名（稳定诊断口径）
+    /// Implementation name (stable diagnostic identity)
     fn name(&self) -> &'static str;
 
-    /// 能力声明（静态，装配期可校验）
+    /// Capability declaration (static, checkable at assembly)
     fn capabilities(&self) -> OutboundCapabilities;
 
-    /// 建立到 `target` 的字节流通道
+    /// Open a byte-stream channel to `target`
     async fn open_stream(
         &self,
         target: &crate::plan::EndpointRef,
@@ -501,16 +530,16 @@ pub trait StreamOutbound: Send + Sync {
     ) -> Result<OpenedStream, OpenError>;
 }
 
-/// 数据报出口建立契约（RIL-097）。
+/// Datagram egress open contract (RIL-097).
 #[async_trait]
 pub trait DatagramOutbound: Send + Sync {
-    /// 实现名
+    /// Implementation name
     fn name(&self) -> &'static str;
 
-    /// 能力声明
+    /// Capability declaration
     fn capabilities(&self) -> OutboundCapabilities;
 
-    /// 建立数据报关联
+    /// Open a datagram association
     async fn open_association(
         &self,
         target: &TargetBinding,
@@ -518,28 +547,30 @@ pub trait DatagramOutbound: Send + Sync {
     ) -> Result<OpenedAssociation, OpenError>;
 }
 
-/// 出口能力声明（静态）。配置校验/装配期诊断使用，运行期动态失败仍按
-/// `OpenError` 类型报告。
+/// Egress capability declaration (static). Used for config validation and
+/// assembly-time diagnostics; dynamic runtime failures are still reported as
+/// `OpenError`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutboundCapabilities {
-    /// 支持字节流
+    /// Supports byte streams
     pub stream: bool,
-    /// 支持数据报
+    /// Supports datagrams
     pub datagram: bool,
-    /// 支持的传输组合（稳定名，如 `tls`/`ws`/`grpc`；空 = 仅 raw）
+    /// Supported transport combinations (stable names, e.g.
+    /// `tls`/`ws`/`grpc`; empty = raw only)
     pub transports: Vec<&'static str>,
-    /// 单报文上限（数据报能力为真时有效）
+    /// Single-message limit (valid when datagram capability is true)
     pub max_datagram_len: Option<usize>,
-    /// 是否需要固定目标（不支持多目标映射）
+    /// Whether a fixed target is required (no multi-target mapping)
     pub fixed_target_only: bool,
-    /// 是否可提供预热点（资源池）
+    /// Whether prewarm points can be provided (resource pool)
     pub supports_prewarm: bool,
-    /// 是否支持多路复用子流
+    /// Whether multiplexed child streams are supported
     pub supports_multiplex: bool,
 }
 
 impl OutboundCapabilities {
-    /// 仅字节流（raw 传输）
+    /// Byte stream only (raw transport)
     pub fn stream_only() -> Self {
         Self {
             stream: true,
@@ -547,7 +578,7 @@ impl OutboundCapabilities {
         }
     }
 
-    /// 字节流 + 数据报
+    /// Byte stream + datagram
     pub fn stream_and_datagram(max_datagram_len: usize) -> Self {
         Self {
             stream: true,
@@ -557,7 +588,7 @@ impl OutboundCapabilities {
         }
     }
 
-    /// 声明支持某传输
+    /// Declare support for a transport
     pub fn with_transport(mut self, transport: &'static str) -> Self {
         self.transports.push(transport);
         self
@@ -569,26 +600,28 @@ mod tests {
     use super::*;
 
     fn generation() -> GenerationRef {
-        GenerationRef::new("gen-abc").expect("非空代际")
+        GenerationRef::new("gen-abc").expect("non-empty generation")
     }
 
-    /// 建立上下文必须绑定会话与非空代际；空会话拒绝
+    /// Open context must bind a session and a non-empty generation; empty
+    /// session rejected
     #[test]
     fn open_context_requires_session_and_generation() {
         assert!(OpenContext::new("", generation()).is_none());
-        let ctx = OpenContext::new("s-1", generation()).expect("合法上下文");
+        let ctx = OpenContext::new("s-1", generation()).expect("valid context");
         assert_eq!(ctx.session_id, "s-1");
         assert_eq!(ctx.attempt_id, 0);
         assert!(ctx.deadline_ms.is_none());
     }
 
-    /// 到期与取消都在建立前拦下，且不可重试
+    /// Expiry and cancellation are both intercepted before open, and neither
+    /// is retryable
     #[test]
     fn expired_and_cancelled_are_not_retryable() {
         let ctx = OpenContext::new("s-1", generation())
             .unwrap()
             .with_deadline_ms(1_000);
-        assert!(ctx.is_expired(1_000), "到点即到期");
+        assert!(ctx.is_expired(1_000), "expiry exactly at the deadline");
         assert!(!ctx.is_expired(999));
         let err = ctx.check_openable(1_000).unwrap_err();
         assert_eq!(err.code, CODE_OPEN_CANCELLED);
@@ -601,7 +634,7 @@ mod tests {
         assert!(!err2.retryable);
     }
 
-    /// 失败携带阶段 + 原因码 + 证据类型，文案只作补充
+    /// Failure carries stage + code + evidence kind; text is supplementary only
     #[test]
     fn open_error_carries_stage_code_and_evidence() {
         let err = OpenError::timeout(OpenStage::Transport, "tls handshake timed out");
@@ -612,18 +645,22 @@ mod tests {
 
         let predicted = OpenError::unsupported("no ws over quic");
         assert_eq!(predicted.evidence, EvidenceKind::Predicted);
-        assert!(!predicted.retryable, "静态不支持不可重试");
+        assert!(!predicted.retryable, "static unsupported is not retryable");
         assert_eq!(predicted.code, CODE_OPEN_UNSUPPORTED);
     }
 
-    /// 固定目标须精确匹配；多目标空集合表示实现自决
+    /// Fixed targets require an exact match; an empty multi-target set means
+    /// the implementation decides
     #[test]
     fn target_binding_semantics() {
         let a = crate::plan::EndpointRef::new("1.1.1.1", 53);
         let b = crate::plan::EndpointRef::new("8.8.8.8", 53);
         let fixed = TargetBinding::Fixed { target: a.clone() };
         assert!(fixed.allows(&a));
-        assert!(!fixed.allows(&b), "固定目标不得旁落到其它对端");
+        assert!(
+            !fixed.allows(&b),
+            "fixed target must not leak to another peer"
+        );
 
         let multi_open = TargetBinding::Multi { allowed: vec![] };
         assert!(multi_open.allows(&a) && multi_open.allows(&b));
@@ -634,7 +671,8 @@ mod tests {
         assert!(!multi_closed.allows(&b));
     }
 
-    /// 能力声明是静态口径：数据报能力须带报文上限
+    /// Capability declaration is static: datagram capability must carry a
+    /// message limit
     #[test]
     fn capabilities_shape() {
         let s = OutboundCapabilities::stream_only();

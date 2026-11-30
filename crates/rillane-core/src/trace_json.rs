@@ -1,16 +1,19 @@
-//! FlowTrace/TraceEvent/CollectorStats → 冻结 JSON 形态（RIL-150 抽取）。
-//! 这些诊断类型不 derive Serialize——线格式只能经这些发射器表达；
-//! 控制面（`/trace/*`）与 FFI（Android/iOS 客户端）共享同一发射器，
-//! 保证两面输出字段一致（schema_version=1：字段面 + 机器码——
-//! stage/evidence 用恒定机器口径，attempt 仅 Attempt 事件携带）。
+//! FlowTrace/TraceEvent/CollectorStats -> frozen JSON shapes (RIL-150
+//! extraction). These diagnostic types do not derive Serialize — the wire
+//! format can only be expressed via these emitters; the control plane
+//! (`/trace/*`) and FFI (Android/iOS clients) share the same emitter so both
+//! output the same fields (schema_version=1: field surface + machine codes —
+//! stage/evidence use stable machine codes, attempt is only present on Attempt
+//! events).
 
 use crate::{
     collector::CollectorStats,
     trace::{FlowTrace, TraceEvent},
 };
 
-/// FlowTrace → 冻结 JSON 形态（schema_version=1：字段面 + 机器码——
-/// stage/evidence 用恒定机器口径，attempt 仅 Attempt 事件携带）
+/// FlowTrace -> frozen JSON shape (schema_version=1: field surface + machine
+/// codes — stage/evidence use stable machine codes, attempt is only present
+/// on Attempt events)
 pub fn trace_json(trace: &FlowTrace) -> serde_json::Value {
     serde_json::json!({
         "flow": trace.flow.as_str(),
@@ -21,7 +24,7 @@ pub fn trace_json(trace: &FlowTrace) -> serde_json::Value {
     })
 }
 
-/// TraceEvent → 冻结 JSON 形态（RIL-051 schema 的线格式）
+/// TraceEvent -> frozen JSON shape (the wire format of the RIL-051 schema)
 pub fn trace_event_json(event: &TraceEvent) -> serde_json::Value {
     serde_json::json!({
         "seq": event.seq,
@@ -35,7 +38,7 @@ pub fn trace_event_json(event: &TraceEvent) -> serde_json::Value {
     })
 }
 
-/// CollectorStats → 冻结 JSON 形态（缺席答复的计数可见面）
+/// CollectorStats -> frozen JSON shape (the counters visible in an absent reply)
 pub fn collector_stats_json(stats: &CollectorStats) -> serde_json::Value {
     serde_json::json!({
         "traces_admitted": stats.traces_admitted,
@@ -58,8 +61,9 @@ mod tests {
         trace::{FlowId, FlowOrigin, TraceStage},
     };
 
-    /// 控制面与 FFI 共享同一发射器：这里锁住字段面——`/trace/flow`、
-    /// `/trace/flows` 与 Android/iOS 客户端连线格式由构造保证一致。
+    /// The control plane and FFI share one emitter: this locks the field
+    /// surface — the wire format of `/trace/flow`, `/trace/flows`, and the
+    /// Android/iOS clients is guaranteed consistent by construction.
     #[test]
     fn trace_json_freezes_ril_051_shape() {
         let mut trace =

@@ -1,9 +1,12 @@
-//! SOCKS5 UDP ASSOCIATE 入站服务（P0-2，udp-relay-path.md §2）。
+//! SOCKS5 UDP ASSOCIATE inbound service (P0-2, udp-relay-path.md §2).
 //!
-//! 职责：控制连接生命周期（RFC 1928：TCP 终止即结束关联）、中继 socket
-//! 绑定（与 TCP 监听同端口）、数据报头解析与准入（FRAG≠0 / strict 源校验）、
-//! 上行接会话表快路径、按会话摘下行通道并封帧回送。
-//! 会话表侧（映射/forwarder/指标/回收）不在本模块，见 [`super::table`]。
+//! Responsibilities: control connection lifecycle (RFC 1928: association ends
+//! when TCP terminates), relay socket binding (same port as the TCP listener),
+//! datagram header parsing and admission (FRAG != 0 / strict source check),
+//! uplinking via the session table fast path, and taking the per-session
+//! downlink channel and framing packets back to the client.
+//! Session-table concerns (mappings/forwarder/metrics/reclamation) live in
+//! [`super::table`], not this module.
 
 use crate::udp::key::UdpSessionKey;
 use crate::udp::metrics::{DropReason, UdpIngressSnapshot};
@@ -20,18 +23,18 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 
-// ---------- 数据报头编解码（RFC 1928 §7：RSV(2) FRAG(1) ATYP(1) ADDR PORT） ----------
+// ---------- Datagram header codec (RFC 1928 §7: RSV(2) FRAG(1) ATYP(1) ADDR PORT) ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpHeaderError {
-    /// 长度不足（RSV/ATYP 截断或地址/端口截断）
+    /// Not enough bytes (RSV/ATYP truncated or address/port truncated)
     TooShort,
-    /// 不支持的地址类型
+    /// Unsupported address type
     BadAtyp(u8),
 }
 
-/// 解析 SOCKS5 UDP 请求头，返回 (目标, 头部长度)。
-/// 注意：UDP 数据报头**没有 VER 字段**（与 TCP 请求帧不同）。
+/// Parse a SOCKS5 UDP request header, returning (target, header length).
+/// Note: the UDP datagram header has **no VER field** (unlike TCP request frames).
 pub fn parse_udp_header(buf: &[u8]) -> Result<(FlowTarget, usize), UdpHeaderError> {
     if buf.len() < 4 {
         return Err(UdpHeaderError::TooShort);
@@ -78,20 +81,22 @@ pub fn parse_udp_header(buf: &[u8]) -> Result<(FlowTarget, usize), UdpHeaderErro
     ))
 }
 
-/// 编码 SOCKS5 UDP 帧头（FRAG 恒 0，MVP 不做分片重组，上游 O2）。
+/// Encode a SOCKS5 UDP frame header (FRAG always 0; MVP does no fragment
+/// reassembly, upstream O2).
 pub fn encode_udp_header(target: &FlowTarget, payload_len: usize) -> Result<Vec<u8>> {
     let host = target.host.trim_matches(|c| c == '[' || c == ']');
-    // 预判地址类型：IPv4 字面量 / IPv6 字面量 / 域名
+    // Infer address type: IPv4 literal / IPv6 literal / domain name
     let (atyp, addr_bytes): (u8, Vec<u8>) = if let Ok(v4) = host.parse::<Ipv4Addr>() {
         (0x01, v4.octets().to_vec())
     } else if let Ok(v6) = host.parse::<Ipv6Addr>() {
         (0x04, v6.octets().to_vec())
     } else {
         let b = host.as_bytes();
-        // P2 深审（2026-11-03）：域名长度无守卫，`len() as u8` 会静默截断
-        // 产畸形 SOCKS5 帧；加显式拒绝（>255 域名不可能合法，拒发安全）。
+        // P2 deep review (2026-11-03): domain length is unguarded, and
+        // `len() as u8` silently truncates into malformed SOCKS5 frames;
+        // add an explicit reject (>255 domains can never be valid, safe to refuse).
         if b.is_empty() || b.len() > u8::MAX as usize {
-            anyhow::bail!("socks5 udp: 目标主机名长度非法（空或 >255）");
+            anyhow::bail!("socks5 udp: target host length invalid (empty or >255)");
         }
         (0x03, b.to_vec())
     };
@@ -106,7 +111,7 @@ pub fn encode_udp_header(target: &FlowTarget, payload_len: usize) -> Result<Vec<
     Ok(out)
 }
 
-// ---------- 入站侧指标（P0-5 接 /metrics；此处供测试直读） ----------
+// ---------- Ingress-side metrics (P0-5 wires /metrics; direct reads for tests) ----------
 
 #[derive(Debug, Default)]
 pub struct UdpIngressMetrics {
@@ -130,12 +135,12 @@ impl UdpIngressMetrics {
         c.load(Ordering::Relaxed)
     }
 
-    /// 计量型指标（正负计数，如 associates_active）
+    /// Gauge-style metric (signed counter, e.g. associates_active)
     pub fn get_gauge(c: &AtomicI64) -> i64 {
         c.load(Ordering::Relaxed)
     }
 
-    /// 快照拼装（P0-5 §9-1 ingress 段九字段，/udp/stats 数据源）
+    /// Snapshot assembly (P0-5 §9-1 nine-field ingress section, /udp/stats data source)
     pub fn snapshot(&self) -> UdpIngressSnapshot {
         UdpIngressSnapshot {
             associates_active: UdpIngressMetrics::get_gauge(&self.associates_active),
@@ -151,24 +156,27 @@ impl UdpIngressMetrics {
     }
 }
 
-// ---------- 服务 ----------
+// ---------- Service ----------
 
 pub struct UdpAssociateService {
     table: Arc<UdpSessionTable>,
     connector: Arc<dyn EgressUdpConnector>,
     strict_udp_source: bool,
     metrics: Arc<UdpIngressMetrics>,
-    /// 并发 ASSOCIATE 总量上界（P0-5 §1.2 max_associates：防滥用；
-    /// 超限回 0x01 且 associate_rejected 计数——与同键并发门同一应答路径）
+    /// Global cap on concurrent ASSOCIATEs (P0-5 §1.2 max_associates: abuse
+    /// guard; over-limit replies 0x01 and bumps associate_rejected — same
+    /// reply path as the per-key concurrency gate)
     max_associates: usize,
-    /// 并发 ASSOCIATE 门（§2.6）：同一控制连接对端 (ip, port) 只允许一条
+    /// Concurrent ASSOCIATE gate (§2.6): one per control-connection peer (ip, port)
     active: Mutex<HashSet<SocketAddr>>,
-    /// fake-ip 池表（G1-10 UDP 面）：Some = 数据报 target 为池段假 IPv4
-    /// 时反查原域名改写（会话按改写后 target 绑定，同域名复用）；None =
-    /// 关闭，target 原样
+    /// fake-ip pool table (G1-10 UDP face): Some = when a datagram target is a
+    /// pool-range fake IPv4, reverse-map to the original domain and rewrite
+    /// (sessions bind to the rewritten target, reused per domain); None =
+    /// disabled, target passed through
     fake_ip: Option<Arc<crate::fake_ip::FakeIpTable>>,
-    /// 周期回收任务随首个 ASSOCIATE 拉起（build 阶段无 tokio 上下文；
-    /// 会话不可能先于任何 ASSOCIATE 存在，语义等价）
+    /// Periodic reclaimer task starts with the first ASSOCIATE (no tokio
+    /// context at build time; sessions cannot exist before any ASSOCIATE,
+    /// semantically equivalent)
     reclaimer_once: std::sync::Once,
 }
 
@@ -196,8 +204,9 @@ impl UdpAssociateService {
         &self.table
     }
 
-    /// 出站连接器族共享入口（RIL-134 shadowsocks 入口 UDP 面同用本进程
-    /// 唯一连接器族与会话表——与 ASSOCIATE/TUN 同源）
+    /// Shared entry to the outbound connector family (RIL-134: the shadowsocks
+    /// ingress UDP face reuses the process's single connector family and
+    /// session table — same source as ASSOCIATE/TUN)
     pub fn connector(&self) -> &Arc<dyn EgressUdpConnector> {
         &self.connector
     }
@@ -210,9 +219,11 @@ impl UdpAssociateService {
         self.strict_udp_source
     }
 
-    /// 并发门登记（serve 内部使用；pub 供状态迁移/测试注入）。
-    /// P0-5 §1.2：总量门 = active.len() ≥ max_associates 拒新（与同键
-    /// 二占同走 serve 的 0x01 + associate_rejected 路径）。
+    /// Concurrency gate registration (used inside serve; pub for state
+    /// migration/test injection).
+    /// P0-5 §1.2: the global gate = active.len() >= max_associates rejects new
+    /// entries (same serve 0x01 + associate_rejected path as a duplicate
+    /// same-key association).
     pub fn try_register_associate(&self, peer: &SocketAddr) -> bool {
         let mut active = self.active.lock().unwrap();
         if active.len() >= self.max_associates {
@@ -221,13 +232,14 @@ impl UdpAssociateService {
         active.insert(*peer)
     }
 
-    /// 入站指标快照（P0-5 /udp/stats 数据源）
+    /// Ingress metrics snapshot (P0-5 /udp/stats data source)
     pub fn ingress_snapshot(&self) -> UdpIngressSnapshot {
         self.metrics.snapshot()
     }
 
-    /// 承载一条 ASSOCIATE 控制连接。调用前提：方法协商与认证已完成
-    ///（`user` 为认证用户名，None = 无认证），请求帧已由命令分派读出。
+    /// Serves one ASSOCIATE control connection. Precondition: method
+    /// negotiation and auth are done (`user` is the authenticated username,
+    /// None = no auth) and the request frame has been read by command dispatch.
     pub async fn serve(
         self: &Arc<Self>,
         control: &mut TcpStream,
@@ -237,8 +249,8 @@ impl UdpAssociateService {
         let local = control.local_addr()?;
         if !self.try_register_associate(&peer) {
             UdpIngressMetrics::inc(&self.metrics.associate_rejected);
-            write_reply(control, 0x01, 0).await.ok(); // §2.6：general failure
-            anyhow::bail!("并发 ASSOCIATE 被拒绝: {peer}");
+            write_reply(control, 0x01, 0).await.ok(); // §2.6: general failure
+            anyhow::bail!("concurrent ASSOCIATE rejected: {peer}");
         }
         UdpIngressMetrics::inc(&self.metrics.associates_total);
         self.metrics
@@ -262,27 +274,30 @@ impl UdpAssociateService {
         local: SocketAddr,
         user: Option<String>,
     ) -> Result<()> {
-        // 中继 socket 与 TCP 监听同端口绑 UDP（§2.2；TCP/UDP 端口空间独立）
+        // Relay socket binds UDP on the same port as the TCP listener (§2.2;
+        // TCP/UDP port spaces are independent)
         let relay = match UdpSocket::bind((local.ip(), local.port())).await {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 write_reply(control, 0x01, 0).await.ok();
-                return Err(e).context("UDP 中继 socket 绑定失败");
+                return Err(e).context("failed to bind UDP relay socket");
             }
         };
         let relay_port = relay.local_addr()?.port();
-        // BND.ADDR = 0.0.0.0（客户端按控制连接对端 IP 处理），BND.PORT = 实际端口
-        //（多宿主 advertise_addr 预留 = 上游 R3）
+        // BND.ADDR = 0.0.0.0 (client treats it as the control-connection peer
+        // IP), BND.PORT = actual port (multi-homed advertise_addr deferred to
+        // upstream R3)
         write_reply(control, 0x00, relay_port).await?;
         tracing::info!(
             target: "rillane::socks5_udp",
             client = %peer,
             relay_port,
-            "UDP ASSOCIATE 建立"
+            "UDP ASSOCIATE established"
         );
 
         let (closed_tx, closed_rx) = watch::channel(false);
-        // 本关联实际使用过的粘滞键（数据报源端口可能与控制连接不同）
+        // Sticky keys actually used by this association (datagram source port
+        // may differ from the control connection)
         let keys: Arc<Mutex<HashSet<UdpSessionKey>>> = Arc::new(Mutex::new(HashSet::new()));
 
         let uplink = tokio::spawn(uplink_loop(UdpUplink {
@@ -294,8 +309,9 @@ impl UdpAssociateService {
             closed: closed_rx,
         }));
 
-        // 控制连接 EOF 监视：TCP 终止 → 结束关联（§2.5）。控制连接上的
-        // 后续字节无意义，读后即弃。
+        // Control-connection EOF watch: TCP termination ends the association
+        // (§2.5). Any further bytes on the control connection are meaningless
+        // and discarded on read.
         let mut scratch = [0u8; 256];
         loop {
             match control.read(&mut scratch).await {
@@ -304,8 +320,10 @@ impl UdpAssociateService {
             }
         }
 
-        // teardown：停上行 → 吊销本关联键集（关下行→摘映射→计数在表侧）；
-        // 各会话的下行任务随 rx 关闭自行退出。会话空闲回收不触碰控制连接（§2.5 反向）。
+        // Teardown: stop uplink, revoke this association's key set (closing
+        // downlink -> removing mappings -> counting happen on the table side);
+        // each session's downlink task exits on its own when rx closes.
+        // Idle session reclamation never touches the control connection (§2.5 reverse).
         let _ = closed_tx.send(true);
         let _ = uplink.await;
         let keys_to_revoke: Vec<UdpSessionKey> = keys.lock().unwrap().drain().collect();
@@ -317,13 +335,13 @@ impl UdpAssociateService {
             target: "rillane::socks5_udp",
             client = %peer,
             revoked_sessions = revoked,
-            "UDP ASSOCIATE 结束"
+            "UDP ASSOCIATE ended"
         );
         Ok(())
     }
 }
 
-/// SOCKS5 控制面应答（VER REP RSV ATYP BND.ADDR BND.PORT）
+/// SOCKS5 control-plane reply (VER REP RSV ATYP BND.ADDR BND.PORT)
 async fn write_reply<S: AsyncWrite + Unpin>(s: &mut S, rep: u8, port: u16) -> Result<()> {
     let resp = [
         0x05,
@@ -342,7 +360,7 @@ async fn write_reply<S: AsyncWrite + Unpin>(s: &mut S, rep: u8, port: u16) -> Re
     Ok(())
 }
 
-// ---------- 上行 ----------
+// ---------- Uplink ----------
 
 struct UdpUplink {
     service: Arc<UdpAssociateService>,
@@ -365,17 +383,18 @@ async fn uplink_loop(mut u: UdpUplink) {
         };
         UdpIngressMetrics::inc(&u.service.metrics.uplink_packets);
 
-        // 源校验（§2.3 步骤 3）：数据报源 IP ≠ 控制连接对端 IP → 丢弃（防借用，R7）
+        // Source check (§2.3 step 3): datagram source IP != control-connection
+        // peer IP -> drop (anti-borrowing, R7)
         if u.service.strict_udp_source && src.ip() != u.client_ip {
             UdpIngressMetrics::inc(&u.service.metrics.source_dropped);
             continue;
         }
-        // FRAG≠0 → 丢弃（§2.3 步骤 2）
+        // FRAG != 0 -> drop (§2.3 step 2)
         if buf.len() >= 3 && buf[2] != 0 {
             UdpIngressMetrics::inc(&u.service.metrics.frag_dropped);
             continue;
         }
-        // 头解析（步骤 1）
+        // Header parsing (step 1)
         let (target, hlen) = match parse_udp_header(&buf[..n]) {
             Ok(x) => x,
             Err(_) => {
@@ -384,10 +403,12 @@ async fn uplink_loop(mut u: UdpUplink) {
             }
         };
         let data = Bytes::copy_from_slice(&buf[hlen..n]);
-        // fake-ip 回填（G1-10 UDP 面）：数据报 target 为池段假 IPv4 时反查
-        // 原域名改写（与 TCP 入口 forward_tcp 同款语义）；域名/池外 IP
-        // 不命中即原样。改写先于粘滞键建立——会话按域名 target 绑定，
-        // 同域名后续数据报复用会话。
+        // fake-ip backfill (G1-10 UDP face): when a datagram target is a
+        // pool-range fake IPv4, reverse-map to the original domain and rewrite
+        // (same semantics as TCP ingress forward_tcp); domains/out-of-pool IPs
+        // pass through. Rewriting happens before sticky-key creation —
+        // sessions bind to the domain target and later datagrams for the same
+        // domain reuse the session.
         let target = match u
             .service
             .fake_ip
@@ -401,11 +422,12 @@ async fn uplink_loop(mut u: UdpUplink) {
             },
             None => target,
         };
-        // 换源端口 = 新粘滞键 = 新会话（§2.3 换源语义，不做迁移）
+        // Source port change = new sticky key = new session (§2.3 source
+        // switching semantics, no migration)
         let key = UdpSessionKey::new(src).with_user(u.user.clone());
         u.keys.lock().unwrap().insert(key.clone());
 
-        // 快路径（步骤 4-5）：命中映射直接发
+        // Fast path (steps 4-5): mapping hit, send directly
         match u
             .service
             .table
@@ -418,7 +440,8 @@ async fn uplink_loop(mut u: UdpUplink) {
             } => break,
             _ => {}
         }
-        // 慢路径：resolve（容量/路由门）→ associate → bind → 下行任务 → 发送
+        // Slow path: resolve (capacity/route gate) -> associate -> bind ->
+        // downlink task -> send
         if let Err(e) = u.slow_path(&key, &target, src, data).await {
             UdpIngressMetrics::inc(&u.service.metrics.associate_errors);
             tracing::debug!(
@@ -426,7 +449,7 @@ async fn uplink_loop(mut u: UdpUplink) {
                 client = %src,
                 target = %target.host,
                 error = %e,
-                "UDP 慢路径失败，数据报丢弃"
+                "UDP slow path failed, datagram dropped"
             );
         }
     }
@@ -442,24 +465,27 @@ impl UdpUplink {
     ) -> Result<()> {
         let sref = self.service.table.resolve(key, target).await?;
         if !sref.has_mapping(target) {
-            // 关联时机：首包路由决策产出后、映射创建处（relay-path §4.1）
+            // Association timing: after the first packet's route decision is
+            // produced, at mapping creation (relay-path §4.1)
             let ctx = FlowContext {
                 id: *sref.id(),
                 target: target.clone(),
                 metadata: FlowMetadata::default(),
             };
-            // 粘滞决策：resolve→ensure_decision 已产出并缓存于会话（relay-path §3.4）
-            let decision = sref
-                .decision()
-                .ok_or_else(|| anyhow::anyhow!("会话缺少路由决策（resolve 应已产出）"))?;
+            // Sticky decision: resolve->ensure_decision already produced and
+            // cached it on the session (relay-path §3.4)
+            let decision = sref.decision().ok_or_else(|| {
+                anyhow::anyhow!("session missing route decision (resolve should have produced it)")
+            })?;
             let relay = self
                 .service
                 .connector
                 .associate(ctx, &decision)
                 .await
-                .context("出站 UDP 关联失败")?;
+                .context("outbound UDP association failed")?;
             sref.bind_mapping(target, relay).await?;
-            // 按会话摘下行通道 → 封 SOCKS5 帧回送客户端（§2.4）
+            // Take the per-session downlink channel -> frame SOCKS5 packets
+            // back to the client (§2.4)
             if let Some(rx) = sref.take_downlink_rx().await {
                 tokio::spawn(downlink_loop(
                     rx,
@@ -471,14 +497,15 @@ impl UdpUplink {
         }
         match sref.send_up(target, data).await {
             UpResult::Sent => Ok(()),
-            // Miss：映射刚被 §3.6 策略吊销——本包丢弃，下一包重新关联
+            // Miss: mapping was just revoked by §3.6 policy — drop this packet,
+            // the next one re-associates
             UpResult::Miss => Ok(()),
-            UpResult::Dropped { .. } => Ok(()), // 已在表侧计数，UDP 静默丢弃语义
+            UpResult::Dropped { .. } => Ok(()), // already counted on the table side, UDP silent-drop semantics
         }
     }
 }
 
-// ---------- 下行 ----------
+// ---------- Downlink ----------
 
 async fn downlink_loop(
     mut rx: mpsc::Receiver<DownlinkPacket>,
@@ -491,7 +518,7 @@ async fn downlink_loop(
             tracing::warn!(
                 target: "rillane::socks5_udp",
                 host = %pkt.target.host,
-                "下行封帧失败（目标主机名非法），丢弃"
+                "downlink framing failed (invalid target host), dropping"
             );
             continue;
         };
@@ -503,7 +530,7 @@ async fn downlink_loop(
                     target: "rillane::socks5_udp",
                     client = %client,
                     error = %e,
-                    "下行发送失败"
+                    "downlink send failed"
                 );
             }
         }

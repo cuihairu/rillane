@@ -1,22 +1,24 @@
-//! 会话表参数（udp-session-table-api.md §2.1；默认值对齐 udp-session-table.md §4.1）。
+//! Session table parameters (udp-session-table-api.md §2.1; defaults aligned
+//! with udp-session-table.md §4.1).
 
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct UdpSessionConfig {
-    /// 目标映射空闲上限（双向任一方向刷新）
+    /// Per-target mapping idle limit (refreshed by activity in either direction)
     pub mapping_idle: Duration,
-    /// 会话空闲上限
+    /// Session idle limit
     pub session_idle: Duration,
-    /// 回收扫描周期
+    /// Reclamation sweep interval
     pub sweep_interval: Duration,
-    /// 全局并发会话上界（满员拒新不逐旧）
+    /// Global concurrent-session cap (full means reject new, never evict old)
     pub max_sessions: usize,
-    /// 会话内映射上界（溢出逐最久空闲）
+    /// Per-session mapping cap (on overflow, evict the least recently active)
     pub max_mappings: usize,
-    /// 可选会话寿命上界（默认禁用，长局游戏不断流）
+    /// Optional session lifetime cap (disabled by default so long game sessions
+    /// are not interrupted)
     pub session_max_lifetime: Option<Duration>,
-    /// 下行通道容量（满即丢 + 计数，UDP 无背压）
+    /// Downlink channel capacity (full means drop + count, UDP has no backpressure)
     pub downlink_capacity: usize,
 }
 
@@ -36,19 +38,28 @@ impl Default for UdpSessionConfig {
 
 impl UdpSessionConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.mapping_idle.as_secs() >= 1, "mapping_idle 必须 ≥ 1s");
-        anyhow::ensure!(self.session_idle.as_secs() >= 1, "session_idle 必须 ≥ 1s");
+        anyhow::ensure!(
+            self.mapping_idle.as_secs() >= 1,
+            "mapping_idle must be >= 1s"
+        );
+        anyhow::ensure!(
+            self.session_idle.as_secs() >= 1,
+            "session_idle must be >= 1s"
+        );
         anyhow::ensure!(
             self.sweep_interval.as_millis() >= 1,
-            "sweep_interval 必须 ≥ 1ms"
+            "sweep_interval must be >= 1ms"
         );
-        anyhow::ensure!(self.max_sessions >= 1, "max_sessions 必须 ≥ 1");
-        anyhow::ensure!(self.max_mappings >= 1, "max_mappings 必须 ≥ 1");
-        anyhow::ensure!(self.downlink_capacity >= 1, "downlink_capacity 必须 ≥ 1");
+        anyhow::ensure!(self.max_sessions >= 1, "max_sessions must be >= 1");
+        anyhow::ensure!(self.max_mappings >= 1, "max_mappings must be >= 1");
+        anyhow::ensure!(
+            self.downlink_capacity >= 1,
+            "downlink_capacity must be >= 1"
+        );
         if let Some(life) = self.session_max_lifetime {
             anyhow::ensure!(
                 life >= self.session_idle,
-                "session_max_lifetime 不应小于 session_idle"
+                "session_max_lifetime must not be less than session_idle"
             );
         }
         Ok(())

@@ -1,82 +1,92 @@
-//! 有界事件采集器（RIL-052，debug-and-mcp.md §3.2）：在 RIL-051 轨迹
-//! schema 之上的有界采集面——环形缓冲、TTL、采样、每流事件上限、活动
-//! 流上限与订阅背压。
+//! Bounded event collector (RIL-052, debug-and-mcp.md §3.2): a bounded
+//! collection surface on top of the RIL-051 trace schema — ring buffer, TTL,
+//! sampling, per-flow event cap, active-flow cap, and subscription backpressure.
 //!
-//! 验收口径落点：
-//! - **慢消费者/满缓冲不阻塞数据面**：采集器是纯同步有界结构，写路径
-//!   没有 await、没有通道——数据面调用点（[`FlowCollector::admit`]/
-//!   [`FlowCollector::record`]/[`FlowCollector::finish`]）永远立即返回；
-//!   环形缓冲满按"逐出最旧"推进；订阅侧只能拉
-//!   （[`FlowCollector::drain_closed`] 有界批量），拉不动只是让已关闭
-//!   迹滞留环形缓冲直到被逐出/TTL 清除，**结构性不存在阻塞点**；
-//! - **丢事件计数可见**：采样淘汰、活动上限拒绝、每流上限截断、环形
-//!   溢出逐出、TTL 过期五路丢弃各有独立计数（[`CollectorStats`]），
-//!   截断/丢弃不静默（debug-and-mcp.md §3.2「丢事件/截断必须显式返回
-//!   计数」）；
-//! - **关闭追踪不影响转发**：`enabled=false` 时采集器整体 no-op——
-//!   admit 立即返回 [`Admission::Disabled`]，不建迹不计数，路由与转发
-//!   照常（内核只提供契约，接线面在 runtime）；
-//! - **终态不丢**：每流上限只截业务事件，`Close` 事件永远写入——
-//!   轨迹的关闭事实与截断事实同时可见（RIL-051 `validate` 仍通过）；
-//! - **TTL 与采样确定性**：TTL 按迹首事件墙钟计时（sweep 由调用方
-//!   供钟，内核不依赖时钟）；采样是确定性计数采样（每 N 条新流采
-//!   1 条），内核不引入随机源——可复现的诊断优先。
+//! Acceptance points:
+//! - **Slow consumers / full buffer never block the data plane**: the
+//!   collector is a purely synchronous bounded structure; the write path has
+//!   no await and no channel — data-plane call sites ([`FlowCollector::admit`],
+//!   [`FlowCollector::record`], [`FlowCollector::finish`]) always return
+//!   immediately. A full ring evicts the oldest; subscribers can only pull
+//!   ([`FlowCollector::drain_closed`], bounded batches). If a subscriber can't
+//!   keep up, closed traces simply remain in the ring until evicted or TTL-
+//!   cleared — there is structurally no blocking point;
+//! - **Dropped events are counted**: sampling rejection, active-cap rejection,
+//!   per-flow truncation, ring-overflow eviction, and TTL expiry each have a
+//!   separate counter ([`CollectorStats`]); truncation/drops are never silent
+//!   (debug-and-mcp.md §3.2 "dropped/truncated events must return explicit
+//!   counts");
+//! - **Disabling tracing does not affect forwarding**: with `enabled=false`
+//!   the collector is a total no-op — admit returns [`Admission::Disabled`]
+//!   immediately, no trace or counters created, routing and forwarding proceed
+//!   as usual (the core provides only the contract; wiring lives in runtime);
+//! - **Terminal state is never lost**: the per-flow cap only truncates
+//!   business events; `Close` is always written, so a trace shows both its
+//!   close fact and truncation fact (RIL-051 `validate` still passes);
+//! - **TTL and sampling are deterministic**: TTL is timed from the trace's
+//!   first-event wall clock (sweep takes a caller-supplied clock; the core
+//!   depends on no clock); sampling is deterministic count sampling (1 of
+//!   every N new flows) with no randomness in the core — reproducibility
+//!   first for diagnostics.
 
 use std::collections::VecDeque;
 
 use crate::outbound::EvidenceKind;
 use crate::trace::{AttemptId, FlowId, FlowOrigin, FlowTrace, TraceError, TraceStage};
 
-/// 稳定原因码：采集器配置非法（零容量/零上限/零 TTL/零采样分母）
+/// Stable code: invalid collector config (zero capacity/limit/TTL/sample denominator)
 pub const CODE_COLLECTOR_CONFIG_INVALID: &str = "trace.collector.config_invalid";
 
-/// 稳定原因码：迹已被环形溢出逐出（最旧被顶掉）
+/// Stable code: trace evicted by ring overflow (oldest pushed out)
 pub const CODE_TRACE_GONE_EVICTED: &str = "collector.flow.evicted";
-/// 稳定原因码：迹已按 TTL 过期清除
+/// Stable code: trace cleared after TTL expiry
 pub const CODE_TRACE_GONE_EXPIRED: &str = "collector.flow.expired";
-/// 稳定原因码：新流被活动上限拒绝（从未入环形缓冲）
+/// Stable code: new flow rejected by active cap (never entered the ring)
 pub const CODE_TRACE_GONE_ACTIVE_LIMIT: &str = "collector.flow.active_limit";
-/// 稳定原因码：新流被确定性采样淘汰（从未入环形缓冲）
+/// Stable code: new flow rejected by deterministic sampling (never entered the ring)
 pub const CODE_TRACE_GONE_SAMPLED_OUT: &str = "collector.flow.sampled_out";
-/// 稳定原因码：已关闭迹被订阅侧取走（合法离场——事件已交付订阅者）
+/// Stable code: closed trace taken by a subscriber (legitimate departure —
+/// events delivered to the subscriber)
 pub const CODE_TRACE_GONE_DRAINED: &str = "collector.flow.drained";
-/// 稳定原因码：历史被操作员显式清除（RIL-064 留存面——清除是显式
-/// 动作，缺席答复与「从未见过」分立）
+/// Stable code: history explicitly purged by an operator (RIL-064 retention
+/// surface — purge is an explicit action, distinct from "never seen")
 pub const CODE_TRACE_GONE_PURGED: &str = "collector.flow.purged";
 
-/// 一条流离开采集器的墓碑记录（有界——容量与环形缓冲一致）。查询面
-/// 据此区分「从未见过」与「见过但已离开」，离开原因显式。
+/// Tombstone record for a flow leaving the collector (bounded — capacity
+/// matches the ring buffer). The query surface uses it to distinguish "never
+/// seen" from "seen but departed", with an explicit departure reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowTombstone {
-    /// 离开的流 ID
+    /// ID of the departed flow
     pub flow: FlowId,
-    /// 离开原因（稳定码）
+    /// Departure reason (stable code)
     pub reason: &'static str,
-    /// 最后已知墙钟（毫秒；准入/最后事件时刻）
+    /// Last known wall clock (ms; admission / last-event time)
     pub wall_ms: u64,
-    /// 离开前已见事件数（0 = 未入环形缓冲即被剔除）
+    /// Events seen before departure (0 = rejected before entering the ring)
     pub events_seen: usize,
 }
 
-/// 采集器配置（构造期校验，运行期只读）
+/// Collector config (validated at construction, read-only at runtime)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectorConfig {
-    /// 环形缓冲容量（同时存在的迹上限——含活动与已关闭）
+    /// Ring capacity (max simultaneous traces — active and closed included)
     pub capacity: usize,
-    /// 活动流上限（未关闭的迹数上限；超限拒绝新流并计数）
+    /// Active-flow cap (max open traces; new flows over the cap are rejected and counted)
     pub max_active_flows: usize,
-    /// 每流业务事件上限（Close 事件不受此限——终态不丢）
+    /// Per-flow business-event cap (Close is exempt — terminal state is never lost)
     pub per_flow_max_events: usize,
-    /// 迹保留时长（毫秒，按迹首事件的墙钟计时）
+    /// Trace retention (ms, timed from the trace's first-event wall clock)
     pub ttl_ms: u64,
-    /// 采样分母：每 N 条新流采 1 条（1 = 全采；确定性计数采样）
+    /// Sampling denominator: keep 1 of every N new flows (1 = keep all; deterministic count sampling)
     pub sample_rate: u32,
-    /// 追踪总开关（false = 整体 no-op，不建迹不计数）
+    /// Master trace switch (false = total no-op, no traces or counters)
     pub enabled: bool,
 }
 
 impl CollectorConfig {
-    /// 构造并校验（非法配置在装配期拒绝而非采集中途失败）
+    /// Construct and validate (invalid config is rejected at assembly, not
+    /// mid-collection)
     pub fn new(
         capacity: usize,
         max_active_flows: usize,
@@ -108,70 +118,73 @@ impl CollectorConfig {
     }
 }
 
-/// 新流准入结果
+/// Admission result for a new flow
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
-    /// 已建迹（首事件已写入，采集开始）
+    /// Trace created (first event written, collection started)
     Admitted,
-    /// 采样淘汰（本条新流未入选——计数可见）
+    /// Rejected by sampling (this flow was not selected — counted)
     SampledOut,
-    /// 活动流上限拒绝（满载不挤占存量——计数可见）
+    /// Rejected by the active cap (a full cap does not displace existing flows — counted)
     ActiveLimit,
-    /// 追踪关闭：整体 no-op（不建迹不计数）
+    /// Tracing disabled: total no-op (no trace or counters)
     Disabled,
 }
 
-/// 单条事件记录结果
+/// Result of recording a single event
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordOutcome {
-    /// 已写入
+    /// Written
     Recorded,
-    /// 每流上限截断（Close 事件不受限，业务事件被丢——计数可见）
+    /// Truncated by the per-flow cap (Close is exempt; business events dropped — counted)
     DroppedPerFlow,
-    /// 迹不存在（未准入/已采样淘汰/已被逐出——调用方按 no-op 处理）
+    /// Trace absent (not admitted / sampled out / evicted — caller treats as no-op)
     UnknownFlow,
-    /// 迹已关闭（终态冻结，RIL-051 口径）
+    /// Trace already closed (terminal state frozen, RIL-051 semantics)
     AlreadyClosed,
 }
 
-/// 丢弃与保留计数快照（丢事件/截断必须显式可见）
+/// Snapshot of drop and retention counters (drops/truncations must be explicitly visible)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CollectorStats {
-    /// 已建迹总数（首事件已写入）
+    /// Total traces created (first event written)
     pub traces_admitted: u64,
-    /// 采样淘汰的新流数
+    /// New flows rejected by sampling
     pub traces_sampled_out: u64,
-    /// 活动流上限拒绝数
+    /// Rejections by the active-flow cap
     pub flows_dropped_active_limit: u64,
-    /// 每流上限截断的业务事件数
+    /// Business events truncated by the per-flow cap
     pub events_dropped_per_flow: u64,
-    /// 环形溢出逐出的迹数（最旧被顶掉）
+    /// Traces evicted by ring overflow (oldest pushed out)
     pub traces_dropped_overflow: u64,
-    /// 溢出逐出携带走的事件数（含未读的已关闭迹与活动迹剩余事件）
+    /// Events carried off by overflow eviction (unread closed traces and
+    /// active traces' remaining events included)
     pub events_dropped_overflow: u64,
-    /// TTL 过期清除的迹数
+    /// Traces cleared by TTL expiry
     pub traces_expired: u64,
-    /// 已关闭待订阅读取的迹数（当前滞留量——背压可见）
+    /// Closed traces waiting to be pulled by subscribers (current backlog — backpressure visible)
     pub closed_pending: u64,
-    /// 当前活动迹数
+    /// Currently active traces
     pub active_traces: u64,
 }
 
-/// 有界事件采集器：环形缓冲持有活动与已关闭迹。写路径纯同步无
-/// await——数据面调用点永远立即返回；订阅侧有界拉取。
+/// Bounded event collector: the ring holds active and closed traces. The
+/// write path is purely synchronous with no await — data-plane call sites
+/// always return immediately; the subscription side pulls in bounded batches.
 #[derive(Debug)]
 pub struct FlowCollector {
     config: CollectorConfig,
     ring: VecDeque<FlowTrace>,
-    /// 离场墓碑（有界：容量与环形缓冲一致——查询面的显式缺席依据）
+    /// Departure tombstones (bounded: capacity matches the ring — the query
+    /// surface's explicit-absence basis)
     tombstones: VecDeque<FlowTombstone>,
-    /// 采样计数（确定性：第 k 条新流，k % sample_rate == 0 入选）
+    /// Sampling counter (deterministic: the k-th new flow is kept when k % sample_rate == 0)
     flow_counter: u64,
     stats: CollectorStats,
 }
 
 impl FlowCollector {
-    /// 装配（配置非法在装配期拒绝——见 [`CollectorConfig::new`]）
+    /// Assemble (invalid config is rejected at assembly — see [`CollectorConfig::new`])
     pub fn new(config: CollectorConfig) -> Self {
         FlowCollector {
             config,
@@ -182,12 +195,12 @@ impl FlowCollector {
         }
     }
 
-    /// 配置只读视图
+    /// Read-only config view
     pub fn config(&self) -> &CollectorConfig {
         &self.config
     }
 
-    /// 计数快照（滞留量实时结算）
+    /// Counter snapshot (backlog computed live)
     pub fn stats(&self) -> CollectorStats {
         let mut stats = self.stats;
         stats.closed_pending = self.ring.iter().filter(|t| t.closed).count() as u64;
@@ -195,10 +208,12 @@ impl FlowCollector {
         stats
     }
 
-    /// 新流准入并写入首事件（接管/身份等，阶段由调用方选择——trace 的
-    /// 首事件是 TTL 计时锚点）。关闭态 no-op；确定性采样；活动上限
-    /// 拒绝；容量不足先逐出最旧迹（环形语义，逐出计数可见）。
-    #[allow(clippy::too_many_arguments)] // 首事件即 schema 列：准入必须一次写全
+    /// Admit a new flow and write the first event (takeover/identity etc., the
+    /// stage is up to the caller — the trace's first event is the TTL timing
+    /// anchor). No-op when disabled; deterministic sampling; active-cap
+    /// rejection; on insufficient capacity, evict the oldest trace first
+    /// (ring semantics, eviction counts visible).
+    #[allow(clippy::too_many_arguments)] // first event is a schema column: admission must write it in one pass
     pub fn admit(
         &mut self,
         flow: FlowId,
@@ -215,8 +230,9 @@ impl FlowCollector {
             return Admission::Disabled;
         }
         self.flow_counter += 1;
-        // 确定性：第 k 条新流（k 从 1 起）满足 (k-1) % N == 0 入选——
-        // 第一条新流永远入选，采样窗口可复现
+        // Deterministic: the k-th new flow (k starts at 1) is kept when
+        // (k-1) % N == 0 — the first flow is always kept, and the sampling
+        // window is reproducible
         if !(self.flow_counter - 1).is_multiple_of(self.config.sample_rate as u64) {
             self.stats.traces_sampled_out += 1;
             self.entomb(flow, CODE_TRACE_GONE_SAMPLED_OUT, wall_ms, 0);
@@ -228,7 +244,8 @@ impl FlowCollector {
             self.entomb(flow, CODE_TRACE_GONE_ACTIVE_LIMIT, wall_ms, 0);
             return Admission::ActiveLimit;
         }
-        // 环形容量：满则逐出最旧迹（无论活动与否——有界承诺优先）
+        // Ring capacity: on full, evict the oldest trace (active or not — the
+        // bounded promise takes priority)
         while self.ring.len() >= self.config.capacity {
             if let Some(evicted) = self.ring.pop_front() {
                 self.stats.traces_dropped_overflow += 1;
@@ -243,7 +260,7 @@ impl FlowCollector {
             }
         }
         let mut trace = FlowTrace::new(flow, origin, generation)
-            .expect("admit 的 flow id/generation 由调用方保证非空");
+            .expect("admit's flow id/generation are guaranteed non-empty by the caller");
         let _ = trace.push(
             first_stage,
             None,
@@ -258,15 +275,17 @@ impl FlowCollector {
         Admission::Admitted
     }
 
-    /// 追加业务事件：按 flow id 定位活动迹；每流上限截断显式计数。
+    /// Append a business event: locate the active trace by flow id; the
+    /// per-flow cap truncation is explicitly counted.
     fn locate_mut(&mut self, flow: &FlowId) -> Option<&mut FlowTrace> {
         self.ring
             .iter_mut()
             .find(|t| !t.closed && t.flow.as_str() == flow.as_str())
     }
 
-    /// 追加业务事件。未知流/已关闭按 [`RecordOutcome`] 显式区分。
-    #[allow(clippy::too_many_arguments)] // 事件即 schema 列：逐条必须写全
+    /// Append a business event. Unknown flows / already-closed traces are
+    /// explicitly distinguished per [`RecordOutcome`].
+    #[allow(clippy::too_many_arguments)] // each event is a schema column: write it in full
     pub fn record(
         &mut self,
         flow: &FlowId,
@@ -285,7 +304,8 @@ impl FlowCollector {
         if trace.closed {
             return RecordOutcome::AlreadyClosed;
         }
-        // 每流上限只截业务事件；Close 由 finish 绕过上限保证终态落地
+        // The per-flow cap only truncates business events; finish bypasses it
+        // for Close so the terminal state always lands
         if trace.events.len() >= cap {
             self.stats.events_dropped_per_flow += 1;
             return RecordOutcome::DroppedPerFlow;
@@ -302,8 +322,9 @@ impl FlowCollector {
         RecordOutcome::Recorded
     }
 
-    /// 追加终态关闭/失败事件并冻结（Close 事件绕过每流上限——终态
-    /// 不丢；RIL-051 `validate` 仍通过）。
+    /// Append the terminal close/failure event and freeze (Close bypasses
+    /// the per-flow cap — terminal state is never lost; RIL-051 `validate`
+    /// still passes).
     pub fn finish(
         &mut self,
         flow: &FlowId,
@@ -323,7 +344,8 @@ impl FlowCollector {
         RecordOutcome::Recorded
     }
 
-    /// TTL 清扫：按迹首事件墙钟过期清除（调用方供钟）。返回清除数。
+    /// TTL sweep: clear traces expired by their first-event wall clock (the
+    /// caller supplies the clock). Returns the number cleared.
     pub fn sweep(&mut self, now_wall_ms: u64) -> usize {
         let ttl = self.config.ttl_ms;
         let taken = std::mem::take(&mut self.ring);
@@ -346,14 +368,16 @@ impl FlowCollector {
         removed
     }
 
-    /// 只读遍历环形缓冲（准入序）。查询服务在此之上做过滤/分页——
-    /// 本方法不改变缓冲，与订阅侧 `drain_closed` 互不影响。
+    /// Read-only iteration over the ring (admission order). The query service
+    /// filters/paginates on top — this method does not mutate the buffer and
+    /// does not affect subscriber-side `drain_closed`.
     pub fn iter_traces(&self) -> std::collections::vec_deque::Iter<'_, FlowTrace> {
         self.ring.iter()
     }
 
-    /// 墓碑查找：流离开采集器的显式记录。`None` = 从未见过（不是
-    /// 「离开」——缺席原因的机器口径由查询服务落码）。
+    /// Tombstone lookup: the explicit record of a flow leaving the collector.
+    /// `None` = never seen (not "departed" — the query service encodes the
+    /// machine-readable absence reason).
     pub fn tombstone(&self, flow: &FlowId) -> Option<&FlowTombstone> {
         self.tombstones
             .iter()
@@ -361,7 +385,8 @@ impl FlowCollector {
             .find(|t| t.flow.as_str() == flow.as_str())
     }
 
-    /// 离场墓碑登记（有界：满则挤掉最旧墓碑——承诺与环形缓冲同界）
+    /// Register a departure tombstone (bounded: on full, drop the oldest —
+    /// the promise matches the ring buffer's bound)
     fn entomb(&mut self, flow: FlowId, reason: &'static str, wall_ms: u64, events_seen: usize) {
         while self.tombstones.len() >= self.config.capacity {
             self.tombstones.pop_front();
@@ -374,9 +399,9 @@ impl FlowCollector {
         });
     }
 
-    /// 订阅侧有界拉取：取走至多 `max_batch` 条已关闭迹。慢消费者拉不
-    /// 动时迹滞留环形缓冲（滞留量在 [`FlowCollector::stats`] 可见），
-    /// 写路径永不等待。
+    /// Subscriber-side bounded pull: take at most `max_batch` closed traces.
+    /// If a slow consumer can't keep up, traces remain in the ring (backlog
+    /// visible in [`FlowCollector::stats`]); the write path never waits.
     pub fn drain_closed(&mut self, max_batch: usize) -> Vec<FlowTrace> {
         let mut batch = Vec::new();
         let mut kept = VecDeque::new();
@@ -400,10 +425,11 @@ impl FlowCollector {
         batch
     }
 
-    /// 操作员显式清除历史（RIL-064 留存面）：删除全部已关闭迹（活动流
-    /// 保留——清历史不拆活动流），逐条墓碑化为 [`CODE_TRACE_GONE_PURGED`]
-    /// （此后查询该流答显式「已被清除」，与「从未见过」分立）。
-    /// 返回删除条数。
+    /// Operator-initiated history purge (RIL-064 retention surface): delete
+    /// all closed traces (active flows are kept — purging history does not
+    /// tear down active flows), entombing each as [`CODE_TRACE_GONE_PURGED`]
+    /// (queries thereafter answer an explicit "purged", distinct from "never
+    /// seen"). Returns the number deleted.
     pub fn purge_closed(&mut self, now_wall_ms: u64) -> usize {
         let (kept, purged): (Vec<_>, Vec<_>) = self.ring.drain(..).partition(|t| !t.closed);
         self.ring = kept.into();
@@ -445,7 +471,7 @@ mod tests {
         FlowId::new(id).unwrap()
     }
 
-    /// 非法配置在装配期拒绝（零值全拒绝，稳定码明确）
+    /// Invalid config is rejected at assembly (all zero values rejected, stable code explicit)
     #[test]
     fn invalid_config_rejected_at_assembly() {
         for cfg in [
@@ -461,8 +487,9 @@ mod tests {
         }
     }
 
-    /// 关闭追踪 = 整体 no-op：admit 返回 Disabled、不建迹不计数——
-    /// 关闭追踪不影响转发（数据面只付一次布尔检查的代价）
+    /// Disabled tracing = total no-op: admit returns Disabled, no trace or
+    /// counters created — disabling does not affect forwarding (the data
+    /// plane pays only one boolean check)
     #[test]
     fn disabled_collector_is_total_noop() {
         let config = CollectorConfig::new(4, 2, 8, 100, 1, false).unwrap();
@@ -491,13 +518,13 @@ mod tests {
                 ""
             ),
             RecordOutcome::UnknownFlow,
-            "关闭态下 record 同样 no-op"
+            "record is also a no-op when disabled"
         );
         assert_eq!(collector.stats(), CollectorStats::default());
     }
 
-    /// 确定性采样：每 2 条采 1 条——第 1、3 条入选，第 2、4 条淘汰且
-    /// 计数可见
+    /// Deterministic sampling: keep 1 of every 2 — flows 1 and 3 kept, 2 and
+    /// 4 rejected, with visible counts
     #[test]
     fn deterministic_sampling_kept_and_counted() {
         let mut collector = FlowCollector::new(config(8, 8, 8, 1000, 2));
@@ -523,14 +550,15 @@ mod tests {
                 Admission::Admitted,
                 Admission::SampledOut
             ],
-            "确定性：第 k 条新流 k%2==0 入选"
+            "deterministic: new flow k (0-based) is kept when k%2==0"
         );
         let stats = collector.stats();
         assert_eq!(stats.traces_admitted, 2);
         assert_eq!(stats.traces_sampled_out, 2);
     }
 
-    /// 活动流上限：满载拒绝新流并计数，存量不挤占
+    /// Active-flow cap: a full cap rejects new flows and counts them, without
+    /// displacing existing flows
     #[test]
     fn active_limit_rejects_without_evicting() {
         let mut collector = FlowCollector::new(config(8, 1, 8, 1000, 1));
@@ -563,7 +591,7 @@ mod tests {
             Admission::ActiveLimit
         );
         assert_eq!(collector.stats().flows_dropped_active_limit, 1);
-        // 存量照常可写
+        // Existing flows remain writable
         assert_eq!(
             collector.record(
                 &flow("a"),
@@ -579,8 +607,9 @@ mod tests {
         );
     }
 
-    /// 每流上限截断：事件总数（含准入首事件）超限被丢且计数可见；
-    /// **Close 事件绕过上限**——终态不丢，validate 仍通过
+    /// Per-flow cap truncation: events over the total limit (including the
+    /// admission first event) are dropped with visible counts; **Close
+    /// bypasses the cap** — terminal state is never lost, validate still passes
     #[test]
     fn per_flow_cap_truncates_but_close_always_lands() {
         let mut collector = FlowCollector::new(config(8, 8, 2, 1000, 1));
@@ -620,10 +649,10 @@ mod tests {
                 ""
             ),
             RecordOutcome::DroppedPerFlow,
-            "首事件 + 1 条业务已满上限，第 2 条业务事件被截断"
+            "first event + 1 business event fill the cap; the 2nd business event is truncated"
         );
         assert_eq!(collector.stats().events_dropped_per_flow, 1);
-        // 终态不受上限约束
+        // Terminal state is not cap-bound
         assert_eq!(
             collector.finish(
                 &flow(FLOW),
@@ -639,10 +668,14 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert!(
             batch[0].validate().is_ok(),
-            "截断后的轨迹仍是合法 schema（close 在末尾）"
+            "a truncated trace is still a valid schema (close at the end)"
         );
-        assert_eq!(batch[0].events.len(), 3, "首事件 + 1 条业务 + 1 条 close");
-        // 已关闭迹再 record/finish 显式报 AlreadyClosed
+        assert_eq!(
+            batch[0].events.len(),
+            3,
+            "first event + 1 business + 1 close"
+        );
+        // An already-closed trace records/finishes explicitly as AlreadyClosed
         assert_eq!(
             collector.record(
                 &flow(FLOW),
@@ -655,11 +688,12 @@ mod tests {
                 ""
             ),
             RecordOutcome::UnknownFlow,
-            "已关闭且已被取走 → 未知流"
+            "closed and already taken → unknown flow"
         );
     }
 
-    /// 环形溢出：容量满逐出最旧迹，逐出的迹数与事件数都可见
+    /// Ring overflow: capacity-full evicts the oldest trace; evicted trace
+    /// and event counts are both visible
     #[test]
     fn ring_overflow_evicts_oldest_with_visible_counts() {
         let mut collector = FlowCollector::new(config(2, 8, 8, 10_000, 1));
@@ -695,7 +729,7 @@ mod tests {
             1002,
             "",
         );
-        // 第 3 条准入 → 逐出最旧 "old"（2 个事件计入溢出）
+        // The 3rd admission → evict the oldest "old" (2 events count toward overflow)
         assert_eq!(
             collector.admit(
                 flow("new"),
@@ -713,7 +747,7 @@ mod tests {
         let stats = collector.stats();
         assert_eq!(stats.traces_dropped_overflow, 1);
         assert_eq!(stats.events_dropped_overflow, 2);
-        // 被逐出的流再 record → UnknownFlow（不复活，不阻塞）
+        // An evicted flow records again → UnknownFlow (not revived, not blocking)
         assert_eq!(
             collector.record(
                 &flow("old"),
@@ -727,10 +761,15 @@ mod tests {
             ),
             RecordOutcome::UnknownFlow
         );
-        assert_eq!(collector.drain_closed(10).len(), 0, "活动迹不进订阅批次");
+        assert_eq!(
+            collector.drain_closed(10).len(),
+            0,
+            "active traces do not enter the subscriber batch"
+        );
     }
 
-    /// TTL 清扫：过期迹按首事件墙钟清除并计数；未过期存活
+    /// TTL sweep: expired traces are cleared and counted by first-event wall
+    /// clock; unexpired traces survive
     #[test]
     fn ttl_sweep_removes_expired_only() {
         let mut collector = FlowCollector::new(config(8, 8, 8, 500, 1));
@@ -756,8 +795,16 @@ mod tests {
             1400,
             "",
         );
-        assert_eq!(collector.sweep(1_400), 0, "锚点：a 恰好 400ms < 500ms 存活");
-        assert_eq!(collector.sweep(1_501), 1, "a 过期（501ms ≥ 500ms）被清除");
+        assert_eq!(
+            collector.sweep(1_400),
+            0,
+            "anchor: a at exactly 400ms < 500ms survives"
+        );
+        assert_eq!(
+            collector.sweep(1_501),
+            1,
+            "a expired (501ms >= 500ms) and cleared"
+        );
         let stats = collector.stats();
         assert_eq!(stats.traces_expired, 1);
         assert_eq!(
@@ -785,16 +832,17 @@ mod tests {
                 ""
             ),
             RecordOutcome::Recorded,
-            "未过期迹不受清扫影响"
+            "unexpired traces are unaffected by the sweep"
         );
     }
 
-    /// 订阅背压：有界批量拉取；消费者拉不动时迹滞留环形缓冲（滞留量
-    /// 可见），写路径继续推进永不等待——满缓冲不阻塞数据面
+    /// Subscription backpressure: bounded batch pulls; when a consumer can't
+    /// keep up, traces stay in the ring (backlog visible) while the write path
+    /// keeps advancing without waiting — a full buffer never blocks the data plane
     #[test]
     fn slow_consumer_never_blocks_writes_and_backlog_visible() {
         let mut collector = FlowCollector::new(config(4, 8, 8, 10_000, 1));
-        // 产出 3 条已关闭迹
+        // Produce 3 closed traces
         for i in 0..3 {
             let id = format!("f-{i}");
             collector.admit(
@@ -820,12 +868,12 @@ mod tests {
         assert_eq!(
             collector.stats().closed_pending,
             3,
-            "消费者未来拉——滞留可见"
+            "consumer has not pulled yet — backlog is visible"
         );
-        // 消费者一次只拉 2 条（有界批量）
+        // The consumer pulls only 2 at a time (bounded batch)
         assert_eq!(collector.drain_closed(2).len(), 2);
         assert_eq!(collector.stats().closed_pending, 1);
-        // 写路径不受滞留影响：新流照常准入
+        // The write path is unaffected by backlog: new flows are admitted as usual
         assert_eq!(
             collector.admit(
                 flow("f-x"),
@@ -840,10 +888,15 @@ mod tests {
             ),
             Admission::Admitted
         );
-        assert_eq!(collector.drain_closed(10).len(), 1, "剩余滞留批次可继续拉");
+        assert_eq!(
+            collector.drain_closed(10).len(),
+            1,
+            "the remaining backlog batch can still be pulled"
+        );
     }
 
-    /// 语义借用：drain_closed 不会动到活动迹（不抢在途轨迹）
+    /// Semantic borrowing: drain_closed does not touch active traces (does
+    /// not snatch in-flight traces)
     #[test]
     fn drain_closed_leaves_active_traces_alone() {
         let mut collector = FlowCollector::new(config(4, 8, 8, 10_000, 1));
@@ -871,12 +924,13 @@ mod tests {
                 ""
             ),
             RecordOutcome::Recorded,
-            "活动迹在 drain 后仍可写"
+            "active traces remain writable after drain"
         );
     }
 
-    /// 显式清除历史（RIL-064）：只删已关闭迹、活动流保留；被清除流
-    /// 的缺席答复从此带 collector.flow.purged（与「从未见过」分立）
+    /// Explicit history purge (RIL-064): only closed traces are deleted,
+    /// active flows are kept; absence replies for purged flows now carry
+    /// collector.flow.purged (distinct from "never seen")
     #[test]
     fn purge_closed_removes_history_keeps_active_and_marks_tombstones() {
         let mut collector = FlowCollector::new(config(8, 8, 8, 10_000, 1));
@@ -901,11 +955,19 @@ mod tests {
             1050,
             "",
         );
-        assert_eq!(collector.purge_closed(2_000), 1, "只删已关闭迹");
-        assert_eq!(collector.stats().active_traces, 1, "活动流不被清除拆掉");
+        assert_eq!(
+            collector.purge_closed(2_000),
+            1,
+            "only closed traces are deleted"
+        );
+        assert_eq!(
+            collector.stats().active_traces,
+            1,
+            "active flows are not torn down by purge"
+        );
         assert!(
             collector.tombstone(&flow("done")).is_some(),
-            "被清除流留墓碑"
+            "purged flow leaves a tombstone"
         );
         assert_eq!(
             collector.tombstone(&flow("done")).unwrap().reason,
@@ -913,9 +975,9 @@ mod tests {
         );
         assert!(
             collector.tombstone(&flow("never")).is_none(),
-            "从未见过的流没有墓碑——两态分立"
+            "a never-seen flow has no tombstone — the two states are distinct"
         );
-        // 活动迹仍可写（清除不破坏活动面）
+        // Active traces remain writable (purge does not damage the active surface)
         assert_eq!(
             collector.record(
                 &flow("live"),
@@ -929,7 +991,7 @@ mod tests {
             ),
             RecordOutcome::Recorded
         );
-        // 幂等：再清一次 = 0 条
+        // Idempotent: purging again = 0 traces
         assert_eq!(collector.purge_closed(2_100), 0);
     }
 }

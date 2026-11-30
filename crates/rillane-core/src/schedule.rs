@@ -1,43 +1,55 @@
-//! 并行负载公平调度（RIL-025）：游戏小包（延迟敏感类）与网页吞吐
-//! （吞吐类）的确定性调度规则——
+//! Parallel load-fair scheduling (RIL-025): deterministic scheduling rules for
+//! latency-sensitive game packets (small, latency-critical) and bulk web
+//! traffic (throughput) —
 //!
-//! - **延迟类优先、预算封顶**：每轮先服务延迟类，但字节数封顶在
-//!   `latency_budget_bytes`（默认量级 = 数个 MTU 小包）；预算用尽本轮
-//!   不再多取——持续下载在途时游戏小包**必然**在每轮头部被服务，
-//!   尾延迟有界且逐笔可测（`Grant.wait_ms` = 服务时刻 - 入队时刻）；
-//! - **吞吐类不饥饿**：每轮总预算 `round_bytes` 中延迟类最多取走
-//!   `latency_budget_bytes`，其余**保证**归吞吐类（工作保守：延迟类
-//!   无流量时吞吐类吃满整轮）；单请求超容量按部分授予排队尾（残量
-//!   保留原入队时刻，等待对残余仍可测）；
-//! - **报告只影响本地可控瓶颈**：质量报告（RIL-026 样本）只能经
-//!   [`FairScheduler::adapt_latency_budget`] 调整延迟预算这一**本地
-//!   旋钮**，且被夹在声明边界 `[min, max]` 内（`round_bytes` 等其它
-//!   形状参数不可被报告触碰；跨模块资源——RIL-024 预算池、RIL-023
-//!   排空——不暴露任何报告入口，结构上排除报告越权）。
+//! - **Latency first, budget-capped**: each round serves latency-class work
+//!   first, but the byte count is capped at `latency_budget_bytes` (default
+//!   magnitude = a few MTU-sized packets); once the budget is spent, the
+//!   round stops pulling. While a sustained download is in flight, game packets
+//!   **necessarily** get served at the head of each round — tail latency is
+//!   bounded and per-grant measurable (`Grant.wait_ms` = served time - enqueue
+//!   time);
+//! - **Throughput never starved**: the per-round budget `round_bytes` hands at
+//!   most `latency_budget_bytes` to the latency class; the remainder is
+//!   **guaranteed** for the throughput class (work-conserving: with no
+//!   latency-class traffic, throughput takes the whole round); a single
+//!   request exceeding its cap queues at the tail of the round (the remainder
+//!   keeps its original enqueue time, so waiting stays measurable for the
+//!   remainder);
+//! - **Reports only touch the locally controllable bottleneck**: quality
+//!   reports (RIL-026 samples) can adjust only the latency budget via
+//!   [`FairScheduler::adapt_latency_budget`], and are always clamped within the
+//!   declared bounds `[min, max]`; other shape parameters (e.g.
+//!   `round_bytes`) cannot be touched by reports — cross-module resources
+//!   (RIL-024 budget pool, RIL-023 drain) expose no report entry at all,
+//!   structurally ruling out report overreach).
 //!
-//! 边界：本模块是确定性调度决策器（纯字节记账，无时钟无 IO）；
-//! runtime 侧把出口发送循环的每轮取数接到 `serve_round`，把 RIL-026
-//! 的 rtt_p95 样本接到 `adapt_latency_budget`。
+//! Boundary: this module is a deterministic scheduling decision maker (pure
+//! byte accounting, no clock, no IO); the runtime side wires each pull of the
+//! egress send loop to `serve_round`, and feeds the RIL-026 rtt_p95 samples to
+//! `adapt_latency_budget`.
 
 use std::collections::VecDeque;
 use std::fmt;
 
-/// 稳定原因码：调度形状非法（预算超轮容量 / 边界倒挂 / 初值越界）
+/// Stable reason code: invalid scheduling shape (budget exceeds round
+/// capacity / inverted bounds / initial value out of range)
 pub const CODE_SHAPE_INVALID: &str = "sched.shape.invalid";
-/// 稳定原因码：零字节请求（无调度意义）
+/// Stable reason code: zero-byte request (nothing to schedule)
 pub const CODE_EMPTY_REQUEST: &str = "sched.empty_request";
 
-/// 流量类别（调度规则的两半：小包延迟敏感 vs 大块吞吐）
+/// Traffic class (the two halves of the scheduling rule: latency-sensitive
+/// small packets vs bulk throughput)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrafficClass {
-    /// 延迟敏感（游戏小包/交互流量）
+    /// Latency-sensitive (game packets / interactive traffic)
     Latency,
-    /// 吞吐（网页/下载大块）
+    /// Throughput (web / download bulk)
     Throughput,
 }
 
 impl TrafficClass {
-    /// 机器口径
+    /// Machine-readable form
     pub fn as_str(self) -> &'static str {
         match self {
             TrafficClass::Latency => "latency",
@@ -46,21 +58,26 @@ impl TrafficClass {
     }
 }
 
-/// 调度形状（全部字节口径；构造时校验）
+/// Scheduling shape (all values in bytes; validated at construction).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleShape {
-    /// 每轮总字节预算（一轮 = 发送循环一次取数窗口）
+    /// Total byte budget per round (one round = one pull window of the send
+    /// loop)
     pub round_bytes: u64,
-    /// 延迟类每轮预算（初值；可被报告适应，但恒夹在 min/max 内）
+    /// Latency-class budget per round (initial value; adaptable by reports,
+    /// but always clamped within min/max)
     pub latency_budget_bytes: u64,
-    /// 延迟预算下界（报告不可压破——游戏小包最低保障）
+    /// Lower bound on the latency budget (reports cannot push below it —
+    /// minimum guarantee for game packets)
     pub latency_budget_min: u64,
-    /// 延迟预算上界（报告不可顶破——网页吞吐最低保障 = round - max）
+    /// Upper bound on the latency budget (reports cannot push past it —
+    /// minimum web throughput guarantee = round - max)
     pub latency_budget_max: u64,
 }
 
 impl ScheduleShape {
-    /// 校验形状：延迟预算不超轮容量、边界不倒挂、初值在界内
+    /// Validate the shape: latency budget fits within round capacity, bounds are
+    /// not inverted, initial value in range
     pub fn validate(&self) -> Result<(), ScheduleError> {
         if self.latency_budget_max > self.round_bytes
             || self.latency_budget_min > self.latency_budget_max
@@ -74,17 +91,17 @@ impl ScheduleShape {
     }
 }
 
-/// 调度错误
+/// Scheduling error
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleError {
-    /// 形状非法（`sched.shape.invalid`）
+    /// Invalid shape (`sched.shape.invalid`)
     ShapeInvalid,
-    /// 零字节请求（`sched.empty_request`）
+    /// Zero-byte request (`sched.empty_request`)
     EmptyRequest,
 }
 
 impl ScheduleError {
-    /// 稳定原因码
+    /// Stable reason code
     pub fn code(&self) -> &'static str {
         match self {
             ScheduleError::ShapeInvalid => CODE_SHAPE_INVALID,
@@ -106,44 +123,53 @@ impl fmt::Display for ScheduleError {
 
 impl std::error::Error for ScheduleError {}
 
-/// 排队请求（入队时刻由调用方供——内核无时钟）
+/// Queued request (enqueue time supplied by the caller — the kernel has no
+/// clock)
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingRequest {
-    /// 请求身份（`push` 返回，授予可追溯——含部分授予残量）
+    /// Request identity (returned by `push`, so grants are traceable —
+    /// including partial-grant remainders)
     request_id: u64,
-    /// 类别
+    /// Class
     class: TrafficClass,
-    /// 剩余字节数（部分授予后递减）
+    /// Remaining bytes (decremented on partial grants)
     bytes: u64,
-    /// 入队时刻（毫秒；残量保留原值——尾延迟对残余仍可测）
+    /// Enqueue time (milliseconds; the remainder keeps the original value, so
+    /// tail latency stays measurable for it)
     enqueued_ms: u64,
 }
 
-/// 一次授予（调度规则的可测输出：谁、多少字节、等了多久）
+/// A grant (the measurable output of the scheduling rule: who, how many
+/// bytes, how long they waited)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
-    /// 请求身份
+    /// Request identity
     pub request_id: u64,
-    /// 类别
+    /// Class
     pub class: TrafficClass,
-    /// 本轮授予字节数（可小于请求——部分授予，残量留队）
+    /// Bytes granted this round (may be less than requested — partial grant,
+    /// remainder stays queued)
     pub bytes: u64,
-    /// 等待时长（服务时刻 - 入队时刻，毫秒）——尾延迟可测的载体
+    /// Wait duration (served time - enqueue time, milliseconds) — the vehicle
+    /// for measurable tail latency
     pub wait_ms: u64,
 }
 
-/// 公平调度器：延迟类头部优先 + 预算封顶，吞吐类保底吃余量。
+/// Fair scheduler: latency class at the head with a budget cap, throughput
+/// class guaranteed the remainder.
 #[derive(Debug, Clone)]
 pub struct FairScheduler {
     shape: ScheduleShape,
-    /// 当前延迟预算（在 [min, max] 内；报告适应的唯一可变旋钮）
+    /// Current latency budget (within [min, max]; the only mutable knob that
+    /// reports can adapt)
     latency_budget: u64,
     queues: [VecDeque<PendingRequest>; 2],
     next_request_id: u64,
 }
 
 impl FairScheduler {
-    /// 构造调度器（形状非法拒绝——调度规则必须可解释才可运行）
+    /// Construct a scheduler (rejects invalid shapes — scheduling rules must
+    /// be explainable to run)
     pub fn new(shape: ScheduleShape) -> Result<Self, ScheduleError> {
         shape.validate()?;
         let latency_budget = shape.latency_budget_bytes;
@@ -155,7 +181,7 @@ impl FairScheduler {
         })
     }
 
-    /// 入队一个请求，返回请求身份（零字节拒绝）
+    /// Enqueue a request, returning its identity (zero-byte requests rejected)
     pub fn push(
         &mut self,
         class: TrafficClass,
@@ -176,14 +202,17 @@ impl FairScheduler {
         Ok(request_id)
     }
 
-    /// 服务一轮：延迟类头部优先（封顶在当前预算），吞吐类吃余量。
-    /// 授予逐笔携带 wait_ms；单请求超容量部分授予、残量留队（原入队
-    /// 时刻保留）。空轮返回空（工作保守，不虚发）。
+    /// Serve one round: latency class first (capped at the current budget),
+    /// throughput class takes the remainder. Each grant carries wait_ms; a
+    /// request exceeding its cap is partially granted with the remainder left
+    /// queued (original enqueue time kept). An empty round returns nothing
+    /// (work-conserving, no phantom grants).
     pub fn serve_round(&mut self, now_ms: u64) -> Vec<Grant> {
         let mut grants = Vec::new();
         let mut capacity = self.shape.round_bytes;
         for class in [TrafficClass::Latency, TrafficClass::Throughput] {
-            // 延迟类封顶在自己的预算（不超过轮容量）；吞吐类吃全部余量
+            // Latency class capped at its own budget (not exceeding round
+            // capacity); throughput class takes all remaining capacity
             let mut class_cap = match class {
                 TrafficClass::Latency => self.latency_budget.min(capacity),
                 TrafficClass::Throughput => capacity,
@@ -207,8 +236,9 @@ impl FairScheduler {
                 if take == front.bytes {
                     queue.pop_front();
                 } else {
-                    // 部分授予：残量保留原入队时刻（等待继续累计）
-                    let front = queue.front_mut().expect("front 已核验");
+                    // Partial grant: the remainder keeps its original enqueue
+                    // time (waiting keeps accumulating)
+                    let front = queue.front_mut().expect("front was checked");
                     front.bytes -= take;
                 }
                 if capacity == 0 {
@@ -219,21 +249,24 @@ impl FairScheduler {
         grants
     }
 
-    /// 当前延迟预算（可观测）
+    /// Current latency budget (observable)
     pub fn latency_budget(&self) -> u64 {
         self.latency_budget
     }
 
-    /// 调度形状（只读——报告不可触碰）
+    /// Scheduling shape (read-only — reports cannot touch it)
     pub fn shape(&self) -> &ScheduleShape {
         &self.shape
     }
 
-    /// 报告适应（验收「报告只能影响本地可控瓶颈」的唯一入口）：rtt
-    /// p95 高于目标 → 预算上移一步；低于目标一半 → 下移一步；夹在
-    /// 声明边界内。返回实际施加的带符号步长（可审计：应用步长之和 =
-    /// 预算终值 - 初值）。本入口不触碰形状其它参数，更不暴露任何
-    /// 跨模块资源（RIL-024 预算池/RIL-023 排空无报告入口）。
+    /// Report adaptation (the single entry point that satisfies "reports only
+    /// affect the locally controllable bottleneck"): rtt p95 above target →
+    /// step the budget up; below half the target → step it down; always
+    /// clamped within the declared bounds. Returns the signed step actually
+    /// applied (auditable: sum of applied steps = final budget - initial).
+    /// This entry point touches no other shape parameters and exposes no
+    /// cross-module resources (RIL-024 budget pool / RIL-023 drain have no
+    /// report entry).
     pub fn adapt_latency_budget(&mut self, rtt_p95_ms: u64, target_ms: u64, step: u64) -> i64 {
         let desired = if target_ms > 0 && rtt_p95_ms > target_ms {
             self.latency_budget.saturating_add(step)
@@ -248,7 +281,7 @@ impl FairScheduler {
         applied
     }
 
-    /// 两队列合计排队请求量（可观测）
+    /// Total queued bytes for one class (observable)
     pub fn pending(&self, class: TrafficClass) -> u64 {
         self.queues[class as usize]
             .iter()
@@ -261,7 +294,8 @@ impl FairScheduler {
 mod tests {
     use super::*;
 
-    /// 形状：轮 64KB，延迟预算 3KB（两枚 MTU 量级），边界 [1KB, 16KB]
+    /// Shape: round 64KB, latency budget 3KB (a couple of MTUs), bounds
+    /// [1KB, 16KB]
     fn shape() -> ScheduleShape {
         ScheduleShape {
             round_bytes: 64 * 1024,
@@ -271,54 +305,65 @@ mod tests {
         }
     }
 
-    /// 验收①：持续下载在途时游戏小包本轮头部被服务、尾延迟逐笔可测
+    /// Acceptance 1: with a sustained download in flight, game packets are
+    /// served at the head of the round and tail latency is per-grant measurable.
     #[test]
     fn game_tail_latency_measurable_under_sustained_download() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
 
-        // 网页大块持续下载：三个 64KB 请求占满队列
+        // Sustained bulk web download: three 64KB requests fill the queue
         let dl1 = sched
             .push(TrafficClass::Throughput, 64 * 1024, 0)
-            .expect("入队");
+            .expect("enqueued");
         let _dl2 = sched
             .push(TrafficClass::Throughput, 64 * 1024, 0)
-            .expect("入队");
+            .expect("enqueued");
         let _dl3 = sched
             .push(TrafficClass::Throughput, 64 * 1024, 0)
-            .expect("入队");
+            .expect("enqueued");
 
-        // 游戏小包 100B 在下载进行到 5s 时入队
-        let game = sched.push(TrafficClass::Latency, 100, 5_000).expect("入队");
+        // A 100B game packet is enqueued 5s into the download
+        let game = sched
+            .push(TrafficClass::Latency, 100, 5_000)
+            .expect("enqueued");
         let grants = sched.serve_round(5_000);
 
-        // 本轮头部 = 游戏小包（延迟类优先），等待 0ms
+        // Head of the round = game packet (latency first), waited 0ms
         assert_eq!(grants[0].request_id, game);
         assert_eq!(grants[0].class, TrafficClass::Latency);
         assert_eq!(grants[0].bytes, 100);
-        assert_eq!(grants[0].wait_ms, 0, "延迟类头部被服务，尾延迟可测且有界");
+        assert_eq!(
+            grants[0].wait_ms, 0,
+            "latency-class packet served at head; tail latency measurable and bounded"
+        );
 
-        // 其余授予全部是吞吐类（下载块），等待时长逐笔记录
+        // All remaining grants are throughput (download blocks), each with its
+        // own recorded wait
         assert!(grants.len() >= 2);
         assert!(grants[1..]
             .iter()
             .all(|g| g.class == TrafficClass::Throughput));
         assert_eq!(grants[1].request_id, dl1);
-        assert_eq!(grants[1].wait_ms, 5_000, "下载块的等待同样可测");
+        assert_eq!(
+            grants[1].wait_ms, 5_000,
+            "download block wait is measurable too"
+        );
     }
 
-    /// 验收②：延迟类洪泛下吞吐类不饥饿——每轮延迟类封顶在预算内，
-    /// 吞吐类拿到保底余量
+    /// Acceptance 2: throughput is not starved under a latency flood — each
+    /// round caps the latency class at its budget and throughput gets its
+    /// guaranteed remainder.
     #[test]
     fn web_not_starved_under_latency_flood() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
 
-        // 洪泛：100 个 100B 游戏包（10KB）+ 一个 64KB 下载
+        // Flood: 100 100B game packets (10KB) plus one 64KB download
         for _ in 0..100 {
-            sched.push(TrafficClass::Latency, 100, 0).expect("入队");
+            sched.push(TrafficClass::Latency, 100, 0).expect("enqueued");
         }
         let dl = sched
             .push(TrafficClass::Throughput, 64 * 1024, 0)
-            .expect("入队");
+            .expect("enqueued");
 
         let grants = sched.serve_round(10);
         let latency_bytes: u64 = grants
@@ -334,63 +379,77 @@ mod tests {
 
         assert!(
             latency_bytes <= 3 * 1024,
-            "延迟类本轮封顶在预算内: {latency_bytes}"
+            "latency class capped at budget this round: {latency_bytes}"
         );
         assert!(
             throughput_bytes >= 64 * 1024 - 3 * 1024,
-            "吞吐类拿到保底余量: {throughput_bytes}"
+            "throughput class got its guaranteed remainder: {throughput_bytes}"
         );
         assert!(
             grants.iter().any(|g| g.request_id == dl),
-            "吞吐类本轮不得饥饿"
+            "throughput class must not starve this round"
         );
-        // 延迟类残量留队（本轮预算已尽）
+        // Latency remainders stay queued (this round's budget is spent)
         assert!(sched.pending(TrafficClass::Latency) > 0);
     }
 
-    /// 延迟类无流量：吞吐类吃满整轮（工作保守）
+    /// No latency traffic: throughput takes the whole round (work-conserving)
     #[test]
     fn full_round_to_throughput_when_no_latency_traffic() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
         let dl = sched
             .push(TrafficClass::Throughput, 64 * 1024, 0)
-            .expect("入队");
+            .expect("enqueued");
         let grants = sched.serve_round(0);
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].request_id, dl);
-        assert_eq!(grants[0].bytes, 64 * 1024, "无延迟流量吞吐吃满整轮");
+        assert_eq!(
+            grants[0].bytes,
+            64 * 1024,
+            "throughput takes full round without latency traffic"
+        );
         assert_eq!(sched.pending(TrafficClass::Throughput), 0);
     }
 
-    /// 部分授予：残量留队且保留原入队时刻（尾延迟对残余继续累计）
+    /// Partial grant: remainder stays queued keeping its original enqueue time
+    /// (tail latency keeps accumulating for the remainder)
     #[test]
     fn partial_grant_preserves_enqueue_time() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
-        // 100KB 大块：本轮吃 64KB，残量 36KB
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
+        // 100KB block: takes 64KB this round, 36KB remains
         let big = sched
             .push(TrafficClass::Throughput, 100 * 1024, 1_000)
-            .expect("入队");
+            .expect("enqueued");
         let grants1 = sched.serve_round(1_000);
         assert_eq!(grants1.len(), 1);
         assert_eq!(grants1[0].bytes, 64 * 1024);
         assert_eq!(sched.pending(TrafficClass::Throughput), 36 * 1024);
 
-        // 残量在第二轮被服务，等待从原入队时刻累计（2000-1000）
+        // Remainder served in the second round; wait accumulated from the
+        // original enqueue time (2000-1000)
         let grants2 = sched.serve_round(2_000);
         assert_eq!(grants2.len(), 1);
-        assert_eq!(grants2[0].request_id, big, "残量请求身份不变");
+        assert_eq!(
+            grants2[0].request_id, big,
+            "remainder keeps request identity"
+        );
         assert_eq!(grants2[0].bytes, 36 * 1024);
-        assert_eq!(grants2[0].wait_ms, 1_000, "残量等待按原入队时刻累计");
+        assert_eq!(
+            grants2[0].wait_ms, 1_000,
+            "remainder wait uses original enqueue time"
+        );
     }
 
-    /// 验收③：报告适应只动延迟预算旋钮且夹在声明边界内——反复上推
-    /// 停在 max、下拉停在 min，其它形状参数原封不动
+    /// Acceptance 3: report adaptation moves only the latency budget knob and
+    /// clamps within declared bounds — repeated pushes stop at max, pulls stop
+    /// at min, other shape parameters untouched.
     #[test]
     fn report_adaptation_clamps_within_local_bounds() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
         let shape_before = sched.shape().clone();
 
-        // 高延迟报告反复上推：停在 max（16KB），不越界
+        // High-latency report pushes repeatedly: stops at max (16KB), never
+        // past it
         let mut applied = 0i64;
         for _ in 0..10 {
             applied += sched.adapt_latency_budget(500, 50, 4 * 1024);
@@ -399,10 +458,10 @@ mod tests {
         assert_eq!(
             applied,
             16 * 1024i64 - 3 * 1024i64,
-            "应用步长之和 = 终值-初值（可审计）"
+            "sum of applied steps = final - initial (auditable)"
         );
 
-        // 低延迟报告反复下拉：停在 min（1KB）
+        // Low-latency report pulls repeatedly: stops at min (1KB)
         let mut applied_down = 0i64;
         for _ in 0..10 {
             applied_down += sched.adapt_latency_budget(5, 50, 4 * 1024);
@@ -410,23 +469,30 @@ mod tests {
         assert_eq!(sched.latency_budget(), 1024);
         assert_eq!(applied_down, 1024i64 - 16 * 1024i64);
 
-        // 目标带内（rtt 在 target/2..target）：不动
+        // In-target band (rtt in target/2..target): no change
         assert_eq!(sched.adapt_latency_budget(30, 50, 1024), 0);
         assert_eq!(sched.latency_budget(), 1024);
 
-        // 本地可控瓶颈边界：形状其它参数（round_bytes 等）不可被报告触碰
-        assert_eq!(sched.shape(), &shape_before, "报告只能动延迟预算旋钮");
+        // Local-control boundary: other shape parameters (round_bytes etc.)
+        // cannot be touched by reports
+        assert_eq!(
+            sched.shape(),
+            &shape_before,
+            "reports only move the latency budget knob"
+        );
     }
 
-    /// 适应有行为效果：预算上调后延迟类一轮可过更多字节（旋钮真的
-    /// 控制调度，不是摆设）
+    /// Adaptation has a behavioral effect: after raising the budget the
+    /// latency class passes more bytes in one round (the knob really controls
+    /// scheduling, not a placebo)
     #[test]
     fn adaptation_changes_scheduling_behavior() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
         for _ in 0..50 {
-            sched.push(TrafficClass::Latency, 100, 0).expect("入队");
+            sched.push(TrafficClass::Latency, 100, 0).expect("enqueued");
         }
-        // 初预算 3KB → 一轮恰取 3072B（30 个整包 + 1 个 72B 部分授予）
+        // Initial budget 3KB → exactly 3072B in one round (30 whole packets +
+        // 1 72B partial grant)
         let grants = sched.serve_round(0);
         let served_initial: u64 = grants
             .iter()
@@ -436,9 +502,10 @@ mod tests {
         assert_eq!(served_initial, 3 * 1024);
         assert_eq!(sched.pending(TrafficClass::Latency), 5_000 - 3_072);
 
-        // 再压 80 个新包（8000B）后上调到 max 16KB：一轮全部排空
+        // Push 80 more packets (8000B), then raise the budget to max 16KB:
+        // the whole queue drains in one round
         for _ in 0..80 {
-            sched.push(TrafficClass::Latency, 100, 0).expect("入队");
+            sched.push(TrafficClass::Latency, 100, 0).expect("enqueued");
         }
         sched.adapt_latency_budget(500, 50, 13 * 1024);
         assert_eq!(sched.latency_budget(), 16 * 1024);
@@ -451,12 +518,17 @@ mod tests {
         assert_eq!(
             served_raised,
             1928 + 8_000,
-            "上调后一轮过完残量+全部新包（3072B 时代需 3+ 轮）"
+            "after raising, one round serves the remainder plus all new packets (3+ rounds at 3072B)"
         );
-        assert_eq!(sched.pending(TrafficClass::Latency), 0, "一轮排空");
+        assert_eq!(
+            sched.pending(TrafficClass::Latency),
+            0,
+            "drained in one round"
+        );
     }
 
-    /// 形状非法拒绝（预算超轮 / 边界倒挂 / 初值越界 / 零轮）+ 零字节请求拒绝
+    /// Invalid shapes (budget over round / inverted bounds / initial out of
+    /// range / zero round) and zero-byte requests are rejected
     #[test]
     fn invalid_shape_and_empty_request_rejected() {
         let over = ScheduleShape {
@@ -466,18 +538,18 @@ mod tests {
             latency_budget_max: 2048, // max > round
         };
         assert_eq!(
-            FairScheduler::new(over).expect_err("预算超轮应拒"),
+            FairScheduler::new(over).expect_err("budget over round must be rejected"),
             ScheduleError::ShapeInvalid
         );
 
         let crossed = ScheduleShape {
             round_bytes: 4096,
             latency_budget_bytes: 512,
-            latency_budget_min: 1024, // min > 初值
+            latency_budget_min: 1024, // min > initial
             latency_budget_max: 2048,
         };
         assert_eq!(
-            FairScheduler::new(crossed).expect_err("初值越界应拒"),
+            FairScheduler::new(crossed).expect_err("initial out of range must be rejected"),
             ScheduleError::ShapeInvalid
         );
 
@@ -488,29 +560,33 @@ mod tests {
             latency_budget_max: 0,
         };
         assert_eq!(
-            FairScheduler::new(zero_round).expect_err("零轮应拒"),
+            FairScheduler::new(zero_round).expect_err("zero round must be rejected"),
             ScheduleError::ShapeInvalid
         );
 
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
         let err = sched
             .push(TrafficClass::Latency, 0, 0)
-            .expect_err("零字节请求应拒");
+            .expect_err("zero-byte request must be rejected");
         assert_eq!(err.code(), CODE_EMPTY_REQUEST);
         assert!(err.to_string().contains("zero-byte"));
     }
 
-    /// 空轮不虚发（工作保守）；类内 FIFO 与请求身份可追溯
+    /// Empty rounds grant nothing (work-conserving); intra-class FIFO and
+    /// request identity stay traceable
     #[test]
     fn empty_round_grants_nothing_and_fifo_order_holds() {
-        let mut sched = FairScheduler::new(shape()).expect("合法形状");
-        assert!(sched.serve_round(0).is_empty(), "空轮不虚发");
+        let mut sched = FairScheduler::new(shape()).expect("valid shape");
+        assert!(
+            sched.serve_round(0).is_empty(),
+            "empty round grants nothing"
+        );
 
-        let first = sched.push(TrafficClass::Latency, 100, 0).expect("入队");
-        let second = sched.push(TrafficClass::Latency, 100, 5).expect("入队");
+        let first = sched.push(TrafficClass::Latency, 100, 0).expect("enqueued");
+        let second = sched.push(TrafficClass::Latency, 100, 5).expect("enqueued");
         let grants = sched.serve_round(10);
         assert_eq!(grants.len(), 2);
-        assert_eq!(grants[0].request_id, first, "类内 FIFO");
+        assert_eq!(grants[0].request_id, first, "FIFO within a class");
         assert_eq!(grants[1].request_id, second);
         assert_eq!(grants[0].wait_ms, 10);
         assert_eq!(grants[1].wait_ms, 5);

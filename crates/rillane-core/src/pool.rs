@@ -1,59 +1,65 @@
-//! 代理连接池边界（RIL-028）：网页出口的预热、TLS 恢复与池回收——
-//! 只在**协议支持范围内**发生，且全程有硬资源上限。
+//! Proxy connection pool boundary (RIL-028): web egress prewarming, TLS resumption, and pool
+//! recycling — happens only **within the protocol-supported range**, with hard resource caps
+//! throughout.
 //!
-//! 规则边界（验收口径）：
-//! - **实际减少建连成本**：`acquire` 命中空闲连接 → 该请求跳过完整
-//!   拨号/TLS 握手（`PoolStats.hits` 逐次可数）；`plan_warm` 对已有
-//!   空闲同端点返回 `Redundant`——预热不重复建连，省的是真握手；
-//! - **资源上限是真的**：全池与单节点空闲数硬上限（offer/release
-//!   双侧强制，超限拒绝、调用方关连接），空闲 TTL 到点由 `recycle`
-//!   驱逐（调用方关闭 IO）；上限拒绝与驱逐都可观测；
-//! - **代理池不当内容缓存**：池条目 [`PooledConn`] 只有端点、传输
-//!   复用类与计数——**没有任何内容/响应/缓存字段**（结构排除：想
-//!   把池当内容缓存连类型面都不允许）；
-//! - **不为不支持协议伪造多路复用**：复用能力由出口声明
-//!   [`TransportReuse`]——`None`（无会话语义）不入池、不预热、不
-//!   共享（`pool.unsupported` 拒绝）；`TlsResumption` 只能独占取出
-//!   （一次一个请求）；只有声明 `Multiplexed` 的连接才允许 `Share`
-//!   共享（流数上限在 [`PoolLimits::max_streams_per_conn`]，到顶转
-//!   独占取出）；
-//! - **回收确定性**：驱逐原因显式（`IdleTtl` / `NodeRemoved`——后者
-//!   与 RIL-023 端点删除接线），驱逐交还调用方关闭，池只管记账。
+//! Rule boundary (acceptance criteria):
+//! - **Actually reduces connection cost**: an `acquire` idle hit lets the request skip a full
+//!   dial/TLS handshake (`PoolStats.hits` is countable per hit); `plan_warm` returns `Redundant`
+//!   when the same endpoint already has an idle connection — prewarming never repeats the dial,
+//!   what is saved is the real handshake;
+//! - **The resource caps are real**: hard caps on whole-pool and per-node idle counts (enforced on
+//!   both offer/release sides; over-limit offers are rejected and the caller closes the
+//!   connection), and `recycle` evicts connections past their idle TTL (the caller closes IO);
+//!   both cap rejections and evictions are observable;
+//! - **The proxy pool is not a content cache**: a pool entry [`PooledConn`] holds only an endpoint,
+//!   a transport-reuse class, and counters — **no content/response/cache field** (structurally
+//!   excluded: turning the pool into a content cache is not even type-representable);
+//! - **No fabricated multiplexing for unsupported protocols**: reuse capability is declared by the
+//!   outbound ([`TransportReuse`]) — `None` (no session semantics) is not pooled, not warmed, not
+//!   shared (rejected with `pool.unsupported`); `TlsResumption` is taken exclusively (one request
+//!   at a time); only connections declaring `Multiplexed` may be `Share`d (the in-flight stream
+//!   cap is [`PoolLimits::max_streams_per_conn`], at the cap it converts to exclusive take);
+//! - **Deterministic recycling**: eviction reasons are explicit (`IdleTtl` / `NodeRemoved` — the
+//!   latter wired to the RIL-023 endpoint deletion); evictions are handed back for the caller to
+//!   close; the pool only does bookkeeping.
 //!
-//! 接线边界：runtime 侧冷路径走 RIL-022 `SessionExecutor` 正常拨号，
-//! 热路径先 `acquire`；`recycle`/`evict_node` 挂在周期任务与目录删
-//! 除回调上，对返回连接关闭底层 IO。池限空闲连接，RIL-024 预算限
-//! 活跃会话——两套上限在 runtime 并联，互不替代。内核无时钟无 IO：
-//! 时刻全部由调用方供给，本模块纯记账。
+//! Wiring boundary: on the runtime side the cold path goes through the normal RIL-022
+//! `SessionExecutor` dial, and the hot path goes through `acquire` first; `recycle`/`evict_node`
+//! attach to the periodic task and the catalog deletion callback, closing underlying IO on returned
+//! connections. The pool caps idle connections while RIL-024 budgets active sessions — two cap
+//! systems running in parallel in the runtime, neither substituting for the other. The kernel has
+//! no clock and no IO: all times come from callers, this module is pure bookkeeping.
 
 use std::collections::HashMap;
 use std::fmt;
 
 use crate::plan::EndpointRef;
 
-/// 稳定原因码：池参数非法
+/// Stable reason code: invalid pool parameters
 pub const CODE_POOL_LIMITS_INVALID: &str = "pool.limits.invalid";
-/// 稳定原因码：全池空闲上限已满
+/// Stable reason code: whole-pool idle cap reached
 pub const CODE_POOL_CAPACITY_TOTAL: &str = "pool.capacity.total";
-/// 稳定原因码：单节点空闲上限已满
+/// Stable reason code: per-node idle cap reached
 pub const CODE_POOL_CAPACITY_NODE: &str = "pool.capacity.node";
-/// 稳定原因码：出口未声明可复用能力——不入池不伪造
+/// Stable reason code: outbound declared no reuse capability — not pooled, never fabricated
 pub const CODE_POOL_UNSUPPORTED: &str = "pool.unsupported";
 
-/// 传输复用能力（由出口按协议如实声明——池行为随类走，不越权）
+/// Transport reuse capability (declared truthfully by the outbound per protocol — pool behavior
+/// follows the class, without overreach)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportReuse {
-    /// 无复用语义（如一次性隧道）——不入池、不预热、不共享
+    /// No reuse semantics (e.g. one-shot tunnel) — not pooled, not warmed, not shared
     None,
-    /// TLS 会话恢复（session ticket/PSK）——连接可池化但一次只服务
-    /// 一个请求（独占取出）
+    /// TLS session resumption (session ticket/PSK) — the connection can be pooled but serves only
+    /// one request at a time (exclusive take)
     TlsResumption,
-    /// 连接多路复用（如 HTTP/2 单连接多流）——可共享，流数有上限
+    /// Connection multiplexing (e.g. HTTP/2 multiple streams on one connection) — shareable, with
+    /// a cap on stream count
     Multiplexed,
 }
 
 impl TransportReuse {
-    /// 是否可池化（None 类不可——伪造即越权）
+    /// Whether poolable (not the None class — fabricating it would overreach)
     pub fn poolable(self) -> bool {
         matches!(
             self,
@@ -61,7 +67,7 @@ impl TransportReuse {
         )
     }
 
-    /// 机器口径
+    /// Machine-readable form
     pub fn as_str(self) -> &'static str {
         match self {
             TransportReuse::None => "none",
@@ -71,21 +77,22 @@ impl TransportReuse {
     }
 }
 
-/// 池参数（构造时校验：上限非零、TTL 为正、节点上限不超全池）
+/// Pool parameters (validated at construction: caps non-zero, TTL positive, per-node cap not
+/// exceeding the whole-pool cap)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolLimits {
-    /// 全池空闲连接上限（硬上限：入池双侧强制）
+    /// Whole-pool idle connection cap (hard cap: enforced on both pooling sides)
     pub max_idle_total: usize,
-    /// 单节点空闲连接上限
+    /// Per-node idle connection cap
     pub max_idle_per_node: usize,
-    /// 空闲存活时长（毫秒；到点回收）
+    /// Idle lifetime (milliseconds; recycled on expiry)
     pub idle_ttl_ms: u64,
-    /// 多路复用单连接并发流上限（到顶转独占取出）
+    /// Concurrent stream cap per multiplexed connection (at cap, convert to exclusive take)
     pub max_streams_per_conn: u32,
 }
 
 impl PoolLimits {
-    /// 校验：上限非零、TTL 为正、节点上限 ≤ 全池上限
+    /// Validate: caps non-zero, TTL positive, per-node cap <= whole-pool cap
     pub fn validate(&self) -> Result<(), PoolError> {
         if self.max_idle_total == 0
             || self.max_idle_per_node == 0
@@ -110,21 +117,22 @@ impl Default for PoolLimits {
     }
 }
 
-/// 池错误
+/// Pool errors
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolError {
-    /// 池参数非法（`pool.limits.invalid`）
+    /// Invalid pool parameters (`pool.limits.invalid`)
     LimitsInvalid,
-    /// 全池空闲上限已满（`pool.capacity.total`）
+    /// Whole-pool idle cap reached (`pool.capacity.total`)
     CapacityTotal { used: usize, limit: usize },
-    /// 单节点空闲上限已满（`pool.capacity.node`）
+    /// Per-node idle cap reached (`pool.capacity.node`)
     CapacityNode { used: usize, limit: usize },
-    /// 出口未声明可复用能力（`pool.unsupported`——调用方须关闭连接）
+    /// Outbound declared no reuse capability (`pool.unsupported` — caller must close the
+    /// connection)
     Unsupported,
 }
 
 impl PoolError {
-    /// 稳定原因码
+    /// Stable reason code
     pub fn code(&self) -> &'static str {
         match self {
             PoolError::LimitsInvalid => CODE_POOL_LIMITS_INVALID,
@@ -154,62 +162,68 @@ impl fmt::Display for PoolError {
 
 impl std::error::Error for PoolError {}
 
-/// 预热决策（协议范围 + 上限 + 冗余三道门）
+/// Warm decision (three gates: protocol scope + cap + redundancy)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WarmDecision {
-    /// 该建（调用方拨号成功后 `offer` 入池）
+    /// Should warm (caller offers the connection after a successful dial)
     Warm,
-    /// 该端点已有空闲连接——再建纯浪费（实际省成本的判定面）
+    /// This endpoint already has an idle connection — building another is pure waste (the actual
+    /// cost-saving decision surface)
     Redundant { idle: usize },
-    /// 出口未声明复用能力——不为它预热（不伪造）
+    /// Outbound declared no reuse capability — do not warm for it (no fabrication)
     Unsupported,
-    /// 上限已满——资源上限挡住预热
+    /// Cap reached — the resource cap blocks prewarming
     Full { total: usize, per_node: usize },
 }
 
-/// 池条目：只有端点与传输能力——**无内容字段**（代理池不是内容缓存）
+/// Pool entry: only an endpoint and transport capability — **no content fields** (the proxy pool
+/// is not a content cache)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledConn {
-    /// 连接身份（runtime 以此映射底层 IO）
+    /// Connection identity (the runtime maps this to the underlying IO)
     pub conn_id: u64,
-    /// 所属节点
+    /// Owning node
     pub node: String,
-    /// 出口端点
+    /// Outbound endpoint
     pub endpoint: EndpointRef,
-    /// 声明的复用能力（入池时已核验 poolable）
+    /// Declared reuse capability (verified poolable on offer)
     pub reuse: TransportReuse,
-    /// 建立时刻（毫秒）
+    /// Establishment time (milliseconds)
     pub opened_ms: u64,
-    /// 最近使用时刻（毫秒；TTL 与 LIFO 的依据）
+    /// Last-used time (milliseconds; basis of TTL and LIFO)
     pub last_used_ms: u64,
-    /// 服务过的请求次数（含首次建立——TLS 恢复省握手的证据计数）
+    /// Number of requests served (including the initial establishment — the evidence counter of
+    /// handshake savings from TLS resumption)
     pub uses: u64,
-    /// 在途流数（仅 Multiplexed 增长）
+    /// In-flight streams (only Multiplexed grows this)
     pub streams_in_flight: u32,
 }
 
-/// 取用结果（热路径入口：命中/共享/冷）
+/// Acquire result (hot-path entry: hit / share / cold)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acquire {
-    /// 独占命中：整连离池（TlsResumption 常态；Multiplexed 流满时）
+    /// Exclusive hit: whole connection leaves the pool (normal for TlsResumption; also when a
+    /// Multiplexed connection's streams are full)
     Hit { conn: PooledConn },
-    /// 共享命中：Multiplexed 连接留池，流数 +1（调用方按 conn_id 取流）
+    /// Shared hit: a Multiplexed connection stays in the pool, stream count +1 (caller takes the
+    /// stream by conn_id)
     Share { conn_id: u64, streams: u32 },
-    /// 冷：池无可用连接——调用方走正常拨号（RIL-022 执行器）
+    /// Cold: the pool has no usable connection — the caller goes through the normal dial
+    /// (RIL-022 executor)
     Miss,
 }
 
-/// 驱逐原因（回收可解释）
+/// Eviction reason (recycling is explainable)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvictionReason {
-    /// 空闲超 TTL
+    /// Idle past TTL
     IdleTtl,
-    /// 节点被目录删除（与 RIL-023 端点删除接线）
+    /// Node deleted from the catalog (wired to RIL-023 endpoint deletion)
     NodeRemoved,
 }
 
 impl EvictionReason {
-    /// 机器口径
+    /// Machine-readable form
     pub fn as_str(self) -> &'static str {
         match self {
             EvictionReason::IdleTtl => "idle_ttl",
@@ -218,39 +232,40 @@ impl EvictionReason {
     }
 }
 
-/// 一条被驱逐的连接（池只记账——关闭底层 IO 由调用方完成）
+/// One recycled connection (the pool only does bookkeeping — closing underlying IO is the
+/// caller's job)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecycledConn {
-    /// 被驱逐的池条目
+    /// The evicted pool entry
     pub conn: PooledConn,
-    /// 驱逐时空闲了多久（毫秒）
+    /// How long it was idle when evicted (milliseconds)
     pub idle_ms: u64,
-    /// 驱逐原因
+    /// Eviction reason
     pub reason: EvictionReason,
 }
 
-/// 池用量与成本证据（hits = 免握手次数）
+/// Pool usage and cost evidence (hits = number of handshakes saved)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStats {
-    /// 当前空闲连接数
+    /// Current idle connection count
     pub total_idle: usize,
-    /// 有空闲连接的节点数
+    /// Number of nodes with idle connections
     pub nodes: usize,
-    /// 独占命中次数（每次 = 省一次完整建连）
+    /// Exclusive hits (each = one full connection establishment saved)
     pub hits: u64,
-    /// 共享命中次数（Multiplexed 流复用）
+    /// Shared hits (Multiplexed stream reuse)
     pub shares: u64,
-    /// 冷请求次数（走了完整拨号）
+    /// Cold requests (full dial happened)
     pub misses: u64,
-    /// 入池被上限拒绝次数
+    /// Offers rejected by the cap
     pub offers_rejected: u64,
-    /// 累计驱逐数
+    /// Total evictions
     pub evictions: u64,
 }
 
-/// 代理连接池：纯记账（无时钟无 IO）。上限在 offer/release 双侧强制，
-/// 回收只产记录不动 IO。条目无内容字段——想当内容缓存连类型面都过
-/// 不去。
+/// Proxy connection pool: pure bookkeeping (no clock, no IO). Caps enforced on both offer/release
+/// sides, recycling only produces records without touching IO. Entries have no content fields —
+/// turning it into a content cache isn't even type-representable.
 #[derive(Debug)]
 pub struct ConnPool {
     limits: PoolLimits,
@@ -265,7 +280,8 @@ pub struct ConnPool {
 }
 
 impl ConnPool {
-    /// 构造连接池（参数非法拒绝——上限必须自洽才可信）
+    /// Construct the pool (invalid parameters rejected — caps must be self-consistent to be
+    /// trustworthy)
     pub fn new(limits: PoolLimits) -> Result<Self, PoolError> {
         limits.validate()?;
         Ok(Self {
@@ -281,12 +297,13 @@ impl ConnPool {
         })
     }
 
-    /// 池参数（只读）
+    /// Pool parameters (read-only)
     pub fn limits(&self) -> &PoolLimits {
         &self.limits
     }
 
-    /// 预热决策：能力门 → 冗余门 → 上限门，三道全过才 Warm
+    /// Warm decision: capability gate -> redundancy gate -> cap gate; only passing all three
+    /// yields Warm
     pub fn plan_warm(
         &self,
         node: &str,
@@ -317,9 +334,10 @@ impl ConnPool {
         WarmDecision::Warm
     }
 
-    /// 入池（预热建连成功后调用）：重走三道门（与 plan_warm 同口径，
-    /// 防决策与入池间上限漂移）；拒绝时调用方须关闭连接。返回连接
-    /// 身份供 runtime 映射底层 IO。
+    /// Offer to pool (call after a successful warm dial): re-runs the three gates (same criteria
+    /// as plan_warm, guarding against cap drift between decision and offer); on rejection the
+    /// caller must close the connection. Returns the connection identity for the runtime to map
+    /// underlying IO.
     pub fn offer(
         &mut self,
         node: impl Into<String>,
@@ -367,15 +385,16 @@ impl ConnPool {
         Ok(conn_id)
     }
 
-    /// 热路径取用：LIFO 取该节点（可指定端点）最近用过的可用连接。
-    /// TlsResumption → 独占 Hit（离池）；Multiplexed 未满流 → Share
-    /// （留池，流数 +1），满流 → 独占 Hit。无可用 → Miss（走冷路径）。
+    /// Hot-path acquire: LIFO-takes the node's (optionally endpoint-filtered) most recently used
+    /// usable connection. TlsResumption -> exclusive Hit (leaves the pool); Multiplexed with
+    /// streams below cap -> Share (stays in pool, stream count +1), at cap -> exclusive Hit.
+    /// Nothing usable -> Miss (cold path).
     pub fn acquire(&mut self, node: &str, endpoint: Option<&EndpointRef>, now_ms: u64) -> Acquire {
         let Some(vec) = self.idle.get_mut(node) else {
             self.misses += 1;
             return Acquire::Miss;
         };
-        // LIFO：最近使用者优先（TLS ticket 最新鲜，恢复成功率最高）
+        // LIFO: most recently used first (freshest TLS ticket, highest resumption success rate)
         let idx = vec
             .iter()
             .rposition(|c| endpoint.is_none_or(|ep| c.endpoint == *ep));
@@ -406,8 +425,9 @@ impl ConnPool {
         Acquire::Hit { conn }
     }
 
-    /// 独占归还：连接还活着，回池待复用。重走上限门（满了拒绝，调用
-    /// 方关闭——上限在归还侧同样是真的）。条目 last_used 刷新为 now。
+    /// Exclusive return: the connection is still alive, returns to the pool for reuse. Re-runs the
+    /// cap gate (rejects when full, caller closes — the cap is real on the return side too). The
+    /// entry's last_used is refreshed to now.
     pub fn release(&mut self, mut conn: PooledConn, now_ms: u64) -> Result<(), PoolError> {
         if !conn.reuse.poolable() {
             return Err(PoolError::Unsupported);
@@ -432,8 +452,8 @@ impl ConnPool {
         Ok(())
     }
 
-    /// 多路复用流结束：流数 −1（连接留池）；条目 last_used 刷新。
-    /// 未知 conn_id 返回 None（无臆造）。
+    /// Multiplexed stream ended: stream count -1 (connection stays in pool); the entry's
+    /// last_used is refreshed. Unknown conn_id returns None (no fabrication).
     pub fn release_stream(&mut self, conn_id: u64, now_ms: u64) -> Option<u32> {
         for vec in self.idle.values_mut() {
             if let Some(conn) = vec.iter_mut().find(|c| c.conn_id == conn_id) {
@@ -445,8 +465,9 @@ impl ConnPool {
         None
     }
 
-    /// TTL 回收：空闲超过 idle_ttl 的连接驱逐（交调用方关闭 IO）。
-    /// 池内永不超限（offer/release 双侧强制），回收只需扫 TTL。
+    /// TTL recycle: connections idle longer than idle_ttl are evicted (handed to the caller to
+    /// close IO). The pool never exceeds its caps (enforced on both offer/release sides), so
+    /// recycling only needs to scan TTL.
     pub fn recycle(&mut self, now_ms: u64) -> Vec<RecycledConn> {
         let mut evicted = Vec::new();
         let mut empty_nodes = Vec::new();
@@ -475,8 +496,8 @@ impl ConnPool {
         evicted
     }
 
-    /// 节点驱逐（目录删除接线，RIL-023）：该节点全部空闲连接驱逐，
-    /// 其它节点不动。
+    /// Node eviction (catalog deletion wiring, RIL-023): all idle connections of that node are
+    /// evicted, other nodes untouched.
     pub fn evict_node(&mut self, node: &str) -> Vec<RecycledConn> {
         let Some(vec) = self.idle.remove(node) else {
             return Vec::new();
@@ -494,7 +515,7 @@ impl ConnPool {
         evicted
     }
 
-    /// 池用量与成本证据
+    /// Pool usage and cost evidence
     pub fn stats(&self) -> PoolStats {
         PoolStats {
             total_idle: self.total_idle,
@@ -507,7 +528,7 @@ impl ConnPool {
         }
     }
 
-    /// 某节点当前空闲数
+    /// The node's current idle count
     fn node_idle(&self, node: &str) -> usize {
         self.idle.get(node).map_or(0, |v| v.len())
     }
@@ -531,11 +552,11 @@ mod tests {
             idle_ttl_ms: TTL,
             max_streams_per_conn: 3,
         })
-        .expect("合法参数")
+        .expect("valid params")
     }
 
-    /// 能力范围：None 类不入池不预热（不伪造）；同端点已有空闲 →
-    /// Redundant（预热不重复建连）；上限满 → Full
+    /// Capability scope: the None class is not pooled nor warmed (no fabrication); the same
+    /// endpoint already idle -> Redundant (no repeated warm dials); caps full -> Full
     #[test]
     fn warm_plan_respects_capability_scope_and_caps() {
         let mut pool = pool();
@@ -543,187 +564,202 @@ mod tests {
         assert_eq!(
             pool.plan_warm("node-a", &ep("10.0.0.1"), TransportReuse::None, T0),
             WarmDecision::Unsupported,
-            "无复用能力的出口不预热——不为不支持协议伪造"
+            "no-reuse outbound is not warmed — no fabrication for unsupported protocols"
         );
         assert_eq!(
             pool.plan_warm("node-a", &ep("10.0.0.1"), TransportReuse::TlsResumption, T0),
             WarmDecision::Warm
         );
 
-        // 预热建立后同端点再问：已有空闲 → Redundant（省真握手）
+        // After warm establishment, asking the same endpoint again: already idle -> Redundant
+        // (saves the real handshake)
         pool.offer("node-a", ep("10.0.0.1"), TransportReuse::TlsResumption, T0)
-            .expect("入池");
+            .expect("pooled");
         assert_eq!(
             pool.plan_warm("node-a", &ep("10.0.0.1"), TransportReuse::TlsResumption, T0),
             WarmDecision::Redundant { idle: 1 }
         );
-        // 不同端点同节点仍可 Warm，但单节点上限 2：第二条入池后 → Full
+        // A different endpoint on the same node can still be Warm, but the per-node cap is 2:
+        // after the second offer -> Full
         assert_eq!(
             pool.plan_warm("node-a", &ep("10.0.0.2"), TransportReuse::TlsResumption, T0),
             WarmDecision::Warm
         );
         pool.offer("node-a", ep("10.0.0.2"), TransportReuse::TlsResumption, T0)
-            .expect("入池");
+            .expect("pooled");
         assert_eq!(
             pool.plan_warm("node-a", &ep("10.0.0.3"), TransportReuse::TlsResumption, T0),
             WarmDecision::Full {
                 total: 2,
                 per_node: 2
             },
-            "单节点上限挡住预热"
+            "per-node cap blocks prewarming"
         );
     }
 
-    /// 上限是真的：offer 双侧强制（入池与归还都拒绝超限），稳定码可辨
+    /// Caps are real: enforced on both offer sides (pooled and returned offers over the limit are
+    /// both rejected), stable codes distinguishable
     #[test]
     fn capacity_limits_are_hard_on_both_sides() {
         let mut pool = pool();
         pool.offer("node-a", ep("10.0.0.1"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
         pool.offer("node-a", ep("10.0.0.2"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
 
-        // 单节点上限 2 已满
+        // Per-node cap 2 already full
         let err = pool
             .offer("node-a", ep("10.0.0.3"), TransportReuse::Multiplexed, T0)
-            .expect_err("节点上限应拒");
+            .expect_err("per-node cap must reject");
         assert_eq!(err.code(), CODE_POOL_CAPACITY_NODE);
         assert_eq!(pool.stats().offers_rejected, 1);
 
-        // 全池上限 4：再填两个其它节点
+        // Whole-pool cap 4: fill two more nodes
         pool.offer("node-b", ep("10.1.0.1"), TransportReuse::TlsResumption, T0)
-            .expect("入池");
+            .expect("pooled");
         pool.offer("node-c", ep("10.2.0.1"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
         let err = pool
             .offer("node-d", ep("10.3.0.1"), TransportReuse::Multiplexed, T0)
-            .expect_err("全池上限应拒");
+            .expect_err("whole-pool cap must reject");
         assert_eq!(err.code(), CODE_POOL_CAPACITY_TOTAL);
 
-        // 归还侧同样强制：独占取出一条（全池 3）→ 补入另一条回到满（4）
-        // → 此时归还手持连接被拒（上限在归还侧是真的）
+        // Return side is enforced too: exclusively take one (pool 3) -> offer another back to full
+        // (4) -> returning the held connection is now rejected (cap is real on the return side)
         let Acquire::Hit { conn } = pool.acquire("node-b", None, T0) else {
-            panic!("TLS 连接应独占命中");
+            panic!("TLS connection should be an exclusive hit");
         };
         assert_eq!(pool.stats().total_idle, 3);
         pool.offer("node-d", ep("10.3.0.1"), TransportReuse::Multiplexed, T0)
-            .expect("腾出空位后可入池");
+            .expect("poolable after freeing a slot");
         let err = pool
             .release(conn, T0)
-            .expect_err("全池满时归还应拒（调用方须关闭）");
+            .expect_err("return must be rejected when pool is full (caller must close)");
         assert_eq!(err.code(), CODE_POOL_CAPACITY_TOTAL);
-        assert_eq!(pool.stats().total_idle, 4, "拒绝未入池——上限未被突破");
+        assert_eq!(
+            pool.stats().total_idle,
+            4,
+            "rejected offer did not enter the pool — cap held"
+        );
     }
 
-    /// 实际省建连成本：热请求 Hit 免完整建连（uses 计数），独占取后
-    /// 再来是 Miss（走冷路径）；取用后归还可再复用
+    /// Cost is actually saved: a hot Hit skips full establishment (uses counter); after an
+    /// exclusive take the next acquire is a Miss (cold path); returning after acquire allows reuse
+    /// again
     #[test]
     fn acquire_hit_avoids_reconnect_and_release_reuses() {
         let mut pool = pool();
         let conn_id = pool
             .offer("node-a", ep("10.0.0.1"), TransportReuse::TlsResumption, T0)
-            .expect("入池");
+            .expect("pooled");
 
-        // 第一次取：命中（免完整握手——TLS ticket 恢复）
+        // First acquire: hit (skips the full handshake — TLS ticket resumption)
         let Acquire::Hit { conn } = pool.acquire("node-a", None, T0 + 1_000) else {
-            panic!("应命中");
+            panic!("should hit");
         };
         assert_eq!(conn.conn_id, conn_id);
-        assert_eq!(conn.uses, 2, "命中即第二次服务（首次为建立）");
+        assert_eq!(
+            conn.uses, 2,
+            "a hit is the second service (first was establishment)"
+        );
         assert_eq!(conn.last_used_ms, T0 + 1_000);
 
-        // 池空：第二次取是 Miss（冷路径拨号）
+        // Pool empty: the second acquire is a Miss (cold-path dial)
         assert_eq!(pool.acquire("node-a", None, T0), Acquire::Miss);
         let stats = pool.stats();
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 1);
 
-        // 归还回池：LIFO 取最近用的，再命中
-        pool.release(conn, T0 + 2_000).expect("回池");
+        // Returned to pool: LIFO takes the most recently used, hit again
+        pool.release(conn, T0 + 2_000).expect("returned");
         let Acquire::Hit { conn } = pool.acquire("node-a", Some(&ep("10.0.0.1")), T0 + 3_000)
         else {
-            panic!("归还后应再命中");
+            panic!("should hit again after return");
         };
-        assert_eq!(conn.uses, 3, "同一连接第三次服务——建连成本被摊薄");
+        assert_eq!(
+            conn.uses, 3,
+            "same connection serves a third time — cost amortized"
+        );
         assert_eq!(pool.stats().hits, 2);
     }
 
-    /// 多路复用只在声明 Multiplexed 的连接上发生：TlsResumption 永远
-    /// 独占 Hit；Multiplexed 未满流 Share 留池、满流转 Hit；流结束
-    /// release_stream 归还流数
+    /// Multiplexing only happens on connections declaring Multiplexed: TlsResumption is always an
+    /// exclusive Hit; Multiplexed shares while below the stream cap, converts to Hit at the cap;
+    /// release_stream returns stream count when a stream ends
     #[test]
     fn multiplex_only_for_declared_support() {
         let mut pool = pool();
         pool.offer("node-a", ep("10.0.0.1"), TransportReuse::TlsResumption, T0)
-            .expect("入池");
+            .expect("pooled");
         pool.offer("node-b", ep("10.1.0.1"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
 
-        // TLS 恢复连接：独占取（离池），绝不 Share
+        // TLS resumption connection: exclusive take (leaves the pool), never Share
         let Acquire::Hit { conn } = pool.acquire("node-a", None, T0) else {
-            panic!("TLS 连接应独占命中");
+            panic!("TLS connection should be an exclusive hit");
         };
         assert_eq!(conn.reuse, TransportReuse::TlsResumption);
 
-        // 多路复用连接：Share 留池，流数累加至上限
+        // Multiplexed connection: Share stays in pool, stream count accumulates up to the cap
         let Acquire::Share { conn_id, streams } = pool.acquire("node-b", None, T0) else {
-            panic!("复用连接应共享");
+            panic!("multiplexed connection should share");
         };
         assert_eq!(streams, 1);
         let Acquire::Share { streams, .. } = pool.acquire("node-b", None, T0) else {
-            panic!("第二条流应共享");
+            panic!("second stream should share");
         };
         assert_eq!(streams, 2);
         let Acquire::Share { streams, .. } = pool.acquire("node-b", None, T0) else {
-            panic!("第三条流应共享");
+            panic!("third stream should share");
         };
         assert_eq!(streams, 3);
 
-        // 流满（max_streams_per_conn = 3）：转独占 Hit 整连取出
+        // Streams full (max_streams_per_conn = 3): converts to an exclusive Hit taking the whole
+        // connection
         let Acquire::Hit { conn } = pool.acquire("node-b", None, T0) else {
-            panic!("流满应整连取出");
+            panic!("full streams should take the whole connection");
         };
         assert_eq!(conn.reuse, TransportReuse::Multiplexed);
         assert_eq!(conn.streams_in_flight, 3);
         assert_eq!(conn.conn_id, conn_id);
         assert_eq!(pool.stats().total_idle, 0);
 
-        // 流结束逐条归还（连接已离池 → 未知 conn_id 返回 None）
+        // Streams returned one by one (connection left the pool -> unknown conn_id returns None)
         assert_eq!(pool.release_stream(conn_id, T0), None);
 
-        // 新一条 Multiplexed 连接入池后流归还路径生效
+        // After a new Multiplexed connection is pooled, the stream-return path works
         let id2 = pool
             .offer("node-b", ep("10.1.0.2"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
         let Acquire::Share { .. } = pool.acquire("node-b", None, T0) else {
-            panic!("应共享");
+            panic!("should share");
         };
         assert_eq!(
             pool.release_stream(id2, T0 + 100),
             Some(0),
-            "流结束流数归零，连接留池"
+            "stream end zeroes the stream count, connection stays pooled"
         );
-        assert_eq!(pool.stats().total_idle, 1, "连接未离池");
+        assert_eq!(pool.stats().total_idle, 1, "connection stayed in the pool");
         assert_eq!(pool.stats().shares, 4);
     }
 
-    /// None 类连接任何路径都拒（offer 与 release）——不为不支持协议
-    /// 伪造池化
+    /// The None class is rejected on every path (offer and release) — no fabricated pooling for
+    /// unsupported protocols
     #[test]
     fn unsupported_reuse_never_pooled() {
         let mut pool = pool();
         let err = pool
             .offer("node-a", ep("10.0.0.1"), TransportReuse::None, T0)
-            .expect_err("None 类应拒入池");
+            .expect_err("None class must be rejected on offer");
         assert_eq!(err.code(), CODE_POOL_UNSUPPORTED);
         assert_eq!(pool.stats().offers_rejected, 1);
         assert_eq!(
             pool.acquire("node-a", None, T0),
             Acquire::Miss,
-            "池空走冷路径"
+            "empty pool goes through the cold path"
         );
 
-        // release 侧双保险：手工构造 None 条目也进不来
+        // Release-side double guard: a handcrafted None entry cannot enter either
         let rogue = PooledConn {
             conn_id: 999,
             node: "node-a".into(),
@@ -734,23 +770,29 @@ mod tests {
             uses: 1,
             streams_in_flight: 0,
         };
-        let err = pool.release(rogue, T0).expect_err("None 类归还应拒");
+        let err = pool
+            .release(rogue, T0)
+            .expect_err("None class must be rejected on return");
         assert_eq!(err.code(), CODE_POOL_UNSUPPORTED);
         assert_eq!(pool.stats().total_idle, 0);
     }
 
-    /// TTL 回收：到点驱逐交调用方关闭，TTL 内不误杀；驱逐后 acquire 是冷
+    /// TTL recycle: expiry evicts and hands to the caller to close; within TTL nothing is wrongly
+    /// killed; after eviction acquire is cold
     #[test]
     fn ttl_recycle_evicts_only_expired() {
         let mut pool = pool();
         pool.offer("node-a", ep("10.0.0.1"), TransportReuse::TlsResumption, T0)
-            .expect("入池");
+            .expect("pooled");
 
-        // TTL 内：不回收
-        assert!(pool.recycle(T0 + TTL).is_empty(), "TTL 边界内不误杀");
+        // Within TTL: no recycling
+        assert!(
+            pool.recycle(T0 + TTL).is_empty(),
+            "nothing evicted within the TTL boundary"
+        );
         assert_eq!(pool.stats().total_idle, 1);
 
-        // 超点：驱逐且原因可解释
+        // Past expiry: evicted with an explainable reason
         let evicted = pool.recycle(T0 + TTL + 1_000);
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].reason, EvictionReason::IdleTtl);
@@ -761,20 +803,21 @@ mod tests {
         assert_eq!(
             pool.acquire("node-a", None, T0 + TTL + 2_000),
             Acquire::Miss,
-            "驱逐后是冷路径"
+            "after eviction the path is cold"
         );
     }
 
-    /// 节点驱逐与 RIL-023 端点删除接线：只清该节点，其它节点不动
+    /// Node eviction wired to RIL-023 endpoint deletion: only that node is cleared, others
+    /// untouched
     #[test]
     fn evict_node_wires_catalog_deletion() {
         let mut pool = pool();
         pool.offer("node-a", ep("10.0.0.1"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
         pool.offer("node-a", ep("10.0.0.2"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
         pool.offer("node-b", ep("10.1.0.1"), TransportReuse::Multiplexed, T0)
-            .expect("入池");
+            .expect("pooled");
 
         let evicted = pool.evict_node("node-a");
         assert_eq!(evicted.len(), 2);
@@ -783,16 +826,17 @@ mod tests {
             .all(|r| r.reason == EvictionReason::NodeRemoved && r.conn.node == "node-a"));
         assert_eq!(pool.stats().total_idle, 1);
         assert_eq!(pool.stats().evictions, 2);
-        // node-b 不受波及
+        // node-b unaffected
         assert!(matches!(
             pool.acquire("node-b", None, T0),
             Acquire::Share { .. }
         ));
-        // 不存在的节点：空
+        // Nonexistent node: empty
         assert!(pool.evict_node("node-x").is_empty());
     }
 
-    /// 池参数非法拒绝（零上限 / 零 TTL / 节点上限超全池 / 零流上限）
+    /// Invalid pool parameters rejected (zero caps / zero TTL / per-node cap exceeding whole-pool /
+    /// zero stream cap)
     #[test]
     fn invalid_limits_rejected() {
         for bad in [
@@ -810,7 +854,7 @@ mod tests {
             },
             PoolLimits {
                 max_idle_total: 4,
-                max_idle_per_node: 8, // 节点上限 > 全池上限
+                max_idle_per_node: 8, // per-node cap > whole-pool cap
                 idle_ttl_ms: 1_000,
                 max_streams_per_conn: 1,
             },
@@ -827,7 +871,7 @@ mod tests {
                 max_streams_per_conn: 0,
             },
         ] {
-            let err = ConnPool::new(bad).expect_err("非法参数应拒");
+            let err = ConnPool::new(bad).expect_err("invalid params must be rejected");
             assert_eq!(err.code(), CODE_POOL_LIMITS_INVALID);
         }
     }

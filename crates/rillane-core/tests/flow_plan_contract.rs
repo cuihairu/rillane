@@ -100,7 +100,7 @@ fn execution_result_never_rewrites_rule_result() {
             assert_eq!((endpoint.host.as_str(), endpoint.port), ("10.0.0.1", 443));
             assert_eq!(via_chain, &["node-x"]);
         }
-        other => panic!("应为 Dialed，实际 {other:?}"),
+        other => panic!("expected Dialed, got {other:?}"),
     }
     assert!(matches!(
         plan.decision().path,

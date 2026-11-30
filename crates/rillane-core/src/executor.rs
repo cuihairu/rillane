@@ -1,21 +1,25 @@
-//! 会话执行器（RIL-022）：把「计划」变成「已建立会话」的唯一入口。
-//! 出口契约（[`crate::outbound`]）一次尝试不回退——回退编排归本模块：
-//! 计划节点 → 目录声明的回退序列（声明序、有界、去重），逐候选
-//! **先静态校验端点与能力再拨号**（预测证据），失败逐次记录对账。
+//! Session executor (RIL-022): the single entry point that turns a "plan" into an "established session".
+//! The outbound contract ([`crate::outbound`]) does not fall back within one attempt — fallback
+//! orchestration lives here: planned node -> catalog-declared fallback sequence (declaration order,
+//! bounded, deduplicated), with each candidate **statically validated for endpoint and capability
+//! before dialing** (predictive evidence), and every failure recorded for reconciliation.
 //!
-//! 会话绑定不变量（验收口径）：
-//! - 旧 TCP/UDP **不随质量逐包换出口**——一次执行一次建立；已绑定会话
-//!   的端点与代际在台账中不可变（无改道 API，结构上排除逐包换出口）；
-//! - 新流采用**新代际**——拨号上下文的代际强制等于计划代际（计划在
-//!   建计划时刻取当下代际，RIL-006）；错配按稳定码拒绝，不静默改写
-//!   （出口配置与计划必须同代）；
-//! - **计划与实际端点分别可见**——规则结果冻结在决策快照（计划节点），
-//!   执行结果记录拨号返回的实际端点（可与目录端点不同：DNS 解析、
-//!   服务端重定向），二者不合并。
+//! Session binding invariants (acceptance criteria):
+//! - Existing TCP/UDP sessions **do not switch egress per packet as quality changes** — one
+//!   execution establishes one session; the endpoint and generation of a bound session are
+//!   immutable in the ledger (no reroute API, structurally ruling out per-packet egress swaps);
+//! - New flows adopt the **new generation** — the dial context generation is forced to equal the
+//!   plan generation (the plan captures the current generation when created, RIL-006); a mismatch
+//!   is rejected with a stable code, never silently rewritten (outbound config and plan must share
+//!   a generation);
+//! - **Planned and actual endpoints are visible separately** — the rule result is frozen in the
+//!   decision snapshot (planned node), while the execution result records the actual endpoint
+//!   returned by dialing (which may differ from the catalog endpoint: DNS resolution, server
+//!   redirect); the two are never merged.
 //!
-//! 接线边界：runtime 拨号侧把本执行器接到 TUN/UDP 会话建立点；fake-ip
-//! `pin`/`release` 的调用点接线（RIL-020 边界）与代际发布位读数同归
-//! runtime 接线面。
+//! Wiring boundary: the runtime dial side connects this executor to the TUN/UDP session
+//! establishment points; the fake-ip `pin`/`release` call-site wiring (RIL-020 boundary) and
+//! generation publication reads likewise belong to the runtime wiring surface.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,63 +31,69 @@ use crate::outbound::{
 };
 use crate::plan::{EndpointRef, GenerationRef, RoutePlan, SessionPin};
 
-/// 稳定原因码：代际中无此节点的拨号端点（目录缺席——不臆造端点）
+/// Stable reason code: no dial endpoint for this node in the generation (catalog absent — no
+/// invented endpoints)
 pub const CODE_NODE_UNKNOWN: &str = "plan_exec.node_unknown";
-/// 稳定原因码：目录给出的端点畸形（空 host）
+/// Stable reason code: endpoint from the catalog is malformed (empty host)
 pub const CODE_ENDPOINT_INVALID: &str = "plan_exec.endpoint_invalid";
-/// 稳定原因码：拨号上下文与计划代际不一致（建立前拒绝）
+/// Stable reason code: dial context generation differs from the plan (rejected before establish)
 pub const CODE_GENERATION_MISMATCH: &str = "plan_exec.generation_mismatch";
 
-/// 允许回退目录（声明序）：执行器**只**拨目录给出的候选——计划节点
-/// 优先，随后按声明序回退；内核不自造回退，也不对失败候选无限重试。
+/// Allowed fallback catalog (declaration order): the executor **only** dials candidates given by
+/// the catalog — planned node first, then fallbacks in declaration order; the kernel invents no
+/// fallbacks and does not retry failed candidates indefinitely.
 pub trait FallbackCatalog: Send + Sync {
-    /// 节点在指定代际的拨号端点；None = 该代际无此节点（跳过，不拨）
+    /// Dial endpoint of the node in the given generation; None = node absent in that generation
+    /// (skipped, not dialed)
     fn endpoint(&self, generation: &GenerationRef, node: &str) -> Option<EndpointRef>;
 
-    /// 计划节点的允许回退序列（声明序；不含计划节点自身，重复项由
-    /// 执行器去重）
+    /// Allowed fallback sequence for the planned node (declaration order; excludes the planned
+    /// node itself, duplicates removed by the executor)
     fn fallbacks(&self, generation: &GenerationRef, node: &str) -> Vec<String>;
 }
 
-/// 一次候选尝试的结果（诊断对账：每次尝试要么可指出跳过原因，
-/// 要么可指出失败阶段与证据类型）
+/// Result of one candidate attempt (diagnostic reconciliation: each attempt either names a skip
+/// reason or names the failure stage and evidence kind)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptOutcome {
-    /// 静态校验不通过，未发起拨号（预测证据：能力表/目录缺席）
+    /// Static validation failed, no dial attempted (predictive evidence: capability table /
+    /// catalog absence)
     Skipped {
-        /// 稳定原因码
+        /// Stable reason code
         code: &'static str,
-        /// 人读原因
+        /// Human-readable reason
         detail: String,
     },
-    /// 已拨号但失败（观测证据）
+    /// Dialed but failed (observed evidence)
     Failed {
-        /// 失败阶段（`dial`/`transport`/`handshake`/`pool`）
+        /// Failure stage (`dial`/`transport`/`handshake`/`pool`)
         stage: &'static str,
-        /// 稳定原因码
+        /// Stable reason code
         code: &'static str,
-        /// 证据类型机器口径
+        /// Machine-readable evidence kind
         evidence: &'static str,
     },
-    /// 建立成功
+    /// Established successfully
     Dialed,
 }
 
-/// 一次候选尝试的记录
+/// Record of one candidate attempt
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptRecord {
-    /// 尝试序号（候选在候选序列中的位置）
+    /// Attempt ordinal (position of the candidate in the candidate sequence)
     pub attempt_id: u32,
-    /// 候选节点名
+    /// Candidate node name
     pub node: String,
-    /// 候选拨号端点（目录缺席时为空端点：对账可见「为何没拨」）
+    /// Candidate dial endpoint (empty endpoint when the catalog is absent: reconciliation shows
+    /// "why no dial happened")
     pub endpoint: EndpointRef,
-    /// 结果
+    /// Outcome
     pub outcome: AttemptOutcome,
 }
 
-/// 已建立的会话：钉（代际 + 出口）与实际端点在此冻结——后续质量
-/// 变化不改写本结构（无改写入口，验收「旧流不换出口」的结构半边）。
+/// Established session: pin (generation + egress) and actual endpoint are frozen here — later
+/// quality changes do not rewrite this structure (no rewrite entry point — the structural half of
+/// the "existing flows do not switch egress" acceptance criterion).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EstablishedSession {
     pin: SessionPin,
@@ -92,7 +102,8 @@ pub struct EstablishedSession {
 }
 
 impl EstablishedSession {
-    /// 测试装配入口（crate 内可见；生产路径唯一入口是执行器建立收尾）
+    /// Test assembly entry point (crate-visible; the only production entry point is the executor
+    /// establishment finalization)
     #[cfg(test)]
     pub(crate) fn assemble(
         pin: SessionPin,
@@ -106,31 +117,33 @@ impl EstablishedSession {
         }
     }
 
-    /// 会话钉（代际取自计划）
+    /// Session pin (generation taken from the plan)
     pub fn pin(&self) -> &SessionPin {
         &self.pin
     }
 
-    /// 实际端点（拨号返回，可与计划节点目录端点不同）
+    /// Actual endpoint (returned by dialing; may differ from the planned node's catalog endpoint)
     pub fn endpoint(&self) -> &EndpointRef {
         &self.endpoint
     }
 
-    /// 全部尝试记录
+    /// All attempt records
     pub fn attempts(&self) -> &[AttemptRecord] {
         &self.attempts
     }
 }
 
-/// 执行失败（计划节点 + 全部允许回退耗尽 / 调用方取消 / 上下文错配）。
-/// 不回写规则结果——失败留在执行侧（[`RoutePlan::record_failed`] 已记录）。
+/// Establishment failure (planned node + all allowed fallbacks exhausted / caller cancelled /
+/// context mismatch). Does not write back the rule result — the failure stays on the execution
+/// side ([`RoutePlan::record_failed`] already records it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanExecError {
-    /// 调用方取消/截止——回退立即停止（不给已放弃的会话继续拨号）
+    /// Caller cancelled/deadline — fallback stops immediately (no more dialing for an abandoned
+    /// session)
     Cancelled { attempts: Vec<AttemptRecord> },
-    /// 全部候选耗尽（含零候选：计划路径无可执行节点）
+    /// All candidates exhausted (including zero candidates: plan path has no executable node)
     Exhausted { attempts: Vec<AttemptRecord> },
-    /// 拨号上下文代际与计划代际不一致（建立前拒绝，零拨号）
+    /// Dial context generation differs from the plan (rejected before establish, zero dials)
     GenerationMismatch {
         plan_generation: String,
         context_generation: String,
@@ -138,7 +151,7 @@ pub enum PlanExecError {
 }
 
 impl PlanExecError {
-    /// 稳定原因码
+    /// Stable reason code
     pub fn code(&self) -> &'static str {
         match self {
             PlanExecError::Cancelled { .. } => CODE_OPEN_CANCELLED,
@@ -147,7 +160,7 @@ impl PlanExecError {
         }
     }
 
-    /// 尝试记录（诊断对账）
+    /// Attempt records (diagnostic reconciliation)
     pub fn attempts(&self) -> &[AttemptRecord] {
         match self {
             PlanExecError::Cancelled { attempts } | PlanExecError::Exhausted { attempts } => {
@@ -182,54 +195,58 @@ impl fmt::Display for PlanExecError {
 
 impl std::error::Error for PlanExecError {}
 
-/// 建立失败（RIL-098 会话接线面）：计划层错误 + 最近一次真实拨号错误。
-/// `last_open_error` 供入口协议错误映射**原样透传**稳定码/阶段/证据
-/// （未发生拨号时为 None——静态跳过、代际错配、建立期取消）。
+/// Establishment failure (RIL-098 session wiring surface): plan-layer error plus the most recent
+/// real dial error. `last_open_error` lets the entry protocol error mapping pass through the
+/// stable code / stage / evidence **verbatim** (None when no dial occurred — static skip,
+/// generation mismatch, cancellation during establishment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelFailure {
-    /// 计划执行错误（稳定码/尝试对账）
+    /// Plan execution error (stable code / attempt reconciliation)
     pub plan: PlanExecError,
-    /// 最近一次真实拨号错误
+    /// Most recent real dial error
     pub last_open_error: Option<OpenError>,
 }
 
 impl ChannelFailure {
-    /// 稳定原因码（计划层口径）
+    /// Stable reason code (plan-layer view)
     pub fn code(&self) -> &'static str {
         self.plan.code()
     }
 
-    /// 尝试记录（诊断对账）
+    /// Attempt records (diagnostic reconciliation)
     pub fn attempts(&self) -> &[AttemptRecord] {
         self.plan.attempts()
     }
 }
 
-/// 已建立的流通道（RIL-098）：会话对账 + 协议包装 IO 配对交付——
-/// 通道所有权随本结构走，转发面由 session 模块统一接线。
+/// Established stream channel (RIL-098): session reconciliation + paired delivery of
+/// protocol-wrapped IO — channel ownership travels with this structure; the forwarding surface is
+/// wired uniformly by the session module.
 pub struct EstablishedChannel {
-    /// 已建立会话（计划节点/实际端点/尝试对账冻结）
+    /// Established session (planned node / actual endpoint / attempt reconciliation frozen)
     pub session: EstablishedSession,
-    /// 协议包装后的出口流
+    /// Protocol-wrapped outbound stream
     pub stream: OpenedStream,
 }
 
-/// 已建立的数据报关联通道（RIL-098）：会话对账 + 关联 IO 配对交付。
+/// Established datagram association channel (RIL-098): session reconciliation + paired delivery
+/// of association IO.
 pub struct EstablishedAssociationChannel {
-    /// 已建立会话
+    /// Established session
     pub session: EstablishedSession,
-    /// 协议包装后的数据报关联
+    /// Protocol-wrapped datagram association
     pub association: OpenedAssociation,
 }
 
-/// 候选：节点名 + 目录端点（None = 代际中无此节点，尝试层显式跳过）
+/// Candidate: node name + catalog endpoint (None = node absent in the generation, explicitly
+/// skipped at the attempt layer)
 struct Candidate {
     node: String,
     endpoint: Option<EndpointRef>,
 }
 
 impl Candidate {
-    /// 端点缺口（None = 可拨）：目录缺席 / 畸形端点（空 host）
+    /// Endpoint gap (None = dialable): catalog absence / malformed endpoint (empty host)
     fn gap(&self) -> Option<(&'static str, String)> {
         match &self.endpoint {
             None => Some((
@@ -244,7 +261,7 @@ impl Candidate {
         }
     }
 
-    /// 对账记录用的端点（缺席时为空端点占位）
+    /// Endpoint for the reconciliation record (empty-endpoint placeholder when absent)
     fn record_endpoint(&self) -> EndpointRef {
         self.endpoint
             .clone()
@@ -252,7 +269,8 @@ impl Candidate {
     }
 }
 
-/// 会话执行器：按计划编排「校验 → 拨号 → 回退」，产出已建立会话。
+/// Session executor: orchestrates "validate -> dial -> fall back" per the plan and yields an
+/// established session.
 #[derive(Clone)]
 pub struct SessionExecutor {
     catalog: Arc<dyn FallbackCatalog>,
@@ -265,16 +283,17 @@ impl fmt::Debug for SessionExecutor {
 }
 
 impl SessionExecutor {
-    /// 构造执行器（目录声明候选与端点）
+    /// Construct the executor (catalog-declared candidates and endpoints)
     pub fn new(catalog: Arc<dyn FallbackCatalog>) -> Self {
         Self { catalog }
     }
 
-    /// 建立 TCP 字节流会话（一次调用 = 一次会话建立；已建立的会话
-    /// 由调用方绑定台账，本方法不再触碰）。
+    /// Establish a TCP byte-stream session (one call = one establishment; a bound session is
+    /// bound to the ledger by the caller, this method no longer touches it).
     ///
-    /// `base_ctx` 的代际必须与计划一致（新流在计划时刻取当下代际；
-    /// 出口配置与计划同代是回退编排的前提）。
+    /// `base_ctx`'s generation must match the plan (a new flow takes the current generation at
+    /// plan time; outbound config sharing the plan's generation is the precondition of fallback
+    /// orchestration).
     pub async fn open_stream(
         &self,
         plan: &mut RoutePlan,
@@ -289,11 +308,12 @@ impl SessionExecutor {
             .session)
     }
 
-    /// 建立流通道并**配对交付**协议包装 IO（RIL-098 会话接线面）。
-    /// 选路与回退编排与 [`SessionExecutor::open_stream`] 完全同源——
-    /// 只有一条候选序列实现；差别仅在成功时保留 [`OpenedStream`]
-    /// （旧方法不保留，转发面无法接线）并在失败时携带最近一次真实
-    /// 拨号错误（供入口协议错误原样映射）。
+    /// Establish a stream channel and **deliver paired** protocol-wrapped IO (RIL-098 session
+    /// wiring surface). Route selection and fallback orchestration share exactly the same source
+    /// as [`SessionExecutor::open_stream`] — one candidate-sequence implementation; the only
+    /// differences are retaining [`OpenedStream`] on success (the old method discards it, leaving
+    /// the forwarding surface unable to wire up) and carrying the most recent real dial error on
+    /// failure (for verbatim mapping by the entry protocol).
     pub async fn open_stream_channel(
         &self,
         plan: &mut RoutePlan,
@@ -309,7 +329,8 @@ impl SessionExecutor {
         let mut attempts = Vec::new();
         let mut last_open_error = None;
         for (index, candidate) in self.candidates(plan).into_iter().enumerate() {
-            // 静态校验先于拨号：端点缺口 / 能力缺口都按预测证据跳过
+            // Static validation before dialing: endpoint gaps and capability gaps are both skipped
+            // as predictive evidence
             let outcome = if let Some((code, detail)) = candidate.gap() {
                 AttemptOutcome::Skipped { code, detail }
             } else if let Some(detail) = stream_capability_gap(&outbound) {
@@ -327,7 +348,10 @@ impl SessionExecutor {
             } else {
                 let ctx = dial_context(&base_ctx, index);
                 match outbound
-                    .open_stream(candidate.endpoint.as_ref().expect("gap 已排除"), &ctx)
+                    .open_stream(
+                        candidate.endpoint.as_ref().expect("gap already ruled out"),
+                        &ctx,
+                    )
                     .await
                 {
                     Ok(opened) => {
@@ -367,7 +391,8 @@ impl SessionExecutor {
         })
     }
 
-    /// 建立 UDP 数据报关联（与字节流同一编排纪律；能力校验按数据报面）。
+    /// Establish a UDP datagram association (same orchestration discipline as byte streams;
+    /// capability validation uses the datagram surface).
     pub async fn open_association(
         &self,
         plan: &mut RoutePlan,
@@ -383,10 +408,10 @@ impl SessionExecutor {
             .session)
     }
 
-    /// 建立数据报关联通道并**配对交付**关联 IO（RIL-098 会话接线面）。
-    /// 选路与回退编排与 [`SessionExecutor::open_association`] 完全同源；
-    /// 差别仅在成功时保留 [`OpenedAssociation`] 并在失败时携带最近一次
-    /// 真实拨号错误。
+    /// Establish a datagram association channel and **deliver paired** association IO (RIL-098
+    /// session wiring surface). Route selection and fallback orchestration share exactly the same
+    /// source as [`SessionExecutor::open_association`]; the only differences are retaining
+    /// [`OpenedAssociation`] on success and carrying the most recent real dial error on failure.
     pub async fn open_association_channel(
         &self,
         plan: &mut RoutePlan,
@@ -457,8 +482,8 @@ impl SessionExecutor {
         })
     }
 
-    /// 候选序列：计划节点优先，随后目录声明的回退（声明序、去重、
-    /// 有界——不因失败追加新候选）
+    /// Candidate sequence: planned node first, then catalog-declared fallbacks (declaration order,
+    /// deduplicated, bounded — no new candidates appended due to failures)
     fn candidates(&self, plan: &RoutePlan) -> Vec<Candidate> {
         let planned = planned_node(plan);
         if planned.is_empty() {
@@ -480,8 +505,9 @@ impl SessionExecutor {
     }
 }
 
-/// 计划的目标节点：Direct 取节点；ThroughGroup 取选中成员；Chain 取尾跳
-/// （尾跳即 final_node 语义，与 [`crate::RouteDecision::final_node`] 一致）
+/// Planned target node: Direct takes the node; ThroughGroup takes the selected member; Chain
+/// takes the tail hop (the tail hop carries final_node semantics, consistent with
+/// [`crate::RouteDecision::final_node`])
 fn planned_node(plan: &RoutePlan) -> String {
     match &plan.decision().path {
         crate::RoutePath::Direct { node } => node.clone(),
@@ -492,8 +518,8 @@ fn planned_node(plan: &RoutePlan) -> String {
     }
 }
 
-/// 经过链路（`record_dialed` 的 via_chain）：Direct 空；ThroughGroup 取
-/// 中间节点；Chain 取尾跳前的全部跳
+/// Traversal chain (the `record_dialed` via_chain): Direct is empty; ThroughGroup takes the
+/// intermediate nodes; Chain takes all hops before the tail hop
 fn via_chain(plan: &RoutePlan) -> Vec<String> {
     match &plan.decision().path {
         crate::RoutePath::Direct { .. } => Vec::new(),
@@ -507,7 +533,8 @@ fn via_chain(plan: &RoutePlan) -> Vec<String> {
     }
 }
 
-/// 上下文与计划的代际一致性（建立前拒绝，不静默改写）
+/// Context-to-plan generation consistency (rejected before establishment, never silently
+/// rewritten)
 fn check_generation(plan: &RoutePlan, ctx: &OpenContext) -> Result<(), PlanExecError> {
     if ctx.generation.as_str() != plan.generation().as_str() {
         return Err(PlanExecError::GenerationMismatch {
@@ -518,7 +545,7 @@ fn check_generation(plan: &RoutePlan, ctx: &OpenContext) -> Result<(), PlanExecE
     Ok(())
 }
 
-/// 字节流面能力缺口（None = 可拨）
+/// Byte-stream capability gap (None = dialable)
 fn stream_capability_gap(outbound: &Arc<dyn StreamOutbound>) -> Option<String> {
     let caps = outbound.capabilities();
     if !caps.stream {
@@ -527,9 +554,10 @@ fn stream_capability_gap(outbound: &Arc<dyn StreamOutbound>) -> Option<String> {
     None
 }
 
-/// 数据报面能力缺口（None = 可拨）：无数据报能力，或声明仅固定目标
-/// 却被要求绑定非空多目标集合（具体多目标需求，静态拒绝；空集合 =
-/// 实现自行准入，放行由出口终审）
+/// Datagram capability gap (None = dialable): no datagram capability, or a fixed-target-only
+/// declaration that is required to bind a non-empty multi-target set (a specific multi-target
+/// need, rejected statically; an empty set = self-declared admission, pass-through judged by the
+/// outbound)
 fn datagram_capability_gap(
     outbound: &Arc<dyn DatagramOutbound>,
     binding: &TargetBinding,
@@ -555,7 +583,7 @@ fn datagram_capability_gap(
     None
 }
 
-/// 观测失败 → 尝试结果
+/// Observed failure -> attempt outcome
 fn failed_outcome(err: &crate::outbound::OpenError) -> AttemptOutcome {
     AttemptOutcome::Failed {
         stage: err.stage.as_str(),
@@ -564,14 +592,15 @@ fn failed_outcome(err: &crate::outbound::OpenError) -> AttemptOutcome {
     }
 }
 
-/// 单次尝试的拨号上下文（同会话身份，序号递增供诊断对账）
+/// Dial context for a single attempt (same session identity, increasing ordinal for diagnostic
+/// reconciliation)
 fn dial_context(base: &OpenContext, index: usize) -> OpenContext {
     let mut ctx = base.clone();
     ctx.attempt_id = index as u32;
     ctx
 }
 
-/// 对账记录
+/// Reconciliation record
 fn record(index: usize, candidate: &Candidate, outcome: AttemptOutcome) -> AttemptRecord {
     AttemptRecord {
         attempt_id: index as u32,
@@ -581,7 +610,8 @@ fn record(index: usize, candidate: &Candidate, outcome: AttemptOutcome) -> Attem
     }
 }
 
-/// 建立成功收尾：写执行结果（计划/实际分别可见）+ 派生会话钉
+/// Establishment finalization: write the execution result (planned/actual visible separately) and
+/// derive the session pin
 fn finish(
     plan: &mut RoutePlan,
     index: usize,
@@ -604,7 +634,7 @@ fn finish(
     }
 }
 
-/// 台账条目（绑定即冻结：pin 与实际端点只读，无改写入口）
+/// Ledger entry (frozen on bind: pin and actual endpoint are read-only, no rewrite entry point)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerEntry {
     pin: SessionPin,
@@ -613,34 +643,36 @@ pub struct LedgerEntry {
 }
 
 impl LedgerEntry {
-    /// 会话钉（代际 + 出口）
+    /// Session pin (generation + egress)
     pub fn pin(&self) -> &SessionPin {
         &self.pin
     }
 
-    /// 实际端点
+    /// Actual endpoint
     pub fn endpoint(&self) -> &EndpointRef {
         &self.endpoint
     }
 
-    /// 建立时刻（毫秒，调用方时钟）
+    /// Establishment time (milliseconds, caller's clock)
     pub fn established_ms(&self) -> u64 {
         self.established_ms
     }
 }
 
-/// 已建立会话台账：会话身份 → 冻结的钉与端点。**无改道/改写端点
-/// API**——质量探针、代际发布都不经由台账触碰存量会话（验收「旧
-/// TCP/UDP 不随质量逐包换出口」的结构半边）；同身份重bind = 重连
-/// 语义（整条替换，不部分改写）。台账归会话管理面独占持有（`&mut`
-/// 入口），共享并发面由上层封装。
+/// Established-session ledger: session identity -> frozen pin and endpoint. **No reroute / endpoint
+/// rewrite API** — quality probes and generation publication never touch existing sessions via
+/// the ledger (the structural half of the "existing TCP/UDP sessions do not switch egress per
+/// packet" acceptance criterion); rebinding the same identity = reconnect semantics (whole-entry
+/// replacement, no partial rewrite). The ledger is held exclusively by the session management
+/// surface (`&mut` entry points); shared concurrent access is wrapped by upper layers.
 #[derive(Debug, Default)]
 pub struct SessionLedger {
     sessions: HashMap<String, LedgerEntry>,
 }
 
 impl SessionLedger {
-    /// 绑定已建立会话（同身份重bind = 重连：整条替换）
+    /// Bind an established session (rebinding the same identity = reconnect: whole-entry
+    /// replacement)
     pub fn bind(
         &mut self,
         session_id: impl Into<String>,
@@ -657,27 +689,28 @@ impl SessionLedger {
         );
     }
 
-    /// 查询绑定（克隆快照——条目不可变，克隆即守恒）
+    /// Look up a binding (cloned snapshot — entries are immutable, cloning preserves them)
     pub fn entry(&self, session_id: &str) -> Option<LedgerEntry> {
         self.sessions.get(session_id).cloned()
     }
 
-    /// 解绑（流结束/撤销）
+    /// Unbind (stream ended / revoked)
     pub fn unbind(&mut self, session_id: &str) -> Option<LedgerEntry> {
         self.sessions.remove(session_id)
     }
 
-    /// 全部会话身份（遍历用；快照语义，遍历期间不受并发影响）
+    /// All session identities (for iteration; snapshot semantics, unaffected by concurrency during
+    /// traversal)
     pub fn session_ids(&self) -> Vec<String> {
         self.sessions.keys().cloned().collect()
     }
 
-    /// 当前绑定数
+    /// Current number of bindings
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
 
-    /// 是否为空
+    /// Whether empty
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }
@@ -692,15 +725,16 @@ mod tests {
     use std::sync::Mutex;
 
     fn generation(id: &str) -> GenerationRef {
-        GenerationRef::new(id).expect("非空代际")
+        GenerationRef::new(id).expect("non-empty generation")
     }
 
     fn plan_for(node: &str, gen: &GenerationRef) -> RoutePlan {
         RoutePlan::from_decision(&RouteDecision::direct(node.to_string()), gen.clone())
-            .expect("合法计划")
+            .expect("valid plan")
     }
 
-    /// 测试目录：端点表 + 回退表（Mutex 可变，模拟质量/代际变化）
+    /// Test catalog: endpoint table + fallback table (Mutex for mutability, simulating
+    /// quality/generation changes)
     struct TestCatalog {
         endpoints: Mutex<HashMap<String, Option<EndpointRef>>>,
         fallbacks: Mutex<HashMap<String, Vec<String>>>,
@@ -762,7 +796,8 @@ mod tests {
         }
     }
 
-    /// 测试出口：按预设脚本返回成功/失败；记录每次调用的端点与上下文
+    /// Test outbound: returns success/failure per a preset script; records the endpoint and
+    /// context of every call
     #[derive(Default)]
     struct MockStreamOutbound {
         caps: Mutex<Option<crate::outbound::OutboundCapabilities>>,
@@ -837,7 +872,7 @@ mod tests {
         }
     }
 
-    /// 空字节流 IO（测试占位）
+    /// Empty byte-stream IO (test placeholder)
     struct NullIo;
 
     #[async_trait::async_trait]
@@ -855,8 +890,9 @@ mod tests {
         }
     }
 
-    /// 计划/实际端点分别可见：决策快照保留计划节点，执行结果记录
-    /// 拨号返回的实际端点（与目录端点不同），尝试对账 Dialed
+    /// Planned/actual endpoints visible separately: the decision snapshot keeps the planned node,
+    /// the execution result records the actual endpoint returned by dialing (different from the
+    /// catalog endpoint), attempt reconciliation Dialed
     #[tokio::test]
     async fn plan_and_actual_endpoint_visible_separately() {
         let catalog = Arc::new(TestCatalog::new(
@@ -864,15 +900,16 @@ mod tests {
             &[],
         ));
         let executor = SessionExecutor::new(catalog);
-        // 目录端点 node-a.example:443，出口实际落在 10.0.0.7:443（解析后）
+        // Catalog endpoint node-a.example:443; the egress actually lands on 10.0.0.7:443
+        // (post-resolution)
         let outbound = Arc::new(MockStreamOutbound::ok_node("10.0.0.7", 443));
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("context");
 
         let session = executor
             .open_stream(&mut plan, outbound, ctx, 0)
             .await
-            .expect("建立成功");
+            .expect("established");
         match plan.execution() {
             ExecutionOutcome::Dialed {
                 endpoint,
@@ -880,14 +917,14 @@ mod tests {
             } => {
                 assert_eq!(endpoint.host, "10.0.0.7");
                 assert_eq!(endpoint.port, 443);
-                assert!(via_chain.is_empty(), "直连链路为空");
+                assert!(via_chain.is_empty(), "direct chain is empty");
             }
-            other => panic!("应为 Dialed，实际 {other:?}"),
+            other => panic!("expected Dialed, got {other:?}"),
         }
-        // 计划侧（决策快照）不动
+        // Plan side (decision snapshot) untouched
         match &plan.decision().path {
             crate::RoutePath::Direct { node } => assert_eq!(node, "node-a"),
-            other => panic!("决策快照不得被执行改写 {other:?}"),
+            other => panic!("decision snapshot must not be rewritten by execution {other:?}"),
         }
         assert_eq!(session.endpoint().host, "10.0.0.7");
         assert_eq!(session.pin().egress(), "node-a");
@@ -896,8 +933,9 @@ mod tests {
         assert_eq!(session.attempts()[0].outcome, AttemptOutcome::Dialed);
     }
 
-    /// 验收「新流采用新代际」：代际翻转后新流拨号上下文携带新代际；
-    /// 已绑定台账的旧会话钉与端点原封不动（旧流不换出口，不重拨）
+    /// Acceptance of "new flows adopt the new generation": after a generation flip, a new flow's
+    /// dial context carries the new generation; the old bound session's pin and endpoint in the
+    /// ledger stay intact (old flow does not switch egress or redial)
     #[tokio::test]
     async fn new_flow_adopts_new_generation_while_old_session_sticks() {
         let catalog = Arc::new(TestCatalog::new(
@@ -906,39 +944,40 @@ mod tests {
         ));
         let executor = SessionExecutor::new(catalog.clone());
 
-        // 旧流：gen-1 建立并绑定
+        // Old flow: established and bound at gen-1
         let outbound1 = Arc::new(MockStreamOutbound::ok_node("10.0.0.1", 443));
         let mut plan1 = plan_for("node-a", &generation("gen-1"));
-        let ctx1 = OpenContext::new("s-1", generation("gen-1")).expect("上下文");
+        let ctx1 = OpenContext::new("s-1", generation("gen-1")).expect("context");
         let session1 = executor
             .open_stream(&mut plan1, outbound1.clone(), ctx1, 100)
             .await
-            .expect("旧流建立");
+            .expect("old flow established");
         let mut ledger = SessionLedger::default();
         ledger.bind("flow-1", session1, 100);
         assert_eq!(outbound1.dial_count(), 1);
 
-        // 质量探针改写目录（模拟换出口的诱因）——台账不受影响
+        // Quality probe rewrites the catalog (simulating an egress-switch trigger) — the ledger is
+        // unaffected
         catalog.set_endpoint("node-a", Some(("a2.example", 8443)));
         assert!(matches!(
-            ledger.entry("flow-1").expect("仍在台账").endpoint(),
+            ledger.entry("flow-1").expect("still in ledger").endpoint(),
             EndpointRef { host, .. } if host == "10.0.0.1"
         ));
 
-        // 新流：代际翻转到 gen-2，拨号上下文必须带新代际
+        // New flow: generation flipped to gen-2, the dial context must carry the new generation
         let outbound2 = Arc::new(MockStreamOutbound::ok_node("10.0.0.2", 443));
         let mut plan2 = plan_for("node-a", &generation("gen-2"));
-        let ctx2 = OpenContext::new("s-2", generation("gen-2")).expect("上下文");
+        let ctx2 = OpenContext::new("s-2", generation("gen-2")).expect("context");
         let session2 = executor
             .open_stream(&mut plan2, outbound2.clone(), ctx2, 200)
             .await
-            .expect("新流建立");
+            .expect("new flow established");
         assert_eq!(outbound2.dial_count(), 1);
-        assert_eq!(outbound1.dial_count(), 1, "旧流不得被重拨");
+        assert_eq!(outbound1.dial_count(), 1, "old flow must not be redialed");
         assert_eq!(outbound2.captured_generations(), vec!["gen-2".to_string()]);
         ledger.bind("flow-2", session2, 200);
 
-        // 台账：两条会话各自钉住自己的代际与实际端点
+        // Ledger: each session pins its own generation and actual endpoint
         let e1 = ledger.entry("flow-1").expect("flow-1");
         let e2 = ledger.entry("flow-2").expect("flow-2");
         assert_eq!(e1.pin().generation().as_str(), "gen-1");
@@ -947,7 +986,7 @@ mod tests {
         assert_eq!(e2.endpoint().host, "10.0.0.2");
     }
 
-    /// 代际错配（上下文 ≠ 计划）建立前拒绝，零拨号
+    /// Generation mismatch (context != plan) rejected before establishment, zero dials
     #[tokio::test]
     async fn generation_mismatch_rejected_before_dial() {
         let catalog = Arc::new(TestCatalog::new(
@@ -957,22 +996,23 @@ mod tests {
         let executor = SessionExecutor::new(catalog);
         let outbound = Arc::new(MockStreamOutbound::ok_node("10.0.0.1", 443));
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-1", generation("gen-9")).expect("上下文");
+        let ctx = OpenContext::new("s-1", generation("gen-9")).expect("context");
 
         let err = executor
             .open_stream(&mut plan, outbound.clone(), ctx, 0)
             .await
-            .expect_err("错配应拒绝");
+            .expect_err("mismatch must be rejected");
         assert_eq!(err.code(), CODE_GENERATION_MISMATCH);
-        assert_eq!(outbound.dial_count(), 0, "错配不得发起拨号");
+        assert_eq!(outbound.dial_count(), 0, "mismatch must not start dialing");
         assert!(
             matches!(plan.execution(), ExecutionOutcome::Pending),
-            "建立前拒绝不写执行结果"
+            "pre-establish rejection writes no execution result"
         );
     }
 
-    /// 目录缺席（代际无此节点）跳过不拨，顺延声明回退；目录端点与
-    /// 回退序正确传递给出口
+    /// Catalog absence (node missing in the generation) is skipped without dialing and falls
+    /// through to the declared fallback; the catalog endpoint and fallback order are passed to the
+    /// outbound correctly
     #[tokio::test]
     async fn unknown_node_skips_and_falls_to_declared_fallback() {
         let catalog = Arc::new(TestCatalog::new(
@@ -982,17 +1022,20 @@ mod tests {
         let executor = SessionExecutor::new(catalog);
         let outbound = Arc::new(MockStreamOutbound::ok_node("10.0.0.9", 443));
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("context");
 
         let session = executor
             .open_stream(&mut plan, outbound.clone(), ctx, 0)
             .await
-            .expect("回退成功");
-        assert_eq!(outbound.dial_count(), 1, "缺席候选不拨号");
+            .expect("fallback succeeded");
+        assert_eq!(outbound.dial_count(), 1, "absent candidate is not dialed");
         let calls = outbound.calls.lock().expect("calls");
         assert_eq!(calls[0].0.host, "b.example");
         assert_eq!(calls[0].0.port, 8443);
-        assert_eq!(calls[0].1.attempt_id, 1, "回退候选序号递增");
+        assert_eq!(
+            calls[0].1.attempt_id, 1,
+            "fallback candidate ordinal increments"
+        );
         drop(calls);
         let attempts = session.attempts();
         assert_eq!(attempts.len(), 2);
@@ -1008,7 +1051,8 @@ mod tests {
         assert_eq!(session.pin().egress(), "node-b");
     }
 
-    /// 回退序声明保序 + 计划节点重复项去重；前序失败后序成功
+    /// Fallback order respected + planned-node duplicates deduped; earlier failure then later
+    /// success
     #[tokio::test]
     async fn fallback_order_respected_and_planned_node_deduped() {
         let refused = OpenError::new(
@@ -1024,7 +1068,7 @@ mod tests {
                 ("node-b", Some(("b.example", 443))),
                 ("node-c", Some(("c.example", 443))),
             ],
-            // 声明序 b, a(重复计划节点，去重), c
+            // Declaration order b, a (duplicate planned node, deduped), c
             &[("node-a", vec!["node-b", "node-a", "node-c"])],
         ));
         let executor = SessionExecutor::new(catalog);
@@ -1034,14 +1078,14 @@ mod tests {
             Err(OpenError::timeout(OpenStage::Dial, "a timeout")),
         ]));
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("context");
 
         let session = executor
             .open_stream(&mut plan, outbound, ctx, 0)
             .await
-            .expect("第三候选成功");
+            .expect("third candidate succeeded");
         let attempts = session.attempts();
-        assert_eq!(attempts.len(), 3, "a 重复项应去重");
+        assert_eq!(attempts.len(), 3, "duplicate 'a' must be deduped");
         assert_eq!(attempts[0].node, "node-a");
         assert_eq!(attempts[1].node, "node-b");
         assert_eq!(attempts[2].node, "node-c");
@@ -1050,39 +1094,40 @@ mod tests {
         assert_eq!(attempts[2].outcome, AttemptOutcome::Dialed);
     }
 
-    /// 全部候选耗尽（观测失败）→ Exhausted + 执行结果 Failed（不回写
-    /// 规则结果——决策快照原封不动）
+    /// All candidates exhausted (observed failure) -> Exhausted + execution result Failed (no
+    /// write-back of the rule result — decision snapshot untouched)
     #[tokio::test]
     async fn exhausted_records_failed_without_rewriting_decision() {
         let catalog = Arc::new(TestCatalog::new(
             &[("node-a", Some(("a.example", 443)))],
             &[("node-a", vec!["node-b"])],
         ));
-        // node-b 端点缺席 → Skipped；node-a 拨号超时
+        // node-b endpoint absent -> Skipped; node-a dial times out
         let executor = SessionExecutor::new(catalog);
         let outbound = Arc::new(MockStreamOutbound::script(vec![Err(OpenError::timeout(
             OpenStage::Dial,
             "a timeout",
         ))]));
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("context");
 
         let err = executor
             .open_stream(&mut plan, outbound, ctx, 0)
             .await
-            .expect_err("全部耗尽");
+            .expect_err("all exhausted");
         assert_eq!(err.code(), "plan_exec.exhausted");
         assert_eq!(err.attempts().len(), 2);
         assert!(matches!(plan.execution(), ExecutionOutcome::Failed { .. }));
         match &plan.decision().path {
             crate::RoutePath::Direct { node } => assert_eq!(node, "node-a"),
-            other => panic!("决策快照不得改写 {other:?}"),
+            other => panic!("decision snapshot must not be rewritten {other:?}"),
         }
         assert_eq!(plan.decision().reason, None);
         assert_eq!(plan.decision().route_type, RouteType::Standard);
     }
 
-    /// 取消/截止立即终止回退（不给已放弃的会话继续拨号）
+    /// Cancel/deadline terminates fallback immediately (no more dialing for the abandoned
+    /// session)
     #[tokio::test]
     async fn cancelled_stops_fallback_immediately() {
         let catalog = Arc::new(TestCatalog::new(
@@ -1097,19 +1142,24 @@ mod tests {
             OpenStage::Dial,
         ))]));
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-1", generation("gen-1")).expect("context");
         ctx.cancel.cancel();
 
         let err = executor
             .open_stream(&mut plan, outbound.clone(), ctx, 0)
             .await
-            .expect_err("已取消");
+            .expect_err("already cancelled");
         assert_eq!(err.code(), CODE_OPEN_CANCELLED);
-        assert_eq!(err.attempts().len(), 1, "取消后不继续回退");
+        assert_eq!(
+            err.attempts().len(),
+            1,
+            "no fallback continuation after cancel"
+        );
         assert!(matches!(plan.execution(), ExecutionOutcome::Failed { .. }));
     }
 
-    /// 数据报面：能力缺失（datagram=false）全候选跳过零拨号
+    /// Datagram surface: capability missing (datagram=false) — all candidates skipped, zero
+    /// dials
     #[tokio::test]
     async fn datagram_capability_gap_skips_without_dialing() {
         struct StreamOnlyDatagram;
@@ -1126,7 +1176,7 @@ mod tests {
                 _target: &TargetBinding,
                 _ctx: &OpenContext,
             ) -> Result<crate::outbound::OpenedAssociation, OpenError> {
-                panic!("能力缺口不得触达出口");
+                panic!("capability gap must not reach the outbound");
             }
         }
 
@@ -1140,7 +1190,7 @@ mod tests {
         let executor = SessionExecutor::new(catalog);
         let outbound = Arc::new(StreamOnlyDatagram);
         let mut plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-udp", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-udp", generation("gen-1")).expect("context");
 
         let err = executor
             .open_association(
@@ -1153,7 +1203,7 @@ mod tests {
                 0,
             )
             .await
-            .expect_err("能力缺失应耗尽");
+            .expect_err("capability gap should exhaust");
         assert_eq!(err.code(), "plan_exec.exhausted");
         for attempt in err.attempts() {
             assert!(matches!(
@@ -1167,8 +1217,9 @@ mod tests {
         assert!(matches!(plan.execution(), ExecutionOutcome::Failed { .. }));
     }
 
-    /// 仅固定目标的出口拒绝非空多目标绑定（具体多目标需求，静态拒绝）；
-    /// 空多目标集合（实现自决）放行由出口终审
+    /// Fixed-target-only outbound rejects non-empty multi-target bindings (a specific
+    /// multi-target need, rejected statically); an empty multi-target set (self-declared) passes
+    /// through and is judged by the outbound
     #[tokio::test]
     async fn fixed_target_only_rejects_nonempty_multi_binding() {
         struct FixedOnly;
@@ -1191,7 +1242,7 @@ mod tests {
             ) -> Result<crate::outbound::OpenedAssociation, OpenError> {
                 assert!(
                     matches!(target, TargetBinding::Multi { allowed } if allowed.is_empty()),
-                    "只有空多目标（实现自决）应到达出口"
+                    "only empty multi-target (self-declared) should reach the outbound"
                 );
                 Ok(crate::outbound::OpenedAssociation::new(
                     "fixed-only",
@@ -1228,8 +1279,8 @@ mod tests {
         let executor = SessionExecutor::new(catalog);
         let mut plan = plan_for("node-a", &generation("gen-1"));
 
-        // 非空多目标：静态拒绝
-        let ctx = OpenContext::new("s-udp-1", generation("gen-1")).expect("上下文");
+        // Non-empty multi-target: rejected statically
+        let ctx = OpenContext::new("s-udp-1", generation("gen-1")).expect("context");
         let outbound = Arc::new(FixedOnly);
         let err = executor
             .open_association(
@@ -1242,7 +1293,7 @@ mod tests {
                 0,
             )
             .await
-            .expect_err("非空多目标应被静态拒绝");
+            .expect_err("non-empty multi-target must be statically rejected");
         assert_eq!(
             err.attempts()[0].outcome,
             AttemptOutcome::Skipped {
@@ -1253,9 +1304,9 @@ mod tests {
         );
         assert!(matches!(plan.execution(), ExecutionOutcome::Failed { .. }));
 
-        // 空多目标（实现自决）：放行到出口
+        // Empty multi-target (self-declared): passes through to the outbound
         plan = plan_for("node-a", &generation("gen-1"));
-        let ctx = OpenContext::new("s-udp-2", generation("gen-1")).expect("上下文");
+        let ctx = OpenContext::new("s-udp-2", generation("gen-1")).expect("context");
         let session = executor
             .open_association(
                 &mut plan,
@@ -1265,12 +1316,13 @@ mod tests {
                 0,
             )
             .await
-            .expect("空多目标放行");
+            .expect("empty multi-target passes through");
         assert_eq!(session.endpoint().host, "10.0.0.5");
         assert!(matches!(plan.execution(), ExecutionOutcome::Dialed { .. }));
     }
 
-    /// 台账：绑定即冻结、查询为克隆快照、解绑回收、同身份重bind = 重连
+    /// Ledger: frozen on bind, lookup is a cloned snapshot, unbind reclaims, rebinding the same
+    /// identity = reconnect
     #[test]
     fn ledger_bind_freeze_unbind_and_rebind() {
         let mut ledger = SessionLedger::default();
@@ -1281,26 +1333,26 @@ mod tests {
             attempts: Vec::new(),
         };
         ledger.bind("flow-1", session, 42);
-        let entry = ledger.entry("flow-1").expect("已绑定");
+        let entry = ledger.entry("flow-1").expect("bound");
         assert_eq!(entry.pin().generation().as_str(), "gen-1");
         assert_eq!(entry.endpoint().host, "10.0.0.1");
         assert_eq!(entry.established_ms(), 42);
         assert_eq!(ledger.len(), 1);
 
-        // 解绑回收
-        let removed = ledger.unbind("flow-1").expect("解绑返回条目");
+        // Unbind reclaims
+        let removed = ledger.unbind("flow-1").expect("unbind returns the entry");
         assert_eq!(removed.endpoint().port, 443);
         assert!(ledger.is_empty());
         assert!(ledger.entry("flow-1").is_none());
 
-        // 重bind = 重连整条替换
+        // Rebind = reconnect, whole-entry replacement
         let session2 = EstablishedSession {
             pin: SessionPin::for_plan(&plan_for("node-a", &generation("gen-2")), "node-a"),
             endpoint: EndpointRef::new("10.0.0.2", 443),
             attempts: Vec::new(),
         };
         ledger.bind("flow-1", session2, 50);
-        let entry2 = ledger.entry("flow-1").expect("重连绑定");
+        let entry2 = ledger.entry("flow-1").expect("reconnect bound");
         assert_eq!(entry2.pin().generation().as_str(), "gen-2");
         assert_eq!(entry2.established_ms(), 50);
         assert_eq!(ledger.len(), 1);

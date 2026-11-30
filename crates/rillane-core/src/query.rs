@@ -1,123 +1,141 @@
-//! 逐连接查询服务（RIL-055，debug-and-mcp.md §3.2 Trace 查询面）：
-//! 采集器（RIL-052）之上的只读面——活动/近期连接分页、过滤、单流
-//! 详情与事件读取。
+//! Per-connection query service (RIL-055, debug-and-mcp.md §3.2 Trace query
+//! surface): a read-only surface above the collector (RIL-052) — paged listing
+//! of active/recent connections, filtering, single-flow detail, and event
+//! reads.
 //!
-//! 契约落点：
-//! - **真实 `FlowId` 锚定**：查询入参与列表项都以 [`FlowId`] 为锚——
-//!   ingress/egress 聚合键不是流 ID，本服务不存在以聚合键求值的入口
-//!   （`/flows` 聚合视图归 RIL-056 兼容面，与本服务语义分立）；
-//! - **缺席显式且可解释**：查无此流不是单一错误码——从未见过
-//!   （[`CODE_QUERY_FLOW_UNKNOWN`]）、环形溢出逐出、TTL 过期、活动
-//!   上限拒绝、采样淘汰、订阅取走（离场墓碑，`collector.flow.*` 稳定
-//!   码）、追踪关闭（[`CODE_QUERY_TRACING_DISABLED`]）逐码分立；每份
-//!   缺席答复携带采集器计数快照与固定说明——**无记录 ≠ 应用未发包**
-//!   （采样/上限/逐出/关闭都在中间，缺席答复绝不给出「未发包」结论）；
-//! - **只读不偷事件**：查询与订阅是两个面——查询走只读快照
-//!   （[`FlowCollector::iter_traces`]），订阅走 [`FlowCollector::drain_closed`]；
-//!   查询结构上无法取走订阅者还没读的事件，分页/详情读取不改变缓冲；
-//! - **分页诚实**：列表返回过滤后匹配总数 + 当前页（近期优先——最新
-//!   准入在前），`limit=0` 按参数非法显式拒绝（[`CODE_QUERY_PAGE_INVALID`]）。
+//! Contract points:
+//! - **Anchored on the real `FlowId`**: query inputs and list items are
+//!   anchored on [`FlowId`] — ingress/egress aggregate keys are not flow IDs,
+//!   and this service has no entry point that takes an aggregate key (the
+//!   `/flows` aggregate view belongs to the RIL-056 compatibility surface,
+//!   semantically separate from this service);
+//! - **Absence is explicit and explainable**: "no such flow" is not a single
+//!   error code — never seen ([`CODE_QUERY_FLOW_UNKNOWN`]), evicted by ring
+//!   overflow, TTL expired, rejected by the active cap, sampled out, taken by a
+//!   subscriber (departure tombstone, `collector.flow.*` stable codes), and
+//!   tracing disabled ([`CODE_QUERY_TRACING_DISABLED`]) are distinct per code;
+//!   every absent answer carries a collector counter snapshot and a fixed note
+//!   — **no record ≠ the application sent no packets** (sampling/caps/eviction/
+//!   disabled all sit in between; an absent answer never concludes "nothing was
+//!   sent");
+//! - **Read-only, never stealing events**: query and subscription are two
+//!   surfaces — query reads a snapshot ([`FlowCollector::iter_traces`]),
+//!   subscription goes through [`FlowCollector::drain_closed`]; query is
+//!   structurally unable to take events a subscriber has not yet read;
+//!   pagination/detail reads never mutate the buffer;
+//! - **Honest pagination**: listings return the filtered match total plus the
+//!   current page (recency-first — newest admission first); `limit=0` is
+//!   explicitly rejected as an invalid parameter ([`CODE_QUERY_PAGE_INVALID`]).
 
 use std::sync::{Arc, Mutex};
 
 use crate::collector::{CollectorStats, FlowCollector};
 use crate::trace::{FlowId, FlowOrigin, FlowTrace, TraceError, TraceEvent};
 
-/// 稳定原因码：查询目标从未进入采集器（环形缓冲与墓碑均无）
+/// Stable reason code: the queried flow never entered the collector (present in
+/// neither the ring buffer nor tombstones)
 pub const CODE_QUERY_FLOW_UNKNOWN: &str = "query.flow.unknown";
-/// 稳定原因码：追踪关闭（采集器整体 no-op——缺席是配置事实而非流事实）
+/// Stable reason code: tracing disabled (the collector is a no-op — absence is
+/// a configuration fact, not a flow fact)
 pub const CODE_QUERY_TRACING_DISABLED: &str = "query.tracing.disabled";
-/// 稳定原因码：分页参数非法（limit 为 0）
+/// Stable reason code: invalid pagination parameter (limit is 0)
 pub const CODE_QUERY_PAGE_INVALID: &str = "query.page.invalid";
-/// 缺席答复固定说明（机器口径）：无记录不是「应用未发包」的证据
+/// Fixed note on absent answers (machine code): a missing record is not
+/// evidence of no traffic
 pub const ABSENT_NOTE: &str = "no record is not evidence of no traffic";
 
-/// 流状态（活动/已关闭——已关闭迹滞留环形缓冲期内可查）
+/// Flow state (active/closed — a closed trace stays queryable while it lingers
+/// in the ring buffer)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowState {
-    /// 未关闭（业务仍在进行）
+    /// Not yet closed (business still in progress)
     Active,
-    /// 已到终态（滞留环形缓冲待订阅或逐出）
+    /// Terminal state reached (lingering in the ring buffer pending
+    /// subscription or eviction)
     Closed,
 }
 
-/// 列表项摘要（真实 FlowId 锚定——不是 ingress/egress 聚合键）
+/// List item summary (anchored on the real FlowId — not an ingress/egress
+/// aggregate key)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowSummary {
-    /// 稳定流 ID
+    /// Stable flow ID
     pub flow: FlowId,
-    /// 流/关联起止语义
+    /// Flow/association start-end semantics
     pub origin: FlowOrigin,
-    /// 计划代际 ID
+    /// Plan generation ID
     pub generation: String,
-    /// 活动/已关闭
+    /// Active/closed
     pub state: FlowState,
-    /// 已见事件数
+    /// Number of events seen
     pub events: usize,
-    /// 首事件墙钟（毫秒）
+    /// First event wall clock (milliseconds)
     pub first_wall_ms: u64,
-    /// 最近事件码（轨迹为空时 None——不造数）
+    /// Most recent event code (None for an empty trace — never fabricated)
     pub last_code: Option<&'static str>,
 }
 
-/// 过滤器（逐字段 None = 不过滤）
+/// Filter (per-field None = no filtering)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlowQueryFilter {
-    /// 按起止语义过滤
+    /// Filter by start/end semantics
     pub origin: Option<FlowOrigin>,
-    /// 按状态过滤
+    /// Filter by state
     pub state: Option<FlowState>,
-    /// 按计划代际过滤
+    /// Filter by plan generation
     pub generation: Option<String>,
 }
 
-/// 分页结果：过滤后匹配总数 + 当前页（近期优先）
+/// Paged result: filtered match total + current page (recency-first)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowPage {
-    /// 当前页摘要项
+    /// Current page summary items
     pub items: Vec<FlowSummary>,
-    /// 过滤后匹配总数（分页总量的诚实口径）
+    /// Filtered match total (the honest pagination denominator)
     pub total_matching: usize,
-    /// 本页起始偏移（回显调用方参数）
+    /// Start offset of this page (echoed from the caller's parameter)
     pub offset: usize,
 }
 
-/// 单流查询答复：命中或显式缺席
+/// Single-flow query answer: a hit or an explicit absence
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlowRecord {
-    /// 命中：完整轨迹（活动态是截至当前的快照——继续追加不回传）
+    /// Hit: the full trace (the active state is a snapshot up to now — later
+    /// appends are not returned)
     Found(FlowTrace),
-    /// 显式缺席：稳定码 + 采集器计数快照 + 固定说明
+    /// Explicit absence: stable code + collector counter snapshot + fixed note
     Absent(FlowRecordAbsent),
 }
 
-/// 显式缺席答复。`code` 区分缺席原因；`collector` 是缺席时刻的计数
-/// 快照（丢事件/逐出/过期/采样计数齐全——为什么缺席可对账）。
+/// Explicit absent answer. `code` distinguishes the absence reason; `collector`
+/// is a counter snapshot at absence time (dropped-event/eviction/expiry/
+/// sampling counters complete — the reason for absence is auditable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowRecordAbsent {
-    /// 稳定缺席码（query.* / collector.flow.* / query.tracing.*）
+    /// Stable absence code (query.* / collector.flow.* / query.tracing.*)
     pub code: &'static str,
-    /// 采集器计数快照
+    /// Collector counter snapshot
     pub collector: CollectorStats,
-    /// 固定说明：无记录 ≠ 未发包
+    /// Fixed note: no record ≠ nothing was sent
     pub note: &'static str,
 }
 
-/// 逐连接查询服务：采集器之上的只读面。共享采集器所有权（与会话
-/// 埋点同一把锁），查询期间持锁一次、无重入。
+/// Per-connection query service: a read-only surface above the collector.
+/// Shares collector ownership (the same lock as the session instrumentation),
+/// locking once per query with no re-entry.
 #[derive(Clone)]
 pub struct FlowQueryService {
     collector: Arc<Mutex<FlowCollector>>,
 }
 
 impl FlowQueryService {
-    /// 装配：与埋点面共享同一采集器实例
+    /// Assemble: share the same collector instance as the instrumentation side
     pub fn new(collector: Arc<Mutex<FlowCollector>>) -> Self {
         FlowQueryService { collector }
     }
 
-    /// 活动/近期连接分页列表。近期优先（最新准入在前）；`limit=0`
-    /// 显式拒绝。
+    /// Paged list of active/recent connections. Recency-first (newest
+    /// admission first); `limit=0` explicitly rejected.
     pub fn list(
         &self,
         filter: &FlowQueryFilter,
@@ -147,8 +165,9 @@ impl FlowQueryService {
         })
     }
 
-    /// 单流详情：命中 = 完整轨迹；缺席 = 显式缺席答复（稳定码 +
-    /// 计数快照——从不给出「应用未发包」结论）。
+    /// Single-flow detail: hit = the full trace; absence = an explicit absent
+    /// answer (stable code + counter snapshot — never concluding "the
+    /// application sent no packets").
     pub fn flow(&self, flow: &FlowId) -> FlowRecord {
         let collector = self.collector.lock().expect("collector poisoned");
         if !collector.config().enabled {
@@ -178,8 +197,9 @@ impl FlowQueryService {
         }
     }
 
-    /// 事件读取：`from_seq` 起至多 `limit` 条（序号推进读取——流详情
-    /// 拿全量，本方法拿增量）。缺席/未知 ID 显式报错。
+    /// Event reads: at most `limit` events from `from_seq` (sequence-advancing
+    /// reads — the flow detail gets the full set, this method gets the
+    /// increment). Absence/unknown ID reports explicitly.
     pub fn events(
         &self,
         flow: &FlowId,
@@ -206,7 +226,7 @@ impl FlowQueryService {
     }
 }
 
-/// 过滤器判定（逐字段 None 跳过）
+/// Filter evaluation (per-field None skips)
 fn filter_matches(filter: &FlowQueryFilter, trace: &FlowTrace) -> bool {
     if let Some(origin) = filter.origin {
         if trace.origin != origin {
@@ -231,7 +251,7 @@ fn filter_matches(filter: &FlowQueryFilter, trace: &FlowTrace) -> bool {
     true
 }
 
-/// 轨迹摘要投影（列表项——不含事件载荷）
+/// Trace summary projection (list items — carries no event payload)
 fn flow_summary(trace: &FlowTrace) -> FlowSummary {
     FlowSummary {
         flow: trace.flow.clone(),
@@ -275,7 +295,7 @@ mod tests {
         );
     }
 
-    /// 分页：近期优先、总数诚实、offset/limit 切片正确
+    /// Pagination: recency-first, honest totals, correct offset/limit slicing
     #[test]
     fn list_pages_newest_first_with_honest_total() {
         let mut store = collector(16, 8, 1, true);
@@ -286,24 +306,24 @@ mod tests {
 
         let page = service
             .list(&FlowQueryFilter::default(), 0, 10)
-            .expect("合法分页");
+            .expect("valid pagination");
         assert_eq!(page.total_matching, 3);
         let ids: Vec<&str> = page.items.iter().map(|s| s.flow.as_str()).collect();
-        assert_eq!(ids, vec!["f-c", "f-b", "f-a"], "近期优先");
+        assert_eq!(ids, vec!["f-c", "f-b", "f-a"], "recency-first");
 
         let page = service
             .list(&FlowQueryFilter::default(), 1, 1)
-            .expect("合法分页");
+            .expect("valid pagination");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].flow.as_str(), "f-b");
-        assert_eq!(page.total_matching, 3, "总数不随分页缩小");
+        assert_eq!(page.total_matching, 3, "total does not shrink with paging");
         assert_eq!(page.offset, 1);
 
         let err = service.list(&FlowQueryFilter::default(), 0, 0).unwrap_err();
         assert_eq!(err.code(), CODE_QUERY_PAGE_INVALID);
     }
 
-    /// 过滤：起止语义/状态/代际逐字段生效
+    /// Filtering: start/end semantics/state/generation apply per field
     #[test]
     fn list_filters_by_origin_state_and_generation() {
         let mut store = collector(16, 8, 1, true);
@@ -326,7 +346,7 @@ mod tests {
             origin: Some(FlowOrigin::Association),
             ..Default::default()
         };
-        let page = service.list(&filter, 0, 10).expect("合法分页");
+        let page = service.list(&filter, 0, 10).expect("valid pagination");
         assert_eq!(page.total_matching, 1);
         assert_eq!(page.items[0].flow.as_str(), "f-b");
 
@@ -334,12 +354,13 @@ mod tests {
             generation: Some("gen-2".to_string()),
             ..Default::default()
         };
-        let page = service.list(&filter, 0, 10).expect("合法分页");
+        let page = service.list(&filter, 0, 10).expect("valid pagination");
         assert_eq!(page.total_matching, 1);
         assert_eq!(page.items[0].generation, "gen-2");
     }
 
-    /// 详情命中 + 事件增量读取；缺席/未知 ID 在事件面显式报错
+    /// Detail hit + incremental event reads; absence/unknown ID report
+    /// explicitly on the event surface
     #[test]
     fn flow_detail_and_incremental_events() {
         let mut store = collector(16, 8, 1, true);
@@ -362,14 +383,18 @@ mod tests {
                 assert_eq!(trace.events.len(), 2);
                 assert_eq!(trace.origin, FlowOrigin::Stream);
             }
-            other => panic!("应命中轨迹，得到 {other:?}"),
+            other => panic!("expected a trace hit, got {other:?}"),
         }
 
-        let events = service.events(&flow_id, 1, 10).expect("命中流可读事件");
-        assert_eq!(events.len(), 1, "from_seq=1 起增量读取");
+        let events = service
+            .events(&flow_id, 1, 10)
+            .expect("events readable for a hit flow");
+        assert_eq!(events.len(), 1, "incremental read from from_seq=1");
         assert_eq!(events[0].seq, 1);
-        let events = service.events(&flow_id, 0, 1).expect("命中流可读事件");
-        assert_eq!(events.len(), 1, "limit 有界");
+        let events = service
+            .events(&flow_id, 0, 1)
+            .expect("events readable for a hit flow");
+        assert_eq!(events.len(), 1, "limit bounds the read");
         assert_eq!(events[0].seq, 0);
 
         let err = service
@@ -378,11 +403,12 @@ mod tests {
         assert_eq!(err.code(), CODE_QUERY_FLOW_UNKNOWN);
     }
 
-    /// 缺席显式分码：从未见过 / 采样淘汰 / 追踪关闭；缺席答复带
-    /// 计数快照与固定说明（无记录 ≠ 未发包）
+    /// Absent answers carry distinct codes: never seen / sampled out / tracing
+    /// disabled; an absent answer carries a counter snapshot and the fixed note
+    /// (no record ≠ nothing was sent)
     #[test]
     fn absent_answers_are_explicit_per_reason() {
-        // 采样率 2：第二条新流被确定性淘汰
+        // sampling rate 2: the second new flow is deterministically dropped
         let mut store = collector(16, 8, 2, true);
         admit(&mut store, "f-keep", 1_000);
         admit(&mut store, "f-dropped", 2_000);
@@ -394,7 +420,7 @@ mod tests {
                 assert_eq!(absent.code, CODE_QUERY_FLOW_UNKNOWN);
                 assert_eq!(absent.note, ABSENT_NOTE);
             }
-            other => panic!("未知流应显式缺席，得到 {other:?}"),
+            other => panic!("unknown flow should be explicitly absent, got {other:?}"),
         }
 
         let sampled = service.flow(&FlowId::new("f-dropped").unwrap());
@@ -402,9 +428,12 @@ mod tests {
             FlowRecord::Absent(absent) => {
                 assert_eq!(absent.code, CODE_TRACE_GONE_SAMPLED_OUT);
                 assert_eq!(absent.note, ABSENT_NOTE);
-                assert_eq!(absent.collector.traces_sampled_out, 1, "计数可对账");
+                assert_eq!(
+                    absent.collector.traces_sampled_out, 1,
+                    "counters are auditable"
+                );
             }
-            other => panic!("采样淘汰流应显式缺席，得到 {other:?}"),
+            other => panic!("sampled-out flow should be explicitly absent, got {other:?}"),
         }
 
         let disabled = FlowQueryService::new(std::sync::Arc::new(std::sync::Mutex::new(
@@ -414,7 +443,7 @@ mod tests {
             FlowRecord::Absent(absent) => {
                 assert_eq!(absent.code, CODE_QUERY_TRACING_DISABLED);
             }
-            other => panic!("追踪关闭应显式缺席，得到 {other:?}"),
+            other => panic!("tracing-disabled should be explicitly absent, got {other:?}"),
         }
     }
 }

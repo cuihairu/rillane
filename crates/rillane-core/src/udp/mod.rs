@@ -1,16 +1,23 @@
-//! # rillane-core :: UDP 会话层（P0-1）
+//! # rillane-core :: UDP session layer (P0-1)
 //!
-//! NAT 式 UDP 会话表：两级映射（全局会话表 → 会话内目标映射）、粘滞键
-//! （进程 > 认证用户 + 五元组 > 五元组）、周期扫描回收、与 [`crate::FlowSession`]
-//! 经 [`ledger::SessionLedger`] 单写入口集成。
+//! NAT-style UDP session table: two-level mappings (global session table ->
+//! per-session target mappings), sticky keys (process > authenticated user +
+//! 5-tuple > 5-tuple), periodic sweep reclamation, and integration with
+//! [`crate::FlowSession`] via the [`ledger::SessionLedger`] single-writer
+//! entry.
 //!
-//! 实现口径：`docs/design/udp-session-table-api.md`（接口草案），
-//! 设计依据：`docs/design/udp-session-table.md`，总设计：`docs/design/udp-dataplane.md` §1。
+//! Implementation reference: `docs/design/udp-session-table-api.md`
+//! (interface draft); design basis: `docs/design/udp-session-table.md`;
+//! overall design: `docs/design/udp-dataplane.md` §1.
 //!
-//! 与草案的已注记差异（实施裁决，见 api 文档「实施注记」）：
-//! - `forward_up` 为 async（`UdpRelay::send_to` 为 async，草案 §8 允许放宽）；
-//! - 映射统一为 `Arc<MappingShared>`（含关闭用 watch），替代 `UdpBinding` 枚举的内部表示；
-//! - 新增 `SessionRef::{bind_mapping, send_up, has_mapping, take_downlink_rx}`（中继路径接线所需）。
+//! Annotated differences from the draft (implementation rulings, see the api
+//! doc "implementation notes"):
+//! - `forward_up` is async (`UdpRelay::send_to` is async; draft §8 allows
+//!   relaxation);
+//! - mappings are uniformly `Arc<MappingShared>` (with a close watch),
+//!   replacing the `UdpBinding` enum's internal representation;
+//! - added `SessionRef::{bind_mapping, send_up, has_mapping, take_downlink_rx}`
+//!   (needed for relay-path wiring).
 
 pub mod associate;
 pub mod clock;
@@ -43,7 +50,8 @@ pub use relay::{
 };
 pub use table::{BindOutcome, ResolveError, SessionRef, UdpSessionTable, UpResult};
 
-/// 链路故障事件（由 runtime 从 `ChainManager` 故障处理映射而来，驱动决策缓存失效）。
+/// Link-failure event (derived by the runtime from `ChainManager` fault
+/// handling; drives decision-cache invalidation).
 #[derive(Debug, Clone)]
 pub struct ChainFailureEvent {
     pub chain_id: String,

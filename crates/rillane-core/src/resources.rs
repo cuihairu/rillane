@@ -1,21 +1,28 @@
-//! 能力声明与池资源类型（RIL-100 / io-and-accounting.md §4）。
+//! Capability declarations and pool resource types (RIL-100 / io-and-accounting.md §4).
 //!
-//! 两条冻结边界：
+//! Two frozen boundaries:
 //!
-//! - **同源能力描述**：[`assemble_backend`] 是支持表校验的唯一权威
-//!   地点——实现声明的 [`OutboundCapabilities`]（RIL-097）+ 传输栈
-//!   （RIL-099）+ 复用类（RIL-028）在此**一次**合并校验，产出
-//!   [`AssembledBackend`]；importer/runtime/connector 只消费装配结果，
-//!   不各自扫描配置维护第二份支持表。静态不支持在装配期诊断
-//!   （`resource.capability.*`），动态失败仍在建立期按类型报告；
-//! - **池资源类型与租借键**：预热消费 / 独占目标绑定 / 多路复用
-//!   会话是三种生命周期（[`PoolResourceKind`]），租借键
-//!   [`LeaseKey`] 携带代际/节点/目标/凭证/安全配置——不同租户、
-//!   凭证或代际**结构性不混借**；[`LeaseGuard`] 是唯一的生命周期
-//!   所有者句柄——初始化、消费、drain、取消、关闭每一步都有明确
-//!   所有者，非法迁移以 `resource.lease.invalid_state` 拒绝。TLS
-//!   会话恢复与连接复用在类型上分开（前者独占取出，后者共享），
-//!   恢复票据等密钥留在资源侧，租借键只携带**标签**不携带密钥。
+//! - **Single-source capability description**: [`assemble_backend`] is the
+//!   sole authority for capability-table validation — the implementation's
+//!   [`OutboundCapabilities`] (RIL-097) + transport stack (RIL-099) + reuse
+//!   class (RIL-028) are merged and validated **once** here, producing
+//!   [`AssembledBackend`]; importer/runtime/connector only consume the
+//!   assembled result and do not scan config themselves to maintain a second
+//!   support table. Static non-support is diagnosed at assembly
+//!   (`resource.capability.*`), while dynamic failures are still reported by
+//!   type at open time;
+//! - **Pool resource kinds and lease keys**: prewarm consumption / exclusive
+//!   target binding / multiplexed sessions are three lifetimes
+//!   ([`PoolResourceKind`]); the lease key [`LeaseKey`] carries
+//!   generation/node/target/credential/security config — different tenants,
+//!   credentials, or generations are **structurally prevented from sharing
+//!   leases**; [`LeaseGuard`] is the sole lifetime-owner handle — begin,
+//!   consume, drain, cancel, and close each have an explicit owner, and illegal
+//!   transitions are rejected with `resource.lease.invalid_state`. TLS session
+//!   resumption and connection reuse are separated at the type level (the
+//!   former is taken exclusively, the latter shared); secrets such as resumption
+//!   tickets stay on the resource side, and the lease key carries only
+//!   **labels**, never secrets.
 
 use std::fmt;
 
@@ -25,45 +32,48 @@ use crate::pool::TransportReuse;
 use crate::underlay::{TransportStack, STREAM_TRANSPORTS};
 
 // ---------------------------------------------------------------------------
-// 稳定原因码
+// Stable reason codes
 // ---------------------------------------------------------------------------
 
-/// 传输栈声明的承载超出实现能力表（装配期静态拒绝）
+/// Transport stack declares a carrier beyond the implementation's capability table (statically rejected at assembly)
 pub const CODE_CAP_TRANSPORT: &str = "resource.capability.transport_unsupported";
-/// 复用类声明与能力表矛盾（装配期静态拒绝）
+/// Reuse-class declaration contradicts the capability table (statically rejected at assembly)
 pub const CODE_CAP_REUSE: &str = "resource.capability.reuse_unsupported";
-/// 数据报/流能力与目标绑定声明矛盾（装配期静态拒绝）
+/// Datagram/stream capability contradicts the target binding declaration (statically rejected at assembly)
 pub const CODE_CAP_SHAPE: &str = "resource.capability.shape_mismatch";
-/// 重依赖后端未声明 feature 门（装配期静态拒绝——构建图必须能排除）
+/// Heavy-dependency backend declares no feature gate (statically rejected at assembly — the build graph must be able to exclude it)
 pub const CODE_CAP_FEATURE: &str = "resource.capability.feature_undeclared";
-/// 租借键非法（节点/凭证空白）
+/// Invalid lease key (empty node/credential)
 pub const CODE_KEY_INVALID: &str = "resource.lease_key.invalid";
-/// 租借生命周期非法迁移（无所有者纪律）
+/// Illegal lease lifecycle transition (no owner discipline)
 pub const CODE_LEASE_STATE: &str = "resource.lease.invalid_state";
 
 // ---------------------------------------------------------------------------
-// 同源能力装配
+// Single-source capability assembly
 // ---------------------------------------------------------------------------
 
-/// 后端声明：实现提供、Factory 在此合并校验（io-and-accounting.md §4
-/// 「能力由实现提供并由 Factory 合并校验」）。
+/// Backend declaration: provided by the implementation and merged/validated
+/// by the Factory here (io-and-accounting.md §4 "capabilities are provided by
+/// the implementation and merged/validated by the Factory").
 #[derive(Debug, Clone)]
 pub struct BackendDeclaration {
-    /// 后端名（稳定诊断口径）
+    /// Backend name (stable diagnostic identity)
     pub name: &'static str,
-    /// 能力表（RIL-097 静态声明——支持表的唯一来源）
+    /// Capability table (RIL-097 static declaration — the sole source of the support table)
     pub capabilities: OutboundCapabilities,
-    /// 传输栈（RIL-099 语法已校验）
+    /// Transport stack (RIL-099 syntax already validated)
     pub transport_stack: TransportStack,
-    /// 传输复用类（RIL-028 口径）
+    /// Transport reuse class (RIL-028 semantics)
     pub reuse: TransportReuse,
-    /// 后端依赖 feature 门（重依赖按 feature/crate 排除；非空 = 该后端
-    /// 在构建图可排除。声明与实现一致由装配期校验）
+    /// Feature gates for backend dependencies (heavy dependencies excluded by
+    /// feature/crate; non-empty = this backend can be excluded from the build
+    /// graph. Declaration-implementation consistency is checked at assembly)
     pub feature_gates: Vec<&'static str>,
 }
 
-/// 装配结果：全部一致性检查通过后的唯一后端视图——importer/runtime/
-/// connector 消费同一份，不再各自维护支持表。
+/// Assembly result: the sole backend view after all consistency checks pass —
+/// importer/runtime/connector consume the same copy instead of maintaining
+/// their own support tables.
 #[derive(Debug, Clone)]
 pub struct AssembledBackend {
     name: &'static str,
@@ -74,44 +84,48 @@ pub struct AssembledBackend {
 }
 
 impl AssembledBackend {
-    /// 后端名
+    /// Backend name
     pub fn name(&self) -> &'static str {
         self.name
     }
 
-    /// 已校验能力表（只读）
+    /// Validated capability table (read-only)
     pub fn capabilities(&self) -> &OutboundCapabilities {
         &self.capabilities
     }
 
-    /// 已校验传输栈（只读）
+    /// Validated transport stack (read-only)
     pub fn transport_stack(&self) -> &TransportStack {
         &self.transport_stack
     }
 
-    /// 复用类
+    /// Reuse class
     pub fn reuse(&self) -> TransportReuse {
         self.reuse
     }
 
-    /// feature 门（构建图排除面）
+    /// Feature gates (build-graph exclusion surface)
     pub fn feature_gates(&self) -> &[&'static str] {
         &self.feature_gates
     }
 }
 
-/// 装配期合并校验（io-and-accounting.md §4/§7）：
+/// Merge validation at assembly (io-and-accounting.md §4/§7):
 ///
-/// - 栈内每个承载都必须在能力表 `transports` 里（支持表唯一来源——
-///   importer 不另行放行）；
-/// - 复用类与能力表一致：多路复用须声明 `supports_multiplex`；
-///   TLS 恢复须栈内有 `tls` 且**不得**同时声明多路复用（TLS 会话
-///   恢复与连接复用分开管理——前者独占取出，后者共享）；
-///   无复用类不得声明预热/多路复用能力（不伪造）；
-/// - 形状一致：声明数据报能力须 `datagram` 与 `max_datagram_len`
-///   同真同假（上限是显式面）；
-/// - `feature_gates` 非空是重依赖后端装配的前提（构建图可排除——
-///   「重依赖以 feature 或独立 crate 隔离」）。
+/// - Every carrier in the stack must be in the capability table's
+///   `transports` (the sole source of the support table — importers do not
+///   grant extra allowances);
+/// - Reuse class agrees with the capability table: multiplexing requires
+///   `supports_multiplex`; TLS resumption requires `tls` in the stack and
+///   **must not** also declare multiplexing (TLS session resumption and
+///   connection reuse are managed separately — the former is taken
+///   exclusively, the latter shared); a no-reuse class cannot claim prewarm
+///   or multiplexing capability (no fabrication);
+/// - Shape agrees: declaring datagram capability requires `datagram` and
+///   `max_datagram_len` to be both true or both false (the limit is explicit);
+/// - Non-empty `feature_gates` is a prerequisite for assembling a
+///   heavy-dependency backend (the build graph must be able to exclude it —
+///   "heavy dependencies are isolated by feature or a separate crate").
 pub fn assemble_backend(decl: &BackendDeclaration) -> Result<AssembledBackend, ResourceError> {
     if decl.feature_gates.is_empty() {
         return Err(ResourceError::new(
@@ -187,27 +201,32 @@ pub fn assemble_backend(decl: &BackendDeclaration) -> Result<AssembledBackend, R
 }
 
 // ---------------------------------------------------------------------------
-// 池资源类型与租借键
+// Pool resource kinds and lease keys
 // ---------------------------------------------------------------------------
 
-/// 池资源三态（io-and-accounting.md §4）：生命周期不同，不混用。
+/// Three pool-resource states (io-and-accounting.md §4): different lifetimes,
+/// never mixed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolResourceKind {
-    /// 预热连接：未使用，**取出即消费**（消费后不回池——一次性）
+    /// Prewarmed connection: unused; **taken-then-consumed** (consumed
+    /// resources do not return to the pool — one-shot)
     Prewarm,
-    /// 独占已绑定目标通道：一次服务一个会话；按协议判断是否可回收
+    /// Exclusive bound-target channel: serves one session at a time;
+    /// protocol determines whether it is reclaimable
     Exclusive {
-        /// 已绑定的目标
+        /// The bound target
         target: EndpointRef,
-        /// 协议是否允许回收（不可回收资源关闭即弃，不回池）
+        /// Whether the protocol allows reclaim (a non-reclaimable resource
+        /// is discarded on close, not returned to the pool)
         reclaimable: bool,
     },
-    /// 可多路复用会话：创建子流共享（子流上限在池限，不在资源内伪造）
+    /// Multiplexable session: child streams share it (the child-stream cap
+    /// lives in the pool limit, not fabricated inside the resource)
     Multiplexed,
 }
 
 impl PoolResourceKind {
-    /// 机器口径
+    /// Machine-readable name
     pub fn as_str(&self) -> &'static str {
         match self {
             PoolResourceKind::Prewarm => "prewarm",
@@ -217,27 +236,33 @@ impl PoolResourceKind {
     }
 }
 
-/// 租借键：池键携带**代际/节点身份、目标绑定与相关传输/安全配置**
-/// ——不同租户/凭证/代际结构性不混借（任一字段不同 = 不同资源）。
-/// 只携带配置标签与身份，不携带密钥（密钥留在资源侧）。
+/// Lease key: the pool key carries **generation/node identity, target binding,
+/// and relevant transport/security config** — different tenants/credentials/
+/// generations are structurally prevented from sharing leases (any differing
+/// field = a different resource). It carries only config labels and identity,
+/// never secrets (secrets stay on the resource side).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseKey {
-    /// 代际（配置与出口同代——跨代租借即混借旧配置）
+    /// Generation (config and egress from the same generation — a cross-
+    /// generation lease would mix in old config)
     pub generation: String,
-    /// 节点身份（非空）
+    /// Node identity (non-empty)
     pub node: String,
-    /// 目标绑定（多路复用会话可空——子流自定目标）
+    /// Target binding (may be empty for multiplexed sessions — child streams
+    /// pick their own target)
     pub target: Option<EndpointRef>,
-    /// 凭证/租户身份（非空——不同凭证不混借）
+    /// Credential/tenant identity (non-empty — different credentials never share)
     pub credential: String,
-    /// 传输/安全配置标签（如 `tls`/`tls-resume`/`ws`；顺序无关，
-    /// 语义相同才算同键——内部保持排序）
+    /// Transport/security config labels (e.g. `tls`/`tls-resume`/`ws`; order
+    /// is irrelevant — semantically equal configs are the same key; internally
+    /// kept sorted)
     pub security: Vec<&'static str>,
 }
 
 impl LeaseKey {
-    /// 构造租借键（节点/凭证空白拒绝；安全标签排序规范化——同配置
-    /// 不同书写顺序是同键）
+    /// Construct a lease key (empty node/credential rejected; security labels
+    /// normalized by sorting — the same config written in a different order
+    /// is the same key)
     pub fn new(
         generation: impl Into<String>,
         node: impl Into<String>,
@@ -270,17 +295,17 @@ impl LeaseKey {
     }
 }
 
-/// 资源生命周期错误（稳定码 + 已脱敏细节）
+/// Resource lifecycle error (stable code + sanitized detail)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceError {
-    /// 稳定原因码
+    /// Stable reason code
     pub code: &'static str,
-    /// 已脱敏细节
+    /// Sanitized detail
     pub detail: String,
 }
 
 impl ResourceError {
-    /// 构造错误
+    /// Construct an error
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
@@ -297,30 +322,32 @@ impl fmt::Display for ResourceError {
 
 impl std::error::Error for ResourceError {}
 
-/// 租借生命周期状态：每一步迁移都有唯一所有者动作。
+/// Lease lifecycle states: every transition has a unique owner action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseState {
-    /// 使用中（唯一可出发的状态）
+    /// In use (the only state from which transitions may start)
     InUse,
-    /// 消费（Prewarm 一次性取出——终态，不回池）
+    /// Consumed (Prewarm taken once — terminal, not returned to the pool)
     Consumed,
-    /// 排水中（所有者主动——不再接收新子流/新借用，存量收尾）
+    /// Draining (owner-initiated — no new child streams/leases, existing ones
+    /// wind down)
     Draining {
-        /// 已脱敏原因
+        /// Sanitized reason
         reason: String,
     },
-    /// 已取消（所有者放弃——存量即弃）
+    /// Cancelled (owner abandoned — existing resources are discarded)
     Cancelled {
-        /// 已脱敏原因
+        /// Sanitized reason
         reason: String,
     },
-    /// 已关闭（资源交还调用方关闭——终态）
+    /// Closed (resource handed back to the caller to close — terminal)
     Closed,
 }
 
-/// 租借守卫：**唯一**的生命周期所有者句柄。初始化（构造）→ 使用 →
-/// 消费/drain/取消 → 关闭的每一步只有持有人能驱动；非法迁移显式拒绝
-/// （不静默、不重复关）。
+/// Lease guard: the **sole** lifetime-owner handle. Each step — begin
+/// (construct) → use → consume/drain/cancel → close — can only be driven by
+/// the holder; illegal transitions are explicitly rejected (never silent,
+/// never a double close).
 #[derive(Debug)]
 pub struct LeaseGuard {
     key: LeaseKey,
@@ -329,7 +356,8 @@ pub struct LeaseGuard {
 }
 
 impl LeaseGuard {
-    /// 初始化租借（初始化的所有者是构造者——池在租出时构造）
+    /// Begin a lease (the owner at begin is the constructor — the pool
+    /// constructs it when leasing out)
     pub fn begin(key: LeaseKey, kind: PoolResourceKind) -> Self {
         Self {
             key,
@@ -338,22 +366,23 @@ impl LeaseGuard {
         }
     }
 
-    /// 租借键（只读）
+    /// Lease key (read-only)
     pub fn key(&self) -> &LeaseKey {
         &self.key
     }
 
-    /// 资源类型
+    /// Resource kind
     pub fn kind(&self) -> &PoolResourceKind {
         &self.kind
     }
 
-    /// 当前状态（只读）
+    /// Current state (read-only)
     pub fn state(&self) -> &LeaseState {
         &self.state
     }
 
-    /// 预热取出即消费（仅 Prewarm；一次性——终态不回池）
+    /// Take a prewarmed resource, consuming it (Prewarm only; one-shot —
+    /// terminal, not returned to the pool)
     pub fn consume(mut self) -> Result<LeaseKey, ResourceError> {
         if self.kind != PoolResourceKind::Prewarm || self.state != LeaseState::InUse {
             return Err(ResourceError::new(
@@ -369,7 +398,7 @@ impl LeaseGuard {
         Ok(self.key)
     }
 
-    /// 所有者发起排水（InUse → Draining；drain 后仍可关闭）
+    /// Owner starts draining (InUse → Draining; still closable after drain)
     pub fn drain(mut self, reason: impl Into<String>) -> Result<Self, ResourceError> {
         if self.state != LeaseState::InUse {
             return Err(ResourceError::new(
@@ -383,7 +412,8 @@ impl LeaseGuard {
         Ok(self)
     }
 
-    /// 所有者取消（InUse/Draining → Cancelled；取消的资源即弃不回池）
+    /// Owner cancels (InUse/Draining → Cancelled; cancelled resources are
+    /// discarded, not returned to the pool)
     pub fn cancel(mut self, reason: impl Into<String>) -> Result<Self, ResourceError> {
         if !matches!(self.state, LeaseState::InUse | LeaseState::Draining { .. }) {
             return Err(ResourceError::new(
@@ -400,8 +430,8 @@ impl LeaseGuard {
         Ok(self)
     }
 
-    /// 关闭（终态；Draining/Cancelled/InUse 均可关——唯一出口，
-    /// 重复关闭拒绝）
+    /// Close (terminal; Draining/Cancelled/InUse can all close — the sole
+    /// exit; double close is rejected)
     pub fn close(mut self) -> Result<LeaseKey, ResourceError> {
         if self.state == LeaseState::Closed {
             return Err(ResourceError::new(CODE_LEASE_STATE, "already closed"));
@@ -444,14 +474,16 @@ mod tests {
                 supports_prewarm: reuse != TransportReuse::None,
                 ..Default::default()
             },
-            transport_stack: TransportStack::build(stack).expect("合法栈"),
+            transport_stack: TransportStack::build(stack).expect("valid stack"),
             reuse,
             feature_gates: gates.to_vec(),
         }
     }
 
-    /// 同源能力装配：合法声明过检；栈层超能力表/复用类矛盾/
-    /// 无 feature 门各自静态拒绝（支持表唯一来源——importer 不另行放行）
+    /// Single-source capability assembly: valid declarations pass; stack
+    /// layers beyond the capability table / reuse-class contradictions /
+    /// missing feature gates are each statically rejected (the support table
+    /// is the sole source — importers grant no extra allowances)
     #[test]
     fn assembly_is_single_source_of_truth() {
         let ok = backend(
@@ -461,13 +493,13 @@ mod tests {
             TransportReuse::TlsResumption,
             &["rustls"],
         );
-        let assembled = assemble_backend(&ok).expect("合法装配");
+        let assembled = assemble_backend(&ok).expect("valid assembly");
         assert_eq!(assembled.name(), "vless-ws-tls");
         assert_eq!(assembled.transport_stack().layers(), &["tls", "ws"]);
         assert_eq!(assembled.reuse(), TransportReuse::TlsResumption);
         assert_eq!(assembled.feature_gates(), &["rustls"]);
 
-        // 栈声明了能力表之外的承载——装配期拒绝（零拨号面）
+        // The stack declares a carrier beyond the capability table — rejected at assembly (zero dial surface)
         let over = backend(
             "over-claims",
             &["tls"],
@@ -479,7 +511,7 @@ mod tests {
         assert_eq!(err.code, CODE_CAP_TRANSPORT);
         assert!(err.detail.contains("ws"));
 
-        // 多路复用未声明
+        // Multiplexing not declared
         let mux = backend(
             "mux",
             &["tls"],
@@ -491,7 +523,7 @@ mod tests {
         mux.capabilities.supports_multiplex = false;
         assert_eq!(assemble_backend(&mux).unwrap_err().code, CODE_CAP_REUSE);
 
-        // TLS 恢复但栈里没有 tls
+        // TLS resumption but no tls in the stack
         let no_tls = backend(
             "no-tls",
             &["ws"],
@@ -501,7 +533,7 @@ mod tests {
         );
         assert_eq!(assemble_backend(&no_tls).unwrap_err().code, CODE_CAP_REUSE);
 
-        // TLS 恢复与多路复用互斥（两种资源不混装）
+        // TLS resumption and multiplexing are mutually exclusive (the two resources are not mixed)
         let both = backend(
             "both",
             &["tls"],
@@ -513,7 +545,7 @@ mod tests {
         both.capabilities.supports_multiplex = true;
         assert_eq!(assemble_backend(&both).unwrap_err().code, CODE_CAP_REUSE);
 
-        // 无复用类却声明预热/多路复用能力（不伪造）
+        // No reuse class yet claims prewarm/multiplex capability (no fabrication)
         let mut fake = backend("fake", &[], &[], TransportReuse::None, &["x"]);
         fake.capabilities.supports_prewarm = true;
         assert_eq!(assemble_backend(&fake).unwrap_err().code, CODE_CAP_REUSE);
@@ -521,7 +553,7 @@ mod tests {
         fake2.capabilities.supports_multiplex = true;
         assert_eq!(assemble_backend(&fake2).unwrap_err().code, CODE_CAP_REUSE);
 
-        // 重依赖未声明 feature 门
+        // Heavy dependency without a declared feature gate
         let ungated = backend(
             "ungated",
             &["tls"],
@@ -535,7 +567,7 @@ mod tests {
         );
     }
 
-    /// 数据报能力与报文上限同真同假
+    /// Datagram capability and message limit must be both true or both false
     #[test]
     fn datagram_shape_must_agree() {
         let mut decl = backend(
@@ -554,8 +586,9 @@ mod tests {
         assert_eq!(assemble_backend(&decl).unwrap_err().code, CODE_CAP_SHAPE);
     }
 
-    /// 租借键隔离：任一字段不同即不同键——代际/凭证/目标/安全配置
-    /// 结构性不混借；安全标签顺序无关；空白节点/凭证拒绝
+    /// Lease-key isolation: any differing field means a different key —
+    /// generation/credential/target/security config structurally never share;
+    /// security label order is irrelevant; empty node/credential rejected
     #[test]
     fn lease_keys_isolate_identity() {
         let base = LeaseKey::new(
@@ -565,7 +598,7 @@ mod tests {
             "tenant-1",
             &["tls", "ws"],
         )
-        .expect("合法键");
+        .expect("valid key");
         let same = LeaseKey::new(
             "g1",
             "node-a",
@@ -573,8 +606,8 @@ mod tests {
             "tenant-1",
             &["ws", "tls"],
         )
-        .expect("合法键");
-        assert_eq!(base, same, "安全标签顺序无关");
+        .expect("valid key");
+        assert_eq!(base, same, "security label order is irrelevant");
 
         let gen2 = LeaseKey::new(
             "g2",
@@ -583,7 +616,7 @@ mod tests {
             "tenant-1",
             &["tls", "ws"],
         )
-        .expect("合法键");
+        .expect("valid key");
         let cred2 = LeaseKey::new(
             "g1",
             "node-a",
@@ -591,7 +624,7 @@ mod tests {
             "tenant-2",
             &["tls", "ws"],
         )
-        .expect("合法键");
+        .expect("valid key");
         let node2 = LeaseKey::new(
             "g1",
             "node-b",
@@ -599,7 +632,7 @@ mod tests {
             "tenant-1",
             &["tls", "ws"],
         )
-        .expect("合法键");
+        .expect("valid key");
         let target2 = LeaseKey::new(
             "g1",
             "node-a",
@@ -607,14 +640,14 @@ mod tests {
             "tenant-1",
             &["tls", "ws"],
         )
-        .expect("合法键");
+        .expect("valid key");
         let sec2 = LeaseKey::new("g1", "node-a", base.target.clone(), "tenant-1", &["tls"])
-            .expect("合法键");
-        assert_ne!(base, gen2, "跨代不混借");
-        assert_ne!(base, cred2, "跨凭证不混借");
-        assert_ne!(base, node2, "跨节点不混借");
-        assert_ne!(base, target2, "跨目标不混借");
-        assert_ne!(base, sec2, "跨安全配置不混借");
+            .expect("valid key");
+        assert_ne!(base, gen2, "generations never share");
+        assert_ne!(base, cred2, "credentials never share");
+        assert_ne!(base, node2, "nodes never share");
+        assert_ne!(base, target2, "targets never share");
+        assert_ne!(base, sec2, "security configs never share");
 
         assert!(LeaseKey::new("g1", "", None, "t", &[]).is_err());
         assert!(LeaseKey::new("g1", "n", None, "", &[]).is_err());
@@ -624,16 +657,16 @@ mod tests {
         );
     }
 
-    /// 生命周期所有者纪律：预热一次性取出；drain/取消/关闭各自唯一
-    /// 出口；非法迁移显式拒绝
+    /// Lifecycle owner discipline: prewarm is taken once; drain/cancel/close
+    /// each have a unique exit; illegal transitions explicitly rejected
     #[test]
     fn lease_lifecycle_has_owners() {
-        let key = LeaseKey::new("g1", "n", None, "t", &[]).expect("键");
-        // 预热取出即消费（一次性——终态）
+        let key = LeaseKey::new("g1", "n", None, "t", &[]).expect("key");
+        // Prewarm taken-then-consumed (one-shot — terminal)
         let prewarm = LeaseGuard::begin(key.clone(), PoolResourceKind::Prewarm);
-        let consumed = prewarm.consume().expect("取出");
+        let consumed = prewarm.consume().expect("take");
         assert_eq!(consumed, key);
-        // 独占绑定目标：drain → 关闭
+        // Exclusive bound target: drain → close
         let exclusive = LeaseGuard::begin(
             key.clone(),
             PoolResourceKind::Exclusive {
@@ -641,19 +674,19 @@ mod tests {
                 reclaimable: true,
             },
         );
-        let drained = exclusive.drain("generation rotated").expect("排水");
+        let drained = exclusive.drain("generation rotated").expect("drain");
         assert_eq!(
             drained.state(),
             &LeaseState::Draining {
                 reason: "generation rotated".to_string()
             }
         );
-        let closed = drained.close().expect("关闭");
+        let closed = drained.close().expect("close");
         assert_eq!(closed, key);
-        // 取消路径：InUse → Cancelled → 关闭
+        // Cancel path: InUse → Cancelled → close
         let cancelled = LeaseGuard::begin(key.clone(), PoolResourceKind::Multiplexed)
             .cancel("pool shutdown")
-            .expect("取消");
+            .expect("cancel");
         assert_eq!(
             cancelled.state(),
             &LeaseState::Cancelled {
@@ -661,7 +694,8 @@ mod tests {
             }
         );
         assert!(cancelled.close().is_ok());
-        // 非法迁移显式拒绝（不静默）：独占资源不可「取出即消费」
+        // Illegal transitions explicitly rejected (never silent): exclusive
+        // resources cannot be "taken-then-consumed"
         let exclusive2 = LeaseGuard::begin(
             key.clone(),
             PoolResourceKind::Exclusive {
@@ -672,10 +706,14 @@ mod tests {
         let err = exclusive2.consume().unwrap_err();
         assert_eq!(err.code, CODE_LEASE_STATE);
         assert!(err.detail.contains("exclusive"));
-        // 关闭语义：守卫按值消费——重复关闭在结构上不可能（单所有者）；
-        // 未消费预热先关闭合法（池回收预热也是所有者动作）
+        // Close semantics: guards are consumed by value — a double close is
+        // structurally impossible (single owner); closing an unconsumed
+        // prewarm first is legal (the pool reclaiming a prewarm is also an
+        // owner action)
         let pre2 = LeaseGuard::begin(key.clone(), PoolResourceKind::Prewarm);
-        let closed_key = pre2.close().expect("未消费先关闭合法");
+        let closed_key = pre2
+            .close()
+            .expect("closing an unconsumed prewarm first is legal");
         assert_eq!(closed_key, key);
     }
 }

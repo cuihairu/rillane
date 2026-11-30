@@ -1,7 +1,8 @@
-//! 周期回收（udp-session-table.md §4 / api 文档 §4）：
-//! 单一 sweep 任务 15s 一拍；映射空闲 60s、会话空闲 180s、可选寿命上界；
-//! 判定边界为严格大于（`idle > limit`），回收顺序与 force_revoke 一致
-//! （关下行 → 摘映射 → 计数）。
+//! Periodic reclamation (udp-session-table.md §4 / api doc §4):
+//! a single sweep task ticks every 15s; mapping idle 60s, session idle 180s,
+//! optional lifetime cap; the threshold is strictly greater than
+//! (`idle > limit`), and the reclaim order matches force_revoke
+//! (close downlink -> remove mappings -> count).
 
 use crate::udp::key::UdpSessionKey;
 use crate::udp::metrics::ExpireReason;
@@ -15,7 +16,8 @@ pub struct SweepStats {
     pub sessions_expired: usize,
 }
 
-/// 单次扫描：返回本轮回收量（测试直接驱动，不起真实定时器）。
+/// One sweep: returns the amount reclaimed this round (tests drive it
+/// directly, without starting a real timer).
 pub fn sweep_once(table: &UdpSessionTable) -> SweepStats {
     let now = table.now();
     let cfg = &table.config;
@@ -24,7 +26,8 @@ pub fn sweep_once(table: &UdpSessionTable) -> SweepStats {
 
     for item in table.sessions.iter() {
         let inner = item.value();
-        // 1) 映射层：空闲超限 → close（forwarder 自行摘除自身并扣计数）
+        // 1) Mapping layer: idle beyond limit -> close (the forwarder removes
+        // itself and decrements the count)
         {
             let mut map = inner.mappings.lock().unwrap();
             let stale: Vec<_> = map
@@ -44,7 +47,8 @@ pub fn sweep_once(table: &UdpSessionTable) -> SweepStats {
                 }
             }
         }
-        // 2) 会话层：空闲超限或寿命超限 → 整会话回收
+        // 2) Session layer: idle beyond limit or lifetime exceeded -> reclaim
+        // the whole session
         let idle_limit = cfg.session_idle.as_secs();
         let lifetime_exceeded = cfg
             .session_max_lifetime
@@ -62,7 +66,8 @@ pub fn sweep_once(table: &UdpSessionTable) -> SweepStats {
 
     for (key, reason) in expired_sessions {
         if let Some((_, inner)) = table.sessions.remove(&key) {
-            // RIL-083 第四段：空闲/寿命回收 = 关联正常收口（观测事实）
+            // RIL-083 fourth segment: idle/lifetime reclamation = normal
+            // association teardown (observed fact)
             if let Some(t) = &inner.trace {
                 let detail = match reason {
                     ExpireReason::Lifetime => "session lifetime exceeded",
@@ -93,7 +98,7 @@ pub fn sweep_once(table: &UdpSessionTable) -> SweepStats {
     stats
 }
 
-/// 常驻回收任务：sweep_interval 一拍；shutdown 置位后退出。
+/// Resident reclaimer task: ticks at sweep_interval; exits when shutdown is set.
 pub(crate) fn spawn_reclaimer(
     table: &Arc<UdpSessionTable>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -115,7 +120,8 @@ pub(crate) fn spawn_reclaimer(
 }
 
 impl UdpSessionTable {
-    /// 启动周期回收任务（api 文档 §3.5）。返回任务句柄供测试 join。
+    /// Start the periodic reclaimer task (api doc §3.5). Returns the task
+    /// handle for tests to join.
     pub fn spawn_reclaimer(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         spawn_reclaimer(self, self.shutdown_rx.clone())
     }

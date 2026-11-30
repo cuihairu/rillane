@@ -1,61 +1,69 @@
-//! 有界会话与队列预算（RIL-024）：压力下每一类资源都有显式上限，
-//! 超限拒绝**可解释**（携带资源种类、当前用量、上限、稳定码），内存
-//! 有界（预算由 RAII 许可守恒——许可释放即归还，无泄漏增长路径），
-//! **控制请求不阻塞转发**（控制面预算池独立，计数只走原子量，不与
-//! 转发面的队列记账锁竞争）。
+//! Bounded session and queue budgets (RIL-024): every resource class has an
+//! explicit limit under pressure, and rejections are **explainable** (they
+//! carry the resource kind, current usage, limit, and stable code); memory
+//! is bounded (the budget is conserved by RAII permits — release returns
+//! the permit, so there is no leak-growth path); **control requests never
+//! block forwarding** (the control-plane budget pool is independent, its
+//! counters only touch atomics, and it never contends with the data-plane's
+//! queue-accounting lock).
 //!
-//! 资源面：
-//! - 会话数（总量 + 场景范围各自上限——`admit_session(scope)`）；
-//! - 并发拨号（`begin_dial`/许可）；
-//! - UDP NAT 映射数（`admit_udp_mapping`）；
-//! - 发送队列字节（单会话上限 + 全局总量——内存不无界增长的结构半边）；
-//! - 控制面并发（独立池：数据面全满时控制请求仍被接纳）。
+//! Resource surfaces:
+//! - Session count (total + per-scope caps each — `admit_session(scope)`);
+//! - Concurrent dials (`begin_dial` / permits);
+//! - UDP NAT mapping count (`admit_udp_mapping`);
+//! - Send-queue bytes (per-session cap + global total — the structural half
+//!   that keeps memory from growing unboundedly);
+//! - Control-plane concurrency (independent pool: control requests are still
+//!   admitted when the data plane is full).
 //!
-//! 边界：本模块只做记账与准入门（背压决策点），不做排队/丢弃的 IO
-//! 策略——调用方按 [`BudgetRejection`] 的解释决定丢弃或延迟；runtime
-//! 把许可见到 TUN/UDP 会话建立点（RIL-022 执行器入口）与发送循环。
+//! Boundary: this module only does accounting and admission (the
+//! backpressure decision point); it does not do queue/drop IO policy — the
+//! caller decides to drop or delay based on the [`BudgetRejection`]
+//! explanation; the runtime wires permits to the TUN/UDP session-establishment
+//! point (RIL-022 executor entry) and the send loop.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 稳定原因码：会话总量上限
+/// Stable codes: total session cap
 pub const CODE_BUDGET_SESSIONS: &str = "budget.sessions.exhausted";
-/// 稳定原因码：场景范围会话数上限
+/// Stable code: per-scope session cap
 pub const CODE_BUDGET_SESSION_SCOPE: &str = "budget.session_scope.exhausted";
-/// 稳定原因码：并发拨号上限
+/// Stable code: concurrent-dial cap
 pub const CODE_BUDGET_DIALING: &str = "budget.dialing.exhausted";
-/// 稳定原因码：UDP 映射数上限
+/// Stable code: UDP mapping count cap
 pub const CODE_BUDGET_UDP_MAPPING: &str = "budget.udp_mapping.exhausted";
-/// 稳定原因码：单会话发送队列字节上限
+/// Stable code: per-session send-queue byte cap
 pub const CODE_BUDGET_QUEUE_SESSION: &str = "budget.queue_session.exhausted";
-/// 稳定原因码：全局队列字节总量上限
+/// Stable code: global queue-byte total cap
 pub const CODE_BUDGET_QUEUE_TOTAL: &str = "budget.queue_total.exhausted";
-/// 稳定原因码：控制面并发上限
+/// Stable code: control-plane concurrency cap
 pub const CODE_BUDGET_CONTROL: &str = "budget.control.exhausted";
 
-/// 预算上限（None = 不限；Some(0) = 全拒——合法的闸门语义）
+/// Budget limits (None = unlimited; Some(0) = reject all — a legitimate gate
+/// semantic)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BudgetLimits {
-    /// 会话总量上限
+    /// Total session cap
     pub max_sessions_total: Option<u64>,
-    /// 单场景范围会话数上限（scope = 场景名，RIL-021）
+    /// Per-scope session cap (scope = scene name, RIL-021)
     pub max_sessions_per_scope: Option<u64>,
-    /// 并发拨号上限
+    /// Concurrent-dial cap
     pub max_dialing: Option<u64>,
-    /// UDP NAT 映射数上限
+    /// UDP NAT mapping count cap
     pub max_udp_mappings: Option<u64>,
-    /// 单会话发送队列字节上限
+    /// Per-session send-queue byte cap
     pub max_queue_bytes_per_session: Option<u64>,
-    /// 全局发送队列字节总量上限（内存不无界增长）
+    /// Global send-queue byte total cap (memory never grows unboundedly)
     pub max_queue_bytes_total: Option<u64>,
-    /// 控制面并发上限（独立池）
+    /// Control-plane concurrency cap (independent pool)
     pub max_control: Option<u64>,
 }
 
 impl BudgetLimits {
-    /// 只限会话总量（其余不限）
+    /// Cap only the session total (the rest unlimited)
     pub fn with_max_sessions_total(limit: u64) -> Self {
         Self {
             max_sessions_total: Some(limit),
@@ -63,7 +71,7 @@ impl BudgetLimits {
         }
     }
 
-    /// 只限单会话队列字节
+    /// Cap only per-session queue bytes
     pub fn with_max_queue_bytes_per_session(limit: u64) -> Self {
         Self {
             max_queue_bytes_per_session: Some(limit),
@@ -72,27 +80,27 @@ impl BudgetLimits {
     }
 }
 
-/// 被拒的资源种类（拒绝可解释的「哪一半」）
+/// The rejected resource kind (the "which half" of an explainable rejection)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetKind {
-    /// 会话总量
+    /// Total sessions
     SessionsTotal,
-    /// 场景范围会话数（带范围名）
+    /// Per-scope session count (with scope name)
     SessionScope(String),
-    /// 并发拨号
+    /// Concurrent dials
     Dialing,
-    /// UDP 映射数
+    /// UDP mapping count
     UdpMapping,
-    /// 单会话队列字节（带会话身份）
+    /// Per-session queue bytes (with session identity)
     QueueSession(String),
-    /// 全局队列字节总量
+    /// Global queue-byte total
     QueueTotal,
-    /// 控制面并发
+    /// Control-plane concurrency
     Control,
 }
 
 impl BudgetKind {
-    /// 稳定原因码
+    /// Stable reason code
     pub fn code(&self) -> &'static str {
         match self {
             BudgetKind::SessionsTotal => CODE_BUDGET_SESSIONS,
@@ -120,19 +128,19 @@ impl fmt::Display for BudgetKind {
     }
 }
 
-/// 预算拒绝（压力下拒绝可解释：种类 + 当前用量 + 上限）
+/// Budget rejection (explainable under pressure: kind + current usage + limit)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetRejection {
-    /// 被拒的资源种类
+    /// The rejected resource kind
     pub kind: BudgetKind,
-    /// 拒绝时刻用量
+    /// Usage at rejection time
     pub used: u64,
-    /// 上限
+    /// The limit
     pub limit: u64,
 }
 
 impl BudgetRejection {
-    /// 稳定原因码（取种类）
+    /// Stable reason code (from the kind)
     pub fn code(&self) -> &'static str {
         self.kind.code()
     }
@@ -153,22 +161,22 @@ impl fmt::Display for BudgetRejection {
 
 impl std::error::Error for BudgetRejection {}
 
-/// 用量快照（可观测面）
+/// Usage snapshot (observable surface)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BudgetUsage {
-    /// 当前会话数
+    /// Current session count
     pub sessions_total: u64,
-    /// 当前并发拨号
+    /// Current concurrent dials
     pub dialing: u64,
-    /// 当前 UDP 映射数
+    /// Current UDP mapping count
     pub udp_mappings: u64,
-    /// 当前队列字节总量
+    /// Current queue-byte total
     pub queue_bytes_total: u64,
-    /// 当前控制面并发
+    /// Current control-plane concurrency
     pub control: u64,
 }
 
-/// 计数状态（许可守恒：准入门 CAS，Drop 归还）
+/// Counter state (permit conservation: CAS at admission, returned on Drop)
 #[derive(Debug, Default)]
 struct BudgetState {
     sessions_total: AtomicU64,
@@ -180,7 +188,8 @@ struct BudgetState {
     queue_by_session: Mutex<HashMap<String, u64>>,
 }
 
-/// CAS 准入：达上限即拒并返回当时用量（None 上限 = 无界放行）
+/// CAS admission: reject at the limit and return the usage at that moment
+/// (None limit = unbounded pass-through)
 fn try_inc(counter: &AtomicU64, max: Option<u64>) -> Result<u64, u64> {
     match max {
         None => Ok(counter.fetch_add(1, Ordering::Relaxed) + 1),
@@ -205,7 +214,7 @@ fn dec_bytes(counter: &AtomicU64, bytes: u64) {
     });
 }
 
-/// 会话许可（Drop 归还总量 + 场景范围两本账）
+/// Session permit (Drop returns both the total and per-scope ledgers)
 pub struct SessionPermit {
     state: Arc<BudgetState>,
     scope: Option<String>,
@@ -235,7 +244,7 @@ impl Drop for SessionPermit {
     }
 }
 
-/// 拨号许可（Drop 归还）
+/// Dial permit (returned on Drop)
 #[derive(Debug)]
 pub struct DialPermit {
     state: Arc<BudgetState>,
@@ -247,7 +256,7 @@ impl Drop for DialPermit {
     }
 }
 
-/// UDP 映射许可（Drop 归还）
+/// UDP mapping permit (returned on Drop)
 #[derive(Debug)]
 pub struct MappingPermit {
     state: Arc<BudgetState>,
@@ -259,7 +268,8 @@ impl Drop for MappingPermit {
     }
 }
 
-/// 队列字节占用（Drop 归还单会话与全局两本账——内存守恒）
+/// Queue-byte reservation (Drop returns both per-session and global ledgers —
+/// memory conservation)
 pub struct QueueReservation {
     state: Arc<BudgetState>,
     session_id: String,
@@ -289,7 +299,7 @@ impl Drop for QueueReservation {
     }
 }
 
-/// 控制面许可（独立池——Drop 归还）
+/// Control-plane permit (independent pool — returned on Drop)
 #[derive(Debug)]
 pub struct ControlPermit {
     state: Arc<BudgetState>,
@@ -301,9 +311,11 @@ impl Drop for ControlPermit {
     }
 }
 
-/// 预算账本：全部资源面共用一本上限、各自计数。准入门只做 CAS 与
-/// 两处小映射表加锁（队列/范围记账）；控制面准入门只走原子量——
-/// 不与转发面任何锁竞争（控制请求不阻塞转发的结构半边）。
+/// Budget ledger: all resource surfaces share one limits structure with
+/// separate counters. Admission only does CAS plus locks on two small maps
+/// (queue/scope accounting); the control-plane admission path only touches
+/// atomics — it contends with no forwarding-side lock (the structural half
+/// that keeps control requests from blocking forwarding).
 #[derive(Debug, Clone)]
 pub struct Budgets {
     limits: BudgetLimits,
@@ -311,7 +323,7 @@ pub struct Budgets {
 }
 
 impl Budgets {
-    /// 构造账本
+    /// Construct the ledger
     pub fn new(limits: BudgetLimits) -> Self {
         Self {
             limits,
@@ -319,7 +331,8 @@ impl Budgets {
         }
     }
 
-    /// 准入一个会话（场景范围记账；总量与范围任一超限即拒）
+    /// Admit a session (per-scope accounting; reject if either the total or
+    /// the scope cap is exceeded)
     pub fn admit_session(
         &self,
         scope: impl Into<String>,
@@ -329,18 +342,25 @@ impl Budgets {
             Err(used) => Err(BudgetRejection {
                 kind: BudgetKind::SessionsTotal,
                 used,
-                limit: self.limits.max_sessions_total.expect("拒绝必有上限"),
+                limit: self
+                    .limits
+                    .max_sessions_total
+                    .expect("rejection implies a limit"),
             }),
             Ok(_) => {
                 let scope_used = {
-                    let mut map = self.state.sessions_by_scope.lock().expect("scope 记账锁");
+                    let mut map = self
+                        .state
+                        .sessions_by_scope
+                        .lock()
+                        .expect("scope accounting lock");
                     let used = map.entry(scope.clone()).or_insert(0);
                     *used += 1;
                     *used
                 };
                 if let Some(limit) = self.limits.max_sessions_per_scope {
                     if scope_used > limit {
-                        // 回滚总量记账后按范围上限拒绝
+                        // Roll back total accounting, then reject by the scope cap
                         dec(&self.state.sessions_total);
                         if let Ok(mut map) = self.state.sessions_by_scope.lock() {
                             if let Some(used) = map.get_mut(&scope) {
@@ -365,25 +385,28 @@ impl Budgets {
         }
     }
 
-    /// 准入一次拨号
+    /// Admit one dial
     pub fn begin_dial(&self) -> Result<DialPermit, BudgetRejection> {
         try_inc(&self.state.dialing, self.limits.max_dialing).map_err(|used| BudgetRejection {
             kind: BudgetKind::Dialing,
             used,
-            limit: self.limits.max_dialing.expect("拒绝必有上限"),
+            limit: self.limits.max_dialing.expect("rejection implies a limit"),
         })?;
         Ok(DialPermit {
             state: Arc::clone(&self.state),
         })
     }
 
-    /// 准入一条 UDP NAT 映射
+    /// Admit one UDP NAT mapping
     pub fn admit_udp_mapping(&self) -> Result<MappingPermit, BudgetRejection> {
         try_inc(&self.state.udp_mappings, self.limits.max_udp_mappings).map_err(|used| {
             BudgetRejection {
                 kind: BudgetKind::UdpMapping,
                 used,
-                limit: self.limits.max_udp_mappings.expect("拒绝必有上限"),
+                limit: self
+                    .limits
+                    .max_udp_mappings
+                    .expect("rejection implies a limit"),
             }
         })?;
         Ok(MappingPermit {
@@ -391,8 +414,9 @@ impl Budgets {
         })
     }
 
-    /// 占用发送队列字节（单会话 + 全局两本账；任一超限即拒——背压
-    /// 决策点：调用方按解释丢弃或延迟，内核不排队）
+    /// Reserve send-queue bytes (per-session + global ledgers; reject if
+    /// either cap is exceeded — the backpressure decision point: the caller
+    /// drops or delays based on the explanation, the core does not queue)
     pub fn reserve_queue_bytes(
         &self,
         session_id: impl Into<String>,
@@ -404,7 +428,7 @@ impl Budgets {
                 .state
                 .queue_by_session
                 .lock()
-                .expect("队列记账锁")
+                .expect("queue accounting lock")
                 .get(&session_id)
                 .copied()
                 .unwrap_or(0);
@@ -424,11 +448,18 @@ impl Budgets {
             Err(used) => Err(BudgetRejection {
                 kind: BudgetKind::QueueTotal,
                 used,
-                limit: self.limits.max_queue_bytes_total.expect("拒绝必有上限"),
+                limit: self
+                    .limits
+                    .max_queue_bytes_total
+                    .expect("rejection implies a limit"),
             }),
             Ok(_) => {
                 if bytes > 0 {
-                    let mut map = self.state.queue_by_session.lock().expect("队列记账锁");
+                    let mut map = self
+                        .state
+                        .queue_by_session
+                        .lock()
+                        .expect("queue accounting lock");
                     *map.entry(session_id.clone()).or_insert(0) += bytes;
                 }
                 Ok(QueueReservation {
@@ -440,19 +471,20 @@ impl Budgets {
         }
     }
 
-    /// 准入一个控制请求（独立池——数据面全满不影响控制面准入）
+    /// Admit one control request (independent pool — a full data plane does
+    /// not affect control-plane admission)
     pub fn admit_control(&self) -> Result<ControlPermit, BudgetRejection> {
         try_inc(&self.state.control, self.limits.max_control).map_err(|used| BudgetRejection {
             kind: BudgetKind::Control,
             used,
-            limit: self.limits.max_control.expect("拒绝必有上限"),
+            limit: self.limits.max_control.expect("rejection implies a limit"),
         })?;
         Ok(ControlPermit {
             state: Arc::clone(&self.state),
         })
     }
 
-    /// 用量快照（可观测）
+    /// Usage snapshot (observable)
     pub fn usage(&self) -> BudgetUsage {
         BudgetUsage {
             sessions_total: self.state.sessions_total.load(Ordering::Relaxed),
@@ -463,13 +495,13 @@ impl Budgets {
         }
     }
 
-    /// 上限引用（诊断对账）
+    /// Limits reference (diagnostic reconciliation)
     pub fn limits(&self) -> &BudgetLimits {
         &self.limits
     }
 }
 
-/// 字节量 CAS 准入（与计数同一守恒语义）
+/// Byte-count CAS admission (same conservation semantics as counters)
 fn try_inc_bytes(bytes: u64, counter: &AtomicU64, max: Option<u64>) -> Result<(), u64> {
     match max {
         None => {
@@ -489,8 +521,8 @@ fn try_inc_bytes(bytes: u64, counter: &AtomicU64, max: Option<u64>) -> Result<()
 mod tests {
     use super::*;
 
-    /// 会话总量与场景范围两道门：范围超限可解释（点名范围），其它范围
-    /// 不受影响；总量门独立生效
+    /// Two gates for session count: the scope cap is explainable (names the
+    /// scope); other scopes are unaffected; the total gate acts independently
     #[test]
     fn session_caps_per_scope_and_total() {
         let budgets = Budgets::new(BudgetLimits {
@@ -500,32 +532,36 @@ mod tests {
 
         let _a1 = budgets.admit_session("game").expect("game 1");
         let _a2 = budgets.admit_session("game").expect("game 2");
-        let err = budgets.admit_session("game").expect_err("game 第 3 个应拒");
+        let err = budgets
+            .admit_session("game")
+            .expect_err("game 3 should be rejected");
         assert_eq!(err.code(), CODE_BUDGET_SESSION_SCOPE);
         assert_eq!(err.kind, BudgetKind::SessionScope("game".to_string()));
         assert_eq!(err.used, 3);
         assert_eq!(err.limit, 2);
 
-        // 其它范围不受影响
-        let _w1 = budgets.admit_session("web").expect("web 独立记账");
+        // Other scopes are unaffected
+        let _w1 = budgets
+            .admit_session("web")
+            .expect("web is independently tracked");
         assert_eq!(budgets.usage().sessions_total, 3);
 
-        // 总量门独立生效
+        // The total gate acts independently
         drop(_a1);
         drop(_a2);
         drop(_w1);
-        assert_eq!(budgets.usage().sessions_total, 0, "Drop 归还记账");
+        assert_eq!(budgets.usage().sessions_total, 0, "Drop returns accounting");
         let budgets = Budgets::new(BudgetLimits {
             max_sessions_total: Some(1),
             ..Default::default()
         });
-        let _only = budgets.admit_session("game").expect("第 1 个");
-        let err = budgets.admit_session("web").expect_err("总量满");
+        let _only = budgets.admit_session("game").expect("1st");
+        let err = budgets.admit_session("web").expect_err("total cap full");
         assert_eq!(err.code(), CODE_BUDGET_SESSIONS);
         assert_eq!(err.kind, BudgetKind::SessionsTotal);
     }
 
-    /// 拨号上限：达限拒绝、完成（Drop）释放
+    /// Dial cap: reject at limit, release on completion (Drop)
     #[test]
     fn dial_cap_and_completion_releases() {
         let budgets = Budgets::new(BudgetLimits {
@@ -534,51 +570,55 @@ mod tests {
         });
         let d1 = budgets.begin_dial().expect("dial 1");
         let d2 = budgets.begin_dial().expect("dial 2");
-        let err = budgets.begin_dial().expect_err("第 3 个应拒");
+        let err = budgets.begin_dial().expect_err("3rd should be rejected");
         assert_eq!(err.code(), CODE_BUDGET_DIALING);
         assert_eq!(err.used, 3);
         drop(d1);
-        let _d3 = budgets.begin_dial().expect("释放后可再拨");
+        let _d3 = budgets.begin_dial().expect("another dial after release");
         drop(d2);
         assert_eq!(budgets.usage().dialing, 1);
     }
 
-    /// UDP 映射上限
+    /// UDP mapping cap
     #[test]
     fn udp_mapping_cap() {
         let budgets = Budgets::new(BudgetLimits {
             max_udp_mappings: Some(1),
             ..Default::default()
         });
-        let _m = budgets.admit_udp_mapping().expect("映射 1");
-        let err = budgets.admit_udp_mapping().expect_err("第 2 条应拒");
+        let _m = budgets.admit_udp_mapping().expect("mapping 1");
+        let err = budgets
+            .admit_udp_mapping()
+            .expect_err("2nd should be rejected");
         assert_eq!(err.code(), CODE_BUDGET_UDP_MAPPING);
         assert_eq!(err.kind, BudgetKind::UdpMapping);
     }
 
-    /// 单会话队列字节上限：超限拒绝可解释（点名会话与字节数）
+    /// Per-session queue-byte cap: over-limit rejection is explainable (names
+    /// the session and the byte count)
     #[test]
     fn queue_bytes_per_session_cap() {
         let budgets = Budgets::new(BudgetLimits::with_max_queue_bytes_per_session(1000));
         let _r1 = budgets
             .reserve_queue_bytes("flow-1", 600)
-            .expect("600B 可占");
+            .expect("600B reservable");
         let err = budgets
             .reserve_queue_bytes("flow-1", 500)
-            .expect_err("累计 1100B 应拒");
+            .expect_err("cumulative 1100B should be rejected");
         assert_eq!(err.code(), CODE_BUDGET_QUEUE_SESSION);
         assert_eq!(err.kind, BudgetKind::QueueSession("flow-1".to_string()));
         assert_eq!(err.used, 1100);
         assert_eq!(err.limit, 1000);
 
-        // 其它会话不受单会话门影响
+        // Other sessions are unaffected by the per-session gate
         let _r2 = budgets
             .reserve_queue_bytes("flow-2", 500)
-            .expect("flow-2 独立记账");
+            .expect("flow-2 is independently tracked");
     }
 
-    /// 全局队列字节总量上限：零散占用累积触顶即拒；释放后可再占
-    /// （内存不无界增长）
+    /// Global queue-byte total cap: scattered reservations accumulate to the
+    /// cap and then reject; after release, reservation is possible again
+    /// (memory never grows unboundedly)
     #[test]
     fn queue_bytes_total_cap_and_release() {
         let budgets = Budgets::new(BudgetLimits {
@@ -589,22 +629,23 @@ mod tests {
         let _r2 = budgets.reserve_queue_bytes("flow-2", 600).expect("600B");
         let err = budgets
             .reserve_queue_bytes("flow-3", 1)
-            .expect_err("总量触顶应拒");
+            .expect_err("total cap reached should be rejected");
         assert_eq!(err.code(), CODE_BUDGET_QUEUE_TOTAL);
         assert_eq!(err.used, 1001);
         assert_eq!(err.limit, 1000);
         assert_eq!(budgets.usage().queue_bytes_total, 1000);
 
-        // 释放即归还
+        // Release returns the bytes
         drop(r1);
         assert_eq!(budgets.usage().queue_bytes_total, 600);
         let _r3 = budgets
             .reserve_queue_bytes("flow-3", 400)
-            .expect("归还后可占");
+            .expect("reservable after release");
     }
 
-    /// 控制面独立池：数据面（会话+队列）全满时控制请求仍被接纳；
-    /// 控制面自己的上限独立生效
+    /// Independent control-plane pool: control requests are still admitted
+    /// when the data plane (sessions + queue) is full; the control plane's own
+    /// cap acts independently
     #[test]
     fn control_plane_never_blocked_by_data_plane() {
         let budgets = Budgets::new(BudgetLimits {
@@ -613,21 +654,30 @@ mod tests {
             max_control: Some(2),
             ..Default::default()
         });
-        let _s = budgets.admit_session("game").expect("占满会话");
-        let _q = budgets.reserve_queue_bytes("flow-1", 1).expect("占满队列");
+        let _s = budgets.admit_session("game").expect("fill sessions");
+        let _q = budgets
+            .reserve_queue_bytes("flow-1", 1)
+            .expect("fill queue");
 
-        // 数据面全满：控制面照常准入（独立池，不阻塞）
-        let c1 = budgets.admit_control().expect("控制请求 1");
-        let _c2 = budgets.admit_control().expect("控制请求 2");
-        let err = budgets.admit_control().expect_err("控制面自身上限生效");
+        // Data plane full: control plane admits as usual (independent pool, no blocking)
+        let c1 = budgets.admit_control().expect("control request 1");
+        let _c2 = budgets.admit_control().expect("control request 2");
+        let err = budgets
+            .admit_control()
+            .expect_err("control-plane own cap takes effect");
         assert_eq!(err.code(), CODE_BUDGET_CONTROL);
         assert_eq!(err.kind, BudgetKind::Control);
         assert_eq!(err.used, 3);
         drop(c1);
-        assert_eq!(budgets.usage().control, 1, "Drop 归还控制面记账");
+        assert_eq!(
+            budgets.usage().control,
+            1,
+            "Drop returns control-plane accounting"
+        );
     }
 
-    /// 拒绝解释完备：种类/用量/上限/稳定码四元组齐备（抽实名种核对）
+    /// Rejection explanation is complete: the (kind, usage, limit, stable code)
+    /// quadruple is present (spot-checked by named kind)
     #[test]
     fn rejection_is_explained() {
         let budgets = Budgets::new(BudgetLimits {
@@ -637,16 +687,17 @@ mod tests {
             max_sessions_total: Some(0),
             ..Default::default()
         });
-        // Some(0) = 闸门全关：每类拒绝都给出 used/limit 与稳定码
+        // Some(0) = gate fully closed: every rejection carries used/limit and
+        // a stable code
         let cases = [
-            budgets.admit_session("game").expect_err("会话拒"),
-            budgets.begin_dial().expect_err("拨号拒"),
-            budgets.admit_udp_mapping().expect_err("映射拒"),
-            budgets.admit_control().expect_err("控制拒"),
+            budgets.admit_session("game").expect_err("session rejected"),
+            budgets.begin_dial().expect_err("dial rejected"),
+            budgets.admit_udp_mapping().expect_err("mapping rejected"),
+            budgets.admit_control().expect_err("control rejected"),
         ];
         for r in &cases {
-            assert!(r.limit == 0, "上限入拒绝: {r:?}");
-            assert!(r.used >= 1, "用量入拒绝: {r:?}");
+            assert!(r.limit == 0, "limit included in rejection: {r:?}");
+            assert!(r.used >= 1, "usage included in rejection: {r:?}");
             assert!(!r.to_string().is_empty());
         }
         assert_eq!(cases[0].code(), CODE_BUDGET_SESSIONS);
@@ -654,18 +705,19 @@ mod tests {
         assert_eq!(cases[2].code(), CODE_BUDGET_UDP_MAPPING);
         assert_eq!(cases[3].code(), CODE_BUDGET_CONTROL);
 
-        // 零字节占位恒可（无字节无占用）
+        // Zero-byte reservation is always allowed (no bytes, no occupancy)
         let budgets = Budgets::new(BudgetLimits {
             max_queue_bytes_total: Some(0),
             ..Default::default()
         });
         let _zero = budgets
             .reserve_queue_bytes("flow-1", 0)
-            .expect("零字节恒可");
+            .expect("zero bytes always reservable");
         assert_eq!(budgets.usage().queue_bytes_total, 0);
     }
 
-    /// 场景范围许可 Drop 后范围记账归零（范围映射表不留死条目）
+    /// After a scope permit's Drop, scope accounting returns to zero (the
+    /// scope map keeps no dead entries)
     #[test]
     fn scope_ledger_garbage_free_after_release() {
         let budgets = Budgets::new(BudgetLimits {
@@ -673,10 +725,12 @@ mod tests {
             ..Default::default()
         });
         let p = budgets.admit_session("game").expect("game 1");
-        let err = budgets.admit_session("game").expect_err("范围满");
+        let err = budgets.admit_session("game").expect_err("scope full");
         assert_eq!(err.code(), CODE_BUDGET_SESSION_SCOPE);
         drop(p);
-        // 释放后同范围可再准入（记账归零）
-        let _p2 = budgets.admit_session("game").expect("释放后可再入");
+        // After release, the same scope can be admitted again (accounting zeroed)
+        let _p2 = budgets
+            .admit_session("game")
+            .expect("readmittable after release");
     }
 }

@@ -1,5 +1,7 @@
-//! UDP 中继契约：出站侧交付字节级 `UdpRelay`，会话表侧统一收口收发/指标/错误分类
-//! （udp-relay-path.md §4：forwarder 归属表侧，出站保持"纯管道"）。
+//! UDP relay contract: byte-level `UdpRelay` on the egress side, with the
+//! session table side unifying send/recv/metrics/error classification
+//! (udp-relay-path.md §4: the forwarder belongs to the table side; egress
+//! stays a "pure pipe").
 
 use crate::{FlowContext, FlowTarget, RouteDecision};
 use anyhow::Result;
@@ -12,23 +14,25 @@ use std::sync::{Arc, Mutex};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
-/// 上游 → 客户端方向的下行包（入站侧封装 SOCKS5 UDP 头需要 target）
+/// Downlink packet in the upstream → client direction (target needed to
+/// wrap the inbound SOCKS5 UDP header)
 #[derive(Debug, Clone)]
 pub struct DownlinkPacket {
     pub target: FlowTarget,
     pub data: Bytes,
 }
 
-/// 出站 UDP 关联的字节级句柄（udp-dataplane.md §1.2）。
+/// Byte-level handle for an outbound UDP association (udp-dataplane.md §1.2).
 #[async_trait]
 pub trait UdpRelay: Send + Sync {
     async fn send_to(&self, target: &FlowTarget, buf: &[u8]) -> Result<()>;
-    /// 阻塞等待下一个上游数据报（forwarder task 中调用）
+    /// Block waiting for the next upstream datagram (called from the forwarder task)
     async fn recv_from(&self, buf: &mut [u8]) -> Result<(FlowTarget, usize)>;
 }
 
-/// 出站 UDP 连接器按粘滞路由决策选载体（udp-relay-path.md §3.4）：
-/// 决策的最终节点决定用哪个出站连接器，保证同会话粘滞在同一出口。
+/// The egress UDP connector selects its carrier by the sticky routing
+/// decision (udp-relay-path.md §3.4): the decision's final node picks which
+/// egress connector is used, keeping the same session stuck at one exit.
 pub struct RoutingUdpConnector {
     by_node: Mutex<HashMap<String, Arc<dyn EgressUdpConnector>>>,
 }
@@ -40,7 +44,7 @@ impl RoutingUdpConnector {
         }
     }
 
-    /// 注册节点 → 连接器（构建期一次性填入，运行期只读）
+    /// Register node → connector (filled once at build time, read-only at runtime)
     pub fn register(&self, node: String, connector: Arc<dyn EgressUdpConnector>) {
         self.by_node.lock().unwrap().insert(node, connector);
     }
@@ -75,42 +79,54 @@ impl EgressUdpConnector for RoutingUdpConnector {
             .get(&node)
             .cloned()
             .ok_or_else(|| {
-                anyhow::anyhow!("节点 {node} 未注册 UDP 出站连接器（能力表扫描应在构建期拦截）")
+                anyhow::anyhow!("node {node} has no registered UDP egress connector (capability-table scan should have caught this at build time)")
             })?;
         connector.associate(ctx, decision).await
     }
 }
 
-/// direct 出站的本地已连接 socket 实现（udp-relay-path.md §3.2 + RIL-154）：
-/// 拨号与运行期都按解析顺序逐地址回退——首个 connect 成功即用；运行期收到
-/// connection 类内核错误（refused/unreachable：数据报已被内核判定未达对端
-/// 端口）时按序切到下一解析地址，全失败则以显式错误回报完整尝试清单，
-/// 不静默黑洞。UDP connect 几乎只查路由（有默认路由时坏地址也 connect
-/// 成功），黑洞面在运行期由收发错误暴露，回退因此挂在收发两处。
+/// Local connected-socket implementation for direct egress
+/// (udp-relay-path.md §3.2 + RIL-154): both dialing and runtime fall back
+/// address by address in resolution order — the first successful connect wins;
+/// at runtime, on a connection-class kernel error (refused/unreachable: the
+/// kernel has judged the datagram undeliverable to the peer port), switch in
+/// order to the next resolved address; if all fail, report the full attempt
+/// list in an explicit error, never a silent black hole. UDP connect mostly
+/// only checks routing (a bad address can still connect when a default route
+/// exists), so the black-hole surface shows up via send/recv errors at
+/// runtime — hence fallback is hooked at both send and recv.
 pub struct LocalRelay {
     target: FlowTarget,
-    /// 按解析顺序的完整地址表（回退游标上限；顺序即 getaddrinfo/RFC 6724 序）
+    /// Full address list in resolution order (fallback cursor bound; order is
+    /// the getaddrinfo/RFC 6724 order)
     addrs: Vec<SocketAddr>,
     state: Mutex<RelayState>,
 }
 
 struct RelayState {
     socket: Arc<UdpSocket>,
-    /// addrs 中当前活跃地址下标（只随回退成功推进）
+    /// Index of the currently active address in `addrs` (only advances on a
+    /// successful fallback)
     active: usize,
-    /// 最近一次成功发出的数据报及其发送时的地址下标：下行侧回退时若该下标
-    /// ≤ 被回退地址下标，补发——内核已判定其未达对端端口（refused/unreachable
-    /// 是否定性证据），补发不构成重复投递；下标 pairing 排除并发回退时把已在
-    /// 新地址正常发出的数据报误补发的面
+    /// Last successfully sent datagram and the address index at which it was
+    /// sent: on downlink fallback, if that index is ≤ the fallen-back index,
+    /// resend it — the kernel has judged it undeliverable to the peer port
+    /// (refused/unreachable is conclusive evidence), so resending is not a
+    /// duplicate delivery. Index pairing rules out mistakenly resending a
+    /// datagram already sent normally on the new address during a concurrent
+    /// fallback.
     last_sent: Option<(usize, Arc<Vec<u8>>)>,
-    /// 全地址穷尽后的显式错误（sticky：后续收发直接返回同一错误，不静默黑洞）
+    /// Explicit error after all addresses are exhausted (sticky: later
+    /// sends/recvs return the same error, never a silent black hole)
     exhausted: Option<String>,
-    /// 逐次尝试记录（拨号 connect 失败 + 运行期回退失败），穷尽时随显式错误回报
+    /// Per-attempt log (dial connect failures + runtime fallback failures),
+    /// reported with the explicit error on exhaustion
     attempts: Vec<(SocketAddr, String)>,
 }
 
-/// 穷尽显式错误文本：目标点名 + 逐地址尝试清单。io 错误文案天然含
-/// refused/unreachable → classify_failure 照旧归 Timeout（§3.2 映射保留）。
+/// Explicit exhaustion error text: names the target plus a per-address
+/// attempt list. io error text naturally contains refused/unreachable →
+/// classify_failure still classifies as Timeout (§3.2 mapping preserved).
 fn exhaustion_text(target: &FlowTarget, attempts: &[(SocketAddr, String)], head: &str) -> String {
     let list = attempts
         .iter()
@@ -119,16 +135,17 @@ fn exhaustion_text(target: &FlowTarget, attempts: &[(SocketAddr, String)], head:
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "{head}: 目标 {}:{} 共尝试 {} 个解析地址全部失败: {list}",
+        "{head}: target {}:{} — all {} resolved addresses failed: {list}",
         target.host,
         target.port,
         attempts.len()
     )
 }
 
-/// connection 类内核错误（RIL-154 回退触发面）：UDP 已连接 socket 上这些
-/// 错误来自 ICMP 回程（对端端口未达/网络不可达），数据报确定未投递。
-/// Windows 的 WSAECONNRESET 以 ConnectionReset 呈现，同面纳入。
+/// Connection-class kernel errors (RIL-154 fallback triggers): on a connected
+/// UDP socket these come from the ICMP return path (peer port unreachable /
+/// network unreachable), so the datagram is definitely undelivered. Windows'
+/// WSAECONNRESET surfaces as ConnectionReset and is included here too.
 fn is_connection_class(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -140,7 +157,8 @@ fn is_connection_class(e: &std::io::Error) -> bool {
     )
 }
 
-/// 按地址族新建并 connect 的单地址拨号（bind 族随地址，与既有 §3.2 同法）
+/// Create and connect a single-address dial matching the address family (bind
+/// family follows the address, same approach as §3.2)
 async fn dial_one(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     let bind_addr = if addr.is_ipv4() {
         "0.0.0.0:0"
@@ -153,19 +171,21 @@ async fn dial_one(addr: SocketAddr) -> std::io::Result<UdpSocket> {
 }
 
 impl LocalRelay {
-    /// 解析目标并拨号（RIL-154）：解析结果按序逐地址 connect，首个成功即用；
-    /// 全部失败 → 显式错误携带尝试清单。
+    /// Resolve the target and dial (RIL-154): connect to resolved addresses in
+    /// order, first success wins; on total failure, an explicit error carries
+    /// the attempt list.
     pub async fn connect(target: &FlowTarget) -> Result<Self> {
         let addrs = resolve_all(&target.host, target.port).await?;
         Self::connect_addrs(target, addrs).await
     }
 
-    /// 以给定地址表拨号（resolve_all 的注入点：测试固定地址顺序复现
-    /// RFC 6724 首址布局，不依赖 hosts 文件排布）
+    /// Dial with a given address list (injection point for resolve_all: tests
+    /// pin address order to reproduce the RFC 6724 first-address layout
+    /// without depending on hosts-file ordering)
     pub(crate) async fn connect_addrs(target: &FlowTarget, addrs: Vec<SocketAddr>) -> Result<Self> {
         if addrs.is_empty() {
             anyhow::bail!(
-                "目标解析失败: {}:{}（解析结果为空）",
+                "failed to resolve target {}:{} (no addresses returned)",
                 target.host,
                 target.port
             );
@@ -189,10 +209,14 @@ impl LocalRelay {
                 Err(e) => attempts.push((*addr, format!("{e:#}"))),
             }
         }
-        anyhow::bail!("{}", exhaustion_text(target, &attempts, "出口拨号失败"))
+        anyhow::bail!(
+            "{}",
+            exhaustion_text(target, &attempts, "egress dial failed")
+        )
     }
 
-    /// 当前活跃上游地址（观测面：粘滞与回退位置可见）
+    /// Current active upstream address (observable: stickiness and fallback
+    /// position are visible)
     pub fn active_addr(&self) -> SocketAddr {
         let st = self.state.lock().unwrap();
         self.addrs[st.active]
@@ -202,12 +226,15 @@ impl LocalRelay {
         Ok(self.state.lock().unwrap().socket.local_addr()?)
     }
 
-    /// connection 类错误后的按序回退（RIL-154）：把 active 推进到 act 之后
-    /// 首个可连接地址；返回 (socket, 是否发生切换)——切换 = 本次把 active 从
-    /// act 推进到了新地址，调用方可据此补发未达数据报；全部试尽 → Err
-    /// （sticky 显式错误）。上行 send / 下行 recv 两任务并发触发时以 CAS
-    /// 推进：仅当 active 仍为 act 才换 socket；败者（本错误来自已被换掉的
-    /// 旧 socket）沿用胜者结果且不算切换。
+    /// Fall back in order after a connection-class error (RIL-154): advance
+    /// `active` to the first connectable address after `act`; return
+    /// (socket, whether a switch happened) — switch means this call advanced
+    /// `active` from `act` to a new address, letting the caller resend the
+    /// undelivered datagram; all exhausted → Err (sticky explicit error).
+    /// When the uplink send and downlink recv tasks trigger concurrently,
+    /// advance by CAS: only swap the socket if `active` is still `act`; the
+    /// loser (its error came from an already-replaced old socket) reuses the
+    /// winner's result and does not count as a switch.
     async fn recover(&self, act: usize, cause: &std::io::Error) -> Result<(Arc<UdpSocket>, bool)> {
         loop {
             {
@@ -239,22 +266,29 @@ impl LocalRelay {
                     st.active = i;
                     return Ok((socket, true));
                 }
-                Some(_) => {} // 他人已推进：弃本 socket 沿用当前
+                Some(_) => {} // another task advanced: drop this socket, reuse current
                 None if st.active == act => {
-                    // 全部试尽：sticky 显式错误（穷尽后仍带全量尝试清单）
-                    let text =
-                        exhaustion_text(&self.target, &st.attempts, "出口 UDP 面按序回退穷尽");
+                    // All exhausted: sticky explicit error (still carries the
+                    // full attempt list after exhaustion). The text keeps the
+                    // keywords classify_failure matches ("resolved" → resolve,
+                    // io "refused"), so classification is unchanged.
+                    let text = exhaustion_text(
+                        &self.target,
+                        &st.attempts,
+                        "egress UDP fallback resolution exhausted",
+                    );
                     st.exhausted = Some(text.clone());
                     anyhow::bail!("{text}");
                 }
-                None => {} // 他人已推进：回循环顶部复查
+                None => {} // another task advanced: recheck at loop top
             }
         }
     }
 }
 
-/// 解析目标全部地址（RIL-154）：保序去重交调用方逐地址拨号回退，
-/// 不再取首地址（首址不可达即黑洞的面）
+/// Resolve all target addresses (RIL-154): preserve order, deduplicate, and
+/// hand them to the caller for per-address dial fallback — never take just
+/// the first address (which would black-hole when it is unreachable)
 pub(crate) async fn resolve_all(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     let mut addrs = Vec::new();
     for addr in tokio::net::lookup_host((host, port)).await? {
@@ -265,8 +299,9 @@ pub(crate) async fn resolve_all(host: &str, port: u16) -> Result<Vec<SocketAddr>
     Ok(addrs)
 }
 
-/// direct 出站连接器（udp-relay-path.md §3.2）：每目标独立本地 UDP socket，
-/// send 错误含 ConnectionRefused 归类 Timeout（§3.6），映射保留由空闲回收。
+/// Direct egress connector (udp-relay-path.md §3.2): one local UDP socket per
+/// target; send errors containing ConnectionRefused are classified Timeout
+/// (§3.6), with the mapping kept for idle reclamation.
 pub struct DirectUdpConnector;
 
 #[async_trait]
@@ -287,7 +322,8 @@ impl EgressUdpConnector for DirectUdpConnector {
 #[async_trait]
 impl UdpRelay for LocalRelay {
     async fn send_to(&self, _target: &FlowTarget, buf: &[u8]) -> Result<()> {
-        // 已 connect：目标即构造时的 target（target 参数保留以统一 trait 签名）
+        // Already connected: the target is the construction-time target (the
+        // target parameter is kept to unify the trait signature)
         if let Some(text) = self.state.lock().unwrap().exhausted.clone() {
             anyhow::bail!("{text}");
         }
@@ -301,7 +337,8 @@ impl UdpRelay for LocalRelay {
                     self.state.lock().unwrap().last_sent = Some((act, Arc::new(buf.to_vec())));
                     return Ok(());
                 }
-                // connection 类：数据报确定未投递 → 按序回退后重发本数据报
+                // connection class: datagram definitely undelivered → fall
+                // back in order and resend this datagram
                 Err(e) if is_connection_class(&e) => {
                     self.recover(act, &e).await?;
                 }
@@ -323,11 +360,14 @@ impl UdpRelay for LocalRelay {
                 Ok(n) => return Ok((self.target.clone(), n)),
                 Err(e) if is_connection_class(&e) => {
                     let (socket, switched) = self.recover(act, &e).await?;
-                    // 下行侧回退（仅真实切换时）：错误对应一发数据报被内核判定
-                    // 未达（refused/unreachable）；若最近一次发出发生在被回退
-                    // 地址（下标 pairing），补发它，上行不静默丢失。补发若再遇
-                    // connection 类错误，由下一轮 recv 的 pending 错误暴露并
-                    // 继续回退，此处不吞错不放大。
+                    // Downlink fallback (only on a real switch): the error
+                    // means a sent datagram was judged undeliverable by the
+                    // kernel (refused/unreachable); if the last send happened
+                    // at the fallen-back address (index pairing), resend it so
+                    // the uplink is not silently lost. If the resend hits
+                    // another connection-class error, the pending error on the
+                    // next recv exposes it and fallback continues — here we
+                    // neither swallow nor amplify errors.
                     if switched {
                         let last = self.state.lock().unwrap().last_sent.clone();
                         if let Some((sent_at, last)) = last {
@@ -351,9 +391,11 @@ impl fmt::Debug for LocalRelay {
     }
 }
 
-/// reject 出站 UDP（G0-5 UDP 面，审核发现 2026-11-04）：拒绝语义 = 静默
-/// 丢弃而非构建期判负——与 TCP `RejectFlowOutput` 断流对齐，广告/黑名单
-/// 目标可拦截 UDP 而不阻塞整机构建。关联即返回 drop-only relay。
+/// Reject egress UDP (G0-5 UDP surface, review finding 2026-11-04): the
+/// reject semantics are silent drop, not a build-time failure — aligned with
+/// TCP `RejectFlowOutput` cutting the stream, so ad/blacklist targets can
+/// block UDP without blocking the whole build. Associate returns a drop-only
+/// relay.
 pub struct RejectUdpConnector;
 
 #[async_trait]
@@ -371,8 +413,9 @@ impl EgressUdpConnector for RejectUdpConnector {
     }
 }
 
-/// reject 出站 UDP relay：`send_to` 吞包（uplink 计 Sent），`recv_from`
-/// 永久 pending（无下行源；downlink task 仅被取消时退出）。
+/// Reject egress UDP relay: `send_to` swallows packets (uplink counts Sent),
+/// `recv_from` stays pending forever (no downlink source; the downlink task
+/// only exits on cancellation).
 pub struct RejectUdpRelay {
     target: FlowTarget,
 }
@@ -396,17 +439,20 @@ impl fmt::Debug for RejectUdpRelay {
     }
 }
 
-/// 测试用可编程 relay：send 可注入失败；下行经返回的 mpsc sender 注入。
+/// Programmable relay for tests: send failures can be injected; downlink data
+/// is injected via the returned mpsc sender.
 pub struct MockUdpRelay {
     target: FlowTarget,
     state: Mutex<MockState>,
-    /// recv 需持锁跨 await，用 tokio Mutex（async_trait 的 Send future 约束）
+    /// recv holds the lock across await, so use tokio Mutex (async_trait's
+    /// Send future bound)
     rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
 }
 
 struct MockState {
     sends: Vec<(FlowTarget, Vec<u8>)>,
-    /// Some(消息) = 注入发送失败；消息措辞决定 classify_failure 的分类
+    /// Some(message) = inject a send failure; the message's wording decides
+    /// the classify_failure category
     fail_msg: Option<String>,
 }
 
@@ -424,23 +470,24 @@ impl MockUdpRelay {
         (relay, tx)
     }
 
-    /// 注入 Connection 类失败（默认）
+    /// Inject a Connection-class failure (default)
     pub fn fail_sends(&self, on: bool) {
         self.fail_with(on.then(|| "mock send failure".to_string()));
     }
 
-    /// 注入 Route 类失败（消息含 "route"）
+    /// Inject a Route-class failure (message contains "route")
     pub fn fail_route(&self, on: bool) {
         self.fail_with(on.then(|| "mock route failure".to_string()));
     }
 
-    /// 注入 Timeout 类失败（消息含 "timeout"）
+    /// Inject a Timeout-class failure (message contains "timeout")
     pub fn fail_timeout(&self, on: bool) {
         self.fail_with(on.then(|| "mock timeout failure".to_string()));
     }
 
-    /// 注入任意失败消息（措辞决定 classify_failure 的分类，如 wg 的
-    /// "MTU 超限"/"allowed_ips" 关键词）
+    /// Inject an arbitrary failure message (wording decides the
+    /// classify_failure category, e.g. wg's "MTU exceeded"/"allowed_ips"
+    /// keywords)
     pub fn fail_with(&self, msg: Option<String>) {
         self.state.lock().unwrap().fail_msg = msg;
     }
@@ -488,17 +535,20 @@ impl fmt::Debug for MockUdpRelay {
     }
 }
 
-/// 出站 UDP 连接器（udp-dataplane.md §1.2 / udp-relay-path.md §3）。
-/// 每次关联一个目标；实现方保证不缓存可跨目标复用的状态。
+/// Egress UDP connector (udp-dataplane.md §1.2 / udp-relay-path.md §3).
+/// One target per association; implementations guarantee no state is cached
+/// for reuse across targets.
 #[async_trait]
 pub trait EgressUdpConnector: Send + Sync {
     fn name(&self) -> &str;
-    /// UDP 能力标记：能力表扫描（udp-relay-path.md §3.1）构建期使用
+    /// UDP capability flag: used by the capability-table scan
+    /// (udp-relay-path.md §3.1) at build time
     fn udp_capable(&self) -> bool {
         true
     }
-    /// 关联一个出站 relay；`decision` 为会话的粘滞路由决策（relay-path §3.4），
-    /// 实现方按其最终节点选承载，不重新路由（粘滞语义）
+    /// Associate an egress relay; `decision` is the session's sticky routing
+    /// decision (relay-path §3.4) — implementations pick the carrier by its
+    /// final node and do not re-route (sticky semantics)
     async fn associate(
         &self,
         ctx: FlowContext,
@@ -512,9 +562,10 @@ mod tests {
     use crate::{FlowId, RouteDecision, TargetProto};
     use std::time::Duration;
 
-    /// 回声对端：绑 127.0.0.1 随机口，收到的数据报原样回发源地址
+    /// Echo peer: binds 127.0.0.1 on a random port and echoes every datagram
+    /// back to its source address
     async fn spawn_udp_echo() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("回声 UDP 绑定");
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("echo UDP bind");
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -528,9 +579,10 @@ mod tests {
         addr
     }
 
-    /// 摘一个当前无人监听的 UDP 口（bind 即弃）——其上收发将得到端口不可达
+    /// Grab a UDP port nobody is listening on (bind then drop) — sending to it
+    /// yields port unreachable
     fn reserve_dead_udp_port() -> u16 {
-        let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("占位绑定");
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("placeholder bind");
         let p = s.local_addr().unwrap().port();
         drop(s);
         p
@@ -544,9 +596,11 @@ mod tests {
         }
     }
 
-    /// reject UDP 面（G0-5，审核发现 2026-11-04）：关联成功返回 drop-only
-    /// relay；`send_to` 吞包（Ok），`recv_from` 永久 pending——上行计 Sent、
-    /// 下行无源不误发，与 TCP `RejectFlowOutput` 断流语义对齐。
+    /// Reject UDP surface (G0-5, review finding 2026-11-04): associate
+    /// succeeds and returns a drop-only relay; `send_to` swallows packets
+    /// (Ok), `recv_from` stays pending forever — uplink counts Sent, downlink
+    /// has no source so nothing is sent erroneously, aligned with TCP
+    /// `RejectFlowOutput` stream-cut semantics.
     #[tokio::test]
     async fn reject_udp_connector_drops_sends_and_never_recvs() {
         let connector = RejectUdpConnector;
@@ -563,9 +617,9 @@ mod tests {
         let relay = connector
             .associate(ctx, &decision)
             .await
-            .expect("reject 关联应成功");
+            .expect("reject associate should succeed");
 
-        // send_to 吞包（静默丢弃）
+        // send_to swallows the packet (silent drop)
         relay
             .send_to(
                 &FlowTarget {
@@ -576,69 +630,89 @@ mod tests {
                 &[1, 2, 3],
             )
             .await
-            .expect("reject 吞包应 Ok");
+            .expect("reject swallow should be Ok");
 
-        // recv_from 永久 pending：select 带超时确认不产出数据
+        // recv_from stays pending forever: a timeout-bounded select confirms
+        // no data is produced
         let mut buf = [0u8; 8];
         let recv = tokio::time::timeout(
             std::time::Duration::from_millis(50),
             relay.recv_from(&mut buf),
         )
         .await;
-        assert!(recv.is_err(), "reject 下行应无数据（超时）");
+        assert!(
+            recv.is_err(),
+            "reject downlink should have no data (timeout)"
+        );
     }
 
-    /// RIL-154 拨号面：首个 connect 成功即用，同 relay 端到端往返
+    /// RIL-154 dialing: the first successful connect is used, with an
+    /// end-to-end round trip on the same relay
     #[tokio::test]
     async fn dial_uses_first_connectable_address_and_roundtrips() {
         let echo = spawn_udp_echo().await;
         let target = udp_target("dial-first.example.test", echo.port());
         let relay = LocalRelay::connect_addrs(&target, vec![echo])
             .await
-            .expect("首地址可连接即用");
-        assert_eq!(relay.active_addr(), echo, "首个 connect 成功地址即活跃面");
+            .expect("first connectable address should be used");
+        assert_eq!(
+            relay.active_addr(),
+            echo,
+            "first connect success is the active address"
+        );
 
-        relay.send_to(&target, b"ping").await.expect("上行");
+        relay.send_to(&target, b"ping").await.expect("uplink");
         let mut buf = [0u8; 16];
         let (_, n) = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
             .await
-            .expect("往返不超时")
-            .expect("下行");
+            .expect("round trip should not time out")
+            .expect("downlink");
         assert_eq!(&buf[..n], b"ping");
     }
 
-    /// RIL-154 拨号回退：connect 失败的地址被跳过记录，后续地址接替；
-    /// 全部失败 → 显式错误携带尝试清单（地址 + 逐条原因）
+    /// RIL-154 dial fallback: a connect-failing address is skipped and logged,
+    /// and the next address takes over; total failure → explicit error with
+    /// the attempt list (address + per-attempt reason)
     #[tokio::test]
     async fn dial_falls_back_past_failed_connect_and_lists_attempts() {
         let echo = spawn_udp_echo().await;
         let target = udp_target("dial-fallback.example.test", echo.port());
-        let dead = SocketAddr::from(([255, 255, 255, 255], 9)); // 广播地址 connect 被拒
+        let dead = SocketAddr::from(([255, 255, 255, 255], 9)); // broadcast address: connect refused
 
         let relay = LocalRelay::connect_addrs(&target, vec![dead, echo])
             .await
-            .expect("首址 connect 失败应回退到次址");
-        assert_eq!(relay.active_addr(), echo, "活跃面应落在首个可连接地址");
+            .expect("first-address connect failure should fall back to the second");
+        assert_eq!(
+            relay.active_addr(),
+            echo,
+            "active address should be the first connectable one"
+        );
 
         let err = LocalRelay::connect_addrs(&target, vec![dead])
             .await
-            .expect_err("全部 connect 失败应显式报错");
+            .expect_err("total connect failure should error explicitly");
         let text = format!("{err:#}");
-        assert!(text.contains("出口拨号失败"), "穷尽错误应点名头部: {text}");
         assert!(
-            text.contains(&dead.to_string()),
-            "尝试清单应含失败地址: {text}"
+            text.contains("egress dial failed"),
+            "exhaustion error should name the header: {text}"
         );
         assert!(
-            text.contains("共尝试 1 个解析地址全部失败"),
-            "尝试清单应带计数: {text}"
+            text.contains(&dead.to_string()),
+            "attempt list should include the failed address: {text}"
+        );
+        assert!(
+            text.contains("all 1 resolved addresses failed"),
+            "attempt list should carry the count: {text}"
         );
     }
 
-    /// RIL-154 事件复现：解析序 ::1 在前（RFC 6724 / hosts `::1 localhost`
-    /// 布局）而对端只听 127.0.0.1——运行期 refused 回程触发按序回退 + 补发，
-    /// localhost 级往返不再依赖 hosts 文件布局；无 IPv6 栈的机器上首址
-    /// connect 直接失败落到 v4，本测同样通过（双布局确定性）。
+    /// RIL-154 event reproduction: resolution order puts ::1 first (RFC 6724
+    /// / hosts `::1 localhost` layout) while the peer only listens on
+    /// 127.0.0.1 — the runtime refused return path triggers ordered fallback
+    /// plus resend, so a localhost-level round trip no longer depends on the
+    /// hosts layout; on machines without an IPv6 stack the first-address
+    /// connect fails straight down to v4 and this test passes the same way
+    /// (deterministic for both layouts).
     #[tokio::test]
     async fn rollover_heals_first_address_blackhole() {
         let echo = spawn_udp_echo().await;
@@ -646,24 +720,33 @@ mod tests {
         let target = udp_target("rollover.example.test", echo.port());
         let relay = LocalRelay::connect_addrs(&target, vec![v6_first, echo])
             .await
-            .expect("拨号应按序回退完成");
+            .expect("dial should fall back in order");
 
         relay
             .send_to(&target, b"blackhole-probe")
             .await
-            .expect("上行（首址黑洞由下行错误面暴露）");
+            .expect("uplink (first-address black hole is exposed via the downlink error surface)");
         let mut buf = [0u8; 64];
         let (_, n) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
             .await
-            .expect("回退后往返不得超时（不静默黑洞）")
-            .expect("下行应经回退面送达");
-        assert_eq!(&buf[..n], b"blackhole-probe", "补发数据报应往返");
-        assert_eq!(relay.active_addr(), echo, "活跃面应已切换到可达地址");
+            .expect("round trip after fallback must not time out (never a silent black hole)")
+            .expect("downlink should be delivered via the fallback path");
+        assert_eq!(
+            &buf[..n],
+            b"blackhole-probe",
+            "resent datagram should round trip"
+        );
+        assert_eq!(
+            relay.active_addr(),
+            echo,
+            "active address should have switched to the reachable one"
+        );
     }
 
-    /// RIL-154 穷尽面：所有解析地址运行期均 refused → 显式错误携带完整
-    /// 尝试清单（地址 + 原因 + 计数），且 sticky——后续收发直接返回同一错误，
-    /// 全程无静默黑洞（限时验证不挂起）。
+    /// RIL-154 exhaustion: all resolved addresses are refused at runtime →
+    /// explicit error carrying the full attempt list (address + reason +
+    /// count), and sticky — later sends/recvs return the same error, with no
+    /// silent black hole anywhere (bounded verification does not hang).
     #[tokio::test]
     async fn rollover_exhaustion_is_explicit_with_attempt_list_and_sticky() {
         let p1 = reserve_dead_udp_port();
@@ -673,63 +756,86 @@ mod tests {
         let target = udp_target("exhaust.example.test", 9999);
         let relay = LocalRelay::connect_addrs(&target, vec![a1, a2])
             .await
-            .expect("无监听口 connect 仍成功（UDP connect 只查路由）");
+            .expect("connect still succeeds on an unbound port (UDP connect only checks routing)");
 
-        relay.send_to(&target, b"q").await.expect("首址发送面上 Ok");
+        relay
+            .send_to(&target, b"q")
+            .await
+            .expect("first-address send surface should be Ok");
         let mut buf = [0u8; 16];
         let err = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
             .await
-            .expect("穷尽必须显式报错而非挂起")
-            .expect_err("全地址 refused 应穷尽显式报错");
+            .expect("exhaustion must error explicitly rather than hang")
+            .expect_err("all-addresses refused should exhaust to an explicit error");
         let text = format!("{err:#}");
         assert!(
-            text.contains("出口 UDP 面按序回退穷尽"),
-            "穷尽错误应点名头部: {text}"
+            text.contains("egress UDP fallback resolution exhausted"),
+            "exhaustion error should name the header: {text}"
         );
-        assert!(text.contains(&a1.to_string()), "清单应含首址: {text}");
-        assert!(text.contains(&a2.to_string()), "清单应含次址: {text}");
+        assert!(
+            text.contains(&a1.to_string()),
+            "list should include the first address: {text}"
+        );
+        assert!(
+            text.contains(&a2.to_string()),
+            "list should include the second address: {text}"
+        );
         assert!(
             text.contains("refused"),
-            "io 文案 refused 保留（classify_failure 归 Timeout）: {text}"
+            "io text 'refused' is preserved (classify_failure maps it to Timeout): {text}"
         );
         assert!(
-            text.contains("共尝试 2 个解析地址全部失败"),
-            "清单应带全量计数: {text}"
+            text.contains("all 2 resolved addresses failed"),
+            "list should carry the full count: {text}"
         );
 
-        // sticky：穷尽后收发直接返回同一显式错误，不再黑洞挂起
+        // sticky: after exhaustion, sends/recvs return the same explicit
+        // error directly, no more black-hole hang
         let err2 = tokio::time::timeout(Duration::from_secs(2), relay.recv_from(&mut buf))
             .await
-            .expect("sticky 错误即时返回")
-            .expect_err("穷尽后 recv 显式报错");
-        assert_eq!(format!("{err2:#}"), text, "sticky 错误保持同一口径");
+            .expect("sticky error should return immediately")
+            .expect_err("recv should error explicitly after exhaustion");
+        assert_eq!(
+            format!("{err2:#}"),
+            text,
+            "sticky error keeps the same wording"
+        );
         let send_err = tokio::time::timeout(Duration::from_secs(2), relay.send_to(&target, b"x"))
             .await
-            .expect("sticky 错误即时返回")
-            .expect_err("穷尽后 send 显式报错");
-        assert_eq!(format!("{send_err:#}"), text, "sticky 错误保持同一口径");
+            .expect("sticky error should return immediately")
+            .expect_err("send should error explicitly after exhaustion");
+        assert_eq!(
+            format!("{send_err:#}"),
+            text,
+            "sticky error keeps the same wording"
+        );
     }
 
-    /// RIL-154 验收面：真实解析入口（localhost，双栈解析）端到端往返，
-    /// 不依赖 hosts 文件把哪个地址排在首——首址不可达时由运行期回退接替。
+    /// RIL-154 acceptance surface: a real resolution entry point (localhost,
+    /// dual-stack resolution) end to end, without depending on which address
+    /// the hosts file puts first — when the first address is unreachable,
+    /// runtime fallback takes over.
     #[tokio::test]
     async fn localhost_resolution_roundtrip_is_layout_independent() {
         let echo = spawn_udp_echo().await;
         let target = udp_target("localhost", echo.port());
         let relay = LocalRelay::connect(&target)
             .await
-            .expect("localhost 解析拨号应成功");
+            .expect("localhost resolution dial should succeed");
         assert!(
             !relay.active_addr().ip().is_unspecified(),
-            "活跃面应为具体解析地址"
+            "active address should be a concrete resolved address"
         );
 
-        relay.send_to(&target, b"layout-free").await.expect("上行");
+        relay
+            .send_to(&target, b"layout-free")
+            .await
+            .expect("uplink");
         let mut buf = [0u8; 32];
         let (_, n) = tokio::time::timeout(Duration::from_secs(3), relay.recv_from(&mut buf))
             .await
-            .expect("localhost 级往返不得依赖 hosts 布局（不静默黑洞）")
-            .expect("下行");
+            .expect("localhost-level round trip must not depend on hosts layout (never a silent black hole)")
+            .expect("downlink");
         assert_eq!(&buf[..n], b"layout-free");
     }
 }

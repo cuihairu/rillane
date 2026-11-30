@@ -1,28 +1,34 @@
-//! 流、计划与会话契约（RIL-006 / C22-C23）：RoutePlan 是现有
-//! RouteDecision 的单向兼容扩展——唯一构造入口
-//! [`RoutePlan::from_decision`]，path/reason/route_type 逐字段透传
-//! 不改写；**不存在第二套路由决策器**（规则结果冻结在决策快照里，
-//! 执行侧只能追加执行结果，不能回写规则结果）。元数据条目带来源
-//! 与显式缺失状态，不做静默缺席。SessionPin 把活跃流钉在明确代际
-//! 上（代际身份为内容摘要派生的不透明字符串——内核不依赖
-//! rillane-config，RIL-001）；TCP 有序字节流与 UDP 映射数据报是
-//! 两种绑定（C22），类型层面强制分侧。
+//! Flow, plan, and session contracts (RIL-006 / C22-C23): RoutePlan is a
+//! one-way, backward-compatible extension of the existing RouteDecision — the
+//! only construction entry is [`RoutePlan::from_decision`]; path/reason/
+//! route_type are passed through field by field without rewriting. **There is
+//! no second routing decision maker** (rule results are frozen in the decision
+//! snapshot; the execution side may only append execution results, never write
+//! back rule results). Metadata entries carry their origin and explicit
+//! missing status, never silent absence. SessionPin pins active flows to an
+//! explicit generation (generation identity is an opaque string derived from a
+//! content digest — the core does not depend on rillane-config, RIL-001); TCP
+//! ordered byte streams and UDP mapped datagrams are two separate bindings
+//! (C22), enforced on separate types.
 //!
-//! 接线边界：runtime/拨号侧消费本契约（代际发布归 RIL-008 接线的
-//! rillane-config `GenerationStore`；本模块只承载身份与绑定）。
+//! Wiring boundary: the runtime/dial side consumes this contract (generation
+//! publication belongs to rillane-config `GenerationStore` wired by RIL-008;
+//! this module carries only identity and binding).
 
 use std::collections::BTreeMap;
 
 use crate::{RouteDecision, RoutePath, RouteType};
 
-/// 会话代际引用（RIL-006）：内容摘要派生的不透明身份字符串
-/// （rillane-config `RuntimeGeneration::generation_id` 的承载形式）。
-/// 内核不解析其内容，只要求非空。
+/// Generation reference (RIL-006): opaque identity string derived from a
+/// content digest (the carrier form of rillane-config
+/// `RuntimeGeneration::generation_id`). The core does not parse its content;
+/// it only requires it to be non-empty.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GenerationRef(String);
 
 impl GenerationRef {
-    /// 构造代际引用（空字符串拒绝——流必须绑定明确代际）
+    /// Construct a generation reference (empty strings rejected — a flow must
+    /// be bound to an explicit generation)
     pub fn new(id: impl Into<String>) -> Option<Self> {
         let id = id.into();
         if id.is_empty() {
@@ -31,7 +37,7 @@ impl GenerationRef {
         Some(GenerationRef(id))
     }
 
-    /// 代际身份原文
+    /// Raw generation identity
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -43,24 +49,24 @@ impl std::fmt::Display for GenerationRef {
     }
 }
 
-/// 元数据来源（RIL-006 验收「元数据有来源」）：标注一条元数据由哪一
-/// 环节产出。`as_str()` 是机器口径，恒定。
+/// Metadata origin (RIL-006 acceptance "metadata has an origin"): marks which
+/// stage produced a metadata entry. `as_str()` is the machine code, constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataOrigin {
-    /// 规则匹配产出
+    /// Produced by rule matching
     Rule,
-    /// 协议嗅探产出
+    /// Produced by protocol sniffing
     Sniff,
-    /// 平台层（进程归因等）产出
+    /// Produced by the platform layer (process attribution, etc.)
     Platform,
-    /// 订阅对象映射产出
+    /// Produced by subscription object mapping
     Subscription,
-    /// 用户/配置显式给出
+    /// Explicitly provided by the user/config
     Manual,
 }
 
 impl MetadataOrigin {
-    /// 机器口径（恒定字符串）
+    /// Machine code (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             MetadataOrigin::Rule => "rule",
@@ -72,36 +78,38 @@ impl MetadataOrigin {
     }
 }
 
-/// 带来源与缺失状态的元数据值（RIL-006 验收「元数据有来源和缺失状态」）：
-/// 缺失也是显式状态（带稳定原因），不静默缺席。
+/// Metadata value with origin and missing status (RIL-006 acceptance
+/// "metadata has an origin and missing status"): absence is also an explicit
+/// state (with a stable reason), never silent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provenanced<T> {
-    /// 有值，且注明来源环节
+    /// Present, with the producing stage noted
     Present {
-        /// 值本身
+        /// The value itself
         value: T,
-        /// 产出环节
+        /// Producing stage
         origin: MetadataOrigin,
     },
-    /// 缺失，注明稳定原因（机器口径，不作文案匹配）
+    /// Missing, with a stable reason noted (machine code, not for message
+    /// matching)
     Missing {
-        /// 缺失原因（稳定字面量）
+        /// Missing reason (stable literal)
         reason: &'static str,
     },
 }
 
 impl<T> Provenanced<T> {
-    /// 有值条目
+    /// Present entry
     pub fn present(value: T, origin: MetadataOrigin) -> Self {
         Provenanced::Present { value, origin }
     }
 
-    /// 缺失条目
+    /// Missing entry
     pub fn missing(reason: &'static str) -> Self {
         Provenanced::Missing { reason }
     }
 
-    /// 值（缺失时为 None）
+    /// Value (None when missing)
     pub fn value(&self) -> Option<&T> {
         match self {
             Provenanced::Present { value, .. } => Some(value),
@@ -109,12 +117,12 @@ impl<T> Provenanced<T> {
         }
     }
 
-    /// 是否显式缺失
+    /// Whether explicitly missing
     pub fn is_missing(&self) -> bool {
         matches!(self, Provenanced::Missing { .. })
     }
 
-    /// 产出环节（缺失时为 None——缺失本身没有来源）
+    /// Producing stage (None when missing — absence has no origin itself)
     pub fn origin(&self) -> Option<MetadataOrigin> {
         match self {
             Provenanced::Present { origin, .. } => Some(*origin),
@@ -123,53 +131,57 @@ impl<T> Provenanced<T> {
     }
 }
 
-/// 规则结果快照（RIL-006 验收「规则结果与执行结果分离」的规则半边）：
-/// 由 [`RouteDecision`] 一次性冻结，path/reason/route_type 逐字段透传
-/// （验收「保留语义」）。字段公开只读，无再构造入口——防止旁路伪造
-/// 第二决策器。
+/// Rule result snapshot (the rule half of RIL-006 acceptance "rule results and
+/// execution results are separate"): frozen once from [`RouteDecision`], with
+/// path/reason/route_type passed through field by field (acceptance:
+/// "preserve semantics"). Fields are public and read-only; there is no
+/// re-construction entry — preventing a side-channel fake second decision
+/// maker.
 #[derive(Debug, Clone)]
 pub struct DecisionSnapshot {
-    /// 路由路径（自 RouteDecision 透传）
+    /// Route path (passed through from RouteDecision)
     pub path: RoutePath,
-    /// 路由原因（自 RouteDecision 透传）
+    /// Route reason (passed through from RouteDecision)
     pub reason: Option<String>,
-    /// 路由类型（自 RouteDecision 透传）
+    /// Route type (passed through from RouteDecision)
     pub route_type: RouteType,
 }
 
-/// 执行结果（RIL-006 验收「规则结果与执行结果分离」的执行半边）：
-/// 规则选中但拨号失败不回写规则结果——失败留在执行侧，供重连/诊断。
+/// Execution result (the execution half of RIL-006 acceptance "rule results
+/// and execution results are separate"): a rule selection with a failed dial
+/// does not write back to the rule result — the failure stays on the execution
+/// side for reconnect/diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionOutcome {
-    /// 尚未执行（规则已定，执行未开始）
+    /// Not yet executed (rule decided, execution not started)
     Pending,
-    /// 执行成功：最终端点与经过链路
+    /// Execution succeeded: final endpoint and chain traversed
     Dialed {
-        /// 最终出口端点
+        /// Final egress endpoint
         endpoint: EndpointRef,
-        /// 经过链路（节点名序列；直连为空）
+        /// Chain traversed (sequence of node names; empty for direct)
         via_chain: Vec<String>,
     },
-    /// 执行失败：阶段 + 原因（不回写规则结果）
+    /// Execution failed: stage + reason (does not write back rule result)
     Failed {
-        /// 失败阶段（稳定字面量，如 `dial` / `handshake`）
+        /// Failure stage (stable literal, e.g. `dial` / `handshake`)
         stage: &'static str,
-        /// 人读原因
+        /// Human-readable reason
         reason: String,
     },
 }
 
-/// 最终出口端点
+/// Final egress endpoint
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointRef {
-    /// 主机
+    /// Host
     pub host: String,
-    /// 端口
+    /// Port
     pub port: u16,
 }
 
 impl EndpointRef {
-    /// 构造端点引用
+    /// Construct an endpoint reference
     pub fn new(host: impl Into<String>, port: u16) -> Self {
         Self {
             host: host.into(),
@@ -178,11 +190,13 @@ impl EndpointRef {
     }
 }
 
-/// 路由计划（RIL-006 / C14-C15 消费侧）：一个明确代际上的执行计划。
-/// 唯一构造入口 [`RoutePlan::from_decision`]——计划由规则结果派生，
-/// 不存在独立的第二决策器（验收口径）。执行侧通过
-/// [`RoutePlan::record_dialed`] / [`RoutePlan::record_failed`] 追加执行
-/// 结果；决策快照一旦冻结不可替换。
+/// Route plan (RIL-006 / C14-C15 consumer side): an execution plan on an
+/// explicit generation. The only construction entry is
+/// [`RoutePlan::from_decision`] — the plan is derived from the rule result,
+/// with no independent second decision maker (acceptance requirement). The
+/// execution side appends results via [`RoutePlan::record_dialed`] /
+/// [`RoutePlan::record_failed`]; once the decision snapshot is frozen it cannot
+/// be replaced.
 #[derive(Debug, Clone)]
 pub struct RoutePlan {
     generation: GenerationRef,
@@ -192,10 +206,11 @@ pub struct RoutePlan {
 }
 
 impl RoutePlan {
-    /// 由现有 RouteDecision 单向派生计划（兼容映射，验收口径）：
-    /// path/reason/route_type 逐字段透传保留；执行结果初始为
-    /// [`ExecutionOutcome::Pending`]。`generation` 为空身份时返回 None
-    /// （流必须绑定明确代际）。
+    /// Derive a plan from an existing RouteDecision (compatibility mapping,
+    /// acceptance requirement): path/reason/route_type are passed through and
+    /// preserved field by field; the execution result starts as
+    /// [`ExecutionOutcome::Pending`]. Returns None for an empty generation
+    /// identity (a flow must be bound to an explicit generation).
     pub fn from_decision(decision: &RouteDecision, generation: GenerationRef) -> Option<Self> {
         Some(Self {
             generation,
@@ -221,32 +236,35 @@ impl RoutePlan {
         })
     }
 
-    /// 绑定的代际（验收「一个流绑定明确代际」）
+    /// Bound generation (acceptance "one flow is bound to an explicit
+    /// generation")
     pub fn generation(&self) -> &GenerationRef {
         &self.generation
     }
 
-    /// 规则结果快照（只读——执行侧不可回写）
+    /// Rule result snapshot (read-only — the execution side cannot write back)
     pub fn decision(&self) -> &DecisionSnapshot {
         &self.decision
     }
 
-    /// 当前执行结果
+    /// Current execution result
     pub fn execution(&self) -> &ExecutionOutcome {
         &self.execution
     }
 
-    /// 元数据条目（带来源与缺失状态）
+    /// Metadata entries (with origin and missing status)
     pub fn annotations(&self) -> &BTreeMap<String, Provenanced<String>> {
         &self.annotations
     }
 
-    /// 写入一条元数据（执行/嗅探/平台侧追加，不触碰决策快照）
+    /// Write a metadata entry (appended by execution/sniff/platform side,
+    /// without touching the decision snapshot)
     pub fn annotate(&mut self, key: impl Into<String>, entry: Provenanced<String>) {
         self.annotations.insert(key.into(), entry);
     }
 
-    /// 记录执行成功（可覆盖先前失败——重连语义）
+    /// Record execution success (may overwrite a prior failure — reconnect
+    /// semantics)
     pub fn record_dialed(&mut self, endpoint: EndpointRef, via_chain: Vec<String>) {
         self.execution = ExecutionOutcome::Dialed {
             endpoint,
@@ -254,7 +272,7 @@ impl RoutePlan {
         };
     }
 
-    /// 记录执行失败（不回写规则结果）
+    /// Record execution failure (does not write back the rule result)
     pub fn record_failed(&mut self, stage: &'static str, reason: impl Into<String>) {
         self.execution = ExecutionOutcome::Failed {
             stage,
@@ -263,18 +281,19 @@ impl RoutePlan {
     }
 }
 
-/// 代际内对象引用（RIL-006）：`(来源, local_id)` 的内核侧不透明承载
-/// （与 rillane-config `ObjectId` 同口径；内核不依赖 config crate）。
+/// Object reference within a generation (RIL-006): core-side opaque carrier of
+/// `(origin, local_id)` (same convention as rillane-config `ObjectId`; the core
+/// does not depend on the config crate).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ObjectRef {
-    /// 来源命名空间
+    /// Origin namespace
     pub source: String,
-    /// 来源内稳定 local_id
+    /// Stable local_id within the origin
     pub local_id: String,
 }
 
 impl ObjectRef {
-    /// 构造对象引用
+    /// Construct an object reference
     pub fn new(source: impl Into<String>, local_id: impl Into<String>) -> Self {
         Self {
             source: source.into(),
@@ -283,9 +302,11 @@ impl ObjectRef {
     }
 }
 
-/// 会话钉（RIL-006 / C23）：活跃流钉住的执行身份——明确代际 + 出口
-/// 对象 + 可选来源对象映射。新流可换代际，已建立的流保持自身 pin
-/// 不变（旧代际可被存活会话引用，RIL-003 发布位替换不影响 pin）。
+/// Session pin (RIL-006 / C23): the execution identity held by an active flow —
+/// an explicit generation + egress object + optional source object mapping. A
+/// new flow may switch generations, but an established flow keeps its own pin
+/// unchanged (an old generation can still be referenced by live sessions;
+/// RIL-003 publication-slot replacement does not affect the pin).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPin {
     generation: GenerationRef,
@@ -294,7 +315,8 @@ pub struct SessionPin {
 }
 
 impl SessionPin {
-    /// 由计划派生会话钉：代际取自计划（流与计划同一代际）
+    /// Derive a session pin from a plan: the generation comes from the plan
+    /// (the flow and plan share one generation)
     pub fn for_plan(plan: &RoutePlan, egress: impl Into<String>) -> Self {
         Self {
             generation: plan.generation.clone(),
@@ -303,50 +325,54 @@ impl SessionPin {
         }
     }
 
-    /// 附上来源对象映射（订阅对象 → 会话，可追溯）
+    /// Attach a source object mapping (subscription object -> session,
+    /// traceable)
     pub fn with_source_object(mut self, object: ObjectRef) -> Self {
         self.source_object = Some(object);
         self
     }
 
-    /// 钉住的代际
+    /// Pinned generation
     pub fn generation(&self) -> &GenerationRef {
         &self.generation
     }
 
-    /// 钉住的出口对象
+    /// Pinned egress object
     pub fn egress(&self) -> &str {
         &self.egress
     }
 
-    /// 来源对象映射（可缺——缺失显式，经 Option 表达）
+    /// Source object mapping (may be absent — absence is explicit, expressed
+    /// via Option)
     pub fn source_object(&self) -> Option<&ObjectRef> {
         self.source_object.as_ref()
     }
 }
 
-/// 流绑定边界（RIL-006 / C22）：TCP 是有序字节流（StreamSession），
-/// UDP 是映射数据报（DatagramAssociation）——生命周期、语义与回收
-/// 规则不同，类型层面强制分侧，不共用一个"连接"抽象。两种绑定的
-/// pin 都必须携带明确代际（[`FlowAssociation::pin`]）。
+/// Flow binding boundary (RIL-006 / C22): TCP is an ordered byte stream
+/// (StreamSession), UDP is a mapped datagram (DatagramAssociation) — lifetime,
+/// semantics, and reclamation rules differ; the type layer enforces the split
+/// instead of sharing one "connection" abstraction. Both bindings' pins must
+/// carry an explicit generation ([`FlowAssociation::pin`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlowAssociation {
-    /// TCP：有序字节流会话
+    /// TCP: ordered byte stream session
     Stream {
-        /// 会话钉
+        /// Session pin
         pin: SessionPin,
     },
-    /// UDP：映射数据报关联
+    /// UDP: mapped datagram association
     Datagram {
-        /// 会话钉
+        /// Session pin
         pin: SessionPin,
-        /// NAT/映射键（datagram 语义：按五元组映射应答，非流内序）
+        /// NAT/mapping key (datagram semantics: reply mapped by five-tuple, not
+        /// in-stream ordering)
         mapping_key: String,
     },
 }
 
 impl FlowAssociation {
-    /// 绑定携带的会话钉（两种绑定都必须钉代际）
+    /// Session pin carried by the binding (both bindings must pin a generation)
     pub fn pin(&self) -> &SessionPin {
         match self {
             FlowAssociation::Stream { pin } => pin,
@@ -362,7 +388,8 @@ mod tests {
 
     #[test]
     fn from_decision_preserves_path_reason_route_type() {
-        // 三种 RoutePath 全部逐字段透传（验收：保留 path/reason/route_type 语义）
+        // All three RoutePath variants pass through field by field (acceptance:
+        // preserve path/reason/route_type semantics)
         let generation = GenerationRef::new("a".repeat(64)).unwrap();
 
         let decision = RouteDecision::direct("node-a".to_string());
@@ -391,12 +418,12 @@ mod tests {
                 assert_eq!(selected_node, "node-b");
                 assert_eq!(intermediate_nodes, &["relay-1"]);
             }
-            other => panic!("应为 ThroughGroup，实际 {other:?}"),
+            other => panic!("expected ThroughGroup, got {other:?}"),
         }
         assert_eq!(
             plan.decision().reason.as_deref(),
             Some("rule match"),
-            "reason 逐字段透传"
+            "reason passes through field by field"
         );
 
         let decision = RouteDecision::chain(vec![
@@ -417,7 +444,7 @@ mod tests {
                 assert!(matches!(hops[0].hop_type, HopType::Ingress));
                 assert!(matches!(hops[1].hop_type, HopType::Egress));
             }
-            other => panic!("应为 Chain，实际 {other:?}"),
+            other => panic!("expected Chain, got {other:?}"),
         }
         assert_eq!(plan.decision().route_type, RouteType::Collaborative);
     }
@@ -429,22 +456,23 @@ mod tests {
         let mut plan = RoutePlan::from_decision(&decision, generation).unwrap();
         assert_eq!(plan.execution(), &ExecutionOutcome::Pending);
 
-        // 执行失败：不回写规则结果
+        // Execution failed: does not write back the rule result
         plan.record_failed("dial", "connection refused");
         match plan.execution() {
             ExecutionOutcome::Failed { stage, reason } => {
                 assert_eq!(*stage, "dial");
                 assert_eq!(reason, "connection refused");
             }
-            other => panic!("应为 Failed，实际 {other:?}"),
+            other => panic!("expected Failed, got {other:?}"),
         }
-        // 规则快照原封不动
+        // Rule snapshot untouched
         assert!(matches!(
             plan.decision().path,
             RoutePath::ThroughGroup { ref group, .. } if group == "p"
         ));
 
-        // 重连成功：执行结果翻转为 Dialed，规则快照仍然原封不动
+        // Reconnect succeeds: execution result flips to Dialed, rule snapshot
+        // still untouched
         plan.record_dialed(EndpointRef::new("1.2.3.4", 1080), vec!["n".to_string()]);
         assert!(matches!(
             plan.execution(),
@@ -476,7 +504,7 @@ mod tests {
         assert!(!process.is_missing());
 
         let geo = plan.annotations().get("geo").unwrap();
-        assert!(geo.is_missing(), "缺失是显式状态");
+        assert!(geo.is_missing(), "absence is an explicit state");
         assert!(geo.value().is_none());
         assert!(geo.origin().is_none());
     }
@@ -488,7 +516,8 @@ mod tests {
             RoutePlan::from_decision(&RouteDecision::direct("n".to_string()), generation.clone())
                 .unwrap();
 
-        // 会话钉的代际必须来自计划——流与计划绑定同一代际
+        // The session pin's generation must come from the plan — flow and plan
+        // share one generation
         let pin = SessionPin::for_plan(&plan, "n")
             .with_source_object(ObjectRef::new("sub-a", "node-hash"));
         assert_eq!(pin.generation(), plan.generation());
@@ -500,7 +529,8 @@ mod tests {
             Some(("sub-a", "node-hash"))
         );
 
-        // 两种绑定都携带同一钉（TCP/UDP 边界分侧，代际绑定不分侧）
+        // Both bindings carry the same pin (TCP/UDP split at the binding layer,
+        // generation binding is not split)
         let tcp = FlowAssociation::Stream { pin: pin.clone() };
         let udp = FlowAssociation::Datagram {
             pin: pin.clone(),
@@ -510,15 +540,18 @@ mod tests {
         assert_eq!(udp.pin().generation(), &generation);
         match udp {
             FlowAssociation::Datagram { mapping_key, .. } => {
-                assert_eq!(mapping_key, "5-tuple-1", "datagram 带映射键");
+                assert_eq!(mapping_key, "5-tuple-1", "datagram carries a mapping key");
             }
-            other => panic!("应为 Datagram，实际 {other:?}"),
+            other => panic!("expected Datagram, got {other:?}"),
         }
     }
 
     #[test]
     fn generation_ref_rejects_empty() {
-        assert!(GenerationRef::new("").is_none(), "空代际身份拒绝");
+        assert!(
+            GenerationRef::new("").is_none(),
+            "empty generation identity rejected"
+        );
         let generation = GenerationRef::new("abc").unwrap();
         assert_eq!(generation.as_str(), "abc");
         assert_eq!(generation.to_string(), "abc");

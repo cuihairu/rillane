@@ -1,27 +1,40 @@
-//! 真实流生命周期埋点（RIL-053）：会话执行权威路径（RIL-098）上的
-//! 阶段事件记录——接管/身份/DNS/嗅探由调用方观测推进（[`SessionTracer::observe`]
-//! 显式供钟），规则/计划/拨号尝试/实际出口/传输/关闭由内核路径如实
-//! 落点（debug-and-mcp.md §3.2 阶段顺序）。
+//! Real-flow lifecycle probes (RIL-053): stage-event recording on the
+//! authoritative session-execution path (RIL-098) — takeover/identity/DNS/
+//! sniffing are advanced by caller observations ([`SessionTracer::observe`]
+//! supplies clocks explicitly), while rule/plan/dial attempts/actual egress/
+//! transfer/close are recorded truthfully by kernel paths (debug-and-mcp.md
+//! §3.2 stage ordering).
 //!
-//! 设计口径落点：
-//! - **缺少测量证据不造数**：本模块没有任何 RTT/丢包生成入口——事件
-//!   只携带观测到的阶段事实（稳定码 + 证据类型 + 时间）；内核未测量
-//!   的量（队列深度、远端应用结果）不出现。游戏面关心的三类内核可见
-//!   事实有对应落点：映射 = [`CODE_ASSOCIATION_MAPPED`]、报文超限拒绝
-//!   计入关联关闭 detail、切网的内核可见面 = 控制链回收
-//!   （[`CODE_ASSOCIATION_RECLAIMED`]——链路切换表现为控制链重建）；
-//! - **本地权威轨迹 + 可选汇聚**：[`SessionTracer`] 恒构建完整
-//!   `FlowTrace`（逐会话契约，不受采样/上限影响——采样语义归采集器）；
-//!   传入采集器（RIL-052）时同步转发 admit/record/finish；
-//! - **时钟锚由调用方注入**：`start` 注入单调锚与墙钟锚，内核事件取
-//!   「锚 + 真实流逝」（`Instant` 实测）——注入的是基准，流逝是真实
-//!   测量；调用方自观测事件（[`SessionTracer::observe`]）显式供钟；
-//! - **A 失败改拨 B 可完整解释**：尝试对账事件逐条携带 attempt_id、
-//!   节点、稳定码与证据（跳过 = 预测证据；失败 = 观测/推断；拨通 =
-//!   观测）。尝试时长执行器未逐次测量——不逐次造数，各尝试事件共享
-//!   对账时刻（诚实面：能答「谁失败为何」，不假装测过没测的东西）；
-//! - **detail 预脱敏**：节点名/原因文案按不可信文本消毒（RIL-057 同一
-//!   消毒闸）后才进轨迹——订阅节点名不能变成轨迹里的注入载荷。
+//! Design rules:
+//! - **No fabricated data without measurement evidence**: this module has no
+//!   RTT/loss generation entry points — events carry only observed stage facts
+//!   (stable code + evidence kind + time); quantities the kernel does not
+//!   measure (queue depth, remote application outcome) never appear. Three
+//!   kernel-visible facts the game face cares about have their own slots:
+//!   mapping = [`CODE_ASSOCIATION_MAPPED`], packet-size rejection counted in
+//!   the association-close detail, and the kernel-visible side of a network
+//!   switch = control-chain reclamation
+//!   ([`CODE_ASSOCIATION_RECLAIMED`] — a link switch appears as control-chain
+//!   re-establishment);
+//! - **Local authoritative trace + optional aggregation**: [`SessionTracer`]
+//!   always builds a complete `FlowTrace` (per-session contract, unaffected by
+//!   sampling/limits — sampling belongs to the collector); when a collector
+//!   (RIL-052) is provided, admit/record/finish are forwarded in lockstep;
+//! - **Clock anchors injected by the caller**: `start` takes monotonic and
+//!   wall-clock anchors; kernel events use "anchor + real elapsed"
+//!   (`Instant` measurement) — the anchor is a baseline, the elapsed time is
+//!   genuinely measured; caller self-observed events
+//!   ([`SessionTracer::observe`]) supply clocks explicitly;
+//! - **A fails and B is dialed: a fully explainable story**: each attempt
+//!   reconciliation event carries attempt_id, node, stable code, and evidence
+//!   (skipped = predicted; failed = observed/inferred; dialed = observed).
+//!   Per-attempt durations are not measured by the executor, so none are
+//!   fabricated — all attempt events share the reconciliation timestamp
+//!   (honest side: can answer "who failed and why" without pretending to have
+//!   measured what was not);
+//! - **detail pre-sanitized**: node names/reason text are sanitized as
+//!   untrusted (same sanitizing gate as RIL-057) before entering the trace —
+//!   a subscription node name must not become an injection payload in traces.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -34,39 +47,44 @@ use crate::redact::sanitize_untrusted;
 use crate::session::TransferDirection;
 use crate::trace::{AttemptId, FlowId, FlowOrigin, FlowTrace, TraceError, TraceStage};
 
-/// 稳定原因码：接管（轨迹首事件——采集器准入锚点）
+/// Stable reason code: takeover (first trace event — collector admission anchor)
 pub const CODE_TRACE_TAKEOVER: &str = "session.takeover";
-/// 稳定原因码：规则/场景命中（计划携带的决策原因）
+/// Stable reason code: rule/scenario hit (decision reason carried by the plan)
 pub const CODE_TRACE_RULE: &str = "route.rule";
-/// 稳定原因码：RoutePlan 形成（预测证据——选中 ≠ 连通）
+/// Stable reason code: RoutePlan formed (predicted evidence — selected != reachable)
 pub const CODE_TRACE_PLAN: &str = "route.plan";
-/// 稳定原因码：拨号尝试成功（观测证据；失败/跳过码来自尝试记录）
+/// Stable reason code: dial attempt succeeded (observed evidence; failed/skipped
+/// codes come from attempt records)
 pub const CODE_ATTEMPT_DIALED: &str = "outbound.dialed";
-/// 稳定原因码：TCP 实际出口建立
+/// Stable reason code: actual TCP egress established
 pub const CODE_EGRESS_ESTABLISHED: &str = "outbound.established";
-/// 稳定原因码：UDP 关联映射建立
+/// Stable reason code: UDP association mapping established
 pub const CODE_ASSOCIATION_MAPPED: &str = "association.mapped";
-/// 稳定原因码：首个上行字节（客户端 → 出口）
+/// Stable reason code: first upstream byte (client -> egress)
 pub const CODE_TRANSFER_FIRST_UP: &str = "transfer.first_up";
-/// 稳定原因码：首个下行字节（出口 → 客户端）——HTTP TTFB 与首个下行
-/// 字节经此分立（TTFB ≈ 上行完成后的 first_down，两者时间独立可算）
+/// Stable reason code: first downstream byte (egress -> client) — HTTP TTFB is
+/// separate from the first downstream byte (TTFB ~= first_down after upstream
+/// completes; the two times are computed independently)
 pub const CODE_TRANSFER_FIRST_DOWN: &str = "transfer.first_down";
-/// 稳定原因码：流正常关闭（半关闭/EOF 全收口）
+/// Stable reason code: stream closed normally (half-close/EOF fully collected)
 pub const CODE_STREAM_CLOSED: &str = "session.closed";
-/// 稳定原因码：流转发失败（数据面观测——出口不可达/泵送中断等非正常
-/// 收口；与 session.closed 的正常 EOF 收口分立）
+/// Stable reason code: stream forwarding failed (data-plane observation —
+/// egress unreachable/pump interrupted and other abnormal terminations;
+/// separate from the normal EOF collection of session.closed)
 pub const CODE_STREAM_FAILED: &str = "session.failed";
-/// 稳定原因码：关联正常关闭（出口/客户端读侧结束）
+/// Stable reason code: association closed normally (egress/client read side ended)
 pub const CODE_ASSOCIATION_CLOSED: &str = "association.closed";
-/// 稳定原因码：关联因控制链关闭回收（SOCKS5 UDP 控制连接结束/切网重建）
+/// Stable reason code: association reclaimed due to control-chain close
+/// (SOCKS5 UDP control connection ended / network switch re-establishment)
 pub const CODE_ASSOCIATION_RECLAIMED: &str = "association.reclaimed";
-/// 稳定原因码：成功回复写失败（出口已就地释放）
+/// Stable reason code: writing the success reply failed (egress already released in place)
 pub const CODE_REPLY_FAILED: &str = "session.reply_failed";
 
 const DETAIL_MAX: usize = 128;
 
-/// 会话轨迹记录器：本地权威 `FlowTrace` + 可选采集器转发。时钟锚在
-/// `start` 注入；内核事件时间 = 锚 + 真实流逝。
+/// Session trace recorder: local authoritative `FlowTrace` + optional
+/// collector forwarding. Clock anchors are injected at `start`; kernel event
+/// timestamps = anchor + real elapsed.
 pub struct SessionTracer {
     flow: FlowId,
     trace: FlowTrace,
@@ -77,8 +95,9 @@ pub struct SessionTracer {
 }
 
 impl SessionTracer {
-    /// 开轨：接管事件为轨迹首事件（采集器准入锚点）。单调/墙钟锚由
-    /// 调用方注入；`detail` 必须已脱敏。
+    /// Open the trace: the takeover event is the first trace event (collector
+    /// admission anchor). Monotonic/wall anchors are injected by the caller;
+    /// `detail` must already be sanitized.
     pub fn start(
         collector: Option<Arc<Mutex<FlowCollector>>>,
         flow: FlowId,
@@ -123,9 +142,10 @@ impl SessionTracer {
         })
     }
 
-    /// 调用方自观测事件（身份/DNS/嗅探等内核路径之外的事实）——时间
-    /// 显式供钟（观测方手里的钟），本方法不做任何推断。
-    #[allow(clippy::too_many_arguments)] // 参数即 schema：逐事件写全
+    /// Caller self-observed events (facts outside kernel paths such as
+    /// identity/DNS/sniffing) — times are supplied explicitly (the clock held
+    /// by the observer); this method performs no inference.
+    #[allow(clippy::too_many_arguments)] // args are the schema: every event writes them all
     pub fn observe(
         &mut self,
         stage: TraceStage,
@@ -147,8 +167,9 @@ impl SessionTracer {
         );
     }
 
-    /// 内核供钟写入：单调 = 注入锚 + 真实流逝；墙钟 = 墙钟锚 + 同一
-    /// 流逝（成对推进——耗时计算与跨进程对齐分开）
+    /// Kernel-supplied clock writes: monotonic = injected anchor + real
+    /// elapsed; wall = wall anchor + the same elapsed (pushed in pairs —
+    /// duration math and cross-process alignment stay separate)
     fn emit(
         &mut self,
         stage: TraceStage,
@@ -169,8 +190,9 @@ impl SessionTracer {
         );
     }
 
-    /// 本地权威轨迹恒写；采集器可选转发（采样/上限语义归采集器）
-    #[allow(clippy::too_many_arguments)] // 参数即 schema：逐事件写全
+    /// The local authoritative trace is always written; collector forwarding
+    /// is optional (sampling/limit semantics belong to the collector)
+    #[allow(clippy::too_many_arguments)] // args are the schema: every event writes them all
     fn write(
         &mut self,
         stage: TraceStage,
@@ -205,7 +227,8 @@ impl SessionTracer {
         }
     }
 
-    /// 规则/场景命中事件（计划携带的决策原因；无原因不造数——不发事件）
+    /// Rule/scenario hit event (decision reason carried by the plan; no
+    /// reason, no fabricated data — no event is emitted)
     pub fn rule(&mut self, plan: &RoutePlan) {
         let Some(reason) = &plan.decision().reason else {
             return;
@@ -219,8 +242,8 @@ impl SessionTracer {
         );
     }
 
-    /// 计划事件（预测证据）：路径摘要——direct / 组选择（选组可解释）
-    /// / 链
+    /// Plan event (predicted evidence): path summary — direct / group selection
+    /// (group choice is explainable) / chain
     pub fn plan(&mut self, plan: &RoutePlan) {
         let decision = plan.decision();
         let path = match &decision.path {
@@ -259,8 +282,8 @@ impl SessionTracer {
         );
     }
 
-    /// 尝试对账事件：每条尝试记录一个 Attempt 事件（必须携带
-    /// attempt_id——A 失败 B 成功逐条可解释）
+    /// Attempt reconciliation events: one Attempt event per attempt record
+    /// (must carry attempt_id — A fails, B succeeds, explainable one by one)
     pub fn attempts(&mut self, records: &[AttemptRecord]) {
         for record in records {
             let node = sanitize_untrusted(&record.node, 64);
@@ -295,7 +318,8 @@ impl SessionTracer {
         }
     }
 
-    /// 实际出口事件（观测证据）：流 = 出口建立；关联 = 映射建立
+    /// Actual egress event (observed evidence): stream = egress established;
+    /// association = mapping established
     pub fn egress(&mut self, node: &str, endpoint: &str, association: bool) {
         let (code, label) = if association {
             (CODE_ASSOCIATION_MAPPED, "map")
@@ -315,9 +339,11 @@ impl SessionTracer {
         );
     }
 
-    /// 首字节事件（观测证据）：上行/下行分立——网页阶段耗时区分 HTTP
-    /// TTFB 与首个下行字节（两者时间独立可算），游戏映射时延取上行首
-    /// 包。`elapsed_ms` 是泵实测的首字节距泵启动流逝。
+    /// First-byte event (observed evidence): up/down are separate — the web
+    /// stage distinguishes HTTP TTFB from the first downstream byte (the two
+    /// times are computed independently), while game mapping latency uses the
+    /// first upstream packet. `elapsed_ms` is the pump-measured elapsed time
+    /// from pump start to first byte.
     pub fn transfer_first(&mut self, direction: TransferDirection, elapsed_ms: u64) {
         let (code, detail) = match direction {
             TransferDirection::ClientToEgress => (CODE_TRANSFER_FIRST_UP, "up"),
@@ -332,8 +358,8 @@ impl SessionTracer {
         );
     }
 
-    /// 终态关闭/失败事件并冻结轨迹（本地 close + 采集器 finish——终态
-    /// 不丢）
+    /// Terminal close/failure event and freeze the trace (local close +
+    /// collector finish — terminal states are never lost)
     pub fn close(&mut self, code: &'static str, evidence: EvidenceKind, detail: impl Into<String>) {
         let detail = detail.into();
         let elapsed = self.epoch.elapsed().as_millis() as u64;
@@ -348,18 +374,20 @@ impl SessionTracer {
         }
     }
 
-    /// 本地权威轨迹（逐会话完整——不受采集器采样影响）
+    /// Local authoritative trace (complete per session — unaffected by
+    /// collector sampling)
     pub fn trace(&self) -> &FlowTrace {
         &self.trace
     }
 
-    /// 消费本地轨迹
+    /// Consume the local trace
     pub fn into_trace(self) -> FlowTrace {
         self.trace
     }
 }
 
-/// 尝试记录的证据机器口径 → 证据类型（未知口径按 Unknown——不猜测）
+/// Attempt-record evidence machine code -> evidence kind (unknown codes map
+/// to Unknown — no guessing)
 pub fn evidence_from_str(code: &str) -> EvidenceKind {
     match code {
         "observed" => EvidenceKind::Observed,

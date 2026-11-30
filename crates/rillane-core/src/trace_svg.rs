@@ -1,67 +1,78 @@
-//! 流轨迹 SVG 导出（RIL-062，debug-and-mcp.md §3）：把 [`FlowTrace`]
-//! 渲染成自包含 SVG 路径图。数据与 `/trace/flow` JSON 出自同一份查询
-//! 快照——图与 JSON 内容一致由「同一快照两种渲染」构造性保证。
+//! Flow trace SVG export (RIL-062, debug-and-mcp.md §3): renders a [`FlowTrace`]
+//! as a self-contained SVG path graph. The data comes from the same query
+//! snapshot as the `/trace/flow` JSON — "one snapshot, two renders" gives a
+//! constructive guarantee that the graph and the JSON agree.
 //!
-//! 验收口径落点：
-//! - **路径层不混画**：每个事件按阶段归入唯一层（L3 / 计划 / 连接），
-//!   各层独立分组（`lane-*` 分组 id）；Mesh 账本是另一张面
-//!   （`/mesh/switches`），本图只给「不混画」说明位，不把 mesh 事件
-//!   伪造成流阶段；
-//! - **时间可见**：横轴为单调时钟（起止毫秒标注），逐事件 title 携带
-//!   seq/单调/墙钟；时间成对是 trace schema 的既有承诺；
-//! - **缺口可见**：相邻事件单调时差超过跨度阈值时画缺口标注；无事件
-//!   的层如实写「无事件」——不造刻度不造事件；
-//! - **文本安全**：流 ID/代际/detail 全部经 XML 转义 + 控制字符替换 +
-//!   有界截断——长文本与恶意名称既不破坏 XML 结构也不无限膨胀图面
-//!   （detail 上游已脱敏，本层是最后防线不是唯一防线）。
+//! Acceptance requirements:
+//! - **Lanes never mix stages**: every event is assigned to exactly one lane by
+//!   stage (L3 / plan / connection), each lane grouped independently (`lane-*`
+//!   group ids); the mesh ledger is a different surface (`/mesh/switches`),
+//!   and this graph only renders a "not mixed here" note — mesh events are
+//!   never faked into flow stages;
+//! - **Time is visible**: the horizontal axis is the monotonic clock
+//!   (start/end millisecond labels), each event's title carries seq/monotonic/
+//!   wall; paired timestamps are an existing promise of the trace schema;
+//! - **Gaps are visible**: when adjacent events' monotonic delta exceeds a
+//!   span-relative threshold, a gap annotation is drawn; empty lanes honestly
+//!   read "no events" — no fabricated ticks or events;
+//! - **Text safety**: flow ID/generation/detail all go through XML escaping +
+//!   control-character replacement + bounded truncation — long text and
+//!   malicious names neither break the XML structure nor inflate the graph
+//!   without bound (detail is redacted upstream; this layer is the last line of
+//!   defense, not the only one).
 
 use crate::trace::{FlowTrace, TraceStage};
 
-/// 画布宽度（左标签带 150 + 时间轴 700 + 右边距）
+/// Canvas width (left label band 150 + time axis 700 + right margin)
 const WIDTH: f64 = 900.0;
-/// 时间轴左起点
+/// Time axis left origin
 const X0: f64 = 150.0;
-/// 时间轴宽度
+/// Time axis width
 const AXIS_W: f64 = 700.0;
-/// 头部高度（流 ID/代际/起止时间标注带）
+/// Header height (flow ID/generation/time-range label band)
 const HEADER_H: f64 = 120.0;
-/// 每层带高
+/// Lane band height
 const LANE_H: f64 = 80.0;
-/// 层数：L3 / 计划 / 连接 / Mesh（说明位）
+/// Lane count: L3 / plan / connection / mesh (note only)
 const LANE_COUNT: f64 = 4.0;
 
-/// `<title>` 全文上限（字符）——有界承诺，不随 detail 长度膨胀
+/// `<title>` full-text cap (chars) — a bounded promise, does not grow with
+/// detail length
 const MAX_TITLE_CHARS: usize = 200;
-/// 行内标签上限（字符）
+/// Inline label cap (chars)
 const MAX_LABEL_CHARS: usize = 48;
 
-/// 路径层名（SVG 分组 id 与图例共用）
+/// Lane names (shared by SVG group ids and the legend)
 const LANES: [&str; 4] = ["l3", "plan", "conn", "mesh"];
 
-/// 阶段 → 路径层（**穷尽匹配**：新增 TraceStage 变体时编译期即强制
-/// 归层，不允许落到「混画」兜底）。Mesh 账本无流内阶段——不返回 mesh。
+/// Stage → lane (**exhaustive match**: adding a TraceStage variant is forced
+/// to pick a lane at compile time, with no fall-through to a "mixed" default).
+/// The mesh ledger has no in-flow stage — never returns mesh.
 fn layer_of(stage: TraceStage) -> &'static str {
-    lane_of_stage(stage.as_str()).expect("TraceStage 全集在 lane_of_stage 内有归属——漏臂即 panic")
+    lane_of_stage(stage.as_str())
+        .expect("every TraceStage variant maps in lane_of_stage — a missing arm panics here")
 }
 
-/// 线上阶段名 → 路径层（RIL-063：文本/JSON 投影与 SVG 共用同一归层
-/// ——不存在第二份阶段→层映射）。未知阶段名 → None（调用方显式
-/// 处理「未知阶段」，不猜层、不混画）。
+/// Wire stage name → lane (RIL-063: the text/JSON projection and the SVG share
+/// one stage→lane mapping — there is no second mapping). Unknown stage name →
+/// None (the caller handles "unknown stage" explicitly, never guessing a lane
+/// or mixing stages).
 pub fn lane_of_stage(stage: &str) -> Option<&'static str> {
     match stage {
-        // L3/接入面：接管 + 上下文身份 + DNS + 嗅探
+        // L3/access plane: takeover + context identity + DNS + sniff
         "takeover" | "identity" | "dns" | "sniff" => Some("l3"),
-        // 计划面：规则求值 + RoutePlan（预测证据）
+        // Plan plane: rule evaluation + RoutePlan (predicted evidence)
         "rule" | "plan" => Some("plan"),
-        // 连接面：拨号尝试 + 实际出口 + 传输统计 + 终态
+        // Connection plane: dial attempt + actual egress + transfer stats + terminal
         "attempt" | "egress" | "transfer" | "close" => Some("conn"),
         _ => None,
     }
 }
 
-/// XML 文本安全化：实体转义 + XML 1.0 非法控制字符替换（U+FFFD）+
-/// 有界截断（字符界，多字节安全；截断补 …）。恶意名称与长文本在
-/// 生成端一次性钳制，不依赖渲染端自觉。
+/// XML text safety: entity escaping + replacement of XML 1.0 illegal control
+/// characters (U+FFFD) + bounded truncation (character bound, multi-byte safe;
+/// truncation appends …). Malicious names and long text are clamped once at
+/// the generation side, not relying on renderer discipline.
 fn svg_safe(s: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(s.len().min(max_chars * 4));
     for c in s.chars().take(max_chars) {
@@ -71,8 +82,9 @@ fn svg_safe(s: &str, max_chars: usize) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            // XML 1.0 只允许 tab/LF/CR 三个控制字符——其余（含 DEL）
-            // 一律替换为 U+FFFD，不产出非法 XML
+            // XML 1.0 allows only tab/LF/CR as control characters — all others
+            // (including DEL) are replaced with U+FFFD, never emitting illegal
+            // XML
             c if (c as u32) < 0x20 || (c as u32) == 0x7f => out.push('\u{FFFD}'),
             c => out.push(c),
         }
@@ -83,8 +95,9 @@ fn svg_safe(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// 单调时刻 → 横轴坐标。span=0（单事件/同刻）固定画在轴中点——
-/// 不除零、不伪造第二个刻度。
+/// Monotonic instant → horizontal axis coordinate. span=0 (single event/same
+/// instant) is pinned to the axis midpoint — no division by zero, no fabricated
+/// second tick.
 fn x_of(monotonic_ms: u64, t0: u64, span: u64) -> f64 {
     if span == 0 {
         return X0 + AXIS_W / 2.0;
@@ -92,7 +105,8 @@ fn x_of(monotonic_ms: u64, t0: u64, span: u64) -> f64 {
     X0 + (monotonic_ms - t0) as f64 / span as f64 * AXIS_W
 }
 
-/// 渲染一条流轨迹为自包含 SVG（确定性输出——同一快照同一图）。
+/// Render one flow trace as self-contained SVG (deterministic output — same
+/// snapshot, same graph).
 pub fn render_flow_svg(trace: &FlowTrace) -> String {
     let height = HEADER_H + LANE_H * LANE_COUNT + 20.0;
     let mut out = String::with_capacity(8 * 1024);
@@ -106,7 +120,7 @@ pub fn render_flow_svg(trace: &FlowTrace) -> String {
         svg_safe(trace.flow.as_str(), MAX_LABEL_CHARS)
     ));
 
-    // 头部：流 ID / 起止语义 / 代际 / 终态 / 时间范围
+    // Header: flow ID / start-end semantics / generation / terminal state / time range
     let events = &trace.events;
     let (t0, span) = match (events.first(), events.last()) {
         (Some(first), Some(last)) => (first.monotonic_ms, last.monotonic_ms - first.monotonic_ms),
@@ -135,7 +149,8 @@ pub fn render_flow_svg(trace: &FlowTrace) -> String {
     }
     out.push_str("</g>\n");
 
-    // 时间轴刻度（有事件才画——空轨迹不造刻度）
+    // Axis ticks (only drawn when events exist — no fabricated ticks for an
+    // empty trace)
     if !events.is_empty() {
         out.push_str("<g id=\"axis\">\n");
         out.push_str(&format!(
@@ -152,7 +167,8 @@ pub fn render_flow_svg(trace: &FlowTrace) -> String {
         out.push_str("</g>\n");
     }
 
-    // 逐层带：事件按 layer_of 归层（不混画）；Mesh 带只放说明位
+    // Lane bands: events are assigned by layer_of (never mixed); the mesh band
+    // holds only a note
     type LaneEvents<'a> = Vec<Vec<&'a crate::trace::TraceEvent>>;
     let mut lane_events: LaneEvents<'_> = vec![Vec::new(), Vec::new(), Vec::new()];
     for e in events {
@@ -225,8 +241,9 @@ pub fn render_flow_svg(trace: &FlowTrace) -> String {
         out.push_str("</g>\n</g>\n");
     }
 
-    // 缺口标注：相邻事件单调时差超过跨度 1/10（且 >0ms）即画——阈值
-    // 随跨度自适应，同刻事件不造缺口
+    // Gap annotations: adjacent monotonic deltas exceeding 1/10 of the span
+    // (and >0ms) are drawn — the threshold adapts to the span; same-instant
+    // events never fabricate gaps
     if events.len() > 1 && span > 0 {
         let threshold = (span / 10).max(1);
         out.push_str("<g id=\"gaps\">\n");
@@ -263,8 +280,9 @@ mod tests {
     use crate::outbound::EvidenceKind;
     use crate::trace::{AttemptId, FlowId, FlowOrigin};
 
-    /// RIL-063：字符串归层与枚举归层是同一份映射（SVG/文本/JSON 三投影
-    /// 一致）；未知阶段名显式 None——不猜层
+    /// RIL-063: string-based and enum-based lane assignment share one mapping
+    /// (SVG/text/JSON projections agree); an unknown stage name maps explicitly
+    /// to None — never guessing a lane
     #[test]
     fn lane_of_stage_agrees_with_enum_mapping() {
         for stage in [
@@ -288,10 +306,14 @@ mod tests {
         }
         assert_eq!(lane_of_stage("mesh"), None);
         assert_eq!(lane_of_stage(""), None);
-        assert_eq!(lane_of_stage("Takeover"), None, "线名精确匹配——不猜大小写");
+        assert_eq!(
+            lane_of_stage("Takeover"),
+            None,
+            "wire names match exactly — no case guessing"
+        );
     }
 
-    /// 手工搭一条多阶段轨迹（接管→DNS→规则→计划→两次拨号→出口→关闭）
+    /// Hand-build a multi-stage trace (takeover→DNS→rule→plan→two dials→egress→close)
     fn sample_trace(flow_id: &str, detail_for: impl Fn(u64) -> String) -> FlowTrace {
         let mut t = FlowTrace::new(
             FlowId::new(flow_id).unwrap(),
@@ -381,8 +403,9 @@ mod tests {
         t
     }
 
-    /// 恶意名称与控制字符安全转义：流 ID/detail 里的 XML 特殊字符
-    /// 以实体出现，原始标记与控制字符绝不出现在输出里
+    /// Malicious names and control characters are escaped safely: XML special
+    /// characters in flow ID/detail appear as entities; raw markup and control
+    /// characters never appear in the output
     #[test]
     fn svg_escapes_malicious_text_and_control_chars() {
         let mut t = FlowTrace::new(
@@ -402,17 +425,33 @@ mod tests {
         )
         .unwrap();
         let svg = render_flow_svg(&t);
-        assert!(svg.starts_with("<?xml"), "合法 XML 头");
+        assert!(svg.starts_with("<?xml"), "valid XML header");
         assert!(svg.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(!svg.contains("<script>"), "原始 script 标记不得出现");
-        assert!(svg.contains("f&lt;x&gt;&amp;&quot;y&quot;"), "流 ID 转义");
-        assert!(svg.contains("gen&lt;&amp;1"), "代际转义");
-        assert!(!svg.contains('\u{7}'), "控制字符不得原样输出");
-        assert!(svg.contains('\u{FFFD}'), "控制字符替换为 U+FFFD");
-        assert!(svg.contains("&#39;") && svg.contains("&quot;"), "引号转义");
+        assert!(
+            !svg.contains("<script>"),
+            "raw script markup must not appear"
+        );
+        assert!(
+            svg.contains("f&lt;x&gt;&amp;&quot;y&quot;"),
+            "flow ID escaped"
+        );
+        assert!(svg.contains("gen&lt;&amp;1"), "generation escaped");
+        assert!(
+            !svg.contains('\u{7}'),
+            "control characters must not be emitted raw"
+        );
+        assert!(
+            svg.contains('\u{FFFD}'),
+            "control characters replaced with U+FFFD"
+        );
+        assert!(
+            svg.contains("&#39;") && svg.contains("&quot;"),
+            "quotes escaped"
+        );
     }
 
-    /// 长文本有界截断：5000 字符 detail 不把图面撑爆（title 截断补 …）
+    /// Long text is bounded: a 5000-char detail does not blow up the graph
+    /// (title truncation appends …)
     #[test]
     fn long_text_is_bounded_and_marked_truncated() {
         let long = "A".repeat(5000);
@@ -430,19 +469,19 @@ mod tests {
         .unwrap();
         let svg = render_flow_svg(&t);
         let total: usize = svg.chars().count();
-        assert!(total < 8 * 1024, "输出应有界: {total}");
-        assert!(svg.contains('…'), "截断须显式标注");
+        assert!(total < 8 * 1024, "output should be bounded: {total}");
+        assert!(svg.contains('…'), "truncation must be explicitly marked");
         assert!(svg.matches('A').count() <= MAX_TITLE_CHARS);
     }
 
-    /// 路径层不混画：每个事件的 title 只出现在其所属层分组内；mesh
-    /// 带只有说明位没有事件
+    /// Lanes never mix: each event's title appears only inside its own lane
+    /// group; the mesh band holds only a note and no events
     #[test]
     fn layers_are_never_mixed() {
         let t = sample_trace("f-mix", |i| format!("ev{i}"));
         let svg = render_flow_svg(&t);
 
-        // 按层分组切片（分组 id 是稳定锚点）
+        // Slice by lane groups (group ids are stable anchors)
         let l3 = svg.split("<g id=\"lane-plan\">").next().unwrap();
         let rest = &svg[svg.find("<g id=\"lane-plan\">").unwrap()..];
         let plan = rest.split("<g id=\"lane-conn\">").next().unwrap();
@@ -450,7 +489,7 @@ mod tests {
         let conn = rest2.split("<g id=\"lane-mesh\">").next().unwrap();
         let mesh = &rest2[rest2.find("<g id=\"lane-mesh\">").unwrap()..];
 
-        // l3：takeover + dns；plan：rule + plan.built；conn：attempt/egress/close
+        // l3: takeover + dns; plan: rule + plan.built; conn: attempt/egress/close
         assert!(l3.contains("trace.taken_over") && l3.contains("dns.cache_hit"));
         assert!(!l3.contains("rule.matched") && !l3.contains("plan.built"));
         assert!(plan.contains("rule.matched") && plan.contains("plan.built"));
@@ -461,32 +500,36 @@ mod tests {
                 && conn.contains("session.closed")
         );
         assert!(!conn.contains("dns.cache_hit"));
-        // mesh 带说明位、无事件圆点
+        // mesh band holds a note and no event dots
         assert!(mesh.contains("not mixed here"));
         assert!(!mesh.contains("<circle"));
-        // 事件总数不增不减：圆点数 = 事件数
+        // Event count preserved: dots = events
         assert_eq!(svg.matches("<circle").count(), 8);
     }
 
-    /// 时间与缺口可见：轴端毫秒标注、头部时间范围、超过跨度 1/10 的
-    /// 相邻时差画缺口
+    /// Time and gaps are visible: axis-end millisecond labels, header time
+    /// range, and gaps drawn for adjacent deltas beyond 1/10 of the span
     #[test]
     fn time_axis_and_gaps_are_annotated() {
         let t = sample_trace("f-time", |_| "x".into());
         let svg = render_flow_svg(&t);
-        assert!(svg.contains(">0ms<"), "轴起点标注");
-        assert!(svg.contains(">500ms<"), "轴终点标注");
-        assert!(svg.contains("monotonic 0..500ms"), "头部单调范围");
-        assert!(svg.contains("wall 1000..1500ms"), "头部墙钟范围");
-        // 步进 0→3→5→6→40→400→401→500：跨度 500 阈值 50——
-        // 6→40(34)、40→400(360)、400→401(1)、401→500(99)；达标缺口 40→400 与 401→500
+        assert!(svg.contains(">0ms<"), "axis start labeled");
+        assert!(svg.contains(">500ms<"), "axis end labeled");
+        assert!(svg.contains("monotonic 0..500ms"), "header monotonic range");
+        assert!(svg.contains("wall 1000..1500ms"), "header wall-clock range");
+        // steps 0→3→5→6→40→400→401→500: span 500, threshold 50 —
+        // 6→40(34), 40→400(360), 400→401(1), 401→500(99); qualifying gaps: 40→400 and 401→500
         assert!(svg.contains("gap 360ms"));
         assert!(svg.contains("gap 99ms"));
-        assert!(!svg.contains("gap 34ms"), "未达阈值不画缺口");
+        assert!(
+            !svg.contains("gap 34ms"),
+            "below the threshold no gap is drawn"
+        );
         assert_eq!(svg.matches("stroke-dasharray").count(), 2);
     }
 
-    /// 空轨迹诚实渲染：无事件层写「无事件」、不造时间轴与刻度
+    /// Empty traces render honestly: empty lanes read "no events", no axis or
+    /// ticks are fabricated
     #[test]
     fn empty_trace_is_honest() {
         let t = FlowTrace::new(
@@ -499,12 +542,19 @@ mod tests {
         assert!(svg.contains("0 events"));
         assert!(svg.contains("no timeline"));
         assert_eq!(svg.matches("<circle").count(), 0);
-        assert!(!svg.contains("<g id=\"axis\">"), "空轨迹不造刻度");
-        assert!(!svg.contains("<g id=\"gaps\">"), "空轨迹不造缺口");
+        assert!(
+            !svg.contains("<g id=\"axis\">"),
+            "an empty trace fabricates no ticks"
+        );
+        assert!(
+            !svg.contains("<g id=\"gaps\">"),
+            "an empty trace fabricates no gaps"
+        );
         assert!(svg.contains("generation g"));
     }
 
-    /// 单事件：span=0 不除零，事件画在轴中点，无缺口组
+    /// Single event: span=0 does not divide by zero, the event is drawn at the
+    /// axis midpoint, and there is no gap group
     #[test]
     fn single_event_renders_without_span_division() {
         let mut t = FlowTrace::new(FlowId::new("f-one").unwrap(), FlowOrigin::Stream, "g").unwrap();
@@ -520,12 +570,16 @@ mod tests {
         .unwrap();
         let svg = render_flow_svg(&t);
         assert_eq!(svg.matches("<circle").count(), 1);
-        assert!(svg.contains("cx=\"500.0\""), "span=0 固定轴中点");
+        assert!(
+            svg.contains("cx=\"500.0\""),
+            "span=0 pins the axis midpoint"
+        );
         assert!(!svg.contains("<g id=\"gaps\">"));
     }
 
-    /// 归层映射穷尽且稳定：每个 TraceStage 变体有唯一层，四层名单固定
-    /// （新增变体时此处编译期穷尽匹配 + 本测断言双重强制归层）
+    /// Lane mapping is total and stable: each TraceStage variant has exactly
+    /// one lane, and the four-lane roster is fixed (a new variant hits the
+    /// compile-time exhaustive match plus this test's double enforcement)
     #[test]
     fn layer_mapping_is_total_and_stable() {
         let cases = [
@@ -541,7 +595,7 @@ mod tests {
             (TraceStage::Close, "conn"),
         ];
         for (stage, lane) in cases {
-            assert_eq!(layer_of(stage), lane, "{stage:?} 归层");
+            assert_eq!(layer_of(stage), lane, "{stage:?} lane assignment");
         }
         assert_eq!(LANES, ["l3", "plan", "conn", "mesh"]);
     }

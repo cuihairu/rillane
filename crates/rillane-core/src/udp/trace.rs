@@ -1,17 +1,25 @@
-//! UDP 关联面轨迹接线（RIL-083 第四段）：会话表侧的 [`SessionTracer`]
-//! 落点。UDP 关联不走 TCP 的 `FlowOutput` 链（独立泵，relay-path §4），
-//! 轨迹事件在会话表的真实生命周期落点上如实产出：
-//! - 会话创建（resolve 容量门后）= takeover（采集器准入锚点）；
-//! - 粘滞决策产出/重路由 = rule（决策原因在场才发——无原因不造数）+
-//!   plan（路径摘要，预测证据）；
-//! - 映射绑定成功 = [`CODE_ASSOCIATION_MAPPED`]（观测证据——选中且映射
-//!   建成；Reused 复用不发，首绑时已发）；
-//! - 控制链/协议会话收口吊销 = [`CODE_ASSOCIATION_RECLAIMED`]；
-//! - 空闲/寿命回收 = [`CODE_ASSOCIATION_CLOSED`]。
+//! UDP association face trace wiring (RIL-083 fourth segment): the
+//! [`SessionTracer`] slot on the session table. UDP associations do not go
+//! through the TCP `FlowOutput` chain (independent pump, relay-path §4);
+//! trace events are produced truthfully at the session table's real
+//! lifecycle points:
+//! - session creation (after the resolve capacity gate) = takeover (collector
+//!   admission anchor);
+//! - sticky decision produced/re-routed = rule (emitted only when the
+//!   decision reason is present — no reason, no fabricated data) + plan
+//!   (path summary, predicted evidence);
+//! - mapping bind success = [`CODE_ASSOCIATION_MAPPED`] (observed evidence —
+//!   selected and the mapping built; a Reused reuse does not re-emit, the
+//!   first bind already did);
+//! - control-chain/protocol session teardown revoke = [`CODE_ASSOCIATION_RECLAIMED`];
+//! - idle/lifetime reclamation = [`CODE_ASSOCIATION_CLOSED`].
 //!
-//! 诚实面：首字节与逐包事件不产（生产泵未逐次测量，不造数——TCP 面
-//! 同口径）；接线装配前的会话（生产装配序 attach 先于任何流量）无轨迹
-//! 且不回填；开轨失败即降级为不追踪，不阻断数据面。
+//! Honest side: first-byte and per-packet events are not produced (the
+//! production pump does not measure per packet, so no data is fabricated —
+//! same as the TCP face); sessions created before the wiring is attached
+//! (in production assembly order, attach precedes any traffic) have no trace
+//! and are not backfilled; a failed trace-open degrades to not-traced,
+//! without blocking the data plane.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
@@ -24,7 +32,8 @@ use crate::session_trace::{SessionTracer, CODE_ASSOCIATION_CLOSED, CODE_ASSOCIAT
 use crate::trace::{FlowId as TraceFlowId, FlowOrigin};
 use crate::{FlowId, RouteDecision, RoutePath};
 
-/// 单调/墙钟锚：进程级一次性基准（流逝部分是真实测量——TCP 面同款）
+/// Monotonic/wall-clock anchors: one-time process-wide baseline (the elapsed
+/// part is genuinely measured — same as the TCP face)
 static TRACE_ANCHOR: OnceLock<Instant> = OnceLock::new();
 
 fn trace_clock_ms() -> (u64, u64) {
@@ -35,16 +44,19 @@ fn trace_clock_ms() -> (u64, u64) {
     (mono, wall)
 }
 
-/// UDP 轨迹接线：采集器 + 代际。表构造期无 tokio 上下文、且采集器在
-/// Runtime build 后段才存在——装配走 [`crate::udp::UdpSessionTable::
-/// attach_trace_wiring`]（与 `attach_chain_events` 同先例）。
+/// UDP trace wiring: collector + generation. There is no tokio context at
+/// table construction time, and the collector only exists later in
+/// `RuntimeBuilder::build` — wiring goes through
+/// [`crate::udp::UdpSessionTable::attach_trace_wiring`] (same precedent as
+/// `attach_chain_events`).
 pub struct UdpTraceWiring {
     collector: Arc<Mutex<FlowCollector>>,
     generation: GenerationRef,
 }
 
 impl UdpTraceWiring {
-    /// 装配（代际空白拒绝——流必须绑定明确代际，与 [`GenerationRef`] 同门）
+    /// Wiring (reject an empty generation — flows must bind to an explicit
+    /// generation, same gate as [`GenerationRef`])
     pub fn new(collector: Arc<Mutex<FlowCollector>>, generation: &str) -> Option<Self> {
         Some(Self {
             collector,
@@ -53,15 +65,17 @@ impl UdpTraceWiring {
     }
 }
 
-/// 会话轨迹句柄：接线装配后的会话各持一份（会话内层字段）。tracer 为
-/// Option = 开轨失败即降级为不追踪（与 TCP wrapper 同降级语义）。
+/// Session trace handle: each session holds one after wiring is attached
+/// (session inner field). `tracer` being Option means a failed trace-open
+/// degrades to not-traced (same degradation semantics as the TCP wrapper).
 pub struct UdpSessionTrace {
     wiring: Arc<UdpTraceWiring>,
     tracer: Mutex<Option<SessionTracer>>,
 }
 
 impl UdpSessionTrace {
-    /// 开轨：takeover 为首事件（采集器准入锚点）。`detail` 必须已消毒。
+    /// Open the trace: takeover is the first event (collector admission
+    /// anchor). `detail` must already be sanitized.
     pub fn start(wiring: &Arc<UdpTraceWiring>, id: &FlowId, detail: String) -> Self {
         let (mono, wall) = trace_clock_ms();
         let tracer = TraceFlowId::new(id.as_uuid().to_string())
@@ -84,8 +98,9 @@ impl UdpSessionTrace {
         }
     }
 
-    /// 粘滞决策产出/重路由：rule（原因在场才发）+ plan（路径摘要）。
-    /// 重路由是真实事件（决策数 >1）——每次产出都如实成对落轨。
+    /// Sticky decision produced/re-routed: rule (emitted only when the reason
+    /// is present) + plan (path summary). Re-routing is a real event
+    /// (decision count > 1) — every production is recorded as a pair.
     pub fn decision(&self, decision: &RouteDecision) {
         let Some(plan) = RoutePlan::from_decision(decision, self.wiring.generation.clone()) else {
             return;
@@ -96,24 +111,26 @@ impl UdpSessionTrace {
         }
     }
 
-    /// 映射绑定成功（观测证据）：节点 + 映射目标。节点/端点在 tracer
-    /// 内按不可信文本消毒（订阅节点名/对端主机名不进注入载荷）。
+    /// Mapping bind success (observed evidence): node + mapping target. Node
+    /// and endpoint are sanitized as untrusted inside the tracer (subscription
+    /// node names/peer hostnames cannot become injection payloads).
     pub fn mapped(&self, node: &str, target_host: &str, target_port: u16) {
         if let Some(t) = self.tracer.lock().expect("udp trace poisoned").as_mut() {
             t.egress(node, &format!("{target_host}:{target_port}"), true);
         }
     }
 
-    /// 控制链/协议会话收口吊销（观测证据——SOCKS5 控制连接结束、协议
-    /// UDP 面会话收口与管理吊销共用 force_revoke 路径，代码语义 = 先于
-    /// 空闲回收的显式回收）
+    /// Control-chain/protocol session teardown revoke (observed evidence —
+    /// SOCKS5 control-connection end and protocol UDP session teardown share
+    /// the force_revoke path with administrative revocation; code semantics =
+    /// explicit reclamation ahead of idle reclaim)
     pub fn close_revoked(&self, detail: &str) {
         if let Some(t) = self.tracer.lock().expect("udp trace poisoned").as_mut() {
             t.close(CODE_ASSOCIATION_RECLAIMED, EvidenceKind::Observed, detail);
         }
     }
 
-    /// 空闲/寿命回收（观测证据）
+    /// Idle/lifetime reclamation (observed evidence)
     pub fn close_expired(&self, detail: &str) {
         if let Some(t) = self.tracer.lock().expect("udp trace poisoned").as_mut() {
             t.close(CODE_ASSOCIATION_CLOSED, EvidenceKind::Observed, detail);
@@ -121,8 +138,8 @@ impl UdpSessionTrace {
     }
 }
 
-/// 决策对应的出口节点名（association.mapped 的 node 口径，与
-/// `chain_id_of` 同源取数；链 = 逐跳拼接）
+/// Egress node name for a decision (the node field of association.mapped,
+/// sourced the same way as `chain_id_of`; chains are joined hop by hop)
 pub fn egress_node_of(decision: &RouteDecision) -> String {
     match &decision.path {
         RoutePath::Direct { node } => node.clone(),
@@ -135,8 +152,9 @@ pub fn egress_node_of(decision: &RouteDecision) -> String {
     }
 }
 
-/// takeover detail 构造：粘滞键的客户端 + 认证用户（user 可能来自不可信
-/// 对端——整体按不可信文本消毒后才进轨迹）
+/// Build takeover detail: sticky-key client + authenticated user (the user
+/// may come from an untrusted peer — sanitize the whole string as untrusted
+/// before it enters the trace)
 pub(crate) fn takeover_detail(key: &crate::udp::UdpSessionKey) -> String {
     let mut detail = format!("association client {}", key.client);
     if let Some(user) = &key.user {
