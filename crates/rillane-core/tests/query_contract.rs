@@ -1,12 +1,12 @@
-//! RIL-055 逐连接查询服务验收：
-//! - 活动/近期连接分页、过滤、流详情与事件读取；
-//! - 超限/过期/未知/采样/订阅取走/追踪关闭的缺席逐码显式返回；
-//! - 真实 `FlowId` 锚定——ingress/egress 聚合键不是流 ID，不会以
-//!   聚合键命中任何流；
-//! - 无记录时可查采集计数，缺席答复不给出「应用未发包」结论；
-//! - 查询与订阅互不偷事件（订阅取走后查询显式回答 drained）。
+//! RIL-055 per-connection query service acceptance:
+//! - pagination/filtering of active/recent connections, flow details, and event reads;
+//! - explicit per-code absent responses for limit/expiry/unknown/sampling/subscription-drained/tracing-disabled;
+//! - real `FlowId` anchoring - ingress/egress aggregate keys are not flow IDs and never
+//!   resolve to any flow;
+//! - collector counters stay queryable with no records; an absent reply never concludes 'the app sent no packets';
+//! - queries and subscriptions never steal events from each other (after a subscription drain, queries explicitly answer drained).
 //!
-//! 直连采集器公共 API 钉契约；追踪器集成复用 RIL-053 埋点面。
+//! Pins the collector public API contract; tracer integration reuses the RIL-053 instrumentation surface.
 
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +23,7 @@ use rillane_core::{EvidenceKind, SessionTracer, CODE_STREAM_CLOSED, CODE_TRACE_T
 
 fn collector(capacity: usize, active: usize, sample: u32) -> Arc<Mutex<FlowCollector>> {
     Arc::new(Mutex::new(FlowCollector::new(
-        CollectorConfig::new(capacity, active, 64, 3_600_000, sample, true).expect("合法配置"),
+        CollectorConfig::new(capacity, active, 64, 3_600_000, sample, true).expect("valid config"),
     )))
 }
 
@@ -44,18 +44,21 @@ fn admit(store: &Arc<Mutex<FlowCollector>>, flow: &str, wall: u64, stage: TraceS
 fn absent_code(record: FlowRecord) -> &'static str {
     match record {
         FlowRecord::Absent(absent) => {
-            assert_eq!(absent.note, ABSENT_NOTE, "缺席答复带固定说明");
+            assert_eq!(
+                absent.note, ABSENT_NOTE,
+                "absent reply carries the fixed note"
+            );
             absent.code
         }
-        other => panic!("应显式缺席，得到 {other:?}"),
+        other => panic!("expected explicit absent, got {other:?}"),
     }
 }
 
-/// ① 环形溢出逐出 → 显式 evicted；活动上限拒绝 → 显式 active_limit；
-/// 两者都区别于「从未见过」
+/// ① ring overflow eviction -> explicit evicted; active-limit rejection -> explicit active_limit;
+/// both differ from 'never seen'
 #[test]
 fn evicted_and_active_limit_are_explicit() {
-    // 容量 2：第三条新流准入时逐出最旧（f-1）
+    // capacity 2: the third new flow evicts the oldest (f-1)
     let store = collector(2, 8, 1);
     admit(&store, "f-1", 1_000, TraceStage::Takeover);
     admit(&store, "f-2", 2_000, TraceStage::Takeover);
@@ -65,14 +68,14 @@ fn evicted_and_active_limit_are_explicit() {
     assert_eq!(
         absent_code(service.flow(&FlowId::new("f-1").unwrap())),
         CODE_TRACE_GONE_EVICTED,
-        "被顶掉的最旧迹显式回答 evicted"
+        "evicted oldest trace explicitly answers evicted"
     );
     match service.flow(&FlowId::new("f-3").unwrap()) {
         FlowRecord::Found(trace) => assert_eq!(trace.flow.as_str(), "f-3"),
-        other => panic!("幸存迹应命中，得到 {other:?}"),
+        other => panic!("surviving trace should hit, got {other:?}"),
     }
 
-    // 活动上限 1：第二条新流（仍活动）被拒绝准入
+    // active limit 1: the second new flow (still active) is rejected
     let store = collector(8, 1, 1);
     admit(&store, "f-keep", 1_000, TraceStage::Takeover);
     admit(&store, "f-reject", 2_000, TraceStage::Takeover);
@@ -80,35 +83,35 @@ fn evicted_and_active_limit_are_explicit() {
     assert_eq!(
         absent_code(service.flow(&FlowId::new("f-reject").unwrap())),
         CODE_TRACE_GONE_ACTIVE_LIMIT,
-        "活动上限拒绝流显式回答 active_limit"
+        "active-limit rejected flow explicitly answers active_limit"
     );
     assert_eq!(
         absent_code(service.flow(&FlowId::new("f-never").unwrap())),
         CODE_QUERY_FLOW_UNKNOWN,
-        "从未见过的流是 unknown，不冒充其他缺席原因"
+        "unseen flow is unknown, not disguised as another absent reason"
     );
 }
 
-/// ② TTL 过期 → 显式 expired；订阅取走 → 显式 drained（查询不偷
-/// 订阅事件——取走后仍可对账去向）
+/// ② TTL expiry -> explicit expired; subscription drain -> explicit drained (queries do not steal
+/// subscription events - destinations remain reconcilable after drain)
 #[test]
 fn expired_and_drained_are_explicit() {
-    // TTL 3_600_000ms：sweep 时钟越过 f-old 锚 + TTL，f-new 仍新鲜
+    // TTL 3_600_000ms: sweep clock passes f-old anchor + TTL; f-new is still fresh
     let store = collector(8, 8, 1);
     admit(&store, "f-old", 1_000, TraceStage::Takeover);
     admit(&store, "f-new", 3_601_000, TraceStage::Takeover);
     {
         let mut guard = store.lock().unwrap();
-        assert_eq!(guard.sweep(3_601_000), 1, "TTL 过期清除 f-old");
+        assert_eq!(guard.sweep(3_601_000), 1, "TTL expiry removes f-old");
     }
     let service = FlowQueryService::new(store.clone());
     assert_eq!(
         absent_code(service.flow(&FlowId::new("f-old").unwrap())),
         CODE_TRACE_GONE_EXPIRED,
-        "过期迹显式回答 expired"
+        "expired trace explicitly answers expired"
     );
 
-    // 关闭 + 订阅侧取走：查询面显式回答 drained
+    // close + subscription-side drain: query surface explicitly answers drained
     let flow_id = FlowId::new("f-new").unwrap();
     {
         let mut guard = store.lock().unwrap();
@@ -122,44 +125,48 @@ fn expired_and_drained_are_explicit() {
         );
         let drained = guard.drain_closed(4);
         assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].events.len(), 2, "订阅者拿走完整轨迹");
+        assert_eq!(
+            drained[0].events.len(),
+            2,
+            "subscriber takes the full trace"
+        );
     }
     assert_eq!(
         absent_code(service.flow(&flow_id)),
         CODE_TRACE_GONE_DRAINED,
-        "订阅取走后查询显式回答 drained，不冒充 unknown"
+        "after subscription drain, query explicitly answers drained, not unknown"
     );
 }
 
-/// ③ 聚合键不是流 ID：ingress/egress 聚合形字符串不命中任何流，
-/// 列表项只携带逐会话 FlowId
+/// ③ aggregate keys are not flow IDs: ingress/egress aggregate-shaped strings match no flow;
+/// list items carry only per-session FlowIds
 #[test]
 fn aggregate_keys_never_resolve_as_flows() {
     let store = collector(8, 8, 1);
     admit(&store, "tcp-20261115-000001", 1_000, TraceStage::Takeover);
     let service = FlowQueryService::new(store);
 
-    // /flows 聚合视图形态的键（端点对拼接）——查询面没有以聚合键
-    // 求值的入口：包成 FlowId 也只按未知回答
+    // /flows aggregate-view shaped key (endpoint pair concatenation) - the query surface has no entry that
+    // evaluated entry: wrapping in a FlowId still answers unknown
     let aggregate = FlowId::new("8.8.8.8:443->9.9.9.9:443").unwrap();
     assert_eq!(
         absent_code(service.flow(&aggregate)),
         CODE_QUERY_FLOW_UNKNOWN,
-        "聚合键不命中任何流"
+        "aggregate key matches no flow"
     );
     let page = service
         .list(&FlowQueryFilter::default(), 0, 10)
-        .expect("合法分页");
+        .expect("valid pagination");
     assert_eq!(page.total_matching, 1);
     assert_ne!(
         page.items[0].flow.as_str(),
         aggregate.as_str(),
-        "列表项是真实 flow ID，不是聚合键"
+        "list items are real flow IDs, not aggregate keys"
     );
 }
 
-/// ④ 追踪器集成：SessionTracer 埋点 → 查询命中完整轨迹（状态/摘要
-/// 正确）；limit=0 显式拒绝；追踪关闭回答 disabled
+/// ④ tracer integration: SessionTracer instrumentation -> query hits the full trace (state/summary
+/// correct); limit=0 is explicitly rejected; tracing disabled answers disabled
 #[test]
 fn tracer_integration_and_page_validation() {
     let store = collector(16, 8, 1);
@@ -173,26 +180,26 @@ fn tracer_integration_and_page_validation() {
             1_760_000_000_000,
             "udp 8.8.8.8:53",
         )
-        .expect("开轨");
+        .expect("start trace");
         tracer.close(CODE_STREAM_CLOSED, EvidenceKind::Observed, "c2e=1 e2c=1");
     }
     let service = FlowQueryService::new(store);
 
     match service.flow(&FlowId::new("flow-q-1").unwrap()) {
         FlowRecord::Found(trace) => {
-            assert!(trace.closed, "终态轨迹可查");
+            assert!(trace.closed, "closed trace is queryable");
             assert_eq!(
                 trace.events.first().map(|e| e.code),
                 Some(CODE_TRACE_TAKEOVER)
             );
         }
-        other => panic!("埋点流应命中，得到 {other:?}"),
+        other => panic!("instrumented flow should hit, got {other:?}"),
     }
 
-    // 列表摘要：已关闭态 + 起止语义 + 代际 + 最近事件码
+    // list summary: closed state + start/end semantics + generation + latest event code
     let page = service
         .list(&FlowQueryFilter::default(), 0, 10)
-        .expect("合法分页");
+        .expect("valid pagination");
     assert_eq!(page.total_matching, 1);
     let summary = &page.items[0];
     assert_eq!(summary.state, FlowState::Closed);
@@ -204,9 +211,9 @@ fn tracer_integration_and_page_validation() {
         .unwrap_err();
     assert_eq!(err.code(), CODE_QUERY_PAGE_INVALID);
 
-    // 追踪关闭：缺席显式回答 disabled（配置事实），不冒充流事实
+    // tracing disabled: absent explicitly answers disabled (a config fact), not a flow fact
     let off = FlowQueryService::new(Arc::new(Mutex::new(FlowCollector::new(
-        CollectorConfig::new(16, 8, 64, 3_600_000, 1, false).expect("合法配置"),
+        CollectorConfig::new(16, 8, 64, 3_600_000, 1, false).expect("valid config"),
     ))));
     assert_eq!(
         absent_code(off.flow(&FlowId::new("flow-q-1").unwrap())),

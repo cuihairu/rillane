@@ -1,6 +1,6 @@
-//! P0-1 UDP 会话表单测（udp-session-table.md §7 / udp-session-table-api.md §7）。
-//! 覆盖：表项生命周期、MockClock 确定性超时回收、同一粘滞键复用映射不重建、
-//! 容量拒新、粘滞决策失效与映射吊销、LRU 逐出、ledger O7 恢复、并发绑定。
+//! P0-1 UDP session table unit tests (udp-session-table.md §7 / udp-session-table-api.md §7).
+//! Covers: entry lifecycle, deterministic MockClock timeout reclamation, mapping reuse without rebuild for the same sticky key,
+//! capacity rejection, sticky decision invalidation and mapping revocation, LRU eviction, ledger O7 recovery, concurrent binds.
 
 use bytes::Bytes;
 use rillane_core::udp::{
@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
-// ---------- 测试基础设施 ----------
+// ---------- test infrastructure ----------
 
 struct MockRouter {
     calls: AtomicUsize,
@@ -43,7 +43,7 @@ impl MockRouter {
 impl rillane_core::FlowRouter for MockRouter {
     async fn route(&self, _ctx: FlowContext) -> anyhow::Result<RouteDecision> {
         if self.fail.load(Ordering::SeqCst) {
-            anyhow::bail!("route 不可用");
+            anyhow::bail!("route unavailable");
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(RouteDecision {
@@ -76,7 +76,7 @@ struct Ctx {
     clock: Arc<rillane_core::udp::MockClock>,
 }
 
-/// 可调参数建表（sweep_interval 缩短以便常驻回收任务测试）
+/// build a table with tunable parameters (shorter sweep_interval for the resident reclaimer test)
 async fn make_table(mut cfg: impl FnMut(&mut UdpSessionConfig)) -> Ctx {
     let mut config = UdpSessionConfig::default();
     cfg(&mut config);
@@ -95,16 +95,19 @@ async fn make_table(mut cfg: impl FnMut(&mut UdpSessionConfig)) -> Ctx {
     }
 }
 
-/// 轮询至条件成立（forwarder 任务异步性的确定性等待）
+/// poll until the condition holds (deterministic wait for async forwarder tasks)
 async fn wait_until(mut cond: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while !cond() {
-        assert!(tokio::time::Instant::now() < deadline, "wait_until 超时");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wait_until timed out"
+        );
         sleep(Duration::from_millis(10)).await;
     }
 }
 
-// ---------- 生命周期 ----------
+// ---------- lifecycle ----------
 
 #[tokio::test]
 async fn lifecycle_resolve_creates_and_reuses_session() {
@@ -120,7 +123,7 @@ async fn lifecycle_resolve_creates_and_reuses_session() {
         .resolve(&key, &udp_target("other.com", 9953))
         .await
         .unwrap();
-    // 同一粘滞键：会话复用（同 FlowId），不重建
+    // same sticky key: session reused (same FlowId), not rebuilt
     assert_eq!(s1.id(), s2.id());
     let snap = c.table.snapshot();
     assert_eq!(snap.sessions_active, 1);
@@ -146,7 +149,7 @@ async fn sticky_key_dimensions_distinguish_sessions() {
     assert_ne!(a.id(), b.id());
     assert_ne!(b.id(), d.id());
     assert_ne!(b.id(), e.id());
-    // 用户名归一化：Alice → alice（快照里可见）
+    // user name normalization: Alice -> alice (visible in the snapshot)
     let snap = c.table.snapshot();
     assert_eq!(snap.sessions_active, 4);
     assert!(snap
@@ -155,19 +158,19 @@ async fn sticky_key_dimensions_distinguish_sessions() {
         .any(|s| s.user.as_deref() == Some("alice")));
 }
 
-// ---------- 快路径与映射复用（P0-1 验收核心） ----------
+// ---------- fast path and mapping reuse (P0-1 acceptance core) ----------
 
 #[tokio::test]
 async fn forward_up_miss_then_bind_then_sent() {
     let c = make_table(|_| {}).await;
     let key = UdpSessionKey::new(addr(42000));
     let t = udp_target("dns.test", 53);
-    // 无会话：Miss（不隐式创建）
+    // no session: Miss (no implicit creation)
     let r = c.table.forward_up(&key, &t, Bytes::from_static(b"q")).await;
     assert_eq!(r, rillane_core::udp::UpResult::Miss);
     assert_eq!(c.table.snapshot().sessions_active, 0);
 
-    // resolve + bind → Sent
+    // resolve + bind -> Sent
     let sref = c.table.resolve(&key, &t).await.unwrap();
     let (relay, _tx) = MockUdpRelay::new(t.clone());
     assert_eq!(
@@ -195,7 +198,7 @@ async fn same_sticky_key_reuses_mapping_without_rebuild() {
     let (relay1, _tx1) = MockUdpRelay::new(t.clone());
     let (relay2, _tx2) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, relay1.clone()).await.unwrap();
-    // 二次绑定同目标：Reused 且继续用原 relay（不重建）
+    // second bind to the same target: Reused, keeps the original relay (no rebuild)
     let out = sref.bind_mapping(&t, relay2.clone()).await.unwrap();
     assert_eq!(out, rillane_core::udp::BindOutcome::Reused);
     sref.send_up(&t, Bytes::from_static(b"ping")).await;
@@ -213,7 +216,7 @@ async fn downlink_packets_flow_to_session_channel() {
     let (relay, tx) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, relay).await.unwrap();
     let mut rx = sref.take_downlink_rx().await.unwrap();
-    // forwarder：mock 下行注入 → 会话下行通道
+    // forwarder: mock downlink injection -> session downlink channel
     tx.send(vec![1, 2, 3, 4]).await.unwrap();
     let pkt = timeout(Duration::from_secs(2), rx.recv())
         .await
@@ -227,7 +230,7 @@ async fn downlink_packets_flow_to_session_channel() {
     .await;
 }
 
-// ---------- 超时回收（MockClock 确定性） ----------
+// ---------- timeout reclamation (deterministic MockClock) ----------
 
 #[tokio::test]
 async fn sweep_session_idle_expiry_boundary() {
@@ -242,14 +245,14 @@ async fn sweep_session_idle_expiry_boundary() {
     let (relay, _tx) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, relay).await.unwrap();
 
-    // 边界内（idle == 180 不回收，严格大于才回收）
+    // within the boundary (idle == 180 is not reclaimed; strictly greater triggers reclamation)
     c.clock.advance(180);
     let st = sweep_once(&c.table);
     assert_eq!(st.sessions_expired, 0);
     assert_eq!(c.table.snapshot().sessions_active, 1);
 
-    // 超限 1s → 会话连带映射回收（映射 idle 61>60 先触发一次，会话再触发一次：
-    // expired["idle"] = 映射 1 + 会话 1 = 2）
+    // 1s over the limit -> session reclaimed along with its mapping (mapping idle 61>60 triggers once, session triggers again:
+    // expired["idle"] = 1 mapping + 1 session = 2)
     c.clock.advance(1);
     let st = sweep_once(&c.table);
     assert_eq!(st.sessions_expired, 1);
@@ -257,7 +260,7 @@ async fn sweep_session_idle_expiry_boundary() {
     assert_eq!(snap.sessions_active, 0);
     assert_eq!(snap.mappings_active, 0);
     assert_eq!(snap.expired.get("idle"), Some(&2));
-    // 同键再包 → 新会话
+    // another packet with the same key -> new session
     assert!(c.table.resolve(&key, &t).await.is_ok());
     assert_eq!(c.table.snapshot().sessions_total, 2);
 }
@@ -275,11 +278,11 @@ async fn sweep_mapping_idle_expiry_keeps_session() {
     let (r1, _x) = MockUdpRelay::new(t1.clone());
     let (r2, _x) = MockUdpRelay::new(t2.clone());
     sref.bind_mapping(&t1, r1).await.unwrap();
-    // 错开绑定时间：t1 先绑 30s 后绑 t2
+    // staggered bind times: t1 bound first, t2 bound 30s later
     c.clock.advance(30);
     sref.bind_mapping(&t2, r2).await.unwrap();
 
-    // 再过 31s：t1 idle 61 > 60 过期；t2 idle 31 存活
+    // 31s later: t1 idle 61 > 60 expires; t2 idle 31 stays alive
     c.clock.advance(31);
     let st = sweep_once(&c.table);
     assert_eq!(st.mappings_expired, 1);
@@ -302,7 +305,7 @@ async fn sweep_session_lifetime_expiry() {
     let (r, _x) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, r).await.unwrap();
 
-    // 持续活跃（每 50s 刷新 idle），300s 寿命到点即回收
+    // kept active (idle refreshed every 50s); reclaimed when the 300s lifetime expires
     for _ in 0..6 {
         c.clock.advance(50);
         sweep_once(&c.table);
@@ -331,7 +334,7 @@ async fn spawned_reclaimer_sweeps_then_stops_on_shutdown() {
     handle.await.unwrap();
 }
 
-// ---------- 容量与 LRU ----------
+// ---------- capacity and LRU ----------
 
 #[tokio::test]
 async fn capacity_rejects_new_sessions_never_evicts_live() {
@@ -344,10 +347,10 @@ async fn capacity_rejects_new_sessions_never_evicts_live() {
     c.table.resolve(&k2, &t).await.unwrap();
     match c.table.resolve(&k3, &t).await {
         Err(ResolveError::CapacityLimited(2)) => {}
-        Err(e) => panic!("期望 CapacityLimited(2)，实际 {e}"),
-        Ok(_) => panic!("期望 CapacityLimited(2)，实际建会话成功"),
+        Err(e) => panic!("expected CapacityLimited(2), got {e}"),
+        Ok(_) => panic!("expected CapacityLimited(2), got session created"),
     }
-    // 拒新不逐旧：已有会话仍可解析复用
+    // rejecting new entries does not evict old ones: existing sessions still resolve and reuse
     assert!(c.table.resolve(&k1, &t).await.is_ok());
     let snap = c.table.snapshot();
     assert_eq!(snap.sessions_active, 2);
@@ -368,17 +371,17 @@ async fn mapping_overflow_evicts_least_recently_used() {
     sref.bind_mapping(&t1, r1).await.unwrap();
     c.clock.advance(10);
     sref.bind_mapping(&t2, r2).await.unwrap();
-    c.clock.advance(10); // t1 最久未动
+    c.clock.advance(10); // t1 least recently touched
     sref.bind_mapping(&t3, r3).await.unwrap();
 
-    // 上界 2：t3 挤掉最久空闲的 t1
+    // cap 2: t3 evicts the least recently used t1
     assert!(!sref.has_mapping(&t1));
     assert!(sref.has_mapping(&t2));
     assert!(sref.has_mapping(&t3));
     assert_eq!(c.table.snapshot().mappings_active, 2);
 }
 
-// ---------- 粘滞决策：失效 / 重路由 / 链路吊销 ----------
+// ---------- sticky decisions: invalidation / rerouting / chain revocation ----------
 
 #[tokio::test]
 async fn chain_failure_invalidates_decision_and_revokes_mappings() {
@@ -391,7 +394,7 @@ async fn chain_failure_invalidates_decision_and_revokes_mappings() {
     sref.bind_mapping(&t, r).await.unwrap();
     assert!(sref.decision().is_some());
 
-    // 无关链路：决策与映射均不受影响
+    // unrelated chain: decision and mapping unaffected
     let n = c.table.handle_chain_failure(&ChainFailureEvent {
         chain_id: "direct:other-node".into(),
         failed_nodes: vec!["other-node".into()],
@@ -400,7 +403,7 @@ async fn chain_failure_invalidates_decision_and_revokes_mappings() {
     assert!(sref.decision().is_some());
     assert!(sref.has_mapping(&t));
 
-    // 所在链故障：决策置 None + 映射吊销 + 台账记账
+    // own chain failure: decision set to None + mapping revoked + ledger accounting
     let n = c.table.handle_chain_failure(&ChainFailureEvent {
         chain_id: format!("direct:{NODE_A}"),
         failed_nodes: vec![NODE_A.into()],
@@ -410,12 +413,12 @@ async fn chain_failure_invalidates_decision_and_revokes_mappings() {
     assert!(!sref.has_mapping(&t));
     assert_eq!(sref.ledger().status(), SessionStatus::Failed);
 
-    // 下一包触发重路由（路由调用 +1，reroutes 指标 +1）
+    // next packet triggers rerouting (router calls +1, reroutes metric +1)
     let sref2 = c.table.resolve(&key, &t).await.unwrap();
     assert_eq!(c.router.calls(), 2);
     assert_eq!(c.table.snapshot().reroutes, 1);
     assert!(sref2.decision().is_some());
-    // 新链可重新绑定
+    // new chain can bind again
     let (r2, _x) = MockUdpRelay::new(t.clone());
     assert_eq!(
         sref2.bind_mapping(&t, r2).await.unwrap(),
@@ -425,7 +428,7 @@ async fn chain_failure_invalidates_decision_and_revokes_mappings() {
 
 #[tokio::test]
 async fn ledger_failed_session_recovers_on_next_packet() {
-    // O7：UDP 链路故障可退化——Failed 会话收到新包恢复 Active
+    // O7: UDP chain failure is degradable - a Failed session recovers to Active on a new packet
     let c = make_table(|_| {}).await;
     let key = UdpSessionKey::new(addr(51000));
     let t = udp_target("o7.test", 1);
@@ -439,7 +442,7 @@ async fn ledger_failed_session_recovers_on_next_packet() {
     assert_eq!(sref.ledger().status(), SessionStatus::Active);
 }
 
-// ---------- force_revoke 与关停 ----------
+// ---------- force_revoke and shutdown ----------
 
 #[tokio::test]
 async fn force_revoke_closes_mappings_and_reports_missing() {
@@ -451,7 +454,7 @@ async fn force_revoke_closes_mappings_and_reports_missing() {
     sref.bind_mapping(&t, r).await.unwrap();
 
     assert!(c.table.force_revoke(&key));
-    assert!(!c.table.force_revoke(&key)); // 二次吊销：不存在
+    assert!(!c.table.force_revoke(&key)); // second revocation: not found
     let snap = c.table.snapshot();
     assert_eq!(snap.sessions_active, 0);
     assert_eq!(snap.mappings_active, 0);
@@ -481,11 +484,11 @@ async fn shutdown_drops_uplink_and_rejects_resolve() {
     ));
 }
 
-// ---------- 发送失败与下行满载 ----------
+// ---------- send failures and downlink saturation ----------
 
 #[tokio::test]
 async fn route_failure_revokes_mapping_and_clears_decision() {
-    // §3.6：路由不可达 → 映射关闭 + 决策缓存清除（触发重路由）
+    // §3.6: route unreachable -> mapping closed + decision cache cleared (triggers rerouting)
     let c = make_table(|_| {}).await;
     let key = UdpSessionKey::new(addr(54000));
     let t = udp_target("sf.test", 1);
@@ -505,14 +508,14 @@ async fn route_failure_revokes_mapping_and_clears_decision() {
     wait_until(|| !sref.has_mapping(&t)).await;
     assert!(sref.decision().is_none());
     assert_eq!(c.table.snapshot().dropped.get("send_failed"), Some(&1));
-    // 错误分类："mock route failure" → Route 记账（Failed）
+    // error classification: "mock route failure" -> Route accounting (Failed)
     wait_until(|| sref.ledger().status() == SessionStatus::Failed).await;
 }
 
 #[tokio::test]
 async fn timeout_failure_keeps_mapping() {
-    // §3.6：目标超时/不可达 → record_failure，映射保留待空闲回收
-    //（游戏服务器"不回首个包"探测不被立即拆映射）
+    // §3.6: target timeout/unreachable -> record_failure, mapping kept for idle reclamation
+    //(a game server 'not replying to the first packet' probe does not immediately tear down the mapping)
     let c = make_table(|_| {}).await;
     let key = UdpSessionKey::new(addr(54100));
     let t = udp_target("to.test", 1);
@@ -531,9 +534,12 @@ async fn timeout_failure_keeps_mapping() {
         );
     }
     sleep(Duration::from_millis(50)).await;
-    assert!(sref.has_mapping(&t), "timeout 类失败不应拆映射");
+    assert!(
+        sref.has_mapping(&t),
+        "timeout-class failures should not tear down mappings"
+    );
     assert_eq!(c.table.snapshot().dropped.get("send_failed"), Some(&3));
-    // 恢复后同一映射继续可用
+    // after recovery the same mapping stays usable
     r.clear_failures();
     assert_eq!(
         sref.send_up(&t, Bytes::from_static(b"ok")).await,
@@ -543,7 +549,7 @@ async fn timeout_failure_keeps_mapping() {
 
 #[tokio::test]
 async fn connection_failures_rebuild_mapping_after_three() {
-    // §3.6：传输 IO 错误连续 ≥3 次触发映射重建；成功归零计数
+    // §3.6: >=3 consecutive transport IO errors trigger mapping rebuild; success resets the count
     let c = make_table(|_| {}).await;
     let key = UdpSessionKey::new(addr(54200));
     let t = udp_target("cn.test", 1);
@@ -555,9 +561,12 @@ async fn connection_failures_rebuild_mapping_after_three() {
     for i in 1..=2 {
         let _ = sref.send_up(&t, Bytes::from_static(b"x")).await;
         sleep(Duration::from_millis(30)).await;
-        assert!(sref.has_mapping(&t), "第 {i} 次连接类失败不应拆映射");
+        assert!(
+            sref.has_mapping(&t),
+            "connection failure #{i} should not tear down the mapping"
+        );
     }
-    let _ = sref.send_up(&t, Bytes::from_static(b"x")).await; // 第 3 次
+    let _ = sref.send_up(&t, Bytes::from_static(b"x")).await; // third failure
     wait_until(|| !sref.has_mapping(&t)).await;
 }
 
@@ -578,7 +587,7 @@ async fn success_resets_consecutive_error_count() {
         sref.send_up(&t, Bytes::from_static(b"ok")).await,
         rillane_core::udp::UpResult::Sent
     );
-    // 成功归零：再连挂 2 次仍不拆，第 3 次才拆
+    // success resets the count: two more failures still keep it, the third tears it down
     r.fail_sends(true);
     let _ = sref.send_up(&t, Bytes::from_static(b"x")).await;
     let _ = sref.send_up(&t, Bytes::from_static(b"x")).await;
@@ -596,14 +605,14 @@ async fn downlink_full_is_counted_dropped() {
     let sref = c.table.resolve(&key, &t).await.unwrap();
     let (r, tx) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, r).await.unwrap();
-    let _rx = sref.take_downlink_rx().await; // 无人消费 → 通道容量 1
+    let _rx = sref.take_downlink_rx().await; // no consumer -> channel capacity 1
 
     tx.send(vec![1]).await.unwrap();
-    tx.send(vec![2]).await.unwrap(); // 第二包触发 DownlinkFull
+    tx.send(vec![2]).await.unwrap(); // the second packet triggers DownlinkFull
     wait_until(|| c.table.snapshot().dropped.get("downlink_full") == Some(&1)).await;
 }
 
-// ---------- 并发契约 ----------
+// ---------- concurrency contract ----------
 
 #[tokio::test]
 async fn concurrent_bind_same_target_yields_single_mapping() {
@@ -624,7 +633,7 @@ async fn concurrent_bind_same_target_yields_single_mapping() {
     };
     let (ra, rb) = tokio::join!(a, b);
     let outcomes = [ra.unwrap().unwrap(), rb.unwrap().unwrap()];
-    // 一个 Created、一个 Reused；映射总数恒为 1
+    // one Created and one Reused; total mappings always 1
     assert_eq!(
         outcomes
             .iter()
@@ -647,7 +656,7 @@ async fn concurrent_forward_up_no_race() {
     let c = make_table(|_| {}).await;
     let t = udp_target("load.test", 1);
     let mut handles = Vec::new();
-    // mock relay 的下行 tx 保活到快照之后：tx 一 drop forwarder 就拆映射
+    // keep mock relay downlink tx alive past the snapshot: dropping tx makes the forwarder tear down the mapping
     let mut txs = Vec::new();
     for i in 0..32u16 {
         let table = c.table.clone();
@@ -673,7 +682,7 @@ async fn concurrent_forward_up_no_race() {
     drop(txs);
 }
 
-// ---------- ledger 直测（SessionLedger 单写语义） ----------
+// ---------- direct ledger tests (SessionLedger single-writer semantics) ----------
 
 #[test]
 fn ledger_packet_accounting_and_o7_recovery() {
@@ -691,14 +700,14 @@ fn ledger_packet_accounting_and_o7_recovery() {
 
     led.on_error(FailureType::Timeout);
     assert_eq!(led.status(), SessionStatus::Failed);
-    led.on_packet(Dir::Up, 1); // O7：新包恢复
+    led.on_packet(Dir::Up, 1); // O7: new packet recovers
     assert_eq!(led.status(), SessionStatus::Active);
 }
 
 #[test]
 fn ledger_link_failure_only_for_attached_chain() {
     let led = SessionLedger::create(FlowId::new());
-    // 未 attach：链路故障不影响
+    // no attached chain: chain failure has no effect
     assert!(led
         .on_link_failure("direct:x", &[("x".to_string())])
         .is_none());
@@ -708,7 +717,7 @@ fn ledger_link_failure_only_for_attached_chain() {
     assert_eq!(led.status(), SessionStatus::Failed);
 }
 
-// ---------- 辅助：chain_id 口径 ----------
+// ---------- helper: chain_id semantics ----------
 
 #[tokio::test]
 async fn chain_id_matches_direct_decision() {
@@ -718,7 +727,7 @@ async fn chain_id_matches_direct_decision() {
     let sref = c.table.resolve(&key, &t).await.unwrap();
     let (r, _x) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, r).await.unwrap();
-    // direct:node-a 与 handle_chain_failure 的链 ID 口径一致（P0-2 runtime 对齐）
+    // direct:node-a matches the chain ID semantics of handle_chain_failure (P0-2 runtime alignment)
     let n = c.table.handle_chain_failure(&ChainFailureEvent {
         chain_id: "direct:node-a".into(),
         failed_nodes: vec![NODE_A.into()],
@@ -727,16 +736,16 @@ async fn chain_id_matches_direct_decision() {
     assert!(sref.decision().is_none());
 }
 
-// 防止未使用告警（mpsc 在部分测试中仅保 type 标注）
+// suppress unused warning (mpsc is kept only as a type annotation in some tests)
 #[allow(dead_code)]
 fn _unused(_tx: mpsc::Sender<()>) {}
 
-// ---------- P0-5 S1：表级字节聚合 ----------
+// ---------- P0-5 S1: table-level byte aggregation ----------
 
 #[tokio::test]
 async fn table_bytes_aggregate_tracks_mappings() {
-    // §10-S1 测试 1：单会话上下行若干包后表级 bytes_up/down == per-mapping
-    // 快照求和；并发写终值一致
+    // §10-S1 test 1: after several uplink/downlink packets on one session, table-level bytes_up/down == per-mapping
+    // snapshot sum; concurrent writes leave the same final value
     let c = make_table(|_| {}).await;
     let key = UdpSessionKey::new(addr(58000));
     let t = udp_target("bytes.test", 53);
@@ -744,7 +753,7 @@ async fn table_bytes_aggregate_tracks_mappings() {
     let (relay, tx) = MockUdpRelay::new(t.clone());
     sref.bind_mapping(&t, relay).await.unwrap();
 
-    // 上行 5+7+9 字节
+    // uplink 5+7+9 bytes
     for payload in [
         Bytes::from_static(b"12345"),
         Bytes::from_static(b"1234567"),
@@ -755,18 +764,24 @@ async fn table_bytes_aggregate_tracks_mappings() {
             rillane_core::udp::UpResult::Sent
         );
     }
-    // 下行 4+6 字节（forwarder 异步计数）
+    // downlink 4+6 bytes (forwarder counts asynchronously)
     tx.send(vec![1, 2, 3, 4]).await.unwrap();
     tx.send(vec![1, 2, 3, 4, 5, 6]).await.unwrap();
     wait_until(|| c.table.snapshot().bytes_down == 10).await;
 
     let snap = c.table.snapshot();
-    assert_eq!(snap.bytes_up, 21, "表级上行 = per-mapping 求和");
-    assert_eq!(snap.bytes_down, 10, "表级下行 = per-mapping 求和");
+    assert_eq!(
+        snap.bytes_up, 21,
+        "table uplink = sum of per-mapping values"
+    );
+    assert_eq!(
+        snap.bytes_down, 10,
+        "table downlink = sum of per-mapping values"
+    );
     assert_eq!(snap.sessions[0].bytes_uploaded, 21);
     assert_eq!(snap.sessions[0].bytes_downloaded, 10);
 
-    // 并发写：8 任务 × 50 包 × 10 字节（不同粘滞键各自建会话），终值一致
+    // concurrent writes: 8 tasks x 50 packets x 10 bytes (distinct sticky keys each create a session), same final value
     let mut tasks = Vec::new();
     for i in 0..8u16 {
         let table = Arc::clone(&c.table);
@@ -792,11 +807,11 @@ async fn table_bytes_aggregate_tracks_mappings() {
     assert_eq!(
         snap.bytes_up,
         21 + 8 * 50 * 10,
-        "并发终值 = 单会话 + 并发总量"
+        "concurrent final value = single session + concurrent total"
     );
     let per_session_sum: u64 = snap.sessions.iter().map(|s| s.bytes_uploaded).sum();
     assert_eq!(
         snap.bytes_up, per_session_sum,
-        "表级与 per-mapping 快照一致"
+        "table level agrees with per-mapping snapshot"
     );
 }

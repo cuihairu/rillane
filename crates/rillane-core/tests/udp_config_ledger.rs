@@ -1,5 +1,5 @@
-//! UDP config/key/ledger/metrics/inner 单测（覆盖率批次：这些子模块此前 0%）。
-//! 纯逻辑面：validate 约束、粘滞键归一、ledger O7 恢复与链故障、表指标分桶。
+//! UDP config/key/ledger/metrics/inner unit tests (coverage batch: these submodules were previously at 0%).
+//! Pure logic surface: validate constraints, sticky key normalization, ledger O7 recovery and chain failures, table metric buckets.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -19,7 +19,7 @@ fn client(port: u16) -> SocketAddr {
 #[test]
 fn udp_config_default_passes_validation() {
     let cfg = UdpSessionConfig::default();
-    cfg.validate().expect("默认配置必须合法");
+    cfg.validate().expect("default config must be valid");
     assert_eq!(cfg.mapping_idle, Duration::from_secs(60));
     assert_eq!(cfg.session_idle, Duration::from_secs(180));
     assert_eq!(cfg.sweep_interval, Duration::from_secs(15));
@@ -35,7 +35,7 @@ fn udp_config_validate_rejects_each_zero_field() {
         mapping_idle: Duration::from_secs(0),
         ..UdpSessionConfig::default()
     };
-    assert!(bad.validate().is_err(), "mapping_idle=0 必须被拒");
+    assert!(bad.validate().is_err(), "mapping_idle=0 must be rejected");
 
     let bad = UdpSessionConfig {
         session_idle: Duration::from_secs(0),
@@ -67,7 +67,7 @@ fn udp_config_validate_rejects_each_zero_field() {
     };
     assert!(bad.validate().is_err());
 
-    // lifetime < idle 必须被拒；>= idle 合法
+    // lifetime < idle must be rejected; >= idle is valid
     let bad = UdpSessionConfig {
         session_max_lifetime: Some(Duration::from_secs(10)),
         ..UdpSessionConfig::default()
@@ -77,7 +77,7 @@ fn udp_config_validate_rejects_each_zero_field() {
         session_max_lifetime: Some(Duration::from_secs(180)),
         ..UdpSessionConfig::default()
     };
-    good.validate().expect("lifetime == idle 应合法");
+    good.validate().expect("lifetime == idle should be valid");
 }
 
 // ---------- UdpSessionKey ----------
@@ -97,27 +97,27 @@ fn udp_key_normalizes_user_and_distinguishes_dimensions() {
             pid: 7,
             name: "game".into(),
         }));
-    // 用户名统一小写
+    // user names are normalized to lowercase
     assert_eq!(named.user.as_deref(), Some("alice"));
     assert_eq!(named.process.as_ref().unwrap().pid, 7);
-    // None 用户经 with_user 保持 None
+    // None user stays None through with_user
     assert_eq!(base.clone().with_user(None).user, None);
     assert_eq!(base.clone().with_process(None).process, None);
 
-    // 维度出现即参与区分（Hash/Eq）
+    // any present dimension participates in equality/hashing
     let mut set = HashSet::new();
     set.insert(base.clone());
     set.insert(named.clone());
     assert_eq!(set.len(), 2);
-    // 同键小写归一合并：alice 与 ALICE 是同一个键
+    // lowercase normalization merges keys: alice and ALICE are the same key
     set.insert(named.clone().with_user(Some("ALICE".into())));
-    assert_eq!(set.len(), 2, "alice/ALICE 应归一为同键");
-    // 端口不同即不同会话
+    assert_eq!(set.len(), 2, "alice/ALICE should normalize to one key");
+    // different ports mean different sessions
     set.insert(UdpSessionKey::new(client(5001)));
     assert_eq!(set.len(), 3);
 }
 
-// ---------- SessionLedger（O7 恢复 / 链故障 / 路由历史） ----------
+// ---------- SessionLedger (O7 recovery / chain failures / route history) ----------
 
 fn direct_decision(node: &str, reason: Option<&str>) -> RouteDecision {
     RouteDecision {
@@ -132,7 +132,7 @@ fn direct_decision(node: &str, reason: Option<&str>) -> RouteDecision {
 #[test]
 fn ledger_counts_packets_and_recovers_via_o7() {
     let ledger = SessionLedger::create(FlowId::new());
-    // 新建会话为 Initializing；收到首包即 O7 恢复为 Active
+    // a new session is Initializing; the first packet triggers O7 recovery to Active
     assert_eq!(ledger.status(), SessionStatus::Initializing);
     ledger.on_packet(Dir::Up, 100);
     ledger.on_packet(Dir::Down, 900);
@@ -144,7 +144,7 @@ fn ledger_counts_packets_and_recovers_via_o7() {
     assert_eq!(usage.packets_count, 3);
     assert_eq!(ledger.status(), SessionStatus::Active);
 
-    // Failed → 新包恢复 Active（UDP 链路故障是可退化态，非终态）
+    // Failed -> a new packet recovers Active (UDP chain failure is degradable, not terminal)
     ledger.on_error(FailureType::Timeout);
     assert_eq!(ledger.status(), SessionStatus::Failed);
     ledger.on_packet(Dir::Up, 1);
@@ -155,7 +155,7 @@ fn ledger_counts_packets_and_recovers_via_o7() {
 fn ledger_route_history_and_chain_events() {
     let ledger = SessionLedger::create(FlowId::new());
 
-    // 未 attach 链：链故障与本会话无关 → None
+    // no attached chain: a chain failure is unrelated to this session -> None
     assert!(ledger
         .on_link_failure("chain-a", &["node-a".to_string()])
         .is_none());
@@ -164,19 +164,19 @@ fn ledger_route_history_and_chain_events() {
     ledger.on_route_changed(&direct_decision("node-a", Some("first pick")));
     assert_eq!(ledger.current_path(), vec!["node-a".to_string()]);
 
-    // 绑定链故障：记录 Route 失败并返回失败节点（表侧据此吊销映射）
+    // attached chain failure: records a Route failure and returns failed nodes (the table revokes mappings accordingly)
     let revoked = ledger
         .on_link_failure("chain-a", &["node-a".to_string(), "node-b".to_string()])
-        .expect("绑定链故障必须返回需吊销节点");
+        .expect("attached chain failure must return nodes to revoke");
     assert_eq!(revoked, vec!["node-a".to_string(), "node-b".to_string()]);
     assert_eq!(ledger.status(), SessionStatus::Failed);
 
-    // 其他链故障与本会话无关
+    // other chain failures are unrelated to this session
     assert!(ledger
         .on_link_failure("chain-b", &["node-x".to_string()])
         .is_none());
 
-    // 无 reason 的决策落空字符串，不 panic
+    // a decision without a reason yields an empty string, no panic
     ledger.on_route_changed(&direct_decision("node-c", None));
     assert_eq!(ledger.current_path(), vec!["node-c".to_string()]);
 }
@@ -213,7 +213,7 @@ fn table_metrics_buckets_drops_expires_and_bytes() {
     assert_eq!(m.bytes_up(), 111);
     assert_eq!(m.bytes_down(), 222);
 
-    // default 与 new 等价：零值
+    // default equals new: zero values
     let d = TableMetrics::default();
     assert_eq!(d.bytes_up(), 0);
     assert_eq!(d.drop_count(DropReason::SessionLimit), 0);

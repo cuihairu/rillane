@@ -1,5 +1,7 @@
-//! P2-5 M1：egress 四 TLS 变体的 tls_fingerprint 配置面——
-//! 缺省 None / 显式值往返 / 未知值不在 schema 层拦截（运行期转换报错带原值，§4-3 E1）。
+//! P2-5 M1: the tls_fingerprint config surface of the four egress TLS variants --
+//! default None / explicit value round-trip / unknown values are not rejected
+//! at the schema layer (runtime conversion reports the error with the original
+//! value, §4-3 E1).
 
 use rillane_config::{EgressConfig, RillaneConfig};
 
@@ -17,31 +19,32 @@ routing:
   rules: []
 "#;
 
-/// §4-3：四变体字段缺省 None（存量零差异），显式 chrome 往返保真。
+/// §4-3: the four variants default the field to None (zero diff for existing
+/// configs), and an explicit "chrome" round-trips faithfully.
 #[test]
 fn egress_tls_variants_carry_tls_fingerprint() {
     let yaml = format!(
         "{BASE_YAML}egress:\n  - name: t\n    type: trojan\n    server: s.example\n    port: 443\n    password: pw\n    tls_fingerprint: chrome\n"
     );
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("应可解析");
+    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("should parse");
     match &cfg.egress[0].spec {
         EgressConfig::Trojan {
             tls_fingerprint, ..
         } => {
             assert_eq!(tls_fingerprint.as_deref(), Some("chrome"));
         }
-        other => panic!("应为 Trojan，实为 {other:?}"),
+        other => panic!("expected Trojan, got {other:?}"),
     }
 
-    // 缺省：不写该字段 → None
+    // Default: omit the field -> None
     let yaml = format!(
         "{BASE_YAML}egress:\n  - name: t\n    type: trojan\n    server: s.example\n    port: 443\n    password: pw\n"
     );
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("应可解析");
+    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("should parse");
     match &cfg.egress[0].spec {
         EgressConfig::Trojan {
             tls_fingerprint, ..
         } => assert_eq!(tls_fingerprint, &None),
-        other => panic!("应为 Trojan，实为 {other:?}"),
+        other => panic!("expected Trojan, got {other:?}"),
     }
 }

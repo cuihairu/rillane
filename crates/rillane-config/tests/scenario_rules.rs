@@ -1,6 +1,8 @@
-//! 并列场景求值（RIL-021）配置面回归：`ScenarioRule` serde 默认值与
-//! roundtrip、空场景面不落盘、构建期校验（name/target 非空；条件正则
-//! 按 `scenario:<名>` 归因——与规则面同口径，非法正则不得吞成默认路由）。
+//! Parallel scenario evaluation (RIL-021) config-surface regression:
+//! `ScenarioRule` serde defaults and roundtrip, empty scenario surface not
+//! persisted, build-time validation (name/target non-empty; condition regexes
+//! attributed as `scenario:<name>` -- same stance as the rule surface, an
+//! invalid regex must not be swallowed into the default route).
 
 use rillane_config::{MatchCondition, RoutingConfig, ScenarioFailureAction};
 
@@ -23,17 +25,17 @@ scenarios:
     priority: 5
     on_failure: reject
 "#;
-    let config: RoutingConfig = serde_yaml::from_str(text).expect("场景配置解析");
+    let config: RoutingConfig = serde_yaml::from_str(text).expect("scenario config parses");
     assert_eq!(config.scenarios.len(), 2);
 
     let game = &config.scenarios[0];
     assert_eq!(game.name, "game");
     assert_eq!(game.target, "game-exit");
-    assert_eq!(game.priority, 100, "缺省优先级 100");
+    assert_eq!(game.priority, 100, "default priority 100");
     assert_eq!(
         game.on_failure,
         ScenarioFailureAction::Fallback,
-        "缺省失败动作 fallback"
+        "default failure action fallback"
     );
     assert_eq!(game.conditions.len(), 2);
 
@@ -42,12 +44,12 @@ scenarios:
     assert_eq!(general.on_failure, ScenarioFailureAction::Reject);
     assert!(
         general.conditions.is_empty(),
-        "条件缺省为空 = 全量兜底场景（general）"
+        "conditions default to empty = catch-all scenario (general)"
     );
 
-    // roundtrip 保持全部字段
-    let text = serde_yaml::to_string(&config).expect("序列化");
-    let re: RoutingConfig = serde_yaml::from_str(&text).expect("回读");
+    // roundtrip keeps every field
+    let text = serde_yaml::to_string(&config).expect("serialize");
+    let re: RoutingConfig = serde_yaml::from_str(&text).expect("read back");
     assert_eq!(re.scenarios, config.scenarios);
 }
 
@@ -57,10 +59,10 @@ fn empty_scenarios_omitted_from_serialization() {
         default_node: "direct".into(),
         ..Default::default()
     };
-    let text = serde_yaml::to_string(&config).expect("序列化");
+    let text = serde_yaml::to_string(&config).expect("serialize");
     assert!(
         !text.contains("scenarios:"),
-        "空场景面不落盘（skip_serializing_if）: {text}"
+        "empty scenario surface not persisted (skip_serializing_if): {text}"
     );
 }
 
@@ -77,7 +79,9 @@ fn validate_rejects_empty_name_and_target() {
         }],
         ..Default::default()
     };
-    let err = config.validate().expect_err("空场景名应被构建期拦截");
+    let err = config
+        .validate()
+        .expect_err("empty scenario name should be caught at build time");
     assert!(format!("{err}").contains("scenario name must not be empty"));
 
     let config = RoutingConfig {
@@ -91,9 +95,14 @@ fn validate_rejects_empty_name_and_target() {
         }],
         ..Default::default()
     };
-    let err = config.validate().expect_err("空 target 应被构建期拦截");
+    let err = config
+        .validate()
+        .expect_err("empty target should be caught at build time");
     let msg = format!("{err}");
-    assert!(msg.contains("game"), "错误应点名场景: {msg}");
+    assert!(
+        msg.contains("game"),
+        "error should name the scenario: {msg}"
+    );
     assert!(msg.contains("target must not be empty"), "{msg}");
 }
 
@@ -112,13 +121,18 @@ fn invalid_scenario_regex_rejected_with_scenario_scope() {
         }],
         ..Default::default()
     };
-    let err = config.validate().expect_err("场景内非法正则应被构建期拦截");
+    let err = config
+        .validate()
+        .expect_err("invalid regex inside a scenario should be caught at build time");
     let msg = format!("{err}");
     assert!(
         msg.contains("scenario:game"),
-        "错误应按 scenario:<名> 归因: {msg}"
+        "error should be attributed as scenario:<name>: {msg}"
     );
-    assert!(msg.contains("(unclosed"), "错误应含非法 pattern: {msg}");
+    assert!(
+        msg.contains("(unclosed"),
+        "error should contain the invalid pattern: {msg}"
+    );
 }
 
 #[test]
@@ -141,5 +155,7 @@ fn valid_scenario_with_conditions_passes_validate() {
         }],
         ..Default::default()
     };
-    config.validate().expect("合法场景配置应通过校验");
+    config
+        .validate()
+        .expect("valid scenario config should pass validation");
 }

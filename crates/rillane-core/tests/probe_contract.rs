@@ -1,17 +1,25 @@
-//! RIL-059 探测作业服务验收（契约面，跨模块集成）：
-//! - **范围闭合**：不可信文本（未登记 host/addr/egress）无入口——
-//!   TargetScope 是闭合集合（无 FromStr，文本不可能扩范围），提交面
-//!   逐目标类型核对，范围外显式拒绝且不产生作业；
-//! - **预算**：提交预留、完成按实耗结算（差额退还）、耗尽显式拒绝
-//!   且不产生作业；
-//! - **并发**：max_active 是强制排队点（不丢弃不绕过）；
-//! - **超时/取消**：归类 + 稳定码；排队取消永不进执行器，运行取消走
-//!   协作令牌；
-//! - **只读面零探测副作用**：`result`/`list` 结构上无法触发探测；
-//! - **测量显式性**：快照测量逐字段等于执行器回报（无回应不造 RTT）。
+//! RIL-059 probe job service acceptance (contract surface, cross-module
+//! integration):
+//! - **Scope closure**: untrusted text (unregistered host/addr/egress) has
+//!   no entry — TargetScope is a closed set (no FromStr, text cannot extend
+//!   the scope); the submit surface checks each target type, rejects
+//!   out-of-scope explicitly and creates no job;
+//! - **Budget**: submission reserves, completion settles by actual usage
+//!   (the difference is refunded), exhaustion is explicitly rejected with no
+//!   job created;
+//! - **Concurrency**: max_active is a mandatory queueing point (no dropping,
+//!   no bypass);
+//! - **Timeout/cancel**: classified with stable codes; queued cancellation
+//!   never reaches the executor, running cancellation goes through a
+//!   cooperative token;
+//! - **Read-only surfaces have zero probe side effects**: `result`/`list`
+//!   cannot trigger a probe by construction;
+//! - **Explicit measurements**: snapshot measurements match the executor's
+//!   report field by field (no response means no fabricated RTT).
 //!
-//! 真实网络执行器（DNS/TCP/UDP/代理握手）归 RIL-061 运行时装配——
-//! 本契约全部用注入执行器（决定性，无网络依赖）。
+//! The real network executor (DNS/TCP/UDP/proxy handshake) is RIL-061 runtime
+//! assembly — this contract uses injected executors throughout (deterministic,
+//! no network dependency).
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -50,7 +58,7 @@ fn fixed_clock() -> Arc<dyn Fn() -> u64 + Send + Sync> {
     Arc::new(|| 1_760_000_000_000)
 }
 
-/// 立即返回 Connect 测量的执行器（RTT 恒 7ms）。
+/// Executor that immediately returns a Connect measurement (RTT always 7 ms).
 struct InstantExec;
 
 #[async_trait::async_trait]
@@ -65,7 +73,8 @@ impl ProbeExecutor for InstantExec {
     }
 }
 
-/// 计数执行器：记录进执行器次数（只读面零副作用断言用）。
+/// Counting executor: records the number of executor runs (used for
+/// read-only-surface zero-side-effect assertions).
 struct CountingExec(Arc<AtomicU32>);
 
 #[async_trait::async_trait]
@@ -81,8 +90,9 @@ impl ProbeExecutor for CountingExec {
     }
 }
 
-/// 门控执行器：门开返回测量；门关则循环等待（检查取消令牌——协作
-/// 退出路径）。计数进执行器次数。
+/// Gated executor: returns a measurement when the gate is open; loops while
+/// the gate is closed (checking the cancel token — cooperative exit path).
+/// Counts executor runs.
 struct GatedExec {
     gate: Arc<AtomicBool>,
     runs: Arc<AtomicU32>,
@@ -112,8 +122,10 @@ impl ProbeExecutor for GatedExec {
     }
 }
 
-/// 按 sent 回报 UdpEcho（预算结算断言用）。payload_len 恒 1——sent
-/// 即字节口径，与既有断言的预留/退还算术逐数对齐。
+/// Reports UdpEcho per sent (used for budget-settlement assertions).
+/// payload_len is always 1 — sent is the byte-denominated basis, aligned
+/// number by number with the existing assertions of reserved/refunded
+/// arithmetic.
 struct SettlingExec {
     sent: u32,
     replies: u32,
@@ -136,7 +148,7 @@ impl ProbeExecutor for SettlingExec {
     }
 }
 
-/// 恒失败执行器（稳定码断言用）。
+/// Always-failing executor (used for stable-code assertions).
 struct FailingExec;
 
 #[async_trait::async_trait]
@@ -151,7 +163,8 @@ impl ProbeExecutor for FailingExec {
     }
 }
 
-/// 轮询到作业进入期望状态（cap 5s——防死等）。
+/// Polls until the job reaches the expected state (5s cap — guards against
+/// waiting forever).
 async fn wait_state(service: &ProbeService, id: u64, want: &str) {
     for _ in 0..500 {
         if service.result(id).map(|s| s.state == want) == Ok(true) {
@@ -159,11 +172,11 @@ async fn wait_state(service: &ProbeService, id: u64, want: &str) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let snap = service.result(id).expect("作业应在");
-    panic!("作业 {id} 未进入 {want}（当前 {}）", snap.state);
+    let snap = service.result(id).expect("job should exist");
+    panic!("job {id} did not enter {want} (current {})", snap.state);
 }
 
-// —— 范围闭合 ——
+// —— Scope closure ——
 
 #[tokio::test]
 async fn untrusted_text_cannot_extend_scope() {
@@ -174,8 +187,9 @@ async fn untrusted_text_cannot_extend_scope() {
         fixed_clock(),
     );
 
-    // 未登记 host：显式拒绝（范围外文本无入口——TargetScope 无
-    // FromStr，文本不可能扩范围；提交面是唯一核对点）
+    // Unregistered host: explicitly rejected (out-of-scope text has no
+    // entry — TargetScope has no FromStr, text cannot extend the scope; the
+    // submit surface is the only check point)
     let err = service
         .submit(ProbeTarget::Dns {
             host: "evil.example".into(),
@@ -184,7 +198,7 @@ async fn untrusted_text_cannot_extend_scope() {
     assert_eq!(err.code, CODE_PROBE_TARGET_OUT_OF_SCOPE);
     assert!(err.detail.contains("dns:evil.example"));
 
-    // 未登记 egress 名：显式拒绝
+    // Unregistered egress name: explicitly rejected
     let err = service
         .submit(ProbeTarget::ProxyHandshake {
             egress: "hidden".into(),
@@ -193,7 +207,7 @@ async fn untrusted_text_cannot_extend_scope() {
         .unwrap_err();
     assert_eq!(err.code, CODE_PROBE_TARGET_OUT_OF_SCOPE);
 
-    // 拒绝不产生作业（结构上无旁路提交入口）
+    // Rejections create no jobs (no side-door submit entry by construction)
     assert!(service.list().is_empty());
 }
 
@@ -215,7 +229,7 @@ async fn udp_payload_over_limit_is_rejected_before_job_creation() {
     assert!(service.list().is_empty());
 }
 
-// —— 预算 ——
+// —— Budget ——
 
 #[tokio::test]
 async fn budget_exhaustion_rejects_without_job() {
@@ -230,8 +244,9 @@ async fn budget_exhaustion_rejects_without_job() {
             addr: IN_ADDR,
             payload_len: 100,
         })
-        .expect("首笔在预算内");
-    // 预算被首笔预留：再要同额显式拒绝
+        .expect("the first submission is within budget");
+    // The budget is reserved by the first submission: asking for the same
+    // amount again is explicitly rejected
     let err = service
         .submit(ProbeTarget::UdpEcho {
             addr: IN_ADDR,
@@ -239,7 +254,7 @@ async fn budget_exhaustion_rejects_without_job() {
         })
         .unwrap_err();
     assert_eq!(err.code, CODE_PROBE_BUDGET_EXHAUSTED);
-    // 零头（need 1 > left 0）也拒绝
+    // Even the remainder (need 1 > left 0) is rejected
     let err = service
         .submit(ProbeTarget::UdpEcho {
             addr: IN_ADDR,
@@ -247,14 +262,15 @@ async fn budget_exhaustion_rejects_without_job() {
         })
         .unwrap_err();
     assert_eq!(err.code, CODE_PROBE_BUDGET_EXHAUSTED);
-    // 被拒的提交没有留下任何作业
+    // The rejected submission left no job behind
     assert_eq!(service.list().len(), 1);
 }
 
 #[tokio::test]
 async fn budget_settles_by_actual_usage_on_completion() {
-    // 预算 1000；提交预留 100，实耗 40 → 退还 60，可用 960。
-    // 载荷上限抬高（默认 512 会先卡 960 的提交——预算项单独钉）。
+    // Budget 1000; submission reserves 100, actual usage 40 → refund 60,
+    // leaving 960 available. The payload cap is raised (the default 512 would
+    // reject the 960 submission first — the budget item is pinned alone).
     let mut cap = limits(2, 1_000, 1_000);
     cap.udp_payload_max_bytes = 2_048;
     let service = ProbeService::new(
@@ -273,14 +289,15 @@ async fn budget_settles_by_actual_usage_on_completion() {
         })
         .unwrap();
     wait_state(&service, id, JOB_STATE_COMPLETED).await;
-    // 恰好 960 可用：精确钉结算数（reserved-spent 差额已退还）
+    // Exactly 960 available: pins the settlement figure (the
+    // reserved-minus-spent difference was refunded)
     service
         .submit(ProbeTarget::UdpEcho {
             addr: IN_ADDR,
             payload_len: 960,
         })
-        .expect("结算后 960 应可用");
-    // 多一个字节都拒绝
+        .expect("960 should be available after settlement");
+    // Even one byte more is rejected
     let err = service
         .submit(ProbeTarget::UdpEcho {
             addr: IN_ADDR,
@@ -290,7 +307,7 @@ async fn budget_settles_by_actual_usage_on_completion() {
     assert_eq!(err.code, CODE_PROBE_BUDGET_EXHAUSTED);
 }
 
-// —— 并发 ——
+// —— Concurrency ——
 
 #[tokio::test]
 async fn concurrency_cap_queues_instead_of_dropping() {
@@ -312,18 +329,18 @@ async fn concurrency_cap_queues_instead_of_dropping() {
         .submit(ProbeTarget::Connect { addr: IN_ADDR })
         .unwrap();
     wait_state(&service, first, JOB_STATE_RUNNING).await;
-    // max_active=1：第二个排队（不丢弃不绕过）
+    // max_active=1: the second job queues (no dropping, no bypass)
     assert_eq!(service.result(second).unwrap().state, JOB_STATE_QUEUED);
     gate.store(true, Ordering::SeqCst);
     wait_state(&service, first, JOB_STATE_COMPLETED).await;
     wait_state(&service, second, JOB_STATE_COMPLETED).await;
     assert_eq!(runs.load(Ordering::SeqCst), 2);
-    // list 按提交序
+    // list is in submission order
     let ids: Vec<u64> = service.list().iter().map(|s| s.id).collect();
     assert_eq!(ids, vec![first, second]);
 }
 
-// —— 超时/取消 ——
+// —— Timeout/cancel ——
 
 #[tokio::test]
 async fn timeout_is_classified_with_stable_code() {
@@ -343,7 +360,10 @@ async fn timeout_is_classified_with_stable_code() {
     assert_eq!(snap.fail_code, Some(CODE_PROBE_TIMEOUT));
     assert_eq!(snap.submitted_unix_ms, 1_760_000_000_000);
     assert!(snap.finished_unix_ms.is_some());
-    assert!(snap.outcome.is_none(), "超时无测量——不造数");
+    assert!(
+        snap.outcome.is_none(),
+        "no measurement on timeout — do not fabricate data"
+    );
 }
 
 #[tokio::test]
@@ -366,7 +386,8 @@ async fn cancel_queued_job_never_reaches_executor() {
         .submit(ProbeTarget::Connect { addr: IN_ADDR })
         .unwrap();
     wait_state(&service, first, JOB_STATE_RUNNING).await;
-    // 排队中取消：立即终态（返回状态本身），永不进执行器
+    // Cancel while queued: immediately terminal (returns the status itself),
+    // never entering the executor
     let verdict = service.cancel(second).unwrap();
     assert_eq!(verdict, JOB_STATE_CANCELLED);
     let snap = service.result(second).unwrap();
@@ -375,7 +396,8 @@ async fn cancel_queued_job_never_reaches_executor() {
     assert_eq!(snap.finished_unix_ms, Some(1_760_000_000_000));
     gate.store(true, Ordering::SeqCst);
     wait_state(&service, first, JOB_STATE_COMPLETED).await;
-    // 执行器只被第一个作业进过（第二个排队取消零执行）
+    // The executor was entered only by the first job (the queued second one
+    // ran zero times after cancellation)
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
@@ -390,7 +412,7 @@ async fn cancel_running_sets_token_and_classifies_cancelled() {
             _deadline: Instant,
             cancel: &rillane_core::probe::CancelToken,
         ) -> Result<ProbeOutcome, ProbeExecError> {
-            // 协作检查点：令牌置位即退出
+            // Cooperative checkpoint: exit as soon as the token is set
             loop {
                 if cancel.is_cancelled() {
                     return Err(ProbeExecError {
@@ -412,7 +434,8 @@ async fn cancel_running_sets_token_and_classifies_cancelled() {
         .submit(ProbeTarget::Connect { addr: IN_ADDR })
         .unwrap();
     wait_state(&service, id, JOB_STATE_RUNNING).await;
-    // 运行中取消：置令牌，返回 cancel_requested（终态由协作退出归类）
+    // Cancel while running: set the token, return cancel_requested (the
+    // terminal state is classified by the cooperative exit)
     let verdict = service.cancel(id).unwrap();
     assert_eq!(verdict, CODE_PROBE_CANCEL_REQUESTED);
     wait_state(&service, id, JOB_STATE_CANCELLED).await;
@@ -421,7 +444,7 @@ async fn cancel_running_sets_token_and_classifies_cancelled() {
     assert!(snap.outcome.is_none());
 }
 
-// —— 只读面零副作用 ——
+// —— Read-only surfaces have zero side effects ——
 
 #[tokio::test]
 async fn readonly_surfaces_trigger_no_probe() {
@@ -437,13 +460,14 @@ async fn readonly_surfaces_trigger_no_probe() {
         .unwrap();
     wait_state(&service, id, JOB_STATE_COMPLETED).await;
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    // 只读查询任意多次：执行器零新增调用（结构上无法隐式探测）
+    // Read-only queries any number of times: no new executor calls (a probe
+    // cannot be triggered implicitly by construction)
     for _ in 0..10 {
         let _ = service.result(id).unwrap();
         let _ = service.list();
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1);
-    // 未知 ID 显式缺席（稳定码），且不创建任何东西
+    // Unknown ID is explicitly absent (stable code) and creates nothing
     let err = service.result(999).unwrap_err();
     assert_eq!(err.code, CODE_PROBE_JOB_UNKNOWN);
     let err = service.cancel(999).unwrap_err();
@@ -451,11 +475,12 @@ async fn readonly_surfaces_trigger_no_probe() {
     assert_eq!(service.list().len(), 1);
 }
 
-// —— 测量显式性 ——
+// —— Measurement explicitness ——
 
 #[tokio::test]
 async fn measurements_are_explicit_not_fabricated() {
-    // replies=0（无回应）：RTT None 原样传递——不发明数值
+    // replies=0 (no response): RTT None passes through as-is — do not invent
+    // a value
     let service = ProbeService::new(
         scope(),
         limits(2, 1_000, 64_000),
@@ -478,12 +503,13 @@ async fn measurements_are_explicit_not_fabricated() {
         Some(ProbeOutcome::UdpEcho {
             sent: 3,
             replies: 0,
-            // 桩执行器回报固定 payload_len=1——快照逐字段等于执行器
-            // 回报（不是提交目标回显）
+            // The stub executor reports a fixed payload_len=1 — the snapshot
+            // matches the executor's report field by field (not an echo of
+            // the submit target)
             payload_len: 1,
             rtt_ms: None,
         }),
-        "无回应不造 RTT——测量逐字段等于执行器回报"
+        "no RTT fabricated when there is no response — measurements match the executor report field by field"
     );
     assert_eq!(snap.fail_code, None);
     assert_eq!(snap.fail_detail, None);
@@ -505,7 +531,7 @@ async fn exec_failure_carries_stable_code_and_detail() {
     assert_eq!(snap.fail_code, Some(CODE_PROBE_EXEC_FAILED));
     assert_eq!(snap.fail_detail.as_deref(), Some("boom"));
     assert_eq!(snap.state, JOB_STATE_FAILED);
-    assert_eq!(snap.outcome, None, "失败无测量");
+    assert_eq!(snap.outcome, None, "no measurement on failure");
 }
 
 #[tokio::test]

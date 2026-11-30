@@ -1,12 +1,13 @@
-//! 配置/能力契约验收（RIL-001）：旧配置适配、未知版本稳定原因码、
-//! 能力集不支持组合稳定原因码。纯解析/校验，零网络零 OS 依赖。
+//! Config/capability contract acceptance (RIL-001): legacy config adaptation, stable
+//! reason codes for unknown versions and unsupported combinations. Pure
+//! parse/validate, zero network and zero OS dependencies.
 
 use rillane_config::{
     CapabilitySet, ConfigError, ConfigVersion, RillaneConfig, CODE_UNKNOWN_VERSION,
     CODE_UNSUPPORTED_COMBINATION,
 };
 
-/// 旧配置样例：无 version 字段（RIL-001 之前的一切存量配置口径）
+/// Legacy config sample: no version field (the shape of all pre-RIL-001 configs)
 const LEGACY_YAML: &str = r#"
 control:
   api_bind: 127.0.0.1:9090
@@ -24,7 +25,7 @@ routing:
   rules: []
 "#;
 
-/// 最小骨架（显式字段全量的旧样例由 LEGACY_YAML 覆盖）
+/// Minimal skeleton (the fully-explicit legacy sample is covered by LEGACY_YAML)
 fn minimal_config_yaml(extra: &str) -> String {
     format!(
         "version: \"1\"\ncontrol:\n  api_bind: 127.0.0.1:9090\ntelemetry:\n  log_level: info\n  enable_metrics: true\n  enable_tracing: false\ningress: []\negress:\n  - name: direct\n    type: direct\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\n{extra}"
@@ -33,16 +34,16 @@ fn minimal_config_yaml(extra: &str) -> String {
 
 #[test]
 fn legacy_config_without_version_adapts_to_v1() {
-    // 旧配置样例必须通过（验收：旧配置样例通过）
-    let config = RillaneConfig::from_str(LEGACY_YAML, None).expect("旧配置必须可解析");
+    // The legacy sample must pass (acceptance: legacy sample passes)
+    let config = RillaneConfig::from_str(LEGACY_YAML, None).expect("legacy config must parse");
     assert_eq!(config.version, ConfigVersion::V1);
 
-    // 显式 V1 亦通过（字符串与整数两种写法）
+    // Explicit V1 also passes (string and integer forms)
     for yaml in [
         minimal_config_yaml(""),
         minimal_config_yaml("").replace("version: \"1\"", "version: 1"),
     ] {
-        let config = RillaneConfig::from_str(&yaml, None).expect("V1 配置必须可解析");
+        let config = RillaneConfig::from_str(&yaml, None).expect("V1 config must parse");
         assert_eq!(config.version, ConfigVersion::V1);
     }
 }
@@ -54,16 +55,19 @@ fn unknown_version_rejected_with_stable_code() {
         minimal_config_yaml("").replace("version: \"1\"", "version: 2"),
     ] {
         let err = RillaneConfig::from_str(&yaml, None)
-            .expect_err("未知版本必须拒绝")
+            .expect_err("unknown version must be rejected")
             .to_string();
         assert!(
             err.contains(CODE_UNKNOWN_VERSION),
-            "错误须含稳定原因码 {CODE_UNKNOWN_VERSION}，实际: {err}"
+            "error must contain the stable reason code {CODE_UNKNOWN_VERSION}, actual: {err}"
         );
-        assert!(err.contains("2"), "错误须报告收到的版本字面量: {err}");
+        assert!(
+            err.contains("2"),
+            "error must report the received version literal: {err}"
+        );
     }
 
-    // ConfigError 本体的 code() 恒定（机器口径）
+    // ConfigError::code() is constant (machine-facing contract)
     assert_eq!(
         ConfigError::UnknownVersion {
             version: "2.0".to_string()
@@ -75,32 +79,32 @@ fn unknown_version_rejected_with_stable_code() {
 
 #[test]
 fn capability_full_set_validates_all_blocks() {
-    // 全能力集：各块全开也通过
+    // Full capability set: all blocks enabled also passes
     let yaml = minimal_config_yaml(
         "udp:\n  enabled: true\nnetwork:\n  mode: tun\n  dns:\n    enabled: true\n    domestic: []\n    trusted: []\n    default_group: domestic\n    anti_poison: off\n    timeout_ms: 3000\nobfuscation:\n  enabled: true\n  padding:\n    mode: fixed\n    target: 512\negress_pool:\n  enabled: true\n",
     );
-    let config = RillaneConfig::from_str(&yaml, None).expect("配置必须可解析");
+    let config = RillaneConfig::from_str(&yaml, None).expect("config must parse");
     CapabilitySet::full()
         .validate_config(&config)
-        .expect("全能力集必须放行全部块");
+        .expect("full capability set must allow all blocks");
     CapabilitySet::default()
         .validate_config(&config)
-        .expect("缺省能力集=全量（零差异）");
+        .expect("default capability set = full (zero difference)");
 }
 
 #[test]
 fn capability_mismatch_rejected_with_stable_code_and_feature() {
-    // 逐块：最小能力集逐一拒绝并点名特性，码恒定
-    // minimal() 保留 UDP（small 构建设计如此），udp 用例改用自定义能力集
+    // Per block: minimal set rejects each and names the feature; code constant
+    // minimal() keeps UDP (by small-build design), so the udp case uses a custom set
     let udp_yaml = minimal_config_yaml("udp:\n  enabled: true\n");
-    let udp_config = RillaneConfig::from_str(&udp_yaml, None).expect("配置必须可解析");
+    let udp_config = RillaneConfig::from_str(&udp_yaml, None).expect("config must parse");
     let no_udp = CapabilitySet {
         udp_forwarding: false,
         ..CapabilitySet::full()
     };
     let err = no_udp
         .validate_config(&udp_config)
-        .expect_err("无 UDP 能力必须拒绝 udp.enabled");
+        .expect_err("no UDP capability must reject udp.enabled");
     assert_eq!(err.code(), CODE_UNSUPPORTED_COMBINATION);
     assert!(matches!(
         &err,
@@ -119,7 +123,7 @@ fn capability_mismatch_rejected_with_stable_code_and_feature() {
         (
             "network:\n  mode: tun\n  dns:\n    enabled: true\n    domestic: []\n    trusted: []\n    default_group: domestic\n    anti_poison: off\n    timeout_ms: 3000\n",
             "network.dns",
-            // tun 能力在场，仅缺 DNS 分流——才能打到 network.dns 这一关
+            // tun capability present, only DNS partitioning missing -- needed to hit the network.dns check
             CapabilitySet {
                 dns_partition: false,
                 ..CapabilitySet::full()
@@ -131,45 +135,45 @@ fn capability_mismatch_rejected_with_stable_code_and_feature() {
 
     for (extra, feature, caps) in cases {
         let yaml = minimal_config_yaml(extra);
-        let config = RillaneConfig::from_str(&yaml, None).expect("配置必须可解析");
+        let config = RillaneConfig::from_str(&yaml, None).expect("config must parse");
         let err = caps
             .validate_config(&config)
-            .expect_err("能力集必须拒绝该块");
+            .expect_err("capability set must reject the block");
         assert_eq!(err.code(), CODE_UNSUPPORTED_COMBINATION);
         match &err {
             ConfigError::UnsupportedCombination {
                 feature: f,
                 detail: _,
             } => assert_eq!(*f, feature),
-            other => panic!("应为 UnsupportedCombination，实际 {other:?}"),
+            other => panic!("expected UnsupportedCombination, got {other:?}"),
         }
     }
 
-    // 反例：最小配置在最小能力集下通过（small 构建可用）
+    // Counter-case: minimal config passes under the minimal capability set (small-build usable)
     let config = RillaneConfig::from_str(&minimal_config_yaml(""), None).unwrap();
     CapabilitySet::minimal()
         .validate_config(&config)
-        .expect("最小配置+最小能力集必须通过");
+        .expect("minimal config + minimal capability set must pass");
 }
 
 #[test]
 fn version_serializes_into_config_output() {
-    // 新产出配置携带版本字段（未来适配边界可识别）
+    // Newly produced configs carry a version field (future adaptation boundaries identifiable)
     let config = RillaneConfig::from_str(LEGACY_YAML, None).unwrap();
-    let json = serde_json::to_string(&config).expect("可序列化");
+    let json = serde_json::to_string(&config).expect("serializable");
     assert!(
         json.contains("\"version\":\"1\""),
-        "序列化应携带 version 字段，实际: {json}"
+        "serialization must carry the version field, actual: {json}"
     );
 
-    // round-trip 保持版本
+    // round-trip preserves version
     let back: RillaneConfig = serde_json::from_str(&json).unwrap();
     assert_eq!(back.version, ConfigVersion::V1);
 }
 
-/// RIL-134：Shadowsocks 入口 IR 面——yaml 解析逐字段 + serde 双向往返
-/// （入口不涉订阅字段，双向面以配置 yaml↔IR↔yaml 承载；udp_enabled
-/// 缺省/显式两形态）
+/// RIL-134: Shadowsocks ingress IR surface -- yaml field-by-field parsing + serde round-trip
+/// (ingress involves no subscription fields; the two-way surface is config yaml<->IR<->yaml;
+/// udp_enabled has omitted/explicit forms)
 #[test]
 fn shadowsocks_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -199,10 +203,10 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("SS 入口配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("SS ingress config must parse");
     assert_eq!(config.ingress.len(), 2);
 
-    // 逐字段断言（显式 udp_enabled 与缺省两形态）
+    // Field-by-field assertions (explicit udp_enabled and omitted forms)
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::Shadowsocks {
             bind,
@@ -215,7 +219,7 @@ routing:
             assert_eq!(password, "ss-sample-password");
             assert_eq!(*udp_enabled, Some(true));
         }
-        other => panic!("首入口应为 shadowsocks，实际 {other:?}"),
+        other => panic!("first ingress must be shadowsocks, got {other:?}"),
     }
     match &config.ingress[1].spec {
         rillane_config::IngressConfig::Shadowsocks {
@@ -226,20 +230,23 @@ routing:
         } => {
             assert_eq!(bind, "127.0.0.1:8389");
             assert_eq!(method, "2022-blake3-aes-128-gcm");
-            assert_eq!(*udp_enabled, None, "缺省继承全局");
+            assert_eq!(*udp_enabled, None, "omitted inherits global");
             assert_eq!(password, "REDACTED-SAMPLE-ss-in-key");
         }
-        other => panic!("次入口应为 shadowsocks，实际 {other:?}"),
+        other => panic!("second ingress must be shadowsocks, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// Trojan 入口（RIL-135）：显式与缺省（udp_enabled）两形态逐字段 + serde
-/// 双向往返（含 type 标签）；TLS 材料（cert/cert_key）随 IR 原样保留
+/// Trojan ingress (RIL-135): explicit and omitted (udp_enabled) forms, field by field +
+/// serde round-trip (including type tags); TLS material (cert/cert_key) preserved as-is with the IR
 #[test]
 fn trojan_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -271,10 +278,10 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("Trojan 入口配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("Trojan ingress config must parse");
     assert_eq!(config.ingress.len(), 2);
 
-    // 逐字段断言（显式 udp_enabled 与缺省两形态）
+    // Field-by-field assertions (explicit udp_enabled and omitted forms)
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::Trojan {
             bind,
@@ -289,7 +296,7 @@ routing:
             assert_eq!(cert_key, "REDACTED-SAMPLE-key-pem");
             assert_eq!(*udp_enabled, Some(true));
         }
-        other => panic!("首入口应为 trojan，实际 {other:?}"),
+        other => panic!("first ingress must be trojan, got {other:?}"),
     }
     match &config.ingress[1].spec {
         rillane_config::IngressConfig::Trojan {
@@ -300,19 +307,22 @@ routing:
         } => {
             assert_eq!(bind, "127.0.0.1:8444");
             assert_eq!(password, "tj-min-password");
-            assert_eq!(*udp_enabled, None, "缺省继承全局");
+            assert_eq!(*udp_enabled, None, "omitted inherits global");
         }
-        other => panic!("次入口应为 trojan，实际 {other:?}"),
+        other => panic!("second ingress must be trojan, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// VLESS 入口 yaml 往返（RIL-136）：显式 udp_enabled 与缺省两形态，
-/// 逐字段断言 + IR serde 双向往返（cert/cert_key 内联 PEM 原样保留）
+/// VLESS ingress yaml round-trip (RIL-136): explicit udp_enabled and omitted forms,
+/// field-by-field assertions + IR serde round-trip (inline PEM cert/cert_key preserved as-is)
 #[test]
 fn vless_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -344,10 +354,10 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("VLESS 入口配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("VLESS ingress config must parse");
     assert_eq!(config.ingress.len(), 2);
 
-    // 逐字段断言（显式 udp_enabled 与缺省两形态）
+    // Field-by-field assertions (explicit udp_enabled and omitted forms)
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::Vless {
             bind,
@@ -362,7 +372,7 @@ routing:
             assert_eq!(cert_key, "REDACTED-SAMPLE-key-pem");
             assert_eq!(*udp_enabled, Some(true));
         }
-        other => panic!("首入口应为 vless，实际 {other:?}"),
+        other => panic!("first ingress must be vless, got {other:?}"),
     }
     match &config.ingress[1].spec {
         rillane_config::IngressConfig::Vless {
@@ -373,19 +383,22 @@ routing:
         } => {
             assert_eq!(bind, "127.0.0.1:9444");
             assert_eq!(uuid, "47840d09-1911-4ef9-b5e3-30687d1f532f");
-            assert_eq!(*udp_enabled, None, "缺省继承全局");
+            assert_eq!(*udp_enabled, None, "omitted inherits global");
         }
-        other => panic!("次入口应为 vless，实际 {other:?}"),
+        other => panic!("second ingress must be vless, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// VMess 入口 yaml 往返（RIL-137）：显式 udp_enabled 与缺省两形态，
-/// 逐字段断言 + IR serde 双向往返（裸 TCP 承载，无 TLS 字段）
+/// VMess ingress yaml round-trip (RIL-137): explicit udp_enabled and omitted forms,
+/// field-by-field assertions + IR serde round-trip (bare TCP transport, no TLS fields)
 #[test]
 fn vmess_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -413,10 +426,10 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("VMess 入口配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("VMess ingress config must parse");
     assert_eq!(config.ingress.len(), 2);
 
-    // 逐字段断言（显式 udp_enabled 与缺省两形态）
+    // Field-by-field assertions (explicit udp_enabled and omitted forms)
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::Vmess {
             bind,
@@ -427,7 +440,7 @@ routing:
             assert_eq!(uuid, "b831381d-6324-4d2a-b1e7-1bf75a1db7b3");
             assert_eq!(*udp_enabled, Some(true));
         }
-        other => panic!("首入口应为 vmess，实际 {other:?}"),
+        other => panic!("first ingress must be vmess, got {other:?}"),
     }
     match &config.ingress[1].spec {
         rillane_config::IngressConfig::Vmess {
@@ -437,20 +450,23 @@ routing:
         } => {
             assert_eq!(bind, "127.0.0.1:10087");
             assert_eq!(uuid, "47840d09-1911-4ef9-b5e3-30687d1f532f");
-            assert_eq!(*udp_enabled, None, "缺省继承全局");
+            assert_eq!(*udp_enabled, None, "omitted inherits global");
         }
-        other => panic!("次入口应为 vmess，实际 {other:?}"),
+        other => panic!("second ingress must be vmess, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// Hysteria2 入口 yaml 往返（RIL-138）：显式 udp_enabled 与缺省两形态，
-/// 逐字段断言 + IR serde 双向往返（cert/cert_key 内联 PEM 原样保留；
-/// QUIC 端点即监听面，obfs/masquerade/ACME/Brutal 不交付不留字段）
+/// Hysteria2 ingress yaml round-trip (RIL-138): explicit udp_enabled and omitted forms,
+/// field-by-field assertions + IR serde round-trip (inline PEM cert/cert_key preserved as-is;
+/// the QUIC endpoint is the listen surface itself; obfs/masquerade/ACME/Brutal are not delivered and leave no fields)
 #[test]
 fn hysteria2_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -482,10 +498,10 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("Hysteria2 入口配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("Hysteria2 ingress config must parse");
     assert_eq!(config.ingress.len(), 2);
 
-    // 逐字段断言（显式 udp_enabled 与缺省两形态）
+    // Field-by-field assertions (explicit udp_enabled and omitted forms)
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::Hysteria2 {
             bind,
@@ -500,7 +516,7 @@ routing:
             assert_eq!(cert_key, "REDACTED-SAMPLE-key-pem");
             assert_eq!(*udp_enabled, Some(true));
         }
-        other => panic!("首入口应为 hysteria2，实际 {other:?}"),
+        other => panic!("first ingress must be hysteria2, got {other:?}"),
     }
     match &config.ingress[1].spec {
         rillane_config::IngressConfig::Hysteria2 {
@@ -511,21 +527,25 @@ routing:
         } => {
             assert_eq!(bind, "127.0.0.1:10444");
             assert_eq!(password, "hy-pass-2026");
-            assert_eq!(*udp_enabled, None, "缺省继承全局");
+            assert_eq!(*udp_enabled, None, "omitted inherits global");
         }
-        other => panic!("次入口应为 hysteria2，实际 {other:?}"),
+        other => panic!("second ingress must be hysteria2, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// Hysteria v1 入口 yaml 往返（RIL-109）：速率上限显式/缺省两形态，
-/// 逐字段断言 + IR serde 双向往返（cert/cert_key 内联 PEM 原样保留；
-/// QUIC 端点即监听面，ALPN 恒 "hysteria"——obfs/ACL/ACME/流量统计
-/// 不交付不留字段；None = 不设上限，0 在装配期具名拒绝不入 yaml 面）
+/// Hysteria v1 ingress yaml round-trip (RIL-109): explicit/omitted rate limits,
+/// field-by-field assertions + IR serde round-trip (inline PEM cert/cert_key preserved as-is;
+/// the QUIC endpoint is the listen surface itself, ALPN is always "hysteria" -- obfs/ACL/traffic
+/// stats are not delivered and leave no fields; None = no cap, 0 is named-rejected at assembly time
+/// and never enters the yaml surface)
 #[test]
 fn hysteria_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -559,10 +579,11 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("Hysteria v1 入口配置必须可解析");
+    let config =
+        RillaneConfig::from_str(yaml, None).expect("Hysteria v1 ingress config must parse");
     assert_eq!(config.ingress.len(), 2);
 
-    // 逐字段断言（速率上限显式与缺省两形态）
+    // Field-by-field assertions (explicit and omitted rate limits)
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::Hysteria {
             bind,
@@ -581,7 +602,7 @@ routing:
             assert_eq!(*down_mbps, Some(500));
             assert_eq!(*udp_enabled, Some(true));
         }
-        other => panic!("首入口应为 hysteria，实际 {other:?}"),
+        other => panic!("first ingress must be hysteria, got {other:?}"),
     }
     match &config.ingress[1].spec {
         rillane_config::IngressConfig::Hysteria {
@@ -594,21 +615,25 @@ routing:
         } => {
             assert_eq!(bind, "127.0.0.1:10446");
             assert_eq!(password, "hy1-pass-2026");
-            assert_eq!(*up_mbps, None, "缺省不设上限");
-            assert_eq!(*down_mbps, None, "缺省不设上限");
-            assert_eq!(*udp_enabled, None, "缺省继承全局");
+            assert_eq!(*up_mbps, None, "omitted means no cap");
+            assert_eq!(*down_mbps, None, "omitted means no cap");
+            assert_eq!(*udp_enabled, None, "omitted inherits global");
         }
-        other => panic!("次入口应为 hysteria，实际 {other:?}"),
+        other => panic!("second ingress must be hysteria, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// ShadowTLS 入口载具（RIL-110）yaml 双形态（显式/最小）往返：载具无
-/// udp_enabled 字段（无 UDP 面）——字段缺席即拒绝是 serde 默认行为。
+/// ShadowTLS ingress carrier (RIL-110) yaml two-form (explicit/minimal) round-trip:
+/// the carrier has no udp_enabled field (no UDP surface) -- missing-field rejection
+/// is serde default behavior.
 #[test]
 fn shadowtls_ingress_yaml_roundtrip() {
     let yaml = r#"
@@ -633,7 +658,7 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("ShadowTLS 入口配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("ShadowTLS ingress config must parse");
     assert_eq!(config.ingress.len(), 1);
     match &config.ingress[0].spec {
         rillane_config::IngressConfig::ShadowTls {
@@ -647,20 +672,27 @@ routing:
             assert_eq!(handshake_addr, "203.0.113.10:443");
             assert_eq!(target_addr, "127.0.0.1:10448");
         }
-        other => panic!("入口应为 shadow_tls，实际 {other:?}"),
+        other => panic!("ingress must be shadow_tls, got {other:?}"),
     }
 
-    // serde 双向往返：序列化 → 回读逐字段一致（含 type 标签）
-    let json = serde_json::to_string(&config).expect("可序列化");
-    assert!(json.contains("shadow_tls"), "type 标签随序列化保留: {json}");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.ingress, config.ingress, "往返后入口逐字段一致");
+    // serde round-trip: serialize -> read back field-by-field identical (including type tags)
+    let json = serde_json::to_string(&config).expect("serializable");
+    assert!(
+        json.contains("shadow_tls"),
+        "type tag preserved through serialization: {json}"
+    );
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.ingress, config.ingress,
+        "ingress fields identical after round-trip"
+    );
 }
 
-/// shadowsocks-shadow-tls 组合出站（RIL-110）yaml 往返：SS 字段与载具
-/// shadow_tls 块分离（SS 口令与载具口令两侧独立）；version 缺席 = v2
-/// 语义（门在装配期——配置层只保真转写，v1/v3 样例亦可解析，由
-/// runtime 装配面验收点名拒绝）。
+/// shadowsocks-shadow-tls combined egress (RIL-110) yaml round-trip: SS fields
+/// and carrier shadow_tls block separated (SS and carrier passwords independent on both
+/// sides); version omitted = v2 semantics (the gate is at assembly time -- the config layer
+/// only faithfully transcribes; v1/v3 samples also parse and the runtime assembly surface
+/// acceptance names their rejection).
 #[test]
 fn shadowsocks_shadow_tls_egress_yaml_roundtrip() {
     let yaml = r#"
@@ -697,10 +729,10 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(yaml, None).expect("组合出站配置必须可解析");
+    let config = RillaneConfig::from_str(yaml, None).expect("combined egress config must parse");
     assert_eq!(config.egress.len(), 2);
 
-    // 显式形态：全字段保真
+    // Explicit form: all fields faithful
     match &config.egress[0].spec {
         rillane_config::EgressConfig::ShadowsocksShadowTls {
             server,
@@ -718,9 +750,9 @@ routing:
             assert_eq!(shadow_tls.version, Some(2));
             assert!(shadow_tls.skip_cert_verify);
         }
-        other => panic!("首出口应为 shadowsocks-shadow-tls，实际 {other:?}"),
+        other => panic!("first egress must be shadowsocks-shadow-tls, got {other:?}"),
     }
-    // 最小形态：version/skip_cert_verify 缺省（version None = v2 语义）
+    // Minimal form: version/skip_cert_verify omitted (version None = v2 semantics)
     match &config.egress[1].spec {
         rillane_config::EgressConfig::ShadowsocksShadowTls {
             server,
@@ -730,13 +762,16 @@ routing:
         } => {
             assert_eq!(server, "203.0.113.11");
             assert_eq!(*port, 8388);
-            assert_eq!(shadow_tls.version, None, "缺席 = v2 语义");
-            assert!(!shadow_tls.skip_cert_verify, "缺席 = 不跳过证书校验");
+            assert_eq!(shadow_tls.version, None, "omitted = v2 semantics");
+            assert!(
+                !shadow_tls.skip_cert_verify,
+                "omitted = do not skip certificate verification"
+            );
         }
-        other => panic!("次出口应为 shadowsocks-shadow-tls，实际 {other:?}"),
+        other => panic!("second egress must be shadowsocks-shadow-tls, got {other:?}"),
     }
 
-    // 版本门分层：v1 在配置层可解析（保真转写），拒绝落在装配期
+    // Version gate layering: v1 parses at the config layer (faithful transcription), rejection lands at assembly time
     let v1 = r#"
 control:
   api_bind: 127.0.0.1:9090
@@ -761,27 +796,30 @@ routing:
   groups: []
   rules: []
 "#;
-    let config = RillaneConfig::from_str(v1, None).expect("配置层不设版本门");
+    let config = RillaneConfig::from_str(v1, None).expect("config layer applies no version gate");
     assert!(
         matches!(
             &config.egress[0].spec,
             rillane_config::EgressConfig::ShadowsocksShadowTls { shadow_tls, .. }
                 if shadow_tls.version == Some(1)
         ),
-        "v1 样例配置层保真解析"
+        "v1 sample faithfully parsed at config layer"
     );
 
-    // serde 双向往返：序列化 → 回读逐字段一致（type 标签 kebab 口径）
-    let json = serde_json::to_string(&config).expect("可序列化");
+    // serde round-trip: serialize -> read back field-by-field identical (type tag kebab-case)
+    let json = serde_json::to_string(&config).expect("serializable");
     assert!(
         json.contains("shadowsocks-shadow-tls"),
-        "type 标签 = 目录类型名: {json}"
+        "type tag = catalog type name: {json}"
     );
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    assert_eq!(back.egress, config.egress, "往返后出口逐字段一致");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    assert_eq!(
+        back.egress, config.egress,
+        "egress fields identical after round-trip"
+    );
 }
 
-// ---------- RIL-140 统一选路模式（rule/global/direct） ----------
+// ---------- RIL-140 unified selection modes (rule/global/direct) ----------
 
 fn minimal_routing_yaml(mode_block: &str) -> String {
     format!(
@@ -807,7 +845,7 @@ routing:
 #[test]
 fn routing_mode_defaults_to_rule_when_absent() {
     let yaml = minimal_routing_yaml("");
-    let config = RillaneConfig::from_str(&yaml, None).expect("缺省模式配置必须可解析");
+    let config = RillaneConfig::from_str(&yaml, None).expect("default-mode config must parse");
     assert_eq!(config.routing.mode, rillane_config::SelectionMode::Rule);
     assert_eq!(config.routing.global_node, None);
     assert_eq!(config.routing.direct_node, None);
@@ -816,57 +854,69 @@ fn routing_mode_defaults_to_rule_when_absent() {
 #[test]
 fn routing_mode_global_yaml_roundtrip() {
     let yaml = minimal_routing_yaml("  mode: global\n  global_node: proxy-group");
-    let config = RillaneConfig::from_str(&yaml, None).expect("global 模式配置必须可解析");
+    let config = RillaneConfig::from_str(&yaml, None).expect("global mode config must parse");
     assert_eq!(config.routing.mode, rillane_config::SelectionMode::Global);
     assert_eq!(config.routing.global_node.as_deref(), Some("proxy-group"));
 
-    let json = serde_json::to_string(&config).expect("可序列化");
+    let json = serde_json::to_string(&config).expect("serializable");
     assert!(
         json.contains("\"mode\":\"global\""),
-        "模式标签 snake_case: {json}"
+        "mode tag snake_case: {json}"
     );
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    let before = serde_json::to_string(&config.routing).expect("可序列化");
-    let after = serde_json::to_string(&back.routing).expect("可序列化");
-    assert_eq!(before, after, "往返后路由面逐字段一致");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    let before = serde_json::to_string(&config.routing).expect("serializable");
+    let after = serde_json::to_string(&back.routing).expect("serializable");
+    assert_eq!(
+        before, after,
+        "routing surface fields identical after round-trip"
+    );
 }
 
 #[test]
 fn routing_mode_direct_yaml_roundtrip() {
     let yaml = minimal_routing_yaml("  mode: direct\n  direct_node: direct");
-    let config = RillaneConfig::from_str(&yaml, None).expect("direct 模式配置必须可解析");
+    let config = RillaneConfig::from_str(&yaml, None).expect("direct mode config must parse");
     assert_eq!(config.routing.mode, rillane_config::SelectionMode::Direct);
     assert_eq!(config.routing.direct_node.as_deref(), Some("direct"));
 
-    let json = serde_json::to_string(&config).expect("可序列化");
-    let back: RillaneConfig = serde_json::from_str(&json).expect("回读可解析");
-    let before = serde_json::to_string(&config.routing).expect("可序列化");
-    let after = serde_json::to_string(&back.routing).expect("可序列化");
-    assert_eq!(before, after, "往返后路由面逐字段一致");
+    let json = serde_json::to_string(&config).expect("serializable");
+    let back: RillaneConfig = serde_json::from_str(&json).expect("readback parses");
+    let before = serde_json::to_string(&config.routing).expect("serializable");
+    let after = serde_json::to_string(&back.routing).expect("serializable");
+    assert_eq!(
+        before, after,
+        "routing surface fields identical after round-trip"
+    );
 }
 
 #[test]
 fn routing_mode_validate_requires_explicit_targets() {
-    // global 缺 global_node：校验点名字段
+    // global without global_node: validation must name the field
     let mut cfg = RillaneConfig::from_str(&minimal_routing_yaml("  mode: global"), None)
-        .expect("解析先于校验");
-    let err = cfg.routing.validate().expect_err("global 缺出口须校验拒绝");
+        .expect("parse before validation");
+    let err = cfg
+        .routing
+        .validate()
+        .expect_err("global without egress must be rejected by validation");
     assert!(
         err.to_string().contains("global_node"),
-        "拒绝须点名 global_node: {err}"
+        "rejection must name global_node: {err}"
     );
 
-    // direct 缺 direct_node：校验点名字段
+    // direct without direct_node: validation must name the field
     cfg.routing.mode = rillane_config::SelectionMode::Direct;
-    let err = cfg.routing.validate().expect_err("direct 缺出口须校验拒绝");
+    let err = cfg
+        .routing
+        .validate()
+        .expect_err("direct without egress must be rejected by validation");
     assert!(
         err.to_string().contains("direct_node"),
-        "拒绝须点名 direct_node: {err}"
+        "rejection must name direct_node: {err}"
     );
 
-    // 规则模式不要求出口（全局/直连出口缺席合法——模式未启用）
+    // rule mode requires no mode egress (absent global/direct egress is legal -- modes not enabled)
     cfg.routing.mode = rillane_config::SelectionMode::Rule;
     cfg.routing
         .validate()
-        .expect("规则模式无模式出口须校验通过");
+        .expect("rule mode without mode egress must pass validation");
 }

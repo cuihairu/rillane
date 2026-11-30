@@ -1,12 +1,19 @@
-//! RIL-096 入口两阶段接入契约验收：
-//! - 认证/解析与路由分开：入口只产出待接入会话，路由决策在出口侧；
-//! - 出口成功后才回复成功；失败经 RejectCause 原样映射为入口协议错误；
-//! - accept/reject 一次性消费，二次消费返回稳定码；
-//! - 成功回复失败时立即释放已建立出口；取消/丢弃不触发回复（无泄漏）；
-//! - TUN（Capture）不套用代理回复模型：reject 是会话复位；
-//! - UDP 准入：来源校验、目标绑定显式、控制连接结束按契约回收。
+//! RIL-096 inbound two-phase admission contract acceptance:
+//! - Auth/parsing is separate from routing: the inbound side only produces a
+//!   pending session; routing decisions happen on the outbound side;
+//! - Reply success only after outbound success; failures map through
+//!   RejectCause verbatim into inbound protocol errors;
+//! - accept/reject is one-shot consumption; a second consumption returns a
+//!   stable code;
+//! - A failed success reply immediately releases the established egress;
+//!   cancel/drop triggers no reply (no leak);
+//! - TUN (Capture) does not use the proxy reply model: reject is a session
+//!   reset;
+//! - UDP admission: source validation, explicit target binding, control
+//!   connection end reclaimed per contract.
 //!
-//! 用最小内存适配器钉契约，不依赖任何真实协议实现。
+//! Pins the contract with minimal in-memory adapters; depends on no real
+//! protocol implementation.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,9 +29,10 @@ use rillane_core::{
     CODE_INBOUND_UNSUPPORTED,
 };
 
-// ---------- 最小内存适配器 ----------
+// ---------- Minimal in-memory adapters ----------
 
-/// 客户端通道桩：记录写入、关闭时置位（观察「丢弃即关闭资源」）
+/// Client channel stub: records writes, sets a flag on close (observes
+/// "dropping closes the resource")
 struct MockClient {
     closed: Arc<AtomicBool>,
     written: Mutex<Vec<Bytes>>,
@@ -53,7 +61,8 @@ impl ClientChannel for MockClient {
     }
 }
 
-/// responder 记录：Accept（成功回复）/ Reject（失败回复，带稳定码）
+/// Responder record: Accept (success reply) / Reject (failure reply, with a
+/// stable code)
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
     Accept {
@@ -63,13 +72,13 @@ enum Reply {
     Reject {
         code: &'static str,
     },
-    /// Capture 语义：会话复位（不是代理错误回复）
+    /// Capture semantics: session reset (not a proxy error reply)
     Reset {
         code: &'static str,
     },
 }
 
-/// 代理协议 responder：accept 可配置写失败
+/// Proxy protocol responder: accept can be configured to fail on write
 struct MockResponder {
     replies: Arc<Mutex<Vec<Reply>>>,
     accept_fails: bool,
@@ -105,7 +114,8 @@ impl InboundResponder for MockResponder {
     }
 }
 
-/// TUN 栈驱动 responder：reject = 复位会话（不套用代理回复模型）
+/// TUN stack-driven responder: reject = reset the session (the proxy reply
+/// model does not apply)
 struct StackResponder {
     replies: Arc<Mutex<Vec<Reply>>>,
 }
@@ -121,7 +131,8 @@ impl InboundResponder for StackResponder {
     }
 
     async fn reject(&mut self, cause: RejectCause) -> Result<(), InboundError> {
-        // 网络栈驱动：复位 TCP 会话，只保留稳定码供诊断
+        // Stack-driven: reset the TCP session, keeping only the stable code
+        // for diagnostics
         self.replies.lock().unwrap().push(Reply::Reset {
             code: cause.as_code(),
         });
@@ -129,7 +140,7 @@ impl InboundResponder for StackResponder {
     }
 }
 
-/// 关联 responder 桩
+/// Association responder stub
 struct MockAssocResponder {
     accept_fails: bool,
     replies: Arc<Mutex<Vec<Reply>>>,
@@ -162,7 +173,8 @@ impl AssociationResponder for MockAssocResponder {
     }
 }
 
-/// 出口 IO 桩：drop 时置位（观察「回复失败立即释放已建立出口」）
+/// Outbound IO stub: sets a flag on drop (observes "a failed reply releases
+/// the established egress immediately")
 struct MockEgressIo {
     released: Arc<AtomicBool>,
 }
@@ -200,7 +212,7 @@ fn pending_proxy(closed: Arc<AtomicBool>, replies: Arc<Mutex<Vec<Reply>>>) -> Pe
             accept_fails: false,
         }),
     )
-    .expect("合法会话")
+    .expect("valid session")
 }
 
 fn opened_egress(released: Arc<AtomicBool>) -> OpenedStream {
@@ -213,9 +225,10 @@ fn opened_egress(released: Arc<AtomicBool>) -> OpenedStream {
     )
 }
 
-// ---------- 契约验收 ----------
+// ---------- Contract acceptance ----------
 
-/// ① 两阶段：出口成功后才回复成功；配对通道连同身份延续交付转发侧
+/// (1) Two-phase: reply success only after egress succeeds; the paired channels
+///    and identity continuity are handed to the forwarding side
 #[tokio::test]
 async fn accept_replies_only_after_egress_established() {
     let closed = Arc::new(AtomicBool::new(false));
@@ -231,9 +244,10 @@ async fn accept_replies_only_after_egress_established() {
     let accepted = pending
         .accept(opened_egress(released.clone()))
         .await
-        .expect("出口已建立应准入");
+        .expect("an established egress should be admitted");
 
-    // 成功回复携带出口实际端点/传输（BND.ADDR 语义）
+    // The success reply carries the egress's actual endpoint/transport
+    // (BND.ADDR semantics)
     assert_eq!(
         *replies.lock().unwrap(),
         vec![Reply::Accept {
@@ -243,10 +257,11 @@ async fn accept_replies_only_after_egress_established() {
     );
     assert!(
         !released.load(Ordering::Acquire),
-        "出口随 AcceptedStream 存活"
+        "egress stays alive with the AcceptedStream"
     );
 
-    // 配对交付：客户端通道 + 出口通道一起移入转发侧，身份延续
+    // Paired handoff: client channel + egress channel move into the
+    // forwarding side together, with identity continuity
     assert_eq!(accepted.session_id(), "s-1");
     assert_eq!(accepted.origin(), IngressOrigin::Proxy);
     assert_eq!(accepted.egress().handshake_ms(), 42);
@@ -261,10 +276,14 @@ async fn accept_replies_only_after_egress_established() {
         .await
         .unwrap();
     drop(client);
-    assert!(closed.load(Ordering::Acquire), "丢弃即关闭客户端通道");
+    assert!(
+        closed.load(Ordering::Acquire),
+        "dropping closes the client channel"
+    );
 }
 
-/// ① 反面：出口失败 → reject 原样映射出口稳定码，绝不先回复成功
+/// (1) The other side: egress failure → reject maps the egress stable code
+/// verbatim, never replying success first
 #[tokio::test]
 async fn reject_maps_egress_error_without_success_reply() {
     let closed = Arc::new(AtomicBool::new(false));
@@ -283,16 +302,17 @@ async fn reject_maps_egress_error_without_success_reply() {
         vec![Reply::Reject {
             code: "outbound.open.timeout",
         }],
-        "出口失败原样映射为入口协议错误"
+        "egress failure maps verbatim into the inbound protocol error"
     );
     assert!(
         !got.iter().any(|r| matches!(r, Reply::Accept { .. })),
-        "失败路径不得出现成功回复"
+        "the failure path must not produce a success reply"
     );
 }
 
-/// ② responder 一次性消费：accept 后再 accept/reject、reject 后再消费
-/// 都返回 `inbound.responder_consumed`，不重复回复客户端
+/// (2) One-shot responder consumption: a second accept/reject, or accept
+/// after reject, all return `inbound.responder_consumed` without repeating
+/// the reply to the client
 #[tokio::test]
 async fn responder_is_one_shot() {
     let closed = Arc::new(AtomicBool::new(false));
@@ -312,7 +332,7 @@ async fn responder_is_one_shot() {
         .unwrap_err();
     assert_eq!(err.code, CODE_INBOUND_RESPONDER_CONSUMED);
 
-    // reject 先消费同理
+    // reject consumed first works the same way
     let mut p2 = pending_proxy(
         Arc::new(AtomicBool::new(false)),
         Arc::new(Mutex::new(Vec::new())),
@@ -326,12 +346,13 @@ async fn responder_is_one_shot() {
         .unwrap_err();
     assert_eq!(err.code, CODE_INBOUND_RESPONDER_CONSUMED);
 
-    // 全程只有一次真实回复
+    // Only one real reply the whole way through
     assert_eq!(replies.lock().unwrap().len(), 1);
 }
 
-/// ③ 成功回复写失败：accept 返回错误且已建立出口**立即释放**
-/// （所有权在 accept 内，失败路径就地 drop——结构保证无泄漏）
+/// (3) A failed success reply: accept returns an error and the established
+///    egress is **released immediately** (ownership is inside accept; the
+///    failure path drops in place — structurally leak-free)
 #[tokio::test]
 async fn accept_reply_failure_releases_established_egress() {
     let closed = Arc::new(AtomicBool::new(false));
@@ -349,7 +370,7 @@ async fn accept_reply_failure_releases_established_egress() {
             accept_fails: true,
         }),
     )
-    .expect("合法会话");
+    .expect("valid session");
 
     let released = Arc::new(AtomicBool::new(false));
     let err = pending
@@ -360,12 +381,13 @@ async fn accept_reply_failure_releases_established_egress() {
     assert_eq!(err.stage.as_str(), "reply");
     assert!(
         released.load(Ordering::Acquire),
-        "成功回复失败必须立即释放已建立出口"
+        "a failed success reply must release the established egress immediately"
     );
 }
 
-/// ④ 取消/超时路径：直接丢弃 PendingStream——通道关闭、responder
-/// 不触发（不重复回复），客户端通道资源随之回收
+/// (4) Cancel/timeout path: dropping PendingStream directly — channel closes,
+///    responder is not triggered (no repeated reply), and the client channel
+///    resources are reclaimed
 #[test]
 fn drop_without_consume_closes_channel_and_never_replies() {
     let closed = Arc::new(AtomicBool::new(false));
@@ -373,15 +395,19 @@ fn drop_without_consume_closes_channel_and_never_replies() {
     let pending = pending_proxy(closed.clone(), replies.clone());
     drop(pending);
 
-    assert!(closed.load(Ordering::Acquire), "丢弃即关闭客户端通道");
+    assert!(
+        closed.load(Ordering::Acquire),
+        "dropping closes the client channel"
+    );
     assert!(
         replies.lock().unwrap().is_empty(),
-        "取消/超时路径不得触发任何回复"
+        "the cancel/timeout path must not trigger any reply"
     );
 }
 
-/// ⑤ TUN（Capture）不套用代理回复模型：reject = 会话复位；
-/// 稳定码保留供诊断，不产生代理错误回复
+/// (5) TUN (Capture) does not use the proxy reply model: reject = session
+///    reset; the stable code is kept for diagnostics, with no proxy error
+///    reply produced
 #[tokio::test]
 async fn capture_origin_resets_session_instead_of_proxy_reply() {
     let replies = Arc::new(Mutex::new(Vec::new()));
@@ -397,7 +423,7 @@ async fn capture_origin_resets_session_instead_of_proxy_reply() {
             replies: replies.clone(),
         }),
     )
-    .expect("合法会话");
+    .expect("valid session");
 
     assert_eq!(pending.origin().as_str(), "capture");
     pending
@@ -413,28 +439,30 @@ async fn capture_origin_resets_session_instead_of_proxy_reply() {
         vec![Reply::Reset {
             code: "outbound.open.timeout",
         }],
-        "TUN 拒绝是会话复位而非代理错误回复"
+        "a TUN reject is a session reset, not a proxy error reply"
     );
 
-    // 成功路径与代理一致：出口建立后栈驱动 accept
+    // The success path is like the proxy: the stack-driven accept happens
+    // after the egress is established
     let accepted = pending
         .accept(opened_egress(Arc::new(AtomicBool::new(false))))
         .await
         .unwrap_err();
     assert_eq!(
         accepted.code, CODE_INBOUND_RESPONDER_CONSUMED,
-        "reset 已消费 responder：TUN 会话复位同样一次性"
+        "reset has consumed the responder: the TUN session reset is one-shot too"
     );
 }
 
-/// ⑥ UDP 准入：来源校验拒绝空白来源；accept 交付绑定/上限/控制链；
-/// 控制连接结束 → 执行器回收；拒绝路径就地释放控制链
+/// (6) UDP admission: source validation rejects blank sources; accept hands
+///    off the binding/limit/control link; control connection end → executor
+///    reclaim; the reject path releases the control link in place
 #[tokio::test]
 async fn association_admission_and_control_reclaim() {
     let replies = Arc::new(Mutex::new(Vec::new()));
     let control = ControlLink::new();
     let mut assoc = PendingAssociation::new(
-        SourceKey::new("client-1:50000").expect("合法来源"),
+        SourceKey::new("client-1:50000").expect("valid source"),
         TargetBinding::Multi { allowed: vec![] },
         1_400,
         control,
@@ -450,27 +478,31 @@ async fn association_admission_and_control_reclaim() {
     let ingress: DatagramIngress = assoc
         .accept(&EndpointRef::new("10.0.0.2", 8388))
         .await
-        .expect("准入成功");
-    assert_eq!(replies.lock().unwrap().len(), 1, "中继地址已回复");
+        .expect("admission succeeds");
+    assert_eq!(replies.lock().unwrap().len(), 1, "relay address replied");
     assert!(
         ingress.targets().allows(&EndpointRef::new("9.9.9.9", 53)),
-        "Multi 空集合 = 实现自决（多目标映射不塞进一次 TCP 式决策）"
+        "Multi empty set = implementation decides (multi-target mapping is not squeezed into a single TCP-style decision)"
     );
 
-    // 控制连接结束 → 执行器观察到后回收
+    // Control connection end → the executor observes it and reclaims
     ingress.control().mark_closed();
     assert!(ingress.control().is_closed());
     let (_source, _targets, control) = ingress.into_parts();
-    assert!(control.is_closed(), "控制链随关联句柄交付");
+    assert!(
+        control.is_closed(),
+        "control link is delivered with the association handle"
+    );
 
-    // 一次性消费
+    // One-shot consumption
     let err = assoc
         .accept(&EndpointRef::new("10.0.0.2", 8388))
         .await
         .unwrap_err();
     assert_eq!(err.code, CODE_INBOUND_RESPONDER_CONSUMED);
 
-    // 拒绝路径：来源身份错误语义由稳定码承载
+    // Reject path: source-identity error semantics are carried by the stable
+    // code
     let replies2 = Arc::new(Mutex::new(Vec::new()));
     let mut assoc2 = PendingAssociation::new(
         SourceKey::new("client-2:60000").unwrap(),
@@ -492,9 +524,13 @@ async fn association_admission_and_control_reclaim() {
             code: CODE_INBOUND_AUTH,
         }]
     );
-    assert!(assoc2.control_closed(), "拒绝后控制链就地释放");
+    assert!(
+        assoc2.control_closed(),
+        "reject releases the control link in place"
+    );
 
-    // 回复写失败：关联视为未建立，控制链释放
+    // Reply write failure: the association is treated as not established and
+    // the control link is released
     let mut assoc3 = PendingAssociation::new(
         SourceKey::new("client-3:70000").unwrap(),
         TargetBinding::Multi { allowed: vec![] },
@@ -510,29 +546,35 @@ async fn association_admission_and_control_reclaim() {
         .await
         .unwrap_err();
     assert_eq!(err.code, CODE_INBOUND_REPLY_FAILED);
-    assert!(assoc3.control_closed(), "回复失败就地释放控制链");
+    assert!(
+        assoc3.control_closed(),
+        "reply failure releases the control link in place"
+    );
 }
 
-/// ⑦ 来源键空白拒绝走稳定码语义（无来源身份不准入）
+/// (7) Blank source keys are rejected with stable-code semantics (no source
+///    identity → no admission)
 #[test]
 fn source_validation_rejects_blank_identity() {
     assert!(SourceKey::new("").is_none());
     assert!(SourceKey::new("  ").is_none());
-    // 稳定码存在且可被适配器用于准入错误
+    // The stable code exists and can be used by adapters for admission errors
     assert_eq!(CODE_INBOUND_SOURCE_INVALID, "inbound.source_invalid");
 }
 
-/// ⑧ 受控关闭与取消：acceptor 契约（取消令牌置位 → inbound.cancelled）
+/// (8) Controlled shutdown and cancellation: acceptor contract (cancel token
+///    set → inbound.cancelled)
 #[tokio::test]
 async fn acceptor_honors_cancel_token() {
     let cancel = CancelToken::new();
     let acceptor = MockAcceptor::default();
 
-    // 正常产出一条待接入会话
+    // Normally produces one pending session
     let pending = acceptor.next_pending(&cancel).await.unwrap().unwrap();
     assert!(matches!(pending, rillane_core::PendingIngress::Stream(_)));
 
-    // 取消后：实现必须返回稳定码而不是挂死
+    // After cancel: the implementation must return a stable code rather than
+    // hanging
     cancel.cancel();
     let err = acceptor.next_pending(&cancel).await.unwrap_err();
     assert_eq!(err.code, CODE_INBOUND_CANCELLED);
@@ -540,23 +582,24 @@ async fn acceptor_honors_cancel_token() {
     assert_eq!(err.stage.as_str(), "admit");
 }
 
-/// ⑨ 工厂装配期校验：类型不匹配 → inbound.unsupported（拨号期才失败被禁止）
+/// (9) Factory assembly-time validation: kind mismatch → inbound.unsupported
+///    (failing only at dial time is forbidden)
 #[test]
 fn factory_rejects_kind_mismatch_at_assembly() {
     let factory = MockFactory;
-    let spec = InboundSpec::new("in-1", "tun").expect("合法 spec");
+    let spec = InboundSpec::new("in-1", "tun").expect("valid spec");
     let err = factory.validate(&spec).unwrap_err();
     assert_eq!(err.code, CODE_INBOUND_UNSUPPORTED);
     assert_eq!(err.evidence.as_str(), "predicted");
     assert_eq!(err.stage.as_str(), "factory");
 
-    let spec = InboundSpec::new("in-2", "socks5").expect("合法 spec");
-    factory.validate(&spec).expect("匹配类型可过");
-    let acceptor = factory.build(&spec).expect("构建入口");
+    let spec = InboundSpec::new("in-2", "socks5").expect("valid spec");
+    factory.validate(&spec).expect("matching kind passes");
+    let acceptor = factory.build(&spec).expect("build the inbound acceptor");
     assert_eq!(acceptor.spec().kind, "socks5");
 }
 
-// ---------- acceptor/factory 最小桩 ----------
+// ---------- Minimal acceptor/factory stubs ----------
 
 struct MockAcceptor {
     spec: InboundSpec,
@@ -582,13 +625,14 @@ impl rillane_core::InboundAcceptor for MockAcceptor {
         &self,
         cancel: &CancelToken,
     ) -> Result<Option<rillane_core::PendingIngress>, InboundError> {
-        // 契约纪律（与出口 mock 同）：先查取消——取消不算一次产出
+        // Contract discipline (same as the outbound mock): check cancellation
+        // first — a cancellation does not count as a production
         if cancel.is_cancelled() {
             return Err(InboundError::cancelled());
         }
         let n = self.produced.fetch_add(1, Ordering::Relaxed);
         if n > 0 {
-            return Ok(None); // 受控关闭
+            return Ok(None); // controlled shutdown
         }
         let pending = PendingStream::new(
             format!("s-mock-{n}"),
@@ -603,7 +647,7 @@ impl rillane_core::InboundAcceptor for MockAcceptor {
                 accept_fails: false,
             }),
         )
-        .expect("合法会话");
+        .expect("valid session");
         Ok(Some(rillane_core::PendingIngress::Stream(pending)))
     }
 }

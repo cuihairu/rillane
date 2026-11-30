@@ -1,22 +1,24 @@
-//! P2-3 scenario-profiles.md §7-6（M1）：示例三选一可运行——三份
-//! examples/profile-*.yaml 走 `load_from_path` 全链路（含 apply_profile
-//! 展开），并钉住「仅策略差异」口径（control/telemetry/ingress/egress
-//! 四块三份全等）。
+//! P2-3 scenario-profiles.md §7-6 (M1): all three sample profiles are runnable --
+//! the three examples/profile-*.yaml files go through the full `load_from_path`
+//! chain (including `apply_profile` expansion), and pin the "policy blocks only"
+//! stance (the control/telemetry/ingress/egress blocks are identical in all three).
 
 use rillane_config::{ProfileKind, RillaneConfig};
 
 fn examples_dir() -> String {
     std::env::var("CARGO_MANIFEST_DIR")
         .map(|d| format!("{d}/../../examples"))
-        .expect("CARGO_MANIFEST_DIR 应存在")
+        .expect("CARGO_MANIFEST_DIR should exist")
 }
 
 fn load(name: &str) -> RillaneConfig {
     let path = format!("{}/{name}", examples_dir());
-    RillaneConfig::load_from_path(&path).unwrap_or_else(|e| panic!("{name} 应可加载并展开: {e:#}"))
+    RillaneConfig::load_from_path(&path)
+        .unwrap_or_else(|e| panic!("{name} should load and expand: {e:#}"))
 }
 
-/// 口径 1：三份示例各自走 load_from_path（rillaned 同入口）解析 + 展开。
+/// Stance 1: each of the three examples goes through load_from_path (same entry
+/// point as rillaned) for parsing + expansion.
 #[test]
 fn three_examples_load_and_expand() {
     let proxy = load("profile-proxy.yaml");
@@ -27,21 +29,28 @@ fn three_examples_load_and_expand() {
     assert_eq!(game.profile, Some(ProfileKind::Game));
     assert_eq!(web.profile, Some(ProfileKind::Web));
 
-    // proxy：auto 组 + cn 规则；obfs/pool 不动
+    // proxy: auto group + cn rule; obfs/pool untouched
     assert_eq!(proxy.routing.groups[0].name, "auto");
     assert_eq!(proxy.routing.rules[0].name, "cn");
     assert_eq!(proxy.obfuscation, None);
     assert_eq!(proxy.egress_pool, None);
 
-    // game：game-auto 组带 slo + 域名模板规则 + obfs bucket + udp 显式长局
+    // game: game-auto group with slo + domain-template rules + obfs bucket +
+    // explicit long UDP session
     assert_eq!(game.routing.groups[0].name, "game-auto");
-    assert!(game.routing.groups[0].slo.is_some(), "game 带调度目标");
-    assert!(game.routing.rules.len() >= 8, "游戏平台域模板");
-    let obfs = game.obfuscation.as_ref().expect("game 展开混淆");
+    assert!(
+        game.routing.groups[0].slo.is_some(),
+        "game has a scheduling target"
+    );
+    assert!(
+        game.routing.rules.len() >= 8,
+        "game platform domain templates"
+    );
+    let obfs = game.obfuscation.as_ref().expect("game expands obfuscation");
     assert!(obfs.enabled);
-    let padding = obfs.padding.as_ref().expect("bucket 内联 padding");
+    let padding = obfs.padding.as_ref().expect("bucket inline padding");
     assert_eq!(padding.mode, "bucket");
-    // P2-4 M2：game 预设连带 timing 启动抖动
+    // P2-4 M2: the game preset also starts timing jitter
     assert_eq!(
         obfs.timing.as_ref().map(|t| (t.mode.as_str(), t.fixed_ms)),
         Some(("fixed", 10))
@@ -50,20 +59,24 @@ fn three_examples_load_and_expand() {
         obfs.middleware,
         vec!["padding".to_string(), "timing".to_string()]
     );
-    assert!(game.udp.enabled, "game 示例显式承载 UDP（§9-1）");
+    assert!(
+        game.udp.enabled,
+        "game example explicitly carries UDP (§9-1)"
+    );
     assert_eq!(game.udp.session_lifetime_secs, Some(3600));
     assert_eq!(game.egress_pool, None);
 
-    // web：web-auto 组 + cn 规则 + pool enabled；obfs/udp 不动
+    // web: web-auto group + cn rule + pool enabled; obfs/udp untouched
     assert_eq!(web.routing.groups[0].name, "web-auto");
     assert_eq!(web.routing.rules[0].name, "cn");
     assert_eq!(web.obfuscation, None);
-    let pool = web.egress_pool.as_ref().expect("web 展开连接池");
+    let pool = web.egress_pool.as_ref().expect("web expands egress pool");
     assert!(pool.enabled);
-    assert!(!web.udp.enabled, "web 不碰 udp（缺省关）");
+    assert!(!web.udp.enabled, "web does not touch udp (off by default)");
 }
 
-/// 口径 2：三份示例仅策略差异——control/telemetry/ingress/egress 全等。
+/// Stance 2: the three examples differ only in policy blocks --
+/// control/telemetry/ingress/egress are identical.
 #[test]
 fn examples_differ_only_in_policy_blocks() {
     let proxy = load("profile-proxy.yaml");
@@ -81,7 +94,8 @@ fn examples_differ_only_in_policy_blocks() {
     assert_eq!(proxy.network, game.network);
     assert_eq!(proxy.network, web.network);
 
-    // 策略面各归各位：game 的 udp 显式块不串入另两份（其余参数全缺省）
+    // Each policy surface stays in its own place: game's explicit udp block
+    // does not leak into the other two (all other fields at defaults)
     assert_eq!(proxy.udp, rillane_config::UdpConfig::default());
     assert_eq!(web.udp, proxy.udp);
     assert_eq!(

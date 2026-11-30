@@ -1,7 +1,9 @@
-//! probe 授权块契约（RIL-061）：块缺席 = 探测面整体关闭；目标逐条
-//! 类型化登记（无自由文本变体）；限额可选覆盖；非法值构建期拒绝。
-//! 顶层块结构上不在来源合并面（合并面是对象登记）——契约此处只钉
-//! 解析与校验形态。
+//! Probe authorization block contract (RIL-061): absent block = the whole
+//! probe surface disabled; targets registered one by one with typed specs (no
+//! free-text variants); limits are an optional override; illegal values are
+//! rejected at build time. The top-level block is structurally outside the
+//! source-merge surface (that surface registers objects) -- this contract pins
+//! only the parsing and validation shapes.
 
 use rillane_config::{ProbeConfigBlock, ProbeLimitsConfig, ProbeTargetSpec, RillaneConfig};
 
@@ -23,7 +25,10 @@ routing:
 #[test]
 fn block_absent_by_default() {
     let cfg: RillaneConfig = serde_yaml::from_str(BASE_YAML).unwrap();
-    assert!(cfg.probe.is_none(), "无 probe 块 = 探测面整体关闭");
+    assert!(
+        cfg.probe.is_none(),
+        "no probe block = whole probe surface disabled"
+    );
 }
 
 #[test]
@@ -32,7 +37,7 @@ fn full_block_roundtrip_with_typed_targets() {
         "{BASE_YAML}probe:\n  targets:\n    - kind: dns\n      host: example.invalid\n    - kind: connect\n      addr: 192.0.2.1:443\n    - kind: udp_echo\n      addr: 192.0.2.1:53\n  limits:\n    max_active: 2\n    job_timeout_ms: 3000\n    udp_payload_max_bytes: 256\n    byte_budget: 32768\n"
     );
     let cfg: RillaneConfig = serde_yaml::from_str(&yaml).unwrap();
-    let probe = cfg.probe.as_ref().expect("probe 块应解析");
+    let probe = cfg.probe.as_ref().expect("probe block must parse");
     assert_eq!(
         probe.targets,
         vec![
@@ -56,7 +61,9 @@ fn full_block_roundtrip_with_typed_targets() {
             byte_budget: Some(32768),
         }
     );
-    probe.validate().expect("全合法块应通过校验");
+    probe
+        .validate()
+        .expect("fully legal block must pass validation");
 }
 
 #[test]
@@ -66,7 +73,9 @@ fn limits_default_to_core_values_and_empty_targets_allowed() {
     let probe = cfg.probe.as_ref().unwrap();
     assert!(probe.targets.is_empty());
     assert_eq!(probe.limits, ProbeLimitsConfig::default());
-    probe.validate().expect("空目标合法（无目标可探测）");
+    probe
+        .validate()
+        .expect("empty targets legal (nothing to probe)");
 }
 
 #[test]
@@ -77,16 +86,17 @@ fn unknown_fields_are_rejected() {
 
 #[test]
 fn unknown_target_kind_is_rejected() {
-    // handshake 变体不在配置面：本版执行器无代理握手实现——登记了
-    // 也只会恒失败，装配期宁可拒绝（诚实边界）
+    // The handshake variant is not in the config surface: this version of the
+    // executor has no proxy handshake implementation -- registering one could only
+    // always fail, so rejection at assembly time is preferable (honest boundary)
     let yaml = format!(
         "{BASE_YAML}probe:\n  targets:\n    - kind: handshake\n      egress: direct\n      addr: 192.0.2.1:443\n"
     );
     assert!(serde_yaml::from_str::<RillaneConfig>(&yaml).is_err());
 }
 
-/// 装载入口（from_str → from_str_with_diagnostics）构建期拒绝非法
-/// addr——不带病装配探测授权。
+/// The load entry points (from_str -> from_str_with_diagnostics) reject illegal
+/// addresses at build time -- never assemble probe authorization with defects.
 #[test]
 fn invalid_addr_rejected_at_load_time() {
     let yaml =
@@ -94,7 +104,10 @@ fn invalid_addr_rejected_at_load_time() {
     let err = RillaneConfig::from_str(&yaml, None)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("probe.targets"), "应点名非法位置: {err}");
+    assert!(
+        err.contains("probe.targets"),
+        "must name the illegal location: {err}"
+    );
 }
 
 #[test]
@@ -108,7 +121,7 @@ fn invalid_addr_and_empty_host_rejected_by_validate() {
     assert!(probe.validate().is_err());
 
     probe.targets = vec![ProbeTargetSpec::UdpEcho {
-        addr: "192.0.2.1".into(), // 缺端口
+        addr: "192.0.2.1".into(), // missing port
     }];
     assert!(probe.validate().is_err());
 
@@ -128,7 +141,10 @@ fn zero_limits_are_rejected() {
         },
     };
     let err = probe.validate().unwrap_err().to_string();
-    assert!(err.contains("max_active"), "应点名非法字段: {err}");
+    assert!(
+        err.contains("max_active"),
+        "must name the illegal field: {err}"
+    );
 
     let probe = ProbeConfigBlock {
         targets: vec![],
@@ -182,5 +198,5 @@ fn valid_block_passes_validation() {
             byte_budget: Some(1),
         },
     };
-    probe.validate().expect("全部字段合法应通过");
+    probe.validate().expect("all legal fields must pass");
 }

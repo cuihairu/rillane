@@ -1,7 +1,7 @@
-//! 能力声明与池资源类型契约（RIL-100）：支持表不在 importer/runtime/
-//! connector 重复维护；不同身份/凭证/代际隔离；取消/drain 有所有者；
-//! TLS 恢复不等于连接复用；后端能力按实际依赖和配置声明，重依赖可按
-//! feature/crate 排除。
+//! Capability declaration and pool resource kind contract (RIL-100): the support table is not duplicated across importer/runtime/
+//! connector; identities/credentials/generations isolated; cancellation/drain have owners;
+//! TLS resumption is not connection reuse; backend capabilities declared from real dependencies and config, heavy dependencies can be
+//! excluded by feature/crate.
 
 use rillane_core::outbound::OutboundCapabilities;
 use rillane_core::plan::EndpointRef;
@@ -28,14 +28,14 @@ fn declaration(
             supports_multiplex: reuse == TransportReuse::Multiplexed,
             fixed_target_only: false,
         },
-        transport_stack: TransportStack::build(stack).expect("合法栈"),
+        transport_stack: TransportStack::build(stack).expect("valid stack"),
         reuse,
         feature_gates: gates.to_vec(),
     }
 }
 
-/// 三个消费者（importer/runtime/connector 替身）读**同一份**装配结果
-/// ——支持表单源：校验只发生一次，消费者不做各自扫描。
+/// Three consumers (importer/runtime/connector stand-ins) read **the same** assembled result
+/// - the support table has a single source: validation happens once, consumers do not rescan.
 #[test]
 fn support_table_is_declared_once_and_consumed_everywhere() {
     let decl = declaration(
@@ -46,29 +46,29 @@ fn support_table_is_declared_once_and_consumed_everywhere() {
         None,
         &["tokio-kcp"],
     );
-    let backend = assemble_backend(&decl).expect("合法装配");
+    let backend = assemble_backend(&decl).expect("valid assembly");
 
-    // importer 视角：能力表 + feature 门（构建图可排除）
+    // importer view: capability table + feature gates (excludable from the build graph)
     assert_eq!(backend.capabilities().transports, &["tls", "ws"]);
     assert_eq!(backend.feature_gates(), &["tokio-kcp"]);
-    // runtime 视角：传输栈 + 复用类
+    // runtime view: transport stack + reuse class
     assert_eq!(backend.transport_stack().layers(), &["tls", "ws"]);
     assert_eq!(backend.reuse(), TransportReuse::Multiplexed);
-    // connector 视角：同一份对象（无第二份校验面）
+    // connector view: the same object (no second validation surface)
     let runtime_view: &AssembledBackend = &backend;
     let connector_view: &AssembledBackend = runtime_view;
     assert_eq!(connector_view.name(), "vless-ws-tls");
     assert!(
         std::ptr::eq(connector_view, &backend),
-        "消费者共享同一装配结果——支持表没有第二份"
+        "consumers share one assembled result - no second support table"
     );
 }
 
-/// 静态不一致装配期一次拒绝（零拨号）：栈层超能力表 / 复用类矛盾 /
-/// 数据报形状不一致 / feature 门缺席。
+/// Static inconsistencies rejected once at assembly (zero dials): stack layers exceeding the capability table / contradictory reuse class /
+/// datagram shape mismatch / missing feature gate.
 #[test]
 fn inconsistent_declarations_rejected_at_assembly() {
-    // 栈声明了能力表之外的承载
+    // stack declares a transport absent from the capability table
     let over = declaration(
         "over",
         &["tls"],
@@ -81,7 +81,7 @@ fn inconsistent_declarations_rejected_at_assembly() {
     assert_eq!(err.code, CODE_CAP_TRANSPORT);
     assert!(err.detail.contains("grpc"));
 
-    // 多路复用未在能力表声明
+    // multiplexing not declared in the capability table
     let mut mux = declaration(
         "mux",
         &["tls"],
@@ -93,7 +93,7 @@ fn inconsistent_declarations_rejected_at_assembly() {
     mux.capabilities.supports_multiplex = false;
     assert_eq!(assemble_backend(&mux).unwrap_err().code, CODE_CAP_REUSE);
 
-    // 数据报能力与报文上限不同真
+    // datagram capability and datagram length limit disagree
     let shape = declaration(
         "udp-half",
         &["tls"],
@@ -106,7 +106,7 @@ fn inconsistent_declarations_rejected_at_assembly() {
     shape.capabilities.datagram = true;
     assert_eq!(assemble_backend(&shape).unwrap_err().code, CODE_CAP_SHAPE);
 
-    // 重依赖无 feature 门——构建图无法排除
+    // heavy dependency with no feature gate - cannot be excluded from the build graph
     let ungated = declaration(
         "ungated",
         &["tls"],
@@ -121,8 +121,8 @@ fn inconsistent_declarations_rejected_at_assembly() {
     );
 }
 
-/// TLS 恢复 ≠ 连接复用：TlsResumption 须栈内有 tls 且不得同时声明
-/// 多路复用（恢复票据独占取出 vs 多路复用共享——两种资源不混装）。
+/// TLS resumption is not connection reuse: TlsResumption requires tls in the stack and must not also declare
+/// multiplexing (exclusive resumption ticket vs shared multiplexing - the two resources are not mixed).
 #[test]
 fn tls_resumption_is_not_connection_reuse() {
     let resume = declaration(
@@ -133,11 +133,14 @@ fn tls_resumption_is_not_connection_reuse() {
         None,
         &["rustls"],
     );
-    let backend = assemble_backend(&resume).expect("TLS 恢复合法");
+    let backend = assemble_backend(&resume).expect("TLS resumption valid");
     assert_eq!(backend.reuse(), TransportReuse::TlsResumption);
-    assert!(!backend.capabilities().supports_multiplex, "恢复不是复用");
+    assert!(
+        !backend.capabilities().supports_multiplex,
+        "resumption is not reuse"
+    );
 
-    // 声明恢复却带 supports_multiplex —— 拒
+    // declaring resumption with supports_multiplex -> reject
     let mut mixed = declaration(
         "mixed",
         &["tls"],
@@ -149,7 +152,7 @@ fn tls_resumption_is_not_connection_reuse() {
     mixed.capabilities.supports_multiplex = true;
     assert_eq!(assemble_backend(&mixed).unwrap_err().code, CODE_CAP_REUSE);
 
-    // 无 tls 栈声明恢复 —— 拒
+    // declaring resumption without a tls stack -> reject
     let no_tls = declaration(
         "no-tls",
         &["ws"],
@@ -161,9 +164,9 @@ fn tls_resumption_is_not_connection_reuse() {
     assert_eq!(assemble_backend(&no_tls).unwrap_err().code, CODE_CAP_REUSE);
 }
 
-/// 租借键隔离：同键才同资源——代际/节点/目标/凭证/安全配置任一
-/// 不同即不同键（不同租户/凭证/代际结构性不混借）；键不携带密钥
-/// （只有配置标签）。
+/// lease key isolation: only the same key shares a resource - any difference in generation/node/target/credential/security config
+/// yields a different key (different tenants/credentials/generations are structurally isolated); keys carry no secret
+/// (config labels only).
 #[test]
 fn lease_keys_keep_tenant_and_generation_apart() {
     let key = LeaseKey::new(
@@ -173,12 +176,12 @@ fn lease_keys_keep_tenant_and_generation_apart() {
         "tenant-1",
         &["tls", "tls-resume"],
     )
-    .expect("合法键");
-    // 键面只有标签：无密钥字段
+    .expect("valid key");
+    // keys contain only labels: no secret field
     let key_json = format!("{key:?}");
     assert!(
         !key_json.contains("secret") && !key_json.contains("key=\""),
-        "键不带密钥"
+        "keys carry no secret"
     );
 
     let same = LeaseKey::new(
@@ -188,8 +191,11 @@ fn lease_keys_keep_tenant_and_generation_apart() {
         "tenant-1",
         &["tls-resume", "tls"],
     )
-    .expect("合法键");
-    assert_eq!(key, same, "同配置不同书写顺序是同键");
+    .expect("valid key");
+    assert_eq!(
+        key, same,
+        "same config in a different order is the same key"
+    );
 
     let tenants = [
         ("gen-2", "node-a", "tenant-1", vec!["tls", "tls-resume"]),
@@ -204,26 +210,29 @@ fn lease_keys_keep_tenant_and_generation_apart() {
             cred,
             &sec,
         )
-        .expect("合法键");
-        assert_ne!(key, other, "{gen_id}/{node}/{cred} 不得与基准键混借");
+        .expect("valid key");
+        assert_ne!(
+            key, other,
+            "{gen_id}/{node}/{cred} must not share with the baseline key"
+        );
     }
 
-    let no_target = LeaseKey::new("gen-1", "node-a", None, "tenant-1", &["tls"]).expect("键");
-    assert_ne!(key, no_target, "有目标绑定与无绑定不同键");
+    let no_target = LeaseKey::new("gen-1", "node-a", None, "tenant-1", &["tls"]).expect("key");
+    assert_ne!(key, no_target, "target-bound and unbound keys differ");
 }
 
-/// 生命周期所有者：预热取出即消费（一次性）；独占绑定 drain→关闭；
-/// 取消即弃；独占资源拒绝「消费」语义；守卫按值消费——重复迁移
-/// 在结构上不可能（单所有者）。
+/// Lifecycle ownership: prewarm take is consumption (one-shot); exclusive binding drain -> close;
+/// cancel discards; exclusive resources reject 'consume'; guards are consumed by value - repeated transitions
+/// are structurally impossible (single owner).
 #[test]
 fn lease_lifecycle_transitions_have_single_owner() {
-    let key = LeaseKey::new("gen-1", "node-a", None, "tenant-1", &[]).expect("键");
+    let key = LeaseKey::new("gen-1", "node-a", None, "tenant-1", &[]).expect("key");
 
-    // 预热消费（取出即消费——终态，键归还）
+    // prewarm consumption (take consumes - terminal state, key returned)
     let prewarm = LeaseGuard::begin(key.clone(), PoolResourceKind::Prewarm);
-    assert_eq!(prewarm.consume().expect("取出"), key);
+    assert_eq!(prewarm.consume().expect("take"), key);
 
-    // 独占绑定：drain（携因）→ 关闭
+    // exclusive binding: drain (with reason) -> close
     let exclusive = LeaseGuard::begin(
         key.clone(),
         PoolResourceKind::Exclusive {
@@ -231,22 +240,22 @@ fn lease_lifecycle_transitions_have_single_owner() {
             reclaimable: true,
         },
     );
-    let drained = exclusive.drain("node retired").expect("排水");
+    let drained = exclusive.drain("node retired").expect("drain");
     assert_eq!(
         drained.state(),
         &LeaseState::Draining {
             reason: "node retired".to_string()
         }
     );
-    assert_eq!(drained.close().expect("关闭"), key);
+    assert_eq!(drained.close().expect("close"), key);
 
-    // 取消（Draining 也可取消）→ 关闭
+    // cancel (Draining can also be cancelled) -> close
     let guard = LeaseGuard::begin(key.clone(), PoolResourceKind::Multiplexed);
     let cancelled = guard
         .drain("drain then cancel")
-        .expect("排水")
+        .expect("drain")
         .cancel("operator abort")
-        .expect("取消");
+        .expect("cancel");
     assert_eq!(
         cancelled.state(),
         &LeaseState::Cancelled {
@@ -255,7 +264,7 @@ fn lease_lifecycle_transitions_have_single_owner() {
     );
     assert!(cancelled.close().is_ok());
 
-    // 独占资源不可走「预热消费」语义——显式拒绝携资源类型
+    // exclusive resources cannot use 'prewarm consume' semantics - explicitly rejected with the resource kind
     let wrong = LeaseGuard::begin(
         key.clone(),
         PoolResourceKind::Exclusive {
@@ -267,13 +276,13 @@ fn lease_lifecycle_transitions_have_single_owner() {
     assert_eq!(err.code, CODE_LEASE_STATE);
     assert!(err.detail.contains("exclusive"), "{}", err.detail);
 
-    // 键非法显式拒绝
+    // invalid key explicitly rejected
     let err = LeaseKey::new("gen-1", "", None, "t", &[]).unwrap_err();
     assert_eq!(err.code, CODE_KEY_INVALID);
 }
 
-/// 多路复用资源创建子流：子流目标可空绑定（自定目标），与独占
-/// 绑定目标通道在类型上分开。
+/// multiplexed resources create substreams: a substream may have no bound target (self-selected), kept structurally
+/// apart from the exclusively bound target channel by type.
 #[test]
 fn multiplex_and_exclusive_are_distinct_kinds() {
     let bound = PoolResourceKind::Exclusive {
@@ -285,7 +294,7 @@ fn multiplex_and_exclusive_are_distinct_kinds() {
     assert_eq!(bound.as_str(), "exclusive");
     assert_eq!(mux.as_str(), "multiplexed");
     assert_eq!(PoolResourceKind::Prewarm.as_str(), "prewarm");
-    // 独占绑定携带目标与可回收性；多路复用无固定目标
+    // exclusive binding carries target and reclaimability; multiplexing has no fixed target
     match bound {
         PoolResourceKind::Exclusive {
             target,

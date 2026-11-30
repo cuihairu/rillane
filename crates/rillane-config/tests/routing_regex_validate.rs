@@ -1,7 +1,9 @@
-//! 路由正则构建期校验（审核发现 2026-11-04：非法或不支持的 Rust regex
-//! 未在配置构建时校验，匹配时吞掉编译错误回落默认路由致规则静默失效）。
-//! 回归：`RoutingConfig::validate` 对 `DomainRegex` pattern 逐条编译校验，
-//! 非法 pattern 报 Err（含规则名与 pattern），合法 pattern 通过。
+//! Build-time validation of routing regexes (audit finding 2026-11-04: invalid
+//! or unsupported Rust regexes were not checked at config-build time, and match
+//! time swallowed the compile error and fell back to the default route, silently
+//! disabling the rule). Regression: `RoutingConfig::validate` compiles and
+//! checks each `DomainRegex` pattern; invalid patterns return Err (naming the
+//! rule and pattern), valid patterns pass.
 
 use rillane_config::{MatchCondition, RouteRule, RoutingConfig};
 
@@ -24,7 +26,9 @@ fn valid_regex_passes_validate() {
         }],
         target: "block".into(),
     }]);
-    config.validate().expect("合法正则应通过构建期校验");
+    config
+        .validate()
+        .expect("valid regex should pass build-time validation");
 }
 
 #[test]
@@ -36,10 +40,18 @@ fn invalid_regex_fails_validate_with_rule_name() {
         }],
         target: "block".into(),
     }]);
-    let err = config.validate().expect_err("未闭合括号应被构建期拦截");
+    let err = config
+        .validate()
+        .expect_err("unclosed parenthesis should be caught at build time");
     let msg = format!("{err}");
-    assert!(msg.contains("bad-rule"), "错误应含规则名: {msg}");
-    assert!(msg.contains("(unclosed"), "错误应含非法 pattern: {msg}");
+    assert!(
+        msg.contains("bad-rule"),
+        "error should name the rule: {msg}"
+    );
+    assert!(
+        msg.contains("(unclosed"),
+        "error should contain the invalid pattern: {msg}"
+    );
 }
 
 #[test]
@@ -57,6 +69,6 @@ fn nested_any_not_regex_validated_recursively() {
     }]);
     let err = config
         .validate()
-        .expect_err("嵌套 Any/Not 内非法正则也应被拦截");
+        .expect_err("invalid regex nested in Any/Not should also be caught");
     assert!(format!("{err}").contains("nested"));
 }

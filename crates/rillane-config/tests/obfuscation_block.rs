@@ -1,6 +1,7 @@
-//! P1-4 obfuscation-middleware.md §7.1（M0 schema 半边）：obfuscation 块——
-//! 存量零差异 / 缺省值 / deny 收口 / 往返 / validate 六规则 / apply_to 解析。
-//! 转换半边见 rillane-runtime `obfs_config.rs`。
+//! P1-4 obfuscation-middleware.md §7.1 (M0 schema half): the obfuscation block --
+//! zero difference against existing configs / defaults / deny closure /
+//! round-trip / six validate rules / apply_to parsing. The conversion half lives
+//! in rillane-runtime `obfs_config.rs`.
 
 use std::collections::BTreeMap;
 
@@ -24,63 +25,74 @@ routing:
   rules: []
 "#;
 
-/// §3.4：存量配置无 obfuscation: → None，行为零差异；含块可解析且缺省值正确。
+/// §3.4: legacy configs without obfuscation: -> None, zero behavior difference;
+/// with a block it parses and defaults are correct.
 #[test]
 fn obfuscation_block_defaults_backward_compatible() {
-    let cfg: RillaneConfig = serde_yaml::from_str(BASE_YAML).expect("无 obfuscation 块应可解析");
-    assert_eq!(cfg.obfuscation, None, "存量配置 obfuscation 应为 None");
+    let cfg: RillaneConfig =
+        serde_yaml::from_str(BASE_YAML).expect("without obfuscation block it must parse");
+    assert_eq!(
+        cfg.obfuscation, None,
+        "legacy config obfuscation should be None"
+    );
 
-    // §3.1 最小可用形态：内联 fixed 策略
+    // §3.1 minimal usable form: inline fixed strategy
     let yaml = format!(
         "{BASE_YAML}obfuscation:\n  enabled: true\n  padding:\n    mode: fixed\n    target: 512\n"
     );
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("含 obfuscation 块应可解析");
-    let obfs = cfg.obfuscation.expect("obfuscation 块应存在");
+    let cfg: RillaneConfig =
+        serde_yaml::from_str(&yaml).expect("with obfuscation block it must parse");
+    let obfs = cfg.obfuscation.expect("obfuscation block should exist");
     assert!(obfs.enabled);
     assert_eq!(obfs.default_padding, None);
     assert_eq!(
         obfs.apply_to,
         ApplyTo::Chain,
-        "apply_to 缺省 chain（§2.3 MVP 帧）"
+        "apply_to defaults to chain (§2.3 MVP frame)"
     );
     assert_eq!(
         obfs.middleware,
         ["padding".to_string()],
-        "middleware 缺省 [padding]"
+        "middleware defaults to [padding]"
     );
     assert!(obfs.profiles.is_empty());
-    let inline = obfs.padding.expect("内联 padding 应存在");
+    let inline = obfs.padding.expect("inline padding should exist");
     assert_eq!(inline.mode, "fixed");
     assert_eq!(inline.target, 512);
-    assert_eq!(inline.max_overhead_ratio, 0.5, "ratio 缺省 0.5（§2.6）");
+    assert_eq!(
+        inline.max_overhead_ratio, 0.5,
+        "ratio defaults to 0.5 (§2.6)"
+    );
     assert!(inline.buckets.is_empty() && inline.min == 0 && inline.max == 0);
 
-    // 关闭态（enabled 缺省 false）：半配置也应可解析（§3.3-1 容忍）
+    // Disabled state (enabled defaults false): half-configs must also parse (§3.3-1 tolerance)
     let yaml = format!("{BASE_YAML}obfuscation:\n  padding:\n    mode: bogus\n");
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("关闭态半配置应可解析");
+    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("disabled half-config must parse");
     assert!(!cfg.obfuscation.unwrap().enabled);
 }
 
-/// §3.4：块级 deny_unknown_fields——三层拼错子字段构建期即报。
+/// §3.4: block-level deny_unknown_fields -- misspelled sub-fields at any of
+/// three layers fail at build time.
 #[test]
 fn obfuscation_block_denies_unknown_fields() {
     let yaml = "enabled: false\nunknwon: 1\n";
     let err = serde_yaml::from_str::<ObfuscationConfig>(yaml)
-        .expect_err("obfuscation 未知字段应被 deny 拒绝");
+        .expect_err("unknown obfuscation field must be denied");
     assert!(err.to_string().contains("unknown field"), "{err}");
 
     let yaml = "enabled: false\nprofiles:\n  game:\n    pading: {}\n";
-    let err =
-        serde_yaml::from_str::<ObfuscationConfig>(yaml).expect_err("profile 未知字段应被拒绝");
+    let err = serde_yaml::from_str::<ObfuscationConfig>(yaml)
+        .expect_err("unknown profile field must be rejected");
     assert!(err.to_string().contains("unknown field"), "{err}");
 
     let yaml = "enabled: false\npadding:\n  mode: fixed\n  targe: 512\n";
-    let err =
-        serde_yaml::from_str::<ObfuscationConfig>(yaml).expect_err("padding 未知字段应被拒绝");
+    let err = serde_yaml::from_str::<ObfuscationConfig>(yaml)
+        .expect_err("unknown padding field must be rejected");
     assert!(err.to_string().contains("unknown field"), "{err}");
 }
 
-/// 含块配置 serde 往返等价（profiles 顺序稳定 + egress 选择器扁平字符串形）。
+/// Serde round-trip equivalence for configs with the block (stable profile
+/// order + flat string form for egress selectors).
 #[test]
 fn obfuscation_block_serde_roundtrip() {
     let cfg = ObfuscationConfig {
@@ -124,17 +136,19 @@ fn obfuscation_block_serde_roundtrip() {
         padding: None,
         plugins: Vec::new(),
     };
-    let rendered = serde_yaml::to_string(&cfg).expect("应可序列化");
+    let rendered = serde_yaml::to_string(&cfg).expect("must be serializable");
     assert!(
         rendered.contains("egress:hk-1"),
-        "apply_to 应呈扁平字符串形：{rendered}"
+        "apply_to must appear as a flat string: {rendered}"
     );
-    let reparsed: ObfuscationConfig = serde_yaml::from_str(&rendered).expect("序列化结果应可往返");
+    let reparsed: ObfuscationConfig =
+        serde_yaml::from_str(&rendered).expect("serialized result must round-trip");
     assert_eq!(reparsed, cfg);
 }
 
-/// §3.3 六规则矩阵（E1 互斥/皆缺、E3 策略名、E2 模式参数、middleware 白名单、
-/// 关闭容忍），合法边界通过。
+/// §3.3 six-rule matrix (E1 mutual exclusion/none configured, E3 strategy
+/// names, E2 mode parameters, middleware allowlist, disabled tolerance);
+/// legal boundaries pass.
 #[test]
 fn obfuscation_validate_matrix() {
     let inline = || PaddingBlockConfig {
@@ -143,7 +157,8 @@ fn obfuscation_validate_matrix() {
         ..Default::default()
     };
 
-    // §3.3-1：关闭容忍半成品（非法 mode、无策略、未知 middleware 均不报）
+    // §3.3-1: disabled tolerates half-finished configs (illegal mode, no
+    // strategy, unknown middleware all go unreported)
     ObfuscationConfig {
         default_timing: None,
         timing: None,
@@ -158,9 +173,9 @@ fn obfuscation_validate_matrix() {
         ..Default::default()
     }
     .validate()
-    .expect("关闭态应容忍半配置");
+    .expect("disabled state must tolerate half-config");
 
-    // §3.3-2：互斥
+    // §3.3-2: mutual exclusion
     let mut cfg = ObfuscationConfig {
         default_timing: None,
         timing: None,
@@ -179,10 +194,12 @@ fn obfuscation_validate_matrix() {
         },
     );
     cfg.padding = Some(inline());
-    let err = cfg.validate().expect_err("并存应报互斥");
+    let err = cfg
+        .validate()
+        .expect_err("coexistence must report mutual exclusion");
     assert!(err.to_string().contains("mutually exclusive"), "{err}");
 
-    // §3.3-2：皆缺 = E1
+    // §3.3-2: none configured = E1
     let mut cfg = ObfuscationConfig {
         default_timing: None,
         timing: None,
@@ -193,10 +210,10 @@ fn obfuscation_validate_matrix() {
     };
     cfg.default_padding = None;
     cfg.padding = None;
-    let err = cfg.validate().expect_err("皆缺应报 E1");
+    let err = cfg.validate().expect_err("none configured must report E1");
     assert!(err.to_string().contains("E1"), "{err}");
 
-    // §3.3-3：策略名不存在 = E3；profile 无 padding = E1
+    // §3.3-3: nonexistent strategy name = E3; profile without padding = E1
     let mut cfg = ObfuscationConfig {
         default_timing: None,
         timing: None,
@@ -206,7 +223,9 @@ fn obfuscation_validate_matrix() {
         default_padding: Some("ghost".to_string()),
         ..Default::default()
     };
-    let err = cfg.validate().expect_err("未知策略名应报 E3");
+    let err = cfg
+        .validate()
+        .expect_err("unknown strategy name must report E3");
     assert!(err.to_string().contains("E3"), "{err}");
     cfg.default_padding = Some("empty".to_string());
     cfg.profiles.insert(
@@ -217,10 +236,12 @@ fn obfuscation_validate_matrix() {
             shaping: None,
         },
     );
-    let err = cfg.validate().expect_err("无 padding profile 应报 E1");
+    let err = cfg
+        .validate()
+        .expect_err("profile without padding must report E1");
     assert!(err.to_string().contains("E1"), "{err}");
 
-    // §3.3-5：middleware 白名单（padding/latency_probe 合法，其余 Err）
+    // §3.3-5: middleware allowlist (padding/latency_probe legal, everything else Err)
     let mut cfg = ObfuscationConfig {
         default_timing: None,
         timing: None,
@@ -232,16 +253,20 @@ fn obfuscation_validate_matrix() {
         ..Default::default()
     };
     cfg.validate()
-        .expect("padding + latency_probe 应通过（§4.1）");
+        .expect("padding + latency_probe must pass (§4.1)");
     cfg.middleware = vec!["timing".to_string()];
-    cfg.validate().expect("timing 白名单成员（P2-4 M1）应通过");
+    cfg.validate()
+        .expect("timing allowlist member (P2-4 M1) must pass");
     cfg.middleware = vec!["shaping".to_string()];
-    cfg.validate().expect("shaping 白名单成员（P2-4 M1）应通过");
+    cfg.validate()
+        .expect("shaping allowlist member (P2-4 M1) must pass");
     cfg.middleware = vec!["bogus_mw".to_string()];
-    let err = cfg.validate().expect_err("未知 middleware 应报错");
+    let err = cfg
+        .validate()
+        .expect_err("unknown middleware must report an error");
     assert!(err.to_string().contains("bogus_mw"), "{err}");
 
-    // §3.3-4：padding 块 E2 矩阵
+    // §3.3-4: padding block E2 matrix
     for (block, expect) in [
         (
             PaddingBlockConfig {
@@ -295,10 +320,14 @@ fn obfuscation_validate_matrix() {
         ),
     ] {
         let err = block.validate().unwrap_err();
-        assert!(err.to_string().contains(expect), "应报 {expect}：{err}");
+        assert!(
+            err.to_string().contains(expect),
+            "must report {expect}: {err}"
+        );
     }
 
-    // 合法边界：三模式 + 未选中的坏 profile 也被拦（validate 全量校验）
+    // Legal boundaries: all three modes + even unselected bad profiles are
+    // blocked (validate checks everything)
     PaddingBlockConfig {
         mode: "range".to_string(),
         min: 0,
@@ -306,7 +335,7 @@ fn obfuscation_validate_matrix() {
         ..Default::default()
     }
     .validate()
-    .expect("range min=max=0 合法");
+    .expect("range min=max=0 is legal");
     let mut cfg = ObfuscationConfig {
         default_timing: None,
         timing: None,
@@ -330,14 +359,15 @@ fn obfuscation_validate_matrix() {
     );
     let err = cfg
         .validate()
-        .expect_err("未选中的坏 profile 也应构建期拦截");
+        .expect_err("even an unselected bad profile must be blocked at build time");
     assert!(
         err.to_string().contains("broken"),
-        "报错应点名 profile：{err}"
+        "error must name the profile: {err}"
     );
 }
 
-/// §3.1：apply_to 扁平字符串形四值解析 + 未知值/空 egress 名报错 + YAML 直入。
+/// §3.1: apply_to flat-string four-value parsing + errors for unknown values
+/// and empty egress names + direct YAML input.
 #[test]
 fn apply_to_parsing() {
     assert_eq!(ApplyTo::parse_config_str("chain").unwrap(), ApplyTo::Chain);
@@ -351,7 +381,10 @@ fn apply_to_parsing() {
         ApplyTo::Egress("hk-1".to_string())
     );
     for bad in ["chainx", "", "egress:"] {
-        assert!(ApplyTo::parse_config_str(bad).is_err(), "{bad:?} 应报错");
+        assert!(
+            ApplyTo::parse_config_str(bad).is_err(),
+            "{bad:?} must report an error"
+        );
     }
     assert_eq!(ApplyTo::Chain.as_config_str(), "chain");
     assert_eq!(
@@ -359,18 +392,18 @@ fn apply_to_parsing() {
         "egress:hk-1"
     );
 
-    // YAML 入口：yaml 值不经引号也应解析（标量字符串）
+    // YAML entry: unquoted yaml values must also parse (scalar strings)
     let yaml = "enabled: true\napply_to: egress:my-node\npadding:\n  mode: fixed\n  target: 512\n";
-    let cfg: ObfuscationConfig = serde_yaml::from_str(yaml).expect("egress 选择器应可解析");
+    let cfg: ObfuscationConfig = serde_yaml::from_str(yaml).expect("egress selector must parse");
     assert_eq!(cfg.apply_to, ApplyTo::Egress("my-node".to_string()));
 
     let yaml = "enabled: true\napply_to: bogus\npadding:\n  mode: fixed\n  target: 512\n";
-    let err =
-        serde_yaml::from_str::<ObfuscationConfig>(yaml).expect_err("未知 apply_to 应解析报错");
+    let err = serde_yaml::from_str::<ObfuscationConfig>(yaml)
+        .expect_err("unknown apply_to must fail parsing");
     assert!(err.to_string().contains("bogus"), "{err}");
 }
 
-/// P2-4 §6-E2：timing/shaping 块解析 + validate 矩阵。
+/// P2-4 §6-E2: timing/shaping block parsing + validate matrix.
 #[test]
 fn timing_shaping_blocks_validate_matrix() {
     let yaml = r#"
@@ -390,10 +423,10 @@ profiles:
       jitter_ms: 5
       max_delay_ms: 40
 "#;
-    let cfg: ObfuscationConfig = serde_yaml::from_str(yaml).expect("应解析");
-    cfg.validate().expect("合法矩阵应过");
+    let cfg: ObfuscationConfig = serde_yaml::from_str(yaml).expect("must parse");
+    cfg.validate().expect("legal matrix must pass");
 
-    // E2 矩阵
+    // E2 matrix
     let bad = |timing: Option<&str>, shaping: Option<&str>| {
         let mut y = String::from("enabled: true\n");
         if let Some(t) = timing {
@@ -405,7 +438,7 @@ profiles:
         let cfg: ObfuscationConfig = serde_yaml::from_str(&y).unwrap();
         cfg.validate()
     };
-    // timing：非法 mode / fixed_ms=0 / uniform min>max / max_ms 破闸门
+    // timing: illegal mode / fixed_ms=0 / uniform min>max / max_ms breaking the gate
     assert!(bad(Some("  mode: bogus\n"), None)
         .unwrap_err()
         .to_string()
@@ -428,7 +461,7 @@ profiles:
     .unwrap_err()
     .to_string()
     .contains("E2"));
-    // shaping：非法 mode / interval 0 / jitter > interval / max_delay < interval
+    // shaping: illegal mode / interval 0 / jitter > interval / max_delay < interval
     assert!(bad(None, Some("  mode: bogus\n"))
         .unwrap_err()
         .to_string()
@@ -455,7 +488,7 @@ profiles:
     .to_string()
     .contains("E2"));
 
-    // 互斥：default_timing + 内联 timing
+    // mutual exclusion: default_timing + inline timing
     let cfg: ObfuscationConfig = serde_yaml::from_str(
         "enabled: true\ndefault_timing: g\nprofiles:\n  g:\n    timing:\n      mode: fixed\n      fixed_ms: 1\n      max_delay_ms: 1\ntiming:\n  mode: fixed\n  fixed_ms: 1\n  max_delay_ms: 1\n",
     )
@@ -466,20 +499,21 @@ profiles:
         .to_string()
         .contains("mutually exclusive"));
 
-    // E1 扩展面：仅 timing 即可单独成策略
+    // E1 extended face: timing alone can constitute a strategy
     let cfg: ObfuscationConfig = serde_yaml::from_str(
         "enabled: true\ntiming:\n  mode: fixed\n  fixed_ms: 1\n  max_delay_ms: 1\n",
     )
     .unwrap();
-    cfg.validate().expect("仅 timing 也视为有策略");
+    cfg.validate().expect("timing alone counts as a strategy");
 }
 
-/// P3-2（plugin-loader.md §4.3）：plugins 块校验矩阵——仅 plugins 亦满足 E1、
-/// 路径不存在构建期拦截、关闭态容忍半成品（§3.3-1 同语义）、fuel ≥ 1、
-/// deny_unknown_fields 收口。
+/// P3-2 (plugin-loader.md §4.3): plugins block validation matrix -- plugins
+/// alone also satisfy E1, nonexistent paths blocked at build time, disabled state
+/// tolerates half-finished configs (same semantics as §3.3-1), fuel >= 1,
+/// deny_unknown_fields closure.
 #[test]
 fn obfuscation_plugins_validate_matrix() {
-    // validate 只查存在性，内容归载入器（rillane-plugins）
+    // validate only checks existence; content belongs to the loader (rillane-plugins)
     let wasm = std::env::temp_dir().join(format!(
         "rillane-plugins-validate-{}.wasm",
         std::process::id()
@@ -490,7 +524,7 @@ fn obfuscation_plugins_validate_matrix() {
         fuel,
     };
 
-    // 仅 plugins（无内置策略）满足 E1（validate 扩 || !plugins.is_empty()）
+    // plugins only (no built-in strategies) satisfy E1 (validate extends with || !plugins.is_empty())
     ObfuscationConfig {
         enabled: true,
         middleware: vec![],
@@ -498,9 +532,9 @@ fn obfuscation_plugins_validate_matrix() {
         ..Default::default()
     }
     .validate()
-    .expect("plugins 应计入已配策略");
+    .expect("plugins must count as a configured strategy");
 
-    // enabled + 路径不存在 → E1 构建期拦截
+    // enabled + nonexistent path -> E1 build-time rejection
     let ghost = std::path::Path::new("/nonexistent/rillane/ghost.wasm");
     let err = ObfuscationConfig {
         enabled: true,
@@ -509,10 +543,10 @@ fn obfuscation_plugins_validate_matrix() {
         ..Default::default()
     }
     .validate()
-    .expect_err("路径不存在应报 E1");
+    .expect_err("nonexistent path must report E1");
     assert!(err.to_string().contains("E1"), "{err}");
 
-    // 关闭态容忍半成品（路径不存在的条目不报）
+    // disabled tolerates half-finished configs (nonexistent-path entries unreported)
     ObfuscationConfig {
         enabled: false,
         middleware: vec![],
@@ -520,9 +554,9 @@ fn obfuscation_plugins_validate_matrix() {
         ..Default::default()
     }
     .validate()
-    .expect("关闭态应容忍半成品配置");
+    .expect("disabled state must tolerate half-config");
 
-    // fuel=0 拦截（指令预算下界）
+    // fuel=0 blocked (instruction-budget lower bound)
     let err = ObfuscationConfig {
         enabled: true,
         middleware: vec![],
@@ -530,12 +564,12 @@ fn obfuscation_plugins_validate_matrix() {
         ..Default::default()
     }
     .validate()
-    .expect_err("fuel=0 应被拦截");
+    .expect_err("fuel=0 must be blocked");
     assert!(err.to_string().contains("fuel"), "{err}");
 
-    // deny_unknown_fields：未知字段拦截
+    // deny_unknown_fields: unknown fields blocked
     let err = serde_yaml::from_str::<ObfsPluginConfig>("path: /tmp/x.wasm\nbogus: 1\n")
-        .expect_err("未知字段应被拒");
+        .expect_err("unknown field must be rejected");
     assert!(err.to_string().contains("unknown field"), "{err}");
 
     std::fs::remove_file(&wasm).ok();

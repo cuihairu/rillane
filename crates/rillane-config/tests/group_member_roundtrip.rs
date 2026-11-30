@@ -1,7 +1,8 @@
-//! GroupMember serde 往返：序列化面（手写 internally-tagged `{type, name,
-//! weight?}` 形）与反序列化面（GroupMemberRepr：字符串简写 / type: 标签形）
-//! 必须互认——否则 serde_yaml 落盘的 RillaneConfig（rillanectl import-clash 等）
-//! rillaned 读不回。
+//! GroupMember serde round-trip: the serialization surface (hand-written
+//! internally-tagged `{type, name, weight?}` shape) and the deserialization
+//! surface (GroupMemberRepr: string shorthand / `type:`-tagged shape) must
+//! agree -- otherwise a RillaneConfig written by serde_yaml (e.g. rillanectl
+//! import-clash) cannot be read back by rillaned.
 
 use rillane_config::{GroupMember, PolicyGroup, RillaneConfig, RoutingConfig, Strategy};
 
@@ -22,10 +23,11 @@ routing:
   rules: []
 "#,
     )
-    .expect("基线配置应可解析")
+    .expect("baseline config must parse")
 }
 
-/// 全四变体 YAML 序列化 → 读回相等（tag 为 snake_case `type` 字段形）。
+/// All four variants serialize to YAML -> read back equal (tag is the
+/// snake_case `type` field form).
 #[test]
 fn group_member_yaml_roundtrip_all_variants() {
     let mut cfg = base_config();
@@ -48,14 +50,18 @@ fn group_member_yaml_roundtrip_all_variants() {
         url_test: None,
     });
 
-    let rendered = serde_yaml::to_string(&cfg).expect("应可序列化");
-    // externally-tagged `!Node` 形不允许再出现
-    assert!(!rendered.contains("!Node"), "禁止 externally-tagged 形");
+    let rendered = serde_yaml::to_string(&cfg).expect("must be serializable");
+    // externally-tagged `!Node` shape must not reappear
+    assert!(
+        !rendered.contains("!Node"),
+        "externally-tagged shape is forbidden"
+    );
     assert!(rendered.contains("type: node"));
     assert!(rendered.contains("type: weighted_node"));
     assert!(rendered.contains("weight: 7"));
 
-    let parsed: RillaneConfig = serde_yaml::from_str(&rendered).expect("序列化产物应可读回");
+    let parsed: RillaneConfig =
+        serde_yaml::from_str(&rendered).expect("serialized output must be readable");
     let members = &parsed.routing.groups[0].members;
     assert_eq!(members.len(), 4);
     assert!(matches!(&members[0], GroupMember::Node { name } if name == "n1"));
@@ -68,7 +74,8 @@ fn group_member_yaml_roundtrip_all_variants() {
     );
 }
 
-/// 反序列化面保持既有两形态：字符串简写与 `type:` 标签形（含权重）。
+/// The deserialization surface keeps both existing shapes: string shorthand
+/// and `type:`-tagged form (including weight).
 #[test]
 fn group_member_deserialize_shapes_unchanged() {
     let routing: RoutingConfig = serde_yaml::from_str(
@@ -87,7 +94,7 @@ groups:
 rules: []
 "#,
     )
-    .expect("两形态均应可解析");
+    .expect("both shapes must parse");
     let members = &routing.groups[0].members;
     assert!(matches!(&members[0], GroupMember::Node { name } if name == "plain-node"));
     assert!(matches!(&members[1], GroupMember::Node { name } if name == "tagged-node"));

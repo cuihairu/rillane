@@ -1,5 +1,6 @@
-//! `MiddlewareChain` 管线语义（obfuscation-middleware.md §7.1：空链零调用 /
-//! 声明序执行 / Err 中止 E8；§2.5 空链 = 关闭态）。
+//! `MiddlewareChain` pipeline semantics (obfuscation-middleware.md §7.1:
+//! empty chain = zero calls / declaration-order execution / Err aborts with
+//! E8; §2.5 empty chain = disabled state).
 
 use std::sync::{Arc, Mutex};
 
@@ -9,8 +10,9 @@ use rillane_core::{
     Flow, FlowId, FlowMetadata, FlowMiddleware, FlowTarget, MiddlewareChain, TargetProto,
 };
 
-/// 记录型 mock：执行序写共享向量；`fail` 注入 Err（E8 路径）；
-/// 成功时追加自己的注解（后继 middleware 可见 = Flow 线程化证据）。
+/// Recording mock: writes execution order to a shared vector; `fail` injects
+/// an Err (the E8 path); on success appends its own annotation (visible to
+/// later middleware = evidence that Flow is threaded through).
 struct RecordingMiddleware {
     name: &'static str,
     calls: Arc<Mutex<Vec<&'static str>>>,
@@ -26,7 +28,7 @@ impl FlowMiddleware for RecordingMiddleware {
     async fn handle(&self, mut flow: Flow) -> Result<Flow> {
         self.calls.lock().expect("calls lock").push(self.name);
         if self.fail {
-            return Err(anyhow!("middleware {} 失败（E8 注入）", self.name));
+            return Err(anyhow!("middleware {} failed (E8 injection)", self.name));
         }
         flow.metadata
             .annotations
@@ -48,8 +50,9 @@ fn dummy_flow() -> Flow {
     }
 }
 
-/// §2.5/§7.1：空链（Default = 关闭态）run 直接返回——零调用断言（不在链内
-/// 的 mock 计数恒 0）、流原样穿透（id 不变）。
+/// §2.5/§7.1: an empty chain (Default = disabled state) returns directly from
+/// run — zero-call assertion (mock counters outside the chain stay 0) and the
+/// flow passes through unchanged (same id).
 #[tokio::test]
 async fn empty_chain_run_is_noop() {
     let chain = MiddlewareChain::default();
@@ -58,11 +61,15 @@ async fn empty_chain_run_is_noop() {
 
     let src = dummy_flow();
     let src_id = src.id;
-    let flow = chain.run(src).await.expect("空链 run 应成功");
-    assert_eq!(flow.id, src_id, "流应原样穿透");
+    let flow = chain
+        .run(src)
+        .await
+        .expect("empty chain run should succeed");
+    assert_eq!(flow.id, src_id, "flow should pass through unchanged");
     assert!(flow.metadata.annotations.is_empty());
 
-    // 零调用断言：链外的旁观 mock 从未被调用
+    // Zero-call assertion: the bystander mock outside the chain is never
+    // called
     let calls = Arc::new(Mutex::new(Vec::new()));
     let _bystander = RecordingMiddleware {
         name: "bystander",
@@ -72,8 +79,8 @@ async fn empty_chain_run_is_noop() {
     assert!(calls.lock().expect("calls lock").is_empty());
 }
 
-/// §1.5/§7.1：声明序即执行序；Flow 在 middleware 间线程化传递（先序注解
-/// 对后继可见）。
+/// §1.5/§7.1: declaration order = execution order; Flow is threaded between
+/// middlewares (pre-order annotations are visible to successors).
 #[tokio::test]
 async fn declaration_order_is_execution_order_and_flow_threads_through() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -91,14 +98,17 @@ async fn declaration_order_is_execution_order_and_flow_threads_through() {
     ]);
     assert_eq!(chain.len(), 2);
 
-    let flow = chain.run(dummy_flow()).await.expect("链 run 应成功");
+    let flow = chain
+        .run(dummy_flow())
+        .await
+        .expect("chain run should succeed");
     assert_eq!(*calls.lock().expect("calls lock"), vec!["a", "b"]);
     assert!(flow.metadata.annotations.contains_key("mw.a"));
     assert!(flow.metadata.annotations.contains_key("mw.b"));
 }
 
-/// §6 E8/§7.1：任一 middleware Err 即中止——错误冒泡（run 返回 Err），
-/// 后续 middleware 不执行。
+/// §6 E8/§7.1: any middleware Err aborts — the error bubbles up (run returns
+/// Err) and later middlewares do not execute.
 #[tokio::test]
 async fn error_aborts_remaining_middlewares() {
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -118,17 +128,18 @@ async fn error_aborts_remaining_middlewares() {
     let err = chain
         .run(dummy_flow())
         .await
-        .expect_err("首个 middleware Err 应冒泡（E8）");
+        .expect_err("the first middleware Err should bubble up (E8)");
     assert!(err.to_string().contains("boom"), "{err}");
     assert_eq!(
         *calls.lock().expect("calls lock"),
         vec!["boom"],
-        "中止后不执行后续"
+        "no later middleware runs after the abort"
     );
 }
 
-/// P1-4 §5：run 计入进程级调用计数（`middleware_invocations`，键 = name、
-/// 调用即计数——E8 注入失败的调用同样计入；空链 run 不产生条目）。
+/// P1-4 §5: run feeds the process-level invocation counter
+/// (`middleware_invocations`, keyed by name) — every call counts, including
+/// E8-injected failures; an empty-chain run produces no entries.
 #[tokio::test]
 async fn invocations_counted_per_name() {
     fn get(snap: &[(&'static str, u64)], name: &str) -> u64 {
@@ -153,18 +164,19 @@ async fn invocations_counted_per_name() {
             fail: true,
         }),
     ]);
-    // 两轮：invb 每轮 Err 冒泡，但"调用"本身两轮均已发生
+    // Two rounds: invb bubbles an Err each round, but the "call" itself still
+    // happened in both rounds
     let _ = chain.run(dummy_flow()).await;
     let _ = chain.run(dummy_flow()).await;
     let after = rillane_core::middleware_invocations();
     assert_eq!(
         get(&after, "inva"),
         get(&before, "inva") + 2,
-        "两轮各计一次"
+        "one count per round"
     );
     assert_eq!(
         get(&after, "invb"),
         get(&before, "invb") + 2,
-        "Err 的调用同样计入（调用即计数）"
+        "calls that Err are counted too (a call counts as a call)"
     );
 }

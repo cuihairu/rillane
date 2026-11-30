@@ -1,7 +1,7 @@
-//! 拨号与传输组合边界契约（RIL-099）：协议类不复制 DNS/旁路逻辑；
-//! 非法排列装配期拒绝；QUIC/WireGuard 可持有原生资源不被强制转换为
-//! 普通 TCP wrapper；外部库自建 socket 也须可施加平台旁路；
-//! 无法注入或保证防环的组合明确拒绝。
+//! Dial and transport composition boundary contract (RIL-099): protocol classes do not duplicate DNS/bypass logic;
+//! illegal permutations rejected at assembly; QUIC/WireGuard may hold native resources without being forcibly converted to
+//! plain TCP wrappers; platform bypass must also be applicable to sockets created by external libraries;
+//! combinations that cannot be injected or cannot guarantee loop prevention are explicitly rejected.
 
 use std::sync::Mutex;
 
@@ -10,15 +10,15 @@ use rillane_core::plan::GenerationRef;
 use rillane_core::underlay::*;
 
 fn generation() -> GenerationRef {
-    GenerationRef::new("gen-u1").expect("非空代际")
+    GenerationRef::new("gen-u1").expect("nonempty generation")
 }
 
 fn ctx() -> OpenContext {
-    OpenContext::new("s-underlay", generation()).expect("合法上下文")
+    OpenContext::new("s-underlay", generation()).expect("valid context")
 }
 
 // ---------------------------------------------------------------------------
-// 测试替身：字节流（带身份标记，验证 wrap 链拿到的恰是上一层产物）
+// test double: byte stream (with identity markers, verifying the wrap chain receives exactly the previous layer's product)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
@@ -46,7 +46,7 @@ impl StreamIo for MarkedStream {
     }
 }
 
-/// 记录包装次序的传输替身（每次 wrap 换 tag——链式身份可对账）
+/// transport double recording wrap order (each wrap changes tag - chain identity is reconcilable)
 struct RecordingTransport {
     name: &'static str,
     class: TransportClass,
@@ -113,10 +113,14 @@ impl StreamTransport for RecordingTransport {
                 "transport handshake failed",
             ));
         }
-        // 读一条验证身份：上一层产物（首个 tag）随链传递
+        // read one item to verify identity: the previous layer's product (first tag) travels down the chain
         let tag = format!("{}:{}", self.name, self.wrapped.lock().expect("lock").len());
         if let Some(payload) = io.read(64).await.expect("read") {
-            assert_eq!(payload.as_ref(), b"payload", "上一层产物可达");
+            assert_eq!(
+                payload.as_ref(),
+                b"payload",
+                "previous layer product reachable"
+            );
         }
         self.wrapped.lock().expect("lock").push(tag.clone());
         Ok(Box::new(MarkedStream { eof: false }))
@@ -124,7 +128,7 @@ impl StreamTransport for RecordingTransport {
 }
 
 // ---------------------------------------------------------------------------
-// 测试替身：拨号器（记录拨号目标与旁路施加）
+// test double: dialer (records dial targets and bypass application)
 // ---------------------------------------------------------------------------
 
 struct RecordingDialer {
@@ -194,7 +198,7 @@ impl UnderlayDialer for RecordingDialer {
     }
 }
 
-/// 记录原始句柄注入的旁路替身（外部库适配路径）
+/// bypass double recording raw handle injection (external-library adaptation path)
 struct RecordingBypass {
     seen: Mutex<Vec<i64>>,
 }
@@ -211,14 +215,14 @@ impl PlatformBypass for RecordingBypass {
 }
 
 // ---------------------------------------------------------------------------
-// 契约测试
+// contract tests
 // ---------------------------------------------------------------------------
 
-/// 一次合法路径按协议要求顺序串联：Dialer 建 TCP → tls → ws → 协议。
-/// wrap 链逐层拿到的恰是上一层产物；传输自身零拨号（dials 恰一次）。
+/// one legal path composed in protocol order: dialer creates TCP -> tls -> ws -> protocol.
+/// each wrap layer receives exactly the previous layer's product; transports never dial (exactly one dial).
 #[tokio::test]
 async fn legal_path_composes_in_protocol_order() {
-    let stack = TransportStack::build(&["tls", "ws"]).expect("合法栈");
+    let stack = TransportStack::build(&["tls", "ws"]).expect("valid stack");
     let tls = RecordingTransport::stream("tls");
     let ws = RecordingTransport::stream("ws");
     let transports = stack
@@ -227,21 +231,28 @@ async fn legal_path_composes_in_protocol_order() {
             "ws" => Some(&ws as &dyn StreamTransport),
             _ => None,
         })
-        .expect("注册表齐备");
+        .expect("registry complete");
 
     let dialer = RecordingDialer::injecting();
-    let target = DialTarget::new("node.example.com", 443).expect("合法目标");
-    let outcome = dialer.dial(&target, &ctx(), None).await.expect("拨号成功");
-    assert_eq!(dialer.dials(), vec!["node.example.com:443"], "拨号恰一次");
+    let target = DialTarget::new("node.example.com", 443).expect("valid target");
+    let outcome = dialer
+        .dial(&target, &ctx(), None)
+        .await
+        .expect("dial succeeds");
+    assert_eq!(
+        dialer.dials(),
+        vec!["node.example.com:443"],
+        "exactly one dial"
+    );
     assert_eq!(outcome.bypass, BypassOutcome::Applied { kind: "so_mark" });
 
     let io = wrap_chain(&transports, outcome.io, &ctx())
         .await
-        .expect("链包装成功");
-    // 包装次序 = 栈序（内层优先）：tls 先、ws 后
+        .expect("chain wraps successfully");
+    // wrap order = stack order (inner first): tls then ws
     assert_eq!(tls.wrapped(), vec!["tls:0"]);
     assert_eq!(ws.wrapped(), vec!["ws:0"]);
-    // 链产物可达（协议握手在此 IO 上进行）
+    // chain product reachable (protocol handshake runs on this IO)
     let mut io = io;
     assert_eq!(
         io.read(64).await.expect("read").expect("payload").as_ref(),
@@ -249,54 +260,58 @@ async fn legal_path_composes_in_protocol_order() {
     );
 }
 
-/// 非法排列在装配期拒绝（零拨号）：内层翻转/重复/未知承载；
-/// 原生承载（QUIC/WireGuard）不进栈、也不被 wrap_chain 强制包装。
+/// illegal permutations rejected at assembly (zero dials): inner-layer inversion/duplication/unknown carrier;
+/// native carriers (QUIC/WireGuard) are not stacked and are not force-wrapped by wrap_chain.
 #[tokio::test]
 async fn illegal_compositions_rejected_before_any_dial() {
     let dialer = RecordingDialer::injecting();
 
-    // TLS over WS——内层翻转
+    // TLS over WS - inner-layer inversion
     let err = TransportStack::build(&["ws", "tls"]).unwrap_err();
     assert_eq!(err.code, CODE_STACK_ORDER);
-    // tls 重复
+    // duplicate tls
     assert_eq!(
         TransportStack::build(&["tls", "tls"]).unwrap_err().code,
         CODE_STACK_DUP
     );
-    // 未知承载
+    // unknown carrier
     assert_eq!(
         TransportStack::build(&["quic"]).unwrap_err().code,
         CODE_STACK_UNKNOWN
     );
 
-    // 原生承载：注册表可给它自己的类别，但 wrap_chain 拒绝强制包装
-    // ——QUIC/WireGuard 持有原生资源，不转普通 TCP wrapper
+    // native carrier: the registry may assign its own class, but wrap_chain refuses forced wrapping
+    // - QUIC/WireGuard hold native resources and are not converted to plain TCP wrappers
     let native = RecordingTransport::stream("quic").with_class(TransportClass::NativeChannel);
     let outcome = dialer
         .dial(
-            &DialTarget::new("1.2.3.4", 443).expect("目标"),
+            &DialTarget::new("1.2.3.4", 443).expect("target"),
             &ctx(),
             None,
         )
         .await
-        .expect("拨号");
+        .expect("dial");
     let err = wrap_chain(&[&native as &dyn StreamTransport], outcome.io, &ctx())
         .await
         .err()
-        .expect("原生承载拒绝");
+        .expect("native carrier rejected");
     assert_eq!(err.code, CODE_STACK_NATIVE);
     assert_eq!(err.stage, OpenStage::Transport);
-    assert!(!err.retryable, "静态类别错误不可重试");
-    // 原生承载从未被包装（无 IO 动作）
+    assert!(!err.retryable, "static class errors are not retryable");
+    // native carrier was never wrapped (no IO action)
     assert!(native.wrapped().is_empty());
-    // 上述所有拒绝都发生在装配期——拨号只发生在这里显式的那一次
-    assert_eq!(dialer.dials().len(), 1, "装配拒绝零拨号");
+    // all the above rejections occur at assembly - the only dial happens here explicitly
+    assert_eq!(
+        dialer.dials().len(),
+        1,
+        "assembly rejection means zero dials"
+    );
 }
 
-/// 栈声明与注册表必须一致：缺承载即装配失败（不做拨号期隐式处理）。
+/// stack declarations must match the registry: a missing carrier fails assembly (no implicit dial-time handling).
 #[tokio::test]
 async fn unregistered_transport_fails_at_assembly() {
-    let stack = TransportStack::build(&["tls", "ws"]).expect("合法栈");
+    let stack = TransportStack::build(&["tls", "ws"]).expect("valid stack");
     let tls = RecordingTransport::stream("tls");
     let err = stack
         .resolve(|name| match name {
@@ -304,13 +319,13 @@ async fn unregistered_transport_fails_at_assembly() {
             _ => None,
         })
         .err()
-        .expect("缺注册承载");
+        .expect("missing registered carrier");
     assert_eq!(err.code, CODE_STACK_UNREGISTERED);
     assert!(err.detail.contains("ws"));
 }
 
-/// 旁路在打开底层 socket 时施加（拨号器入口）；配置失败如实降级
-/// ——Degraded 不冒充 Applied（诚实口径）。
+/// bypass is applied when the underlying socket opens (dialer entry); configuration failure degrades honestly
+/// - Degraded does not pretend to be Applied (honest semantics).
 #[tokio::test]
 async fn bypass_applied_at_socket_open_and_degradation_is_honest() {
     let injector = RecordingBypass {
@@ -318,19 +333,19 @@ async fn bypass_applied_at_socket_open_and_degradation_is_honest() {
     };
     let dialer = RecordingDialer::injecting();
 
-    // 施加成功 → Applied 携机制名
+    // successful application -> Applied carries the mechanism name
     let outcome = dialer
         .dial(
-            &DialTarget::new("10.0.0.1", 80).expect("目标"),
+            &DialTarget::new("10.0.0.1", 80).expect("target"),
             &ctx(),
             Some(&injector),
         )
         .await
-        .expect("拨号");
+        .expect("dial");
     assert_eq!(outcome.bypass, BypassOutcome::Applied { kind: "so_mark" });
 
-    // 施加失败（外部注入口返回原因）→ Degraded 携已脱敏原因——
-    // 不静默、不冒充成功
+    // failed application (external injector returns a reason) -> Degraded carries the redacted reason -
+    // not silent, not disguised as success
     struct FailingBypass;
     impl PlatformBypass for FailingBypass {
         fn kind(&self) -> &'static str {
@@ -342,36 +357,36 @@ async fn bypass_applied_at_socket_open_and_degradation_is_honest() {
     }
     let outcome = dialer
         .dial(
-            &DialTarget::new("10.0.0.2", 80).expect("目标"),
+            &DialTarget::new("10.0.0.2", 80).expect("target"),
             &ctx(),
             Some(&FailingBypass),
         )
         .await
-        .expect("拨号（降级不是拨号失败）");
+        .expect("dial (degradation is not a dial failure)");
     assert_eq!(
         outcome.bypass,
         BypassOutcome::Degraded {
             reason: "missing CAP_NET_ADMIN".to_string()
         }
     );
-    // 未配置旁路 → 拨号器声明的缺省 NotConfigured（零差异语义如实上报）
+    // no bypass configured -> dialer default NotConfigured (zero-difference semantics reported honestly)
     let plain_dialer = RecordingDialer::injecting().with_outcome(BypassOutcome::NotConfigured);
     let outcome = plain_dialer
         .dial(
-            &DialTarget::new("10.0.0.3", 80).expect("目标"),
+            &DialTarget::new("10.0.0.3", 80).expect("target"),
             &ctx(),
             None,
         )
         .await
-        .expect("拨号");
+        .expect("dial");
     assert_eq!(outcome.bypass, BypassOutcome::NotConfigured);
 }
 
-/// 外部库自建 socket 也须可施加平台旁路：适配器拿原始句柄（fd）
-/// 走 `apply_raw` 直达注入口——旁路不留到协议包装后补救。
+/// platform bypass must also apply to sockets created by external libraries: the adapter takes the raw handle (fd)
+/// straight to the injector via `apply_raw` - bypass is not deferred until after protocol wrapping.
 #[tokio::test]
 async fn externally_opened_socket_receives_bypass_injection() {
-    // 模拟「外部库自建 socket」：真实 listener + 出站连接拿原始 fd
+    // simulate 'external library creates its own socket': real listener + outbound connection yielding a raw fd
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let sock = std::net::TcpStream::connect(addr).expect("connect");
@@ -380,16 +395,16 @@ async fn externally_opened_socket_receives_bypass_injection() {
     let injector = RecordingBypass {
         seen: Mutex::new(Vec::new()),
     };
-    injector.apply_raw(raw).expect("注入成功");
+    injector.apply_raw(raw).expect("injection succeeds");
     assert_eq!(
         injector.seen.lock().expect("lock").as_slice(),
         &[raw.0],
-        "注入口直达原始句柄"
+        "injector receives the raw handle"
     );
 }
 
-/// 无法注入或保证防环的组合在装配期明确拒绝（旁路必选策略下
-/// CannotInject 组件零拨号零包装）；非必选策略放行。
+/// uninjectable or loop-prevention-unsafe combinations are explicitly rejected at assembly (under required-bypass policy,
+/// CannotInject components make zero dials and zero wraps); optional policy allows them.
 #[tokio::test]
 async fn uninjectable_combination_rejected_when_bypass_required() {
     let blind_dialer = RecordingDialer::injecting()
@@ -399,10 +414,10 @@ async fn uninjectable_combination_rejected_when_bypass_required() {
         RecordingTransport::stream("ws").with_bypass(BypassCapability::CannotInject);
     let clean_transport = RecordingTransport::stream("tls");
 
-    // 旁路必选：拨号器 CannotInject → 拒
+    // required bypass: dialer CannotInject -> reject
     let err = check_bypass_compat(&blind_dialer, &[], BypassPolicy::required()).unwrap_err();
     assert_eq!(err.code, CODE_BYPASS_UNINJECTABLE);
-    // 旁路必选：承载 CannotInject → 拒（携承载名）
+    // required bypass: carrier CannotInject -> reject (with carrier name)
     let transports = vec![&clean_transport as &dyn StreamTransport, &blind_transport];
     let err = check_bypass_compat(
         &RecordingDialer::injecting(),
@@ -412,19 +427,22 @@ async fn uninjectable_combination_rejected_when_bypass_required() {
     .unwrap_err();
     assert_eq!(err.code, CODE_BYPASS_UNINJECTABLE);
     assert!(err.detail.contains("ws"));
-    // 旁路可选：放行（无防环依赖——缺省零差异）
+    // optional bypass: allow (no loop-prevention dependency - zero difference by default)
     assert!(check_bypass_compat(&blind_dialer, &transports, BypassPolicy::optional()).is_ok());
-    // 全部拒绝都发生在装配期：盲拨号器零拨号
-    assert!(blind_dialer.dials().is_empty(), "装配拒绝零拨号");
+    // all rejections occur at assembly: the blind dialer makes zero dials
+    assert!(
+        blind_dialer.dials().is_empty(),
+        "assembly rejection means zero dials"
+    );
 }
 
-/// 拨号目标非法在拨号前以预测证据拒绝（确定性诊断面）；
-/// 链中任一层失败即止——不跳过、不回退。
+/// invalid dial targets are rejected before dialing with predicted evidence (deterministic diagnostics);
+/// any failing layer halts the chain - no skipping, no fallback.
 #[tokio::test]
 async fn dial_target_invalid_and_chain_failure_stops() {
-    // 空目标：DialTarget 构造拒绝
+    // empty target: DialTarget construction rejects
     assert!(DialTarget::new("", 443).is_none());
-    // 超长目标：check_dial_target 以预测证据拒绝
+    // oversized target: check_dial_target rejects with predicted evidence
     let oversized = DialTarget {
         host: "a".repeat(257),
         port: 443,
@@ -434,24 +452,27 @@ async fn dial_target_invalid_and_chain_failure_stops() {
     assert_eq!(err.stage, OpenStage::Dial);
     assert!(!err.retryable);
 
-    // 链失败即止：tls 失败 → ws 未被触碰
+    // chain halts on failure: tls fails -> ws untouched
     let tls = RecordingTransport::stream("tls");
     let ws = RecordingTransport::stream("ws");
     tls.arm_failure();
     let dialer = RecordingDialer::injecting();
     let outcome = dialer
         .dial(
-            &DialTarget::new("1.2.3.4", 443).expect("目标"),
+            &DialTarget::new("1.2.3.4", 443).expect("target"),
             &ctx(),
             None,
         )
         .await
-        .expect("拨号");
+        .expect("dial");
     let err = wrap_chain(&[&tls as &dyn StreamTransport, &ws], outcome.io, &ctx())
         .await
         .err()
-        .expect("链失败即止");
+        .expect("chain halts on failure");
     assert_eq!(err.stage, OpenStage::Transport);
-    assert!(tls.wrapped().is_empty(), "失败层未产出包装");
-    assert!(ws.wrapped().is_empty(), "失败即止——后续层不被触碰");
+    assert!(tls.wrapped().is_empty(), "failing layer produced no wrap");
+    assert!(
+        ws.wrapped().is_empty(),
+        "halt on failure - later layers untouched"
+    );
 }

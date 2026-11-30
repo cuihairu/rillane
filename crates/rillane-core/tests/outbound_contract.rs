@@ -1,12 +1,15 @@
-//! RIL-097 出口建立通道契约验收：
-//! - 建立与搬运分开：[`StreamOutbound::open_stream`] 返回已建立通道，
-//!   业务 IO 在通道句柄里；
-//! - 一次建立只尝试一次（出口不得内部重试/改选，回退归会话执行器）；
-//! - 失败携带阶段 + 稳定码 + 证据类型 + 脱敏上下文；
-//! - TCP 字节流与 UDP 数据报关联在类型层面分侧；
-//! - 目标绑定明确（固定 / 多目标）；报文上限显式。
+//! RIL-097 outbound channel-establishment contract acceptance:
+//! - Establishment separated from carriage: [`StreamOutbound::open_stream`]
+//!   returns an already-established channel, with the business IO in the
+//!   channel handle;
+//! - One attempt per open (the outbound must not retry or reselect internally;
+//!   fallback belongs to the session executor);
+//! - Failures carry stage + stable code + evidence kind + redacted context;
+//! - TCP byte streams and UDP datagram associations are type-separated;
+//! - Target binding is explicit (fixed / multi-target); packet limit explicit.
 //!
-//! 用最小内存适配器钉契约，不依赖任何真实协议库。
+//! Pins the contract with minimal in-memory adapters; depends on no real
+//! protocol library.
 
 use std::sync::Mutex;
 
@@ -17,7 +20,7 @@ use rillane_core::{
     CODE_OPEN_TIMEOUT,
 };
 
-// ---------- 最小内存适配器 ----------
+// ---------- Minimal in-memory adapters ----------
 
 struct MemStream {
     out: Vec<Bytes>,
@@ -59,10 +62,11 @@ impl DatagramIo for MemDatagram {
     }
 }
 
-/// 适配器：`attempts` 由适配器自身计数——证明「出口内部不做二次尝试」
-/// 只能通过调用方观测（回退在会话执行器，不在出口）。
+/// Adapter: `attempts` is counted by the adapter itself — proving "no second
+/// attempt inside the outbound" can only be observed from the caller (the
+/// fallback lives in the session executor, not the outbound).
 struct MockStream {
-    /// 建立次数计数（契约钉：一次 open = 一次尝试）
+    /// Open count (contract pins it: one open = one attempt)
     attempts: Mutex<u32>,
     fail_open: Option<OpenError>,
 }
@@ -82,7 +86,8 @@ impl StreamOutbound for MockStream {
         _target: &EndpointRef,
         ctx: &OpenContext,
     ) -> Result<rillane_core::OpenedStream, OpenError> {
-        // 契约①：建立期统一先查取消/到期——未开始工作不计为一次尝试
+        // Contract (1): at establishment time, always check cancellation/deadline
+        // first — work not started does not count as an attempt
         ctx.check_openable(0)?;
         *self.attempts.lock().unwrap() += 1;
         if let Some(err) = self.fail_open.clone() {
@@ -133,10 +138,12 @@ impl DatagramOutbound for MockDatagram {
     }
 }
 
-// ---------- 契约验收 ----------
+// ---------- Contract acceptance ----------
 
-/// ① 建立与搬运分开：open 返回已建立通道，握手机制结果随通道走；
-///    后续读写走通道句柄，出口不再参与。
+/// (1) Establishment separated from carriage: open returns an established
+///    channel, and handshake mechanism results travel with the channel;
+///    later reads/writes go through the channel handle, with no further
+///    outbound involvement.
 #[tokio::test]
 async fn open_returns_channel_that_owns_protocol_state() {
     let mock = MockStream {
@@ -148,20 +155,31 @@ async fn open_returns_channel_that_owns_protocol_state() {
 
     let opened = mock.open_stream(&target, &ctx).await.unwrap();
     assert_eq!(opened.name(), "mock");
-    assert_eq!(opened.transport(), "tls", "传输结果随通道持有");
-    assert_eq!(opened.handshake_ms(), 42, "握手结果随通道持有");
+    assert_eq!(
+        opened.transport(),
+        "tls",
+        "transport result is held by the channel"
+    );
+    assert_eq!(
+        opened.handshake_ms(),
+        42,
+        "handshake result is held by the channel"
+    );
     assert_eq!(opened.endpoint(), &EndpointRef::new("10.0.0.1", 443));
 
-    // 业务搬运走通道：取走 IO 后原句柄消失，出口无法再介入
+    // Business carriage goes through the channel: once the IO is taken out
+    // the original handle is gone, and the outbound cannot intervene again
     let (endpoint, _transport, mut io) = opened.into_parts();
     assert_eq!(endpoint, EndpointRef::new("10.0.0.1", 443));
     io.write_all(Bytes::from_static(b"hello")).await.unwrap();
     assert!(io.shutdown_write().await.is_ok());
-    assert_eq!(*mock.attempts.lock().unwrap(), 1, "一次建立只尝试一次");
+    assert_eq!(*mock.attempts.lock().unwrap(), 1, "one attempt per open");
 }
 
-/// ② 一次建立只尝试一次：失败立即返回，出口不内部重试、不改选目标。
-///    会话执行器按 RoutePlan 决定是否回退（契约外，不在出口内部）。
+/// (2) One attempt per open: a failure returns immediately, with no internal
+///    retry or target reselection in the outbound. The session executor
+///    decides fallback per RoutePlan (outside the contract, not inside the
+///    outbound).
 #[tokio::test]
 async fn one_attempt_per_open_no_internal_retry() {
     let mock = MockStream {
@@ -178,11 +196,11 @@ async fn one_attempt_per_open_no_internal_retry() {
     assert_eq!(err.code, CODE_OPEN_TIMEOUT);
     assert!(
         err.to_string().contains(CODE_OPEN_TIMEOUT),
-        "失败须可诊断（稳定码入文案）"
+        "failures must be diagnosable (stable code in the message)"
     );
-    assert_eq!(*mock.attempts.lock().unwrap(), 1, "不得内部重试");
+    assert_eq!(*mock.attempts.lock().unwrap(), 1, "no internal retry");
 
-    // 再调一次是新的会话执行器尝试，不是出口自行重试
+    // Calling again is a new session-executor attempt, not an outbound retry
     let err2 = mock
         .open_stream(&EndpointRef::new("1.1.1.1", 443), &ctx)
         .await
@@ -191,7 +209,8 @@ async fn one_attempt_per_open_no_internal_retry() {
     assert_eq!(err2.stage, OpenStage::Handshake);
 }
 
-/// ③ 取消/到期在建立期即拦下，不产生建立尝试，且不可重试
+/// (3) Cancellation/deadline is intercepted at establishment time, producing
+///    no open attempt and not retryable
 #[tokio::test]
 async fn cancel_aborts_before_attempt() {
     let mock = MockStream {
@@ -199,7 +218,7 @@ async fn cancel_aborts_before_attempt() {
         fail_open: None,
     };
 
-    // 取消令牌已置位
+    // The cancel token is already set
     let ctx = OpenContext::new("s-3", GenerationRef::new("gen-3").unwrap())
         .unwrap()
         .with_attempt_id(2)
@@ -211,26 +230,32 @@ async fn cancel_aborts_before_attempt() {
         .await
         .unwrap_err();
     assert_eq!(err.code, CODE_OPEN_CANCELLED);
-    assert!(!err.retryable, "取消不可重试");
-    assert_eq!(*mock.attempts.lock().unwrap(), 0, "取消时不产生建立尝试");
+    assert!(!err.retryable, "cancellation is not retryable");
+    assert_eq!(
+        *mock.attempts.lock().unwrap(),
+        0,
+        "no open attempt on cancel"
+    );
     assert!(!ctx.is_expired(0));
 
-    // 截止期已过：同样按不可重试失败拦下，出口不产生有效建立。
-    // 适配器按「检查瞬间」供时钟（本例 now=0），故 deadline 取 0 表示已到。
+    // Past deadline: intercepted the same way as a non-retryable failure, no
+    // valid establishment produced by the outbound. The adapter supplies the
+    // clock at the "check instant" (here now=0), so deadline 0 means reached.
     let expired = OpenContext::new("s-4", GenerationRef::new("gen-4").unwrap())
         .unwrap()
         .with_deadline_ms(0);
-    assert!(expired.is_expired(0), "到点即到期");
+    assert!(expired.is_expired(0), "reaching the point means expired");
     assert!(expired.check_openable(0).is_err());
     let err2 = mock
         .open_stream(&EndpointRef::new("1.2.3.4", 443), &expired)
         .await
         .unwrap_err();
     assert_eq!(err2.code, CODE_OPEN_CANCELLED);
-    assert!(!err2.retryable, "到期不可重试");
+    assert!(!err2.retryable, "expiry is not retryable");
 }
 
-/// ④ TCP 与 UDP 分侧：类型不可互换；数据报关联明确目标绑定与报文上限。
+/// (4) TCP and UDP are separated: types are not interchangeable; datagram
+///    associations make target binding and packet limit explicit.
 #[tokio::test]
 async fn stream_and_datagram_are_distinct_lifecycles() {
     let ctx = OpenContext::new("s-5", GenerationRef::new("gen-5").unwrap()).unwrap();
@@ -239,12 +264,16 @@ async fn stream_and_datagram_are_distinct_lifecycles() {
     };
 
     let assoc = MockDatagram.open_association(&fixed, &ctx).await.unwrap();
-    assert_eq!(assoc.max_datagram_len(), 1500, "报文上限显式");
-    assert_eq!(assoc.idle_timeout_ms(), Some(5_000), "空闲期限显式");
+    assert_eq!(assoc.max_datagram_len(), 1500, "packet limit is explicit");
+    assert_eq!(
+        assoc.idle_timeout_ms(),
+        Some(5_000),
+        "idle deadline is explicit"
+    );
     assert!(assoc.targets().allows(&EndpointRef::new("10.0.0.2", 8388)));
     assert!(
         !assoc.targets().allows(&EndpointRef::new("9.9.9.9", 53)),
-        "固定目标不得旁落"
+        "a fixed target must not drift elsewhere"
     );
 
     let multi = TargetBinding::Multi {

@@ -1,12 +1,12 @@
-//! RIL-086 第二段：Linux 双栈并行转发真实实测（同日/同实例）。
+//! RIL-086 part 2: real acceptance of dual-stack concurrent forwarding on Linux (same day/same instance).
 //!
-//! 一个运行时实例（SOCKS5 入口 → direct 出口）同时承载 IPv4 与 IPv6
-//! 两条真实回环连接：SOCKS5 请求分别以 ATYP=0x01 / ATYP=0x04 指定目标，
-//! 两条流各自逐字节回显。这把矩阵里 Linux `dual_stack` 从「仅配置面
-//! 有测试」（partial）推进到真实双栈并行转发（verified_local），但不
-//! 冒充真实网站/QUIC+游戏并行矩阵（核心场景仍 partial）。
+//! one runtime instance (SOCKS5 ingress -> direct egress) carries IPv4 and IPv6
+//! loopback connections concurrently: SOCKS5 requests specify targets with ATYP=0x01 / ATYP=0x04,
+//! each stream echoes byte for byte. This moves Linux `dual_stack` in the matrix from 'config-only
+//! tests' (partial) to real concurrent dual-stack forwarding (verified_local), without
+//! claiming the real websites/QUIC+games matrix (core scenario still partial).
 //!
-//! 边界：本机无 v6 默认路由，只用 ::1 回环；不测外网 v6 可达性。
+//! Scope: no v6 default route on this host, only ::1 loopback; external v6 reachability is not tested.
 
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -20,20 +20,22 @@ use rillane_runtime::{Runtime, RuntimeBuilder, RuntimeConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-/// 并行测试的绑定面串行化（探端口 → 释放 → 复绑窗口不被并行测试偷走）。
+/// Serializes port binding for parallel tests (probe -> release -> rebind window cannot be stolen by another test).
 static BIND_GUARD: Mutex<()> = Mutex::const_new(());
 
 const PAYLOAD: usize = 64 * 1024;
 
 fn free_bind() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("探端口");
-    format!("127.0.0.1:{}", l.local_addr().expect("端口").port())
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("port probe");
+    format!("127.0.0.1:{}", l.local_addr().expect("port").port())
 }
 
-/// 回环回显服务（IPv4 / IPv6 各一）。
+/// loopback echo service (one each for IPv4/IPv6).
 async fn spawn_echo(bind: &str) -> u16 {
-    let l = tokio::net::TcpListener::bind(bind).await.expect("回显监听");
-    let port = l.local_addr().expect("端口").port();
+    let l = tokio::net::TcpListener::bind(bind)
+        .await
+        .expect("echo listener");
+    let port = l.local_addr().expect("port").port();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = l.accept().await else {
@@ -112,9 +114,9 @@ async fn start_runtime() -> (String, Arc<Runtime>) {
                 ..RuntimeConfig::default()
             })
             .build()
-            .expect("运行时装配"),
+            .expect("runtime assembly"),
     );
-    let _tasks = runtime.start().await.expect("启动");
+    let _tasks = runtime.start().await.expect("start");
     drop(_guard);
     (socks_bind, runtime)
 }
@@ -125,7 +127,7 @@ enum Target {
     V6(u16),
 }
 
-/// SOCKS5 无认证 CONNECT 到指定栈目标（IPv4 ATYP=0x01 / IPv6 ATYP=0x04）。
+/// SOCKS5 no-auth CONNECT to the given stack target (IPv4 ATYP=0x01 / IPv6 ATYP=0x04).
 async fn socks5_connect(bind: &str, target: Target) -> tokio::net::TcpStream {
     tokio::time::timeout(Duration::from_secs(10), async move {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -136,14 +138,16 @@ async fn socks5_connect(bind: &str, target: Target) -> tokio::net::TcpStream {
                 Err(_) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
-                Err(e) => panic!("connect {bind} 失败: {e}"),
+                Err(e) => panic!("connect {bind} failed: {e}"),
             }
         }
-        let mut s = s.expect("连接入口");
-        s.write_all(&[0x05, 0x01, 0x00]).await.expect("方法协商");
+        let mut s = s.expect("ingress connection");
+        s.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("method negotiation");
         let mut method = [0u8; 2];
-        s.read_exact(&mut method).await.expect("方法应答");
-        assert_eq!(method, [0x05, 0x00], "无认证应被选中");
+        s.read_exact(&mut method).await.expect("method response");
+        assert_eq!(method, [0x05, 0x00], "no-auth should be selected");
 
         let mut req = vec![0x05, 0x01, 0x00];
         match target {
@@ -158,14 +162,17 @@ async fn socks5_connect(bind: &str, target: Target) -> tokio::net::TcpStream {
                 req.extend_from_slice(&port.to_be_bytes());
             }
         }
-        s.write_all(&req).await.expect("CONNECT 请求");
+        s.write_all(&req).await.expect("CONNECT request");
         let mut reply = [0u8; 10];
-        s.read_exact(&mut reply).await.expect("CONNECT 应答");
-        assert_eq!(reply[1], 0x00, "双栈 CONNECT 应成功，实际 {reply:?}");
+        s.read_exact(&mut reply).await.expect("CONNECT response");
+        assert_eq!(
+            reply[1], 0x00,
+            "dual-stack CONNECT should succeed, got {reply:?}"
+        );
         s
     })
     .await
-    .expect("建链 10s 内完成")
+    .expect("connection established within 10s")
 }
 
 async fn roundtrip(bind: &str, target: Target, seed: u8) -> usize {
@@ -174,26 +181,29 @@ async fn roundtrip(bind: &str, target: Target, seed: u8) -> usize {
     let (mut rd, mut wr) = tokio::io::split(s);
     let to_send = payload.clone();
     let writer = tokio::spawn(async move {
-        wr.write_all(&to_send).await.expect("写入");
-        wr.shutdown().await.expect("半关闭");
+        wr.write_all(&to_send).await.expect("write");
+        wr.shutdown().await.expect("half-close");
     });
     let mut got = vec![0u8; PAYLOAD];
     let mut read = 0;
     while read < PAYLOAD {
         let n = tokio::time::timeout(Duration::from_secs(10), rd.read(&mut got[read..]))
             .await
-            .expect("回读 10s 内完成")
-            .expect("回读");
-        assert_ne!(n, 0, "对端提前关闭");
+            .expect("read back within 10s")
+            .expect("read back");
+        assert_ne!(n, 0, "peer closed early");
         read += n;
     }
-    writer.await.expect("写手收束");
-    assert_eq!(got, payload, "双栈往返必须逐字节一致");
+    writer.await.expect("writer completed");
+    assert_eq!(
+        got, payload,
+        "dual-stack round trip must match byte for byte"
+    );
     drop(rd);
     read
 }
 
-/// 同一实例、同一 direct 出口，IPv4 与 IPv6 两条流**并行**真实转发。
+/// Same instance, same direct egress, IPv4 and IPv6 streams forwarded **concurrently** for real.
 #[tokio::test]
 async fn dual_stack_targets_forward_concurrently() {
     let (socks_bind, _runtime) = start_runtime().await;
@@ -204,19 +214,19 @@ async fn dual_stack_targets_forward_concurrently() {
         roundtrip(&socks_bind, Target::V4(v4_port), 0x11),
         roundtrip(&socks_bind, Target::V6(v6_port), 0xA7),
     );
-    assert_eq!(v4, PAYLOAD, "IPv4 往返全量");
-    assert_eq!(v6, PAYLOAD, "IPv6 往返全量");
+    assert_eq!(v4, PAYLOAD, "full IPv4 round trip");
+    assert_eq!(v6, PAYLOAD, "full IPv6 round trip");
 }
 
-/// 入口侧也可双栈：同一实例同时绑 IPv4 与 IPv6 两个 SOCKS5 入口，
-/// 各自承载一条连接到 ::1 的真实流转发。
+/// Ingress can also be dual-stack: the same instance binds IPv4 and IPv6 SOCKS5 ingresses,
+/// each carrying a real stream forwarded to ::1.
 #[tokio::test]
 async fn dual_stack_ingress_bindings_forward() {
     let (v4_bind, v6_bind) = {
         let _guard = BIND_GUARD.lock().await;
         let v4 = free_bind();
-        let probe = std::net::TcpListener::bind("[::1]:0").expect("探 v6 端口");
-        let v6 = format!("[::1]:{}", probe.local_addr().expect("v6 端口").port());
+        let probe = std::net::TcpListener::bind("[::1]:0").expect("probe v6 port");
+        let v6 = format!("[::1]:{}", probe.local_addr().expect("v6 port").port());
         drop(probe);
         (v4, v6)
     };
@@ -236,15 +246,15 @@ async fn dual_stack_ingress_bindings_forward() {
                 ..RuntimeConfig::default()
             })
             .build()
-            .expect("双入口装配"),
+            .expect("dual-ingress assembly"),
     );
-    let _tasks = runtime.start().await.expect("启动");
+    let _tasks = runtime.start().await.expect("start");
     let v6_port = spawn_echo("[::1]:0").await;
 
     let (a, b) = tokio::join!(
         roundtrip(&v4_bind, Target::V6(v6_port), 0x01),
         roundtrip(&v6_bind, Target::V6(v6_port), 0x02),
     );
-    assert_eq!(a, PAYLOAD, "IPv4 入口 → IPv6 目标全量");
-    assert_eq!(b, PAYLOAD, "IPv6 入口 → IPv6 目标全量");
+    assert_eq!(a, PAYLOAD, "full IPv4 ingress -> IPv6 target round trip");
+    assert_eq!(b, PAYLOAD, "full IPv6 ingress -> IPv6 target round trip");
 }

@@ -1,7 +1,8 @@
-//! network.dns 配置块集成测试（P2-8 M1，dns-partition.md §4-3/§7）。
+//! network.dns config block integration test (P2-8 M1, dns-partition.md §4-3/§7).
 //!
-//! 覆盖：缺省值与存量零差异、三层 deny_unknown_fields、serde 往返、
-//! validate 矩阵（E1 面）与 enabled=false 半配置短路。
+//! Covers: defaults and zero-difference against existing configs, three-layer
+//! deny_unknown_fields, serde round-trip, the validate matrix (E1 face), and
+//! the enabled=false half-config short-circuit.
 
 use rillane_config::{
     parse_cidr_pair, DnsAntiPoisonMode, DnsBlockConfig, DnsCacheBlockConfig, DnsGroup,
@@ -9,7 +10,8 @@ use rillane_config::{
     TunBlockConfig,
 };
 
-/// 存量零差异：network 块缺席 / network 块在场但无 dns 键，均解析为 None。
+/// Zero difference against existing configs: network block absent / network
+/// block present but no dns keys -- both parse to None.
 #[test]
 fn dns_block_absent_is_none() {
     let src = r#"
@@ -19,7 +21,8 @@ ingress: []
 egress: []
 routing: { default_node: direct, groups: [], rules: [] }
 "#;
-    let cfg: RillaneConfig = serde_yaml::from_str(src).expect("无 network 块应可解析");
+    let cfg: RillaneConfig =
+        serde_yaml::from_str(src).expect("without network block it must parse");
     assert!(cfg.network.is_none());
 
     let src = r#"
@@ -32,33 +35,45 @@ network:
   tun:
     name: rillane0
 "#;
-    let cfg: RillaneConfig = serde_yaml::from_str(src).expect("network 无 dns 键应可解析");
-    let network = cfg.network.expect("network 块应在");
-    assert!(network.dns.is_none(), "缺省应 None");
-    network.validate().expect("存量形态应通过 validate");
+    let cfg: RillaneConfig =
+        serde_yaml::from_str(src).expect("network without dns keys it must parse");
+    let network = cfg.network.expect("network block should be present");
+    assert!(network.dns.is_none(), "default should be None");
+    network
+        .validate()
+        .expect("legacy form should pass validate");
 }
 
-/// 缺省值面：块在场缺省启用、domestic 兜底、off 防污染、127.0.0.1:15353 监听。
+/// Defaults face: block defaults to enabled when present, domestic fallback, off
+/// anti-poison, listening on 127.0.0.1:15353.
 #[test]
 fn dns_block_defaults() {
-    let cfg: DnsBlockConfig = serde_yaml::from_str("trusted: ['1.1.1.1:53']").expect("应可解析");
-    assert!(cfg.enabled, "块在场缺省启用");
+    let cfg: DnsBlockConfig = serde_yaml::from_str("trusted: ['1.1.1.1:53']").expect("must parse");
+    assert!(cfg.enabled, "block defaults to enabled when present");
     assert!(
         cfg.domestic.is_empty(),
-        "domestic 缺省空（回落 tun.dns_servers）"
+        "domestic defaults empty (falls back to tun.dns_servers)"
     );
-    assert_eq!(cfg.default_group, DnsGroup::Domestic, "兜底缺省 domestic");
+    assert_eq!(
+        cfg.default_group,
+        DnsGroup::Domestic,
+        "fallback default domestic"
+    );
     assert_eq!(cfg.anti_poison, DnsAntiPoisonMode::Off);
     assert_eq!(cfg.timeout_ms, 5_000);
     assert_eq!(cfg.retries, 2);
     assert_eq!(cfg.listen_address.to_string(), "127.0.0.1");
     assert_eq!(cfg.listen_port, 15_353);
-    assert!(cfg.cache.is_none(), "缓存块缺省 None = 不缓存");
+    assert!(
+        cfg.cache.is_none(),
+        "cache block defaults None = no caching"
+    );
     cfg.validate()
-        .expect("仅 trusted 上游应通过（default=domestic 可回落）");
+        .expect("only trusted upstreams should pass (default=domestic can fall back)");
 }
 
-/// 三层 deny_unknown_fields：块本体 / rules[] / cache 子块拼错立刻报。
+/// Three-layer deny_unknown_fields: typos in the block body / rules[] / cache
+/// sub-block fail immediately.
 #[test]
 fn dns_block_deny_unknown_fields() {
     assert!(serde_yaml::from_str::<DnsBlockConfig>("upstreams: ['1.1.1.1:53']").is_err());
@@ -67,12 +82,12 @@ fn dns_block_deny_unknown_fields() {
             "rules:\n  - { pattern: '.cn', group: domestic, mode: suffix }"
         )
         .is_err(),
-        "rules[] 未知名应拒绝"
+        "unknown rules[] fields must be rejected"
     );
     assert!(serde_yaml::from_str::<DnsBlockConfig>("cache: { ttl: 300 }").is_err());
 }
 
-/// serde 往返：suffix/exact 规则、cross_check、显式 cache 全字段保留。
+/// serde round-trip: suffix/exact rules, cross_check, and explicit cache retain all fields.
 #[test]
 fn dns_block_roundtrip() {
     let cfg = DnsBlockConfig {
@@ -107,12 +122,12 @@ fn dns_block_roundtrip() {
         hosts: None,
         bootstrap: Vec::new(),
     };
-    let rendered = serde_yaml::to_string(&cfg).expect("应可序列化");
-    let reparsed: DnsBlockConfig = serde_yaml::from_str(&rendered).expect("应可往返");
+    let rendered = serde_yaml::to_string(&cfg).expect("must be serializable");
+    let reparsed: DnsBlockConfig = serde_yaml::from_str(&rendered).expect("must round-trip");
     assert_eq!(reparsed, cfg);
 }
 
-/// validate 合法边界：显式 domestic + suffix 规则 + cross_check + cache。
+/// validate legal boundaries: explicit domestic + suffix rules + cross_check + cache.
 #[test]
 fn dns_block_validate_accepts_legal_edge() {
     let cfg = DnsBlockConfig {
@@ -132,11 +147,11 @@ fn dns_block_validate_accepts_legal_edge() {
         }),
         ..serde_yaml::from_str::<DnsBlockConfig>("{}").unwrap()
     };
-    cfg.validate().expect("合法边界应通过");
+    cfg.validate().expect("legal boundaries should pass");
 }
 
-/// validate E1 矩阵：坏上游串 / 端口 0 / 裸 "." / 重复 pattern /
-/// cross_check 无 trusted / cache min>max / listen_port 0 / timeout 0。
+/// validate E1 matrix: bad upstream strings / port 0 / bare "." / duplicate
+/// patterns / cross_check without trusted / cache min>max / listen_port 0 / timeout 0.
 #[test]
 fn dns_block_validate_rejects_illegal_values() {
     let base = || DnsBlockConfig {
@@ -159,23 +174,33 @@ fn dns_block_validate_rejects_illegal_values() {
 
     let mut cfg = base();
     cfg.domestic = vec!["223.5.5.5".to_string()];
-    let err = cfg.validate().expect_err("缺端口上游应拒绝");
-    assert!(err.to_string().contains("ip:port"), "应指引进形：{err}");
+    let err = cfg
+        .validate()
+        .expect_err("upstream missing port must be rejected");
+    assert!(
+        err.to_string().contains("ip:port"),
+        "must indicate an ip:port form: {err}"
+    );
 
     let mut cfg = base();
     cfg.trusted = vec!["1.1.1.1:0".to_string()];
-    let err = cfg.validate().expect_err("端口 0 上游应拒绝");
-    assert!(err.to_string().contains("1.1.1.1:0"), "应带原值：{err}");
+    let err = cfg
+        .validate()
+        .expect_err("port-0 upstream must be rejected");
+    assert!(
+        err.to_string().contains("1.1.1.1:0"),
+        "must carry the original value: {err}"
+    );
 
     let mut cfg = base();
     cfg.rules = vec![DnsRuleConfig {
         pattern: ".".to_string(),
         group: DnsGroup::Domestic,
     }];
-    let err = cfg.validate().expect_err("裸 \".\" 应拒绝");
+    let err = cfg.validate().expect_err("bare \".\" must be rejected");
     assert!(
         err.to_string().contains("suffix"),
-        "应指明 suffix 规则：{err}"
+        "must indicate a suffix rule: {err}"
     );
 
     let mut cfg = base();
@@ -189,14 +214,24 @@ fn dns_block_validate_rejects_illegal_values() {
             group: DnsGroup::Trusted,
         },
     ];
-    let err = cfg.validate().expect_err("重复 pattern 应拒绝");
-    assert!(err.to_string().contains("example.com"), "应带原值：{err}");
+    let err = cfg
+        .validate()
+        .expect_err("duplicate pattern must be rejected");
+    assert!(
+        err.to_string().contains("example.com"),
+        "must carry the original value: {err}"
+    );
 
     let mut cfg = base();
     cfg.trusted = vec![];
     cfg.anti_poison = DnsAntiPoisonMode::CrossCheck;
-    let err = cfg.validate().expect_err("cross_check 无 trusted 应拒绝");
-    assert!(err.to_string().contains("cross_check"), "应点名模式：{err}");
+    let err = cfg
+        .validate()
+        .expect_err("cross_check without trusted must be rejected");
+    assert!(
+        err.to_string().contains("cross_check"),
+        "must name the mode: {err}"
+    );
 
     let mut cfg = base();
     cfg.cache = Some(DnsCacheBlockConfig {
@@ -206,30 +241,36 @@ fn dns_block_validate_rejects_illegal_values() {
         enable_negative_cache: true,
         negative_ttl: 300,
     });
-    let err = cfg.validate().expect_err("min>max 应拒绝");
-    assert!(err.to_string().contains("min_ttl"), "应点名字段：{err}");
+    let err = cfg.validate().expect_err("min>max must be rejected");
+    assert!(
+        err.to_string().contains("min_ttl"),
+        "must name the field: {err}"
+    );
 
     let mut cfg = base();
     cfg.listen_port = 0;
-    assert!(cfg.validate().is_err(), "listen_port 0 应拒绝");
+    assert!(cfg.validate().is_err(), "listen_port 0 must be rejected");
 
     let mut cfg = base();
     cfg.timeout_ms = 0;
-    assert!(cfg.validate().is_err(), "timeout_ms 0 应拒绝");
+    assert!(cfg.validate().is_err(), "timeout_ms 0 must be rejected");
 }
 
-/// enabled=false 首位短路：半配置（坏上游/端口 0/裸 "."）容忍不报。
+/// enabled=false first-position short-circuit: half-configs (bad upstreams / port
+/// 0 / bare ".") are tolerated and not reported.
 #[test]
 fn dns_block_disabled_tolerates_half_config() {
     let cfg: DnsBlockConfig = serde_yaml::from_str(
         "enabled: false\ndomestic: ['not-an-addr']\nrules:\n  - { pattern: '.', group: domestic }",
     )
-    .expect("半配置应可解析");
-    cfg.validate().expect("关闭态应短路校验");
+    .expect("half-config must parse");
+    cfg.validate()
+        .expect("disabled state short-circuits validation");
 }
 
-/// network 块整体 validate 贯通：dns 子块非法经 `NetworkBlockConfig::validate`
-/// 透出；含 dns 块的 network 往返（dns_servers 消费注记侧写）。
+/// The network block's whole validate propagates through: an illegal dns sub-block
+/// surfaces via `NetworkBlockConfig::validate`; a network round-trip with a dns block
+/// (side note on dns_servers consumption).
 #[test]
 fn network_block_carries_dns_validation() {
     let base = || NetworkBlockConfig {
@@ -254,21 +295,24 @@ fn network_block_carries_dns_validation() {
         ),
         transparent: None,
     };
-    base().validate().expect("合法形态应通过");
+    base().validate().expect("legal form should pass");
 
     let mut cfg = base();
     cfg.dns.as_mut().unwrap().listen_port = 0;
-    let err = cfg.validate().expect_err("dns 子块非法应透出");
+    let err = cfg
+        .validate()
+        .expect_err("illegal dns sub-block must propagate");
     assert!(
         err.to_string().contains("listen_port"),
-        "应带 dns 面：{err}"
+        "must carry the dns face: {err}"
     );
 
-    // parse_cidr_pair 仍在位（dns 块未破坏既有导出面）
+    // parse_cidr_pair is still present (the dns block did not break the existing export surface)
     assert_eq!(parse_cidr_pair("10.0.0.1/8").unwrap().1, 8);
 }
 
-/// G1-8：tls:// / dot:// / https:// 上游形态过 validate；端口 0 与缺 host 拒绝。
+/// G1-8: tls:// / dot:// / https:// upstream forms pass validate; port 0 and missing
+/// host are rejected.
 #[test]
 fn dns_block_encrypted_upstream_forms() {
     let cfg: DnsBlockConfig = serde_yaml::from_str(
@@ -277,51 +321,67 @@ fn dns_block_encrypted_upstream_forms() {
          trusted: ['dot://a.example', 'https://dns.example/dns-query']\n\
          default_group: trusted\n",
     )
-    .expect("三形态应解析");
-    cfg.validate().expect("三形态应过 validate");
-    assert!(!cfg.tls_skip_verify, "缺省不跳过证书校验");
+    .expect("three forms must parse");
+    cfg.validate().expect("three forms must pass validate");
+    assert!(
+        !cfg.tls_skip_verify,
+        "default does not skip certificate verification"
+    );
 
     let cfg: DnsBlockConfig =
         serde_yaml::from_str("enabled: true\ntrusted: ['tls://h:0']\ndefault_group: trusted\n")
             .unwrap();
-    let err = cfg.validate().expect_err("DoT 端口 0 应拒绝");
+    let err = cfg.validate().expect_err("DoT port 0 must be rejected");
     assert!(err.to_string().contains("port"), "{err}");
 
     let cfg: DnsBlockConfig =
         serde_yaml::from_str("enabled: true\ntrusted: ['https://']\ndefault_group: trusted\n")
             .unwrap();
-    let err = cfg.validate().expect_err("DoH 缺 host 应拒绝");
+    let err = cfg
+        .validate()
+        .expect_err("DoH missing host must be rejected");
     assert!(err.to_string().contains("host"), "{err}");
 }
 
-/// fake-ip 块（G1-10）：缺席 None（存量零差异）；在场缺省 enabled + 基准
-/// 段 198.18.0.0/15；全配置 validate 逐块透传。
+/// fake-ip block (G1-10): absent = None (zero difference against existing configs);
+/// when present, defaults to enabled + the reference range 198.18.0.0/15; the whole-config
+/// validate propagates per block.
 #[test]
 fn dns_block_fake_ip_schema_and_defaults() {
     let cfg: DnsBlockConfig =
-        serde_yaml::from_str("enabled: true\ntrusted: ['1.1.1.1:53']").expect("应可解析");
-    assert!(cfg.fake_ip.is_none(), "块缺席应 None（存量零差异）");
-    cfg.validate().expect("无 fake_ip 应过 validate");
+        serde_yaml::from_str("enabled: true\ntrusted: ['1.1.1.1:53']").expect("must parse");
+    assert!(
+        cfg.fake_ip.is_none(),
+        "absent block should be None (zero difference against existing configs)"
+    );
+    cfg.validate().expect("no fake_ip should pass validate");
 
     let cfg: DnsBlockConfig = serde_yaml::from_str(
         "enabled: true\ntrusted: ['1.1.1.1:53']\nfake_ip: {}\ndefault_group: trusted",
     )
-    .expect("空块应可解析（全缺省）");
-    let fake = cfg.fake_ip.as_ref().expect("fake_ip 块应在");
-    assert!(fake.enabled, "块在场缺省启用");
-    assert_eq!(fake.range, "198.18.0.0/15", "段缺省 RFC 2544 基准");
-    cfg.validate().expect("缺省值应过 validate");
+    .expect("empty block must parse (all defaults)");
+    let fake = cfg
+        .fake_ip
+        .as_ref()
+        .expect("fake_ip block should be present");
+    assert!(fake.enabled, "block defaults to enabled when present");
+    assert_eq!(
+        fake.range, "198.18.0.0/15",
+        "range defaults to the RFC 2544 benchmark"
+    );
+    cfg.validate().expect("defaults should pass validate");
 }
 
-/// fake_ip.range 值域矩阵：缺前缀 / 非 IPv4 / 非数字前缀 / 前缀越界 /
-/// 主机位未清零全拒；enabled=false 容忍半配置（与 dns 块口径一致）。
+/// fake_ip.range value-domain matrix: missing prefix / non-IPv4 / non-numeric prefix /
+/// prefix out of range / host bits not cleared -- all rejected; enabled=false tolerates
+/// half-configs (same rule as the dns block).
 #[test]
 fn dns_block_fake_ip_range_matrix() {
     let block = |range: &str| {
         serde_yaml::from_str::<DnsBlockConfig>(&format!(
             "enabled: true\ntrusted: ['1.1.1.1:53']\nfake_ip:\n  range: \"{range}\""
         ))
-        .expect("应可解析")
+        .expect("must parse")
     };
     for (range, expect) in [
         ("198.18.0.0", "missing prefix length"),
@@ -335,39 +395,39 @@ fn dns_block_fake_ip_range_matrix() {
         let err = cfg.validate().expect_err(range);
         assert!(
             err.to_string().contains(expect),
-            "range {range:?} 应报 {expect:?}：{err}"
+            "range {range:?} must report {expect:?}: {err}"
         );
     }
 
     let cfg: DnsBlockConfig = serde_yaml::from_str(
         "enabled: true\ntrusted: ['1.1.1.1:53']\nfake_ip:\n  enabled: false\n  range: \"bad\"",
     )
-    .expect("应可解析");
+    .expect("must parse");
     cfg.validate()
-        .expect("enabled=false 应容忍半配置（首位短路口径）");
+        .expect("enabled=false must tolerate half-config (first-position short-circuit rule)");
 }
 
-/// hosts 映射 schema：缺省 None；非空映射过 validate；值须 IPv4/IPv6
-/// 字面量；键空白/键为 IP 拒绝（G2-15）。
+/// hosts mapping schema: default None; non-empty maps pass validate; values must be
+/// IPv4/IPv6 literals; blank keys / IP keys are rejected (G2-15).
 #[test]
 fn dns_block_hosts_schema_and_matrix() {
-    // 缺省 None（存量零差异）
+    // default None (zero difference against existing configs)
     let cfg: DnsBlockConfig =
-        serde_yaml::from_str("enabled: true\ntrusted: ['1.1.1.1:53']").expect("应可解析");
-    assert!(cfg.hosts.is_none(), "hosts 缺省 None");
-    cfg.validate().expect("应过 validate");
+        serde_yaml::from_str("enabled: true\ntrusted: ['1.1.1.1:53']").expect("must parse");
+    assert!(cfg.hosts.is_none(), "hosts defaults to None");
+    cfg.validate().expect("should pass validate");
 
-    // 合法映射（v4 + v6 混合）
+    // legal mapping (v4 + v6 mixed)
     let cfg: DnsBlockConfig = serde_yaml::from_str(
         "enabled: true\ntrusted: ['1.1.1.1:53']\nhosts:\n  \"a.test\": \"10.0.0.1\"\n  \"v6.test\": \"::1\"",
     )
-    .expect("应可解析");
-    let hosts = cfg.hosts.as_ref().expect("hosts 应在");
+    .expect("must parse");
+    let hosts = cfg.hosts.as_ref().expect("hosts should be present");
     assert_eq!(hosts.get("a.test").map(String::as_str), Some("10.0.0.1"));
     assert_eq!(hosts.get("v6.test").map(String::as_str), Some("::1"));
-    cfg.validate().expect("合法映射应过 validate");
+    cfg.validate().expect("legal mapping should pass validate");
 
-    // 矩阵：坏值 / 空白键 / 键为 IP
+    // matrix: bad values / blank keys / IP keys
     for (yaml, expect) in [
         (
             "enabled: true\ntrusted: ['1.1.1.1:53']\nhosts:\n  \"a.test\": \"not-an-ip\"",
@@ -382,23 +442,32 @@ fn dns_block_hosts_schema_and_matrix() {
             "not an IP address",
         ),
     ] {
-        let cfg: DnsBlockConfig = serde_yaml::from_str(yaml).expect("应可解析");
+        let cfg: DnsBlockConfig = serde_yaml::from_str(yaml).expect("must parse");
         let err = cfg.validate().expect_err(yaml);
-        assert!(err.to_string().contains(expect), "应报 {expect:?}：{err}");
+        assert!(
+            err.to_string().contains(expect),
+            "must report {expect:?}: {err}"
+        );
     }
 
-    // 空映射 = 合法（等价关闭）
+    // empty mapping = legal (equivalent to disabled)
     let cfg: DnsBlockConfig =
         serde_yaml::from_str("enabled: true\ntrusted: ['1.1.1.1:53']\nhosts: {}")
-            .expect("应可解析");
-    assert!(cfg.hosts.as_ref().expect("hosts 应在").is_empty());
-    cfg.validate().expect("空映射应过 validate");
+            .expect("must parse");
+    assert!(cfg
+        .hosts
+        .as_ref()
+        .expect("hosts should be present")
+        .is_empty());
+    cfg.validate().expect("empty mapping should pass validate");
 }
 
-/// RIL-144 引导面（验收「防止解析依赖循环」的配置半边）：IP 字面量上游
-/// 收下（UDP `ip:port` / DoT `tls://ip:port`）；域名形式 DoT / DoH 引导
-/// 具名拒绝（引导自身不得依赖解析——回环向量构造性排除）；端口 0 拒；
-/// serde 往返保留，缺席键不落盘。
+/// RIL-144 bootstrap surface (config half of the acceptance "prevent parsing
+/// dependency cycles"): IP-literal upstreams accepted (UDP `ip:port` / DoT
+/// `tls://ip:port`); domain-form DoT / DoH bootstrap entries are named-rejected
+/// (bootstrap itself must not depend on parsing -- loop vectors excluded by
+/// construction); port 0 rejected; serde round-trip preserves them and absent
+/// keys never land on disk.
 #[test]
 fn dns_bootstrap_block_validates_and_roundtrips() {
     let base = || DnsBlockConfig {
@@ -421,14 +490,14 @@ fn dns_bootstrap_block_validates_and_roundtrips() {
 
     let mut cfg = base();
     cfg.bootstrap = vec!["223.5.5.5:53".to_string(), "tls://1.1.1.1:853".to_string()];
-    cfg.validate().expect("IP 字面量引导应通过");
+    cfg.validate().expect("IP-literal bootstrap should pass");
 
     for (bad, why) in [
-        ("tls://dns.google:853", "域名形式 DoT 引导"),
-        ("https://dns.google/dns-query", "DoH 引导"),
-        ("223.5.5.5:0", "UDP 端口 0"),
-        ("tls://1.1.1.1:0", "DoT 端口 0"),
-        ("domain.example", "裸域名条目"),
+        ("tls://dns.google:853", "domain-form DoT bootstrap"),
+        ("https://dns.google/dns-query", "DoH bootstrap"),
+        ("223.5.5.5:0", "UDP port 0"),
+        ("tls://1.1.1.1:0", "DoT port 0"),
+        ("domain.example", "bare domain entry"),
     ] {
         let mut c = base();
         c.bootstrap = vec![bad.to_string()];
@@ -441,8 +510,8 @@ fn dns_bootstrap_block_validates_and_roundtrips() {
 
     let mut cfg = base();
     cfg.bootstrap = vec!["223.5.5.5:53".to_string(), "[2001:db8::1]:53".to_string()];
-    let rendered = serde_yaml::to_string(&cfg).expect("应可序列化");
-    let reparsed: DnsBlockConfig = serde_yaml::from_str(&rendered).expect("应可往返");
+    let rendered = serde_yaml::to_string(&cfg).expect("must be serializable");
+    let reparsed: DnsBlockConfig = serde_yaml::from_str(&rendered).expect("must round-trip");
     assert_eq!(reparsed.bootstrap, cfg.bootstrap);
 
     let empty: DnsBlockConfig =
@@ -450,6 +519,6 @@ fn dns_bootstrap_block_validates_and_roundtrips() {
     assert!(empty.bootstrap.is_empty());
     assert!(
         !serde_yaml::to_string(&empty).unwrap().contains("bootstrap"),
-        "缺席引导键不落盘"
+        "absent bootstrap keys never land on disk"
     );
 }

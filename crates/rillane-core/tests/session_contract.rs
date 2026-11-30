@@ -1,12 +1,12 @@
-//! RIL-098 会话执行器统一接线验收：
-//! - 一条权威路径：接入确认 → 出口尝试（计划内回退，复用执行器唯一选路）
-//!   → 成功回复 → 双向转发 → 半关闭/取消/回收；
-//! - A 失败 B 成功可追踪（attempts 对账）；
-//! - 业务交换后不盲目重放（搬运期失败/取消不发起第二次出口建立）；
-//! - TCP/UDP 不同生命周期：UDP 逐报文校验绑定/上限，控制链关闭回收；
-//! - 背压：有界分片读一写一，半关闭按 TCP 语义驱动对侧。
+//! RIL-098 unified session executor wiring acceptance:
+//! - one authoritative path: ingress confirmation -> egress attempts (planned fallback, reusing the executor's sole routing path)
+//!   -> success reply -> bidirectional forwarding -> half-close/cancel/reclamation;
+//! - A fails and B succeeds traceably (attempts reconciliation);
+//! - no blind replay after business exchange (transfer failures/cancellations do not open a second egress);
+//! - different TCP/UDP lifecycles: UDP validates bindings/limits per datagram, control link close reclaims;
+//! - backpressure: bounded chunks read one, write one; half-close drives the peer with TCP semantics.
 //!
-//! 用脚本化内存适配器钉契约，不依赖真实协议实现。
+//! Pins the contract with scripted in-memory adapters, independent of real protocol implementations.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -27,7 +27,7 @@ use rillane_core::{
     CODE_TRACE_RULE, CODE_TRACE_TAKEOVER, CODE_TRANSFER_FIRST_DOWN, CODE_TRANSFER_FIRST_UP,
 };
 
-// ---------- 回退目录与计划 ----------
+// ---------- fallback catalog and plan ----------
 
 struct ScriptCatalog {
     endpoints: HashMap<&'static str, (&'static str, u16)>,
@@ -56,7 +56,7 @@ fn catalog_ab() -> ScriptCatalog {
     }
 }
 
-/// 单候选目录：无回退，失败即耗尽
+/// single-candidate catalog: no fallback, failure means exhausted
 fn catalog_a_only() -> ScriptCatalog {
     ScriptCatalog {
         endpoints: HashMap::from([("A", ("9.9.9.9", 443))]),
@@ -66,25 +66,25 @@ fn catalog_a_only() -> ScriptCatalog {
 
 fn plan_for(node: &str) -> RoutePlan {
     let decision = RouteDecision::direct(node.to_string());
-    let generation = GenerationRef::new("gen-1").expect("非空代际");
-    RoutePlan::from_decision(&decision, generation).expect("合法计划")
+    let generation = GenerationRef::new("gen-1").expect("nonempty generation");
+    RoutePlan::from_decision(&decision, generation).expect("valid plan")
 }
 
 fn ctx_for(session: &str) -> OpenContext {
     OpenContext::new(session, GenerationRef::new("gen-1").unwrap()).unwrap()
 }
 
-// ---------- 字节流出口脚本 ----------
+// ---------- byte-stream egress scripts ----------
 
-/// 脚本化流出口：`fail_hosts` 里的对端拨号即超时失败（候选 A），其余
-/// 成功并交付按 `egress_script` 驱动的出口 IO
+/// scripted stream egress: dialing a host in `fail_hosts` times out (candidate A); others
+/// succeed and deliver egress IO driven by `egress_script`
 struct ScriptedStream {
     fail_hosts: Vec<&'static str>,
     opens: AtomicU32,
     egress_script: Vec<DgramScript>,
 }
 
-/// Hang 为挂起脚本步（当前用例未走到，保留以固定枚举口径）
+/// Hang is a suspended script step (not reached by current cases; kept to fix the enum semantics)
 #[derive(Clone)]
 #[allow(dead_code)]
 enum DgramScript {
@@ -167,12 +167,12 @@ impl StreamOutbound for ScriptedStream {
     }
 }
 
-// ---------- 客户端通道脚本 ----------
+// ---------- client channel scripts ----------
 
 struct ScriptClient {
     script: Mutex<VecDeque<DgramScript>>,
     writes: Mutex<Vec<Bytes>>,
-    /// 第 n 次 read 时置位取消令牌（搬运期取消脚本）
+    /// sets the cancel token on the nth read (mid-transfer cancellation script)
     cancel_at_read: Option<(u32, CancelToken)>,
     reads_served: AtomicU32,
     shutdown_called: Arc<AtomicBool>,
@@ -213,7 +213,7 @@ impl ClientChannel for ScriptClient {
     }
 }
 
-// ---------- responder 记录 ----------
+// ---------- responder recording ----------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reply {
@@ -292,25 +292,25 @@ fn stream_pending(
         }),
         Box::new(RecordResponder { replies }),
     )
-    .expect("合法会话")
+    .expect("valid session")
 }
 
-// ---------- 数据报出口脚本 ----------
+// ---------- datagram egress scripts ----------
 
 #[derive(Clone)]
-/// Eof/Hang/CloseAndPacket 为其他用例保留的脚本步（当前用例未走到，
-/// 保留以固定枚举口径）
+/// Eof/Hang/CloseAndPacket are script steps reserved for other cases (not reached by current cases;
+/// kept to fix the enum semantics)
 #[allow(dead_code)]
 enum DgramAction {
-    /// 投递一条报文
+    /// deliver one datagram
     Packet(EndpointRef, Bytes),
-    /// 读侧正常关闭
+    /// read side closes normally
     Eof,
-    /// 永久挂起
+    /// suspend permanently
     Hang,
-    /// 置位控制链后投递
+    /// deliver after marking the control link closed
     CloseAndPacket(ControlLink, EndpointRef, Bytes),
-    /// 置位控制链后关闭
+    /// close after marking the control link closed
     CloseAndEof(ControlLink),
 }
 
@@ -349,7 +349,7 @@ impl DatagramIo for ScriptDgramIo {
 struct ScriptedDatagram {
     fail: bool,
     opens: AtomicU32,
-    /// 出口 IO 的 recv 脚本（每次 open 交付一份拷贝）
+    /// egress IO recv script (one copy delivered per open)
     egress_script: Vec<DgramAction>,
 }
 
@@ -389,10 +389,10 @@ impl DatagramOutbound for ScriptedDatagram {
     }
 }
 
-// ---------- 契约验收 ----------
+// ---------- contract acceptance ----------
 
-/// ① 端到端 + 回退可追踪：A 失败 B 成功，成功回复携带 B 的实际端点，
-/// 双向字节计数与双侧半关闭齐全
+/// ① end to end + traceable fallback: A fails, B succeeds, success reply carries B's actual endpoint,
+/// with full bidirectional byte counts and half-close on both sides
 #[tokio::test]
 async fn stream_fallback_traceable_end_to_end() {
     let outbound = Arc::new(ScriptedStream {
@@ -427,11 +427,11 @@ async fn stream_fallback_traceable_end_to_end() {
         None,
     )
     .await
-    .expect("A 失败 B 成功应建立成功");
+    .expect("A fails, B succeeds establishes successfully");
 
-    // A 失败 B 成功可追踪：对账在 attempts（执行器唯一记录面）
+    // A fails B succeeds is traceable: reconciliation uses attempts (the executor's sole record surface)
     let attempts = report.session.attempts();
-    assert_eq!(attempts.len(), 2, "两次候选尝试");
+    assert_eq!(attempts.len(), 2, "two candidate attempts");
     assert_eq!(attempts[0].node, "A");
     assert!(matches!(
         &attempts[0].outcome,
@@ -440,7 +440,7 @@ async fn stream_fallback_traceable_end_to_end() {
     assert_eq!(attempts[1].node, "B");
     assert_eq!(attempts[1].outcome, AttemptOutcome::Dialed);
 
-    // 成功回复只在 B 建立之后发出，携带实际端点与传输
+    // success reply is sent only after B is established, carrying the actual endpoint and transport
     assert_eq!(
         *replies.lock().unwrap(),
         vec![Reply::Accept {
@@ -450,14 +450,17 @@ async fn stream_fallback_traceable_end_to_end() {
         }]
     );
 
-    // 业务字节双向计数 + 半关闭
+    // bidirectional business byte counts + half-close
     assert_eq!(report.client_to_egress, 4);
     assert_eq!(report.egress_to_client, 4);
     assert!(report.client_closed && report.egress_closed);
-    assert!(shutdown.load(Ordering::Acquire), "EOF 驱动客户端半关闭");
+    assert!(
+        shutdown.load(Ordering::Acquire),
+        "EOF drives client half-close"
+    );
 }
 
-/// ② 全部候选失败 → 拒绝回复携带出口稳定码，绝无成功回复
+/// ② all candidates fail -> rejection reply carries the egress stable code, never a success reply
 #[tokio::test]
 async fn stream_all_candidates_fail_rejects_with_egress_code() {
     let outbound = Arc::new(ScriptedStream {
@@ -499,11 +502,11 @@ async fn stream_all_candidates_fail_rejects_with_egress_code() {
         vec![Reply::Reject {
             code: CODE_OPEN_TIMEOUT,
         }],
-        "出口失败原样映射为协议错误，无成功回复"
+        "egress failure maps verbatim to a protocol error, no success reply"
     );
 }
 
-/// ③ 建立期取消：零回复零拨号（调用方丢弃 pending 关闭资源，不重复回复）
+/// ③ cancellation during establishment: zero replies, zero dials (caller drops pending and closes resources; no duplicate reply)
 #[tokio::test]
 async fn stream_cancel_before_establishment_never_replies() {
     let outbound = Arc::new(ScriptedStream {
@@ -536,11 +539,15 @@ async fn stream_cancel_before_establishment_never_replies() {
             egress_to_client: 0,
         }
     );
-    assert_eq!(outbound.opens.load(Ordering::Relaxed), 0, "取消不产生拨号");
+    assert_eq!(
+        outbound.opens.load(Ordering::Relaxed),
+        0,
+        "cancellation produces no dials"
+    );
 }
 
-/// ④ 业务交换后失败：**不重放**——出口建立次数停在建立期，失败按
-/// TransferFailed 显式声明边界，已交付字节如实计数
+/// ④ failure after business exchange: **no replay** - egress establishment count stays at establishment time; failure is declared by
+/// TransferFailed explicitly, with delivered bytes counted as they happened
 #[tokio::test]
 async fn stream_transfer_failure_never_replays() {
     let outbound = Arc::new(ScriptedStream {
@@ -577,24 +584,27 @@ async fn stream_transfer_failure_never_replays() {
         } => {
             assert_eq!(direction.as_str(), "egress_to_client");
             assert_eq!(*code, "outbound.io.reset");
-            assert_eq!(*egress_to_client, 5, "已交付的业务字节被如实计数");
+            assert_eq!(
+                *egress_to_client, 5,
+                "delivered business bytes counted as they happened"
+            );
         }
-        other => panic!("应为搬运期失败，得到 {other:?}"),
+        other => panic!("expected transfer failure, got {other:?}"),
     }
-    // 建立期 2 次尝试（A 失败 B 成功）；搬运期失败**零次新建立**——
-    // 业务交换已发生，不得盲目重放到另一出口
+    // 2 attempts during establishment (A fails, B succeeds); transfer failure means **zero new establishments** -
+    // business exchange has happened; no blind replay to another egress
     assert_eq!(outbound.opens.load(Ordering::Relaxed), 2);
     assert!(err.to_string().contains("no replay"));
 }
 
-/// ⑤ 搬运期取消：立即停止且不发起新建立，已交换字节如实计数
+/// ⑤ mid-transfer cancellation: stop immediately with no new establishment, exchanged bytes counted as they happened
 #[tokio::test]
 async fn stream_cancel_mid_transfer_stops_without_new_open() {
     let cancel_token = CancelToken::new();
     let outbound = Arc::new(ScriptedStream {
         fail_hosts: vec!["9.9.9.9"],
         opens: AtomicU32::new(0),
-        egress_script: Vec::new(), // 出口读永久挂起：只有客户端方向在流动
+        egress_script: Vec::new(), // egress read suspended permanently: only the client side flows
     });
     let replies = Arc::new(Mutex::new(Vec::new()));
     let mut pending = stream_pending(
@@ -609,7 +619,7 @@ async fn stream_cancel_mid_transfer_stops_without_new_open() {
     let executor = SessionExecutor::new(Arc::new(catalog_ab()));
     let mut plan = plan_for("A");
 
-    // 搬运期取消走 ctx.cancel：把测试令牌接进上下文
+    // mid-transfer cancellation uses ctx.cancel: wire the test token into the context
     let mut ctx = ctx_for("s-5");
     ctx.cancel = cancel_token.clone();
     let err = rillane_core::run_stream_session(
@@ -629,20 +639,23 @@ async fn stream_cancel_mid_transfer_stops_without_new_open() {
             client_to_egress,
             egress_to_client,
         } => {
-            assert!(*client_to_egress >= 2, "取消前已交换的业务字节如实计数");
+            assert!(
+                *client_to_egress >= 2,
+                "business bytes exchanged before cancellation counted as they happened"
+            );
             assert_eq!(*egress_to_client, 0);
         }
-        other => panic!("应为搬运期取消，得到 {other:?}"),
+        other => panic!("expected mid-transfer cancellation, got {other:?}"),
     }
     assert_eq!(
         outbound.opens.load(Ordering::Relaxed),
         2,
-        "取消后零次新建立"
+        "zero new establishments after cancellation"
     );
 }
 
-/// ⑥ UDP 关联：逐报文校验目标绑定与上限（显式计数拒绝），控制链关闭
-/// 按契约回收；出口方向回程投递到客户端元组
+/// ⑥ UDP association: per-datagram target binding and limit validation (explicit counted rejection), control link close
+/// reclaims by contract; egress return traffic delivered to the client tuple
 #[tokio::test]
 async fn association_binding_reject_and_control_reclaim() {
     let control = ControlLink::new();
@@ -650,8 +663,8 @@ async fn association_binding_reject_and_control_reclaim() {
     let t2 = EndpointRef::new("10.0.0.10", 53);
     let client_endpoint = EndpointRef::new("192.168.1.5", 50000);
 
-    // 客户端中继脚本：旁落目标 → 超限 → 合法 → 挂起（泵 biased 序
-    // 客户端上行优先——挂起让出轮询，回程与回收在出口脚本按序到达）
+    // client relay script: off-binding target -> oversized -> valid -> suspended (pump is biased
+    // toward client uplink - suspension yields the poll loop so return and reclamation arrive in egress script order)
     let mut client_relay = ScriptDgramIo {
         script: Mutex::new(VecDeque::from([
             DgramAction::Packet(t2.clone(), Bytes::from_static(b"wrong")),
@@ -664,8 +677,8 @@ async fn association_binding_reject_and_control_reclaim() {
     let outbound = Arc::new(ScriptedDatagram {
         fail: false,
         opens: AtomicU32::new(0),
-        // 出口脚本：回程一条，然后置位控制链并关闭（回收口径终点——
-        // 脚本顺序即泵的服务顺序，同输入同观测，可离线重放）
+        // egress script: one return datagram, then mark the control link closed (reclamation endpoint -
+        // script order is the pump's service order; same input, same observations, replayable offline)
         egress_script: vec![
             DgramAction::Packet(EndpointRef::new("8.8.8.8", 53), Bytes::from_static(b"back")),
             DgramAction::CloseAndEof(control.clone()),
@@ -702,14 +715,30 @@ async fn association_binding_reject_and_control_reclaim() {
         None,
     )
     .await
-    .expect("关联会话应建立并回收");
+    .expect("association session should establish and be reclaimed");
 
-    assert_eq!(report.client_to_egress, 1, "仅合法目标报文送达出口");
-    assert_eq!(report.egress_to_client, 1, "回程投递到客户端元组");
-    assert_eq!(report.rejected_too_large, 1, "超限显式计数不静默截断");
-    assert_eq!(report.rejected_target, 1, "绑定外目标显式计数不旁落");
-    assert!(report.reclaimed_by_control, "控制链关闭即回收");
-    assert_eq!(outbound.opens.load(Ordering::Relaxed), 1, "关联只建立一次");
+    assert_eq!(
+        report.client_to_egress, 1,
+        "only valid-target datagrams reach egress"
+    );
+    assert_eq!(
+        report.egress_to_client, 1,
+        "return delivered to the client tuple"
+    );
+    assert_eq!(
+        report.rejected_too_large, 1,
+        "oversized datagrams explicitly counted, not silently truncated"
+    );
+    assert_eq!(
+        report.rejected_target, 1,
+        "out-of-binding targets explicitly counted, not leaked"
+    );
+    assert!(report.reclaimed_by_control, "control link close reclaims");
+    assert_eq!(
+        outbound.opens.load(Ordering::Relaxed),
+        1,
+        "association established once"
+    );
     assert_eq!(
         *replies.lock().unwrap(),
         vec![Reply::Accept {
@@ -718,16 +747,16 @@ async fn association_binding_reject_and_control_reclaim() {
             transport: "raw",
         }]
     );
-    // 旁落目标从未到达出口；回程字节投递到客户端元组
+    // off-binding targets never reached egress; return bytes delivered to the client tuple
     let relay_sent = client_relay.sent.lock().unwrap();
     assert_eq!(
         *relay_sent,
         vec![(client_endpoint.clone(), Bytes::from_static(b"back"))],
-        "出口方向报文按客户端元组回程投递"
+        "egress datagram returned to the client tuple"
     );
 }
 
-/// ⑦ 数据报出口建立失败 → 拒绝携带出口稳定码
+/// ⑦ datagram egress establishment failure -> rejection carries the egress stable code
 #[tokio::test]
 async fn association_establish_failure_rejects() {
     let outbound = Arc::new(ScriptedDatagram {
@@ -783,9 +812,9 @@ async fn association_establish_failure_rejects() {
     );
 }
 
-// ---------- RIL-053 生命周期埋点 ----------
+// ---------- RIL-053 lifecycle instrumentation ----------
 
-/// 开轨助手：锚注入 + 可选采集器（时钟基准由测试固定，流逝为真实测量）
+/// trace-start helper: anchor injection + optional collector (clock base fixed by the test, elapsed time really measured)
 fn tracer_for(
     collector: Option<Arc<Mutex<FlowCollector>>>,
     flow: &str,
@@ -793,23 +822,23 @@ fn tracer_for(
 ) -> SessionTracer {
     SessionTracer::start(
         collector,
-        FlowId::new(flow).expect("合法 flow id"),
+        FlowId::new(flow).expect("valid flow id"),
         origin,
         "gen-1",
         1_000,
         1_760_000_000_000,
         "tcp 8.8.8.8:443",
     )
-    .expect("开轨")
+    .expect("start trace")
 }
 
-/// ⑧ A 失败 B 成功的完整轨迹：序列连续、终态闭合、事件逐段可解释
-/// （接管→规则→计划→尝试×2→实际出口→首字节上/下行→关闭），采集器
-/// 汇聚与本地权威轨迹一致；无 RTT/丢包造数
+/// ⑧ complete trace for A fails B succeeds: continuous sequence, closed terminal state, every event segment explainable
+/// (takeover -> rule -> plan -> 2 attempts -> actual egress -> first up/down bytes -> close); collector
+/// aggregation agrees with the local authoritative trace; no fabricated RTT/loss data
 #[tokio::test]
 async fn trace_stream_full_lifecycle_explains_fallback() {
     let collector = Arc::new(Mutex::new(FlowCollector::new(
-        CollectorConfig::new(64, 8, 64, 3_600_000, 1, true).expect("合法配置"),
+        CollectorConfig::new(64, 8, 64, 3_600_000, 1, true).expect("valid config"),
     )));
     let outbound = Arc::new(ScriptedStream {
         fail_hosts: vec!["9.9.9.9"],
@@ -830,13 +859,13 @@ async fn trace_stream_full_lifecycle_explains_fallback() {
         Arc::new(AtomicBool::new(false)),
     );
     let executor = SessionExecutor::new(Arc::new(catalog_ab()));
-    // 显式供因：规则事件只在计划携带决策原因时落点（无原因不造数）
+    // explicit reason supplied: rule events land only when the plan carries a decision reason (no reason, no fabrication)
     let decision = RouteDecision {
         reason: Some("rule match: direct".to_string()),
         ..RouteDecision::direct("A".to_string())
     };
     let mut plan = RoutePlan::from_decision(&decision, GenerationRef::new("gen-1").unwrap())
-        .expect("合法计划");
+        .expect("valid plan");
 
     let mut tracer = tracer_for(Some(collector.clone()), "flow-tcp-1", FlowOrigin::Stream);
 
@@ -850,38 +879,52 @@ async fn trace_stream_full_lifecycle_explains_fallback() {
         Some(&mut tracer),
     )
     .await
-    .expect("A 失败 B 成功应建立成功");
+    .expect("A fails, B succeeds establishes successfully");
     assert_eq!(report.client_to_egress, 4);
-    assert!(report.first_up_ms.is_some(), "首字节上行实测");
-    assert!(report.first_down_ms.is_some(), "首字节下行实测");
+    assert!(report.first_up_ms.is_some(), "first uplink byte measured");
+    assert!(
+        report.first_down_ms.is_some(),
+        "first downlink byte measured"
+    );
 
     let trace = tracer.into_trace();
-    trace.validate().expect("序列连续且终态闭合");
+    trace
+        .validate()
+        .expect("continuous sequence and closed terminal state");
 
-    // 逐段齐全：接管→规则→计划→尝试×2→出口→首字节上/下行→关闭
+    // all segments present: takeover -> rule -> plan -> 2 attempts -> egress -> first up/down bytes -> close
     let codes: Vec<&str> = trace.events.iter().map(|e| e.code).collect();
     assert_eq!(codes.first(), Some(&CODE_TRACE_TAKEOVER));
-    assert!(codes.contains(&CODE_TRACE_RULE), "规则命中入轨");
-    assert!(codes.contains(&CODE_TRACE_PLAN), "计划形成入轨");
+    assert!(
+        codes.contains(&CODE_TRACE_RULE),
+        "rule hit recorded in trace"
+    );
+    assert!(
+        codes.contains(&CODE_TRACE_PLAN),
+        "plan formation recorded in trace"
+    );
     let attempts: Vec<_> = trace
         .events
         .iter()
         .filter(|e| e.stage == TraceStage::Attempt)
         .collect();
-    assert_eq!(attempts.len(), 2, "A 失败 B 成功逐条入轨");
+    assert_eq!(attempts.len(), 2, "A fails B succeeds recorded one by one");
     for (i, event) in attempts.iter().enumerate() {
         assert_eq!(
             event.attempt,
             Some(AttemptId(i as u32)),
-            "尝试事件必须携带 attempt_id"
+            "attempt events must carry attempt_id"
         );
     }
-    assert!(codes.contains(&CODE_EGRESS_ESTABLISHED), "实际出口入轨");
+    assert!(
+        codes.contains(&CODE_EGRESS_ESTABLISHED),
+        "actual egress recorded in trace"
+    );
     assert!(codes.contains(&CODE_TRANSFER_FIRST_UP));
     assert!(codes.contains(&CODE_TRANSFER_FIRST_DOWN));
     assert_eq!(codes.last(), Some(&CODE_STREAM_CLOSED));
 
-    // 证据不混淆：规则/计划 = 预测；内核落点 = 观测；绝无 Unknown
+    // evidence not conflated: rule/plan = predicted; kernel landings = observed; never Unknown
     for event in &trace.events {
         match event.stage {
             TraceStage::Rule | TraceStage::Plan => {
@@ -892,11 +935,11 @@ async fn trace_stream_full_lifecycle_explains_fallback() {
             }
             _ => assert_eq!(event.evidence, EvidenceKind::Observed),
         }
-        // 缺少测量证据不造数：无 RTT/丢包字样
+        // no fabrication without measurement evidence: no RTT/loss markers
         assert!(!event.code.contains("rtt") && !event.code.contains("loss"));
     }
-    // 内核供钟单调不减，墙钟与单调成对推进
-    let first = trace.events.first().expect("首事件存在");
+    // kernel clock monotonic non-decreasing; wall and monotonic clocks advance in pairs
+    let first = trace.events.first().expect("first event exists");
     let mut last_mono = first.monotonic_ms;
     for event in &trace.events {
         assert!(event.monotonic_ms >= last_mono);
@@ -904,14 +947,18 @@ async fn trace_stream_full_lifecycle_explains_fallback() {
         last_mono = event.monotonic_ms;
     }
 
-    // 采集器汇聚同一流：flow id 一致、事件数一致（首流必入选）
+    // collector aggregates the same flow: same flow id, same event count (first flow is always selected)
     let drained = collector.lock().unwrap().drain_closed(4);
-    assert_eq!(drained.len(), 1, "首流必被采集器收录");
+    assert_eq!(
+        drained.len(),
+        1,
+        "first flow must be admitted by the collector"
+    );
     assert_eq!(drained[0].flow.as_str(), "flow-tcp-1");
     assert_eq!(
         drained[0].events.len(),
         trace.events.len(),
-        "汇聚轨迹与本地权威轨迹事件一致"
+        "aggregated trace events match the local authoritative trace"
     );
     assert_eq!(
         drained[0].events.last().map(|e| e.code),
@@ -919,8 +966,8 @@ async fn trace_stream_full_lifecycle_explains_fallback() {
     );
 }
 
-/// ⑨ 建立失败轨迹：终态码与拒绝回复同源（最近一次出口稳定码），
-/// 尝试逐条入轨，无出口建立/传输事件
+/// ⑨ establishment-failure trace: terminal code shares its source with the rejection reply (latest egress stable code),
+/// attempts recorded one by one; no egress establishment/transfer events
 #[tokio::test]
 async fn trace_stream_rejection_carries_egress_code() {
     let outbound = Arc::new(ScriptedStream {
@@ -954,26 +1001,31 @@ async fn trace_stream_rejection_carries_egress_code() {
     );
 
     let trace = tracer.into_trace();
-    trace.validate().expect("拒绝路径同样完整闭合");
+    trace
+        .validate()
+        .expect("rejection path is also fully closed");
     let attempts: Vec<_> = trace
         .events
         .iter()
         .filter(|e| e.stage == TraceStage::Attempt)
         .collect();
-    assert_eq!(attempts.len(), 2, "两次失败尝试逐条入轨");
+    assert_eq!(attempts.len(), 2, "two failed attempts recorded one by one");
     let codes: Vec<&str> = trace.events.iter().map(|e| e.code).collect();
     assert!(
         !codes.contains(&CODE_EGRESS_ESTABLISHED) && !codes.contains(&CODE_TRANSFER_FIRST_UP),
-        "失败轨迹无出口建立/传输事件"
+        "failed trace has no egress establishment/transfer events"
     );
-    let close = trace.events.last().expect("终态存在");
+    let close = trace.events.last().expect("terminal event exists");
     assert_eq!(close.stage, TraceStage::Close);
-    assert_eq!(close.code, CODE_OPEN_TIMEOUT, "轨迹终态码与拒绝回复同源");
+    assert_eq!(
+        close.code, CODE_OPEN_TIMEOUT,
+        "trace terminal code shares source with rejection reply"
+    );
 }
 
-/// ⑩ UDP 关联轨迹：起止语义为 association 侧——出口事件 = 映射建立
-/// （TCP 出口码不出现），控制链关闭 → association.reclaimed 终态；
-/// 首报文上/下行入轨
+/// ⑩ UDP association trace: start/end semantics on the association side - egress event = mapping creation
+/// (no TCP egress code); control link close -> association.reclaimed terminal state;
+/// first datagram up/down recorded in trace
 #[tokio::test]
 async fn trace_association_mapped_and_reclaimed() {
     let control = ControlLink::new();
@@ -990,8 +1042,8 @@ async fn trace_association_mapped_and_reclaimed() {
     let outbound = Arc::new(ScriptedDatagram {
         fail: false,
         opens: AtomicU32::new(0),
-        // 数据报先于控制链关闭入队（脚本逐弹出队）——两条数据报文
-        // 必然先于回收被处理，回收经出口读侧观察到控制链已关闭
+        // datagrams are queued before control link close (script pops in order) - both datagrams
+        // are necessarily processed before reclamation, which is observed on the egress read side
         egress_script: vec![
             DgramAction::Packet(EndpointRef::new("8.8.8.8", 53), Bytes::from_static(b"back")),
             DgramAction::CloseAndEof(control.clone()),
@@ -1025,45 +1077,45 @@ async fn trace_association_mapped_and_reclaimed() {
         Some(&mut tracer),
     )
     .await
-    .expect("关联会话应建立并回收");
+    .expect("association session should establish and be reclaimed");
     assert_eq!(report.client_to_egress, 1);
     assert!(report.reclaimed_by_control);
 
     let trace = tracer.into_trace();
-    trace.validate().expect("关联轨迹完整闭合");
+    trace.validate().expect("association trace fully closed");
     assert_eq!(
         trace.origin,
         FlowOrigin::Association,
-        "起止语义在类型上分侧"
+        "start/end semantics separated by type"
     );
     let codes: Vec<&str> = trace.events.iter().map(|e| e.code).collect();
     assert!(
         codes.contains(&CODE_ASSOCIATION_MAPPED),
-        "映射建立为关联出口事件"
+        "mapping creation is the association egress event"
     );
     assert!(
         !codes.contains(&CODE_EGRESS_ESTABLISHED),
-        "TCP 出口码不进关联轨迹"
+        "TCP egress code stays out of association trace"
     );
     assert!(codes.contains(&CODE_TRANSFER_FIRST_UP));
     assert!(codes.contains(&CODE_TRANSFER_FIRST_DOWN));
     assert_eq!(
         codes.last(),
         Some(&CODE_ASSOCIATION_RECLAIMED),
-        "控制链关闭 → 回收终态"
+        "control link close -> reclaimed terminal state"
     );
 }
 
-/// ⑪ 采样剔除不伤本地权威轨迹：第二流被确定性采样剔除后，其本地轨迹
-/// 仍完整（逐会话契约），采集器只留首流、剔除显式计数
+/// ⑪ sampling-out does not harm the local authoritative trace: after the second flow is deterministically sampled out, its local trace
+/// remains complete (per-session contract); collector keeps only the first flow and counts the exclusion explicitly
 #[tokio::test]
 async fn trace_local_authority_survives_sampling_out() {
     let collector = Arc::new(Mutex::new(FlowCollector::new(
-        CollectorConfig::new(64, 8, 64, 3_600_000, 2, true).expect("合法配置"),
+        CollectorConfig::new(64, 8, 64, 3_600_000, 2, true).expect("valid config"),
     )));
     let executor = SessionExecutor::new(Arc::new(catalog_ab()));
 
-    // 第一流：确定性采样入选（第 1 条新流）
+    // first flow: deterministically sampled in (first new flow)
     let outbound_a = Arc::new(ScriptedStream {
         fail_hosts: vec![],
         opens: AtomicU32::new(0),
@@ -1087,9 +1139,9 @@ async fn trace_local_authority_survives_sampling_out() {
         Some(&mut tracer_a),
     )
     .await
-    .expect("第一流应成功");
+    .expect("first flow should succeed");
 
-    // 第二流：确定性采样剔除（第 2 条新流：(2-1)%2 != 0）
+    // second flow: deterministically sampled out (second new flow: (2-1)%2 != 0)
     let outbound_b = Arc::new(ScriptedStream {
         fail_hosts: vec![],
         opens: AtomicU32::new(0),
@@ -1113,11 +1165,13 @@ async fn trace_local_authority_survives_sampling_out() {
         Some(&mut tracer_b),
     )
     .await
-    .expect("第二流应成功");
+    .expect("second flow should succeed");
 
-    // 本地权威轨迹不受采样影响：仍完整且终态闭合
+    // local authoritative trace unaffected by sampling: still complete and closed
     let trace_b = tracer_b.into_trace();
-    trace_b.validate().expect("被剔除流本地轨迹仍完整闭合");
+    trace_b
+        .validate()
+        .expect("sampled-out flow local trace still fully closed");
     assert_eq!(trace_b.flow.as_str(), "flow-tcp-b");
     assert_eq!(
         trace_b.events.first().map(|e| e.code),
@@ -1128,9 +1182,13 @@ async fn trace_local_authority_survives_sampling_out() {
         Some(CODE_STREAM_CLOSED)
     );
 
-    // 采集器只留首流；剔除显式计数
+    // collector keeps only the first flow; exclusion explicitly counted
     let drained = collector.lock().unwrap().drain_closed(8);
-    assert_eq!(drained.len(), 1, "采样剔除流不进采集器");
+    assert_eq!(
+        drained.len(),
+        1,
+        "sampled-out flow not admitted by collector"
+    );
     assert_eq!(drained[0].flow.as_str(), "flow-tcp-a");
     assert_eq!(collector.lock().unwrap().stats().traces_sampled_out, 1);
 }

@@ -1,6 +1,7 @@
-//! 流/计划/会话契约验收（RIL-006）：现有 RouteDecision 到 RoutePlan 的
-//! 单向兼容映射；规则结果与执行结果分离；一个流绑定明确代际；TCP/UDP
-//! 绑定分侧。
+//! Flow/plan/session contract acceptance (RIL-006): the one-way compatible
+//! mapping from the existing RouteDecision to RoutePlan; rule results kept
+//! separate from execution results; one flow pins an explicit generation;
+//! TCP/UDP bindings are type-separated.
 
 use rillane_core::{
     ExecutionOutcome, FlowAssociation, GenerationRef, HopType, MetadataOrigin, ObjectRef,
@@ -8,12 +9,13 @@ use rillane_core::{
 };
 
 fn generation() -> GenerationRef {
-    GenerationRef::new("c".repeat(64)).expect("非空代际身份")
+    GenerationRef::new("c".repeat(64)).expect("non-empty generation identity")
 }
 
 #[test]
 fn plan_is_derived_from_decision_without_second_router() {
-    // 单向兼容映射：同一 decision 多次派生得到等价计划（无旁路决策入口）
+    // One-way compatible mapping: deriving multiple plans from the same
+    // decision yields equivalent plans (no side-door decision entry point)
     let decision = RouteDecision::through_group(
         "auto".to_string(),
         "hk-1".to_string(),
@@ -39,10 +41,11 @@ fn plan_is_derived_from_decision_without_second_router() {
         ) => {
             assert_eq!((g1, s1, i1), (g2, s2, i2));
         }
-        other => panic!("两侧都应为 ThroughGroup，实际 {other:?}"),
+        other => panic!("both sides should be ThroughGroup, got {other:?}"),
     }
 
-    // 计划只能由 decision 派生——最终节点语义与 decision 一致
+    // A plan can only be derived from a decision — final-node semantics match
+    // the decision
     assert_eq!(decision.final_node(), "hk-1");
 }
 
@@ -69,7 +72,7 @@ fn chain_decision_maps_to_plan_with_hop_semantics() {
             assert_eq!(hops.last().unwrap().node, decision.final_node());
             assert!(matches!(hops[2].hop_type, HopType::Egress));
         }
-        other => panic!("应为 Chain，实际 {other:?}"),
+        other => panic!("expected Chain, got {other:?}"),
     }
 }
 
@@ -79,7 +82,7 @@ fn execution_result_never_rewrites_rule_result() {
         RoutePlan::from_decision(&RouteDecision::direct("node-x".to_string()), generation())
             .unwrap();
 
-    // 反复失败/成功切换：规则快照始终不变
+    // Repeated failure/success toggling: the rule snapshot stays unchanged
     for attempt in 0..3 {
         plan.record_failed("dial", format!("attempt {attempt} failed"));
         assert!(matches!(plan.execution(), ExecutionOutcome::Failed { .. }));
@@ -123,7 +126,8 @@ fn flow_pins_generation_and_metadata_carries_origin() {
     let pin = SessionPin::for_plan(&plan, "egress-1")
         .with_source_object(ObjectRef::new("provider-a", "node-7f3a"));
 
-    // 三种绑定形态都可携带同一钉（一个流绑定明确代际）
+    // All three binding shapes can carry the same pin (a flow binds an
+    // explicit generation)
     let associations = [
         FlowAssociation::Stream { pin: pin.clone() },
         FlowAssociation::Datagram {
@@ -136,7 +140,8 @@ fn flow_pins_generation_and_metadata_carries_origin() {
         assert_eq!(association.pin().egress(), "egress-1");
     }
 
-    // 元数据来源与缺失状态在计划侧显式可查
+    // Metadata provenance and missing state are explicitly queryable on the
+    // plan side
     let process = plan.annotations().get("process_name").unwrap();
     assert_eq!(process.origin().map(|o| o.as_str()), Some("platform"));
     let asn = plan.annotations().get("asn").unwrap();
@@ -162,7 +167,7 @@ fn tcp_and_udp_associations_are_distinct_kinds() {
         pin,
         mapping_key: "k".to_string(),
     };
-    // 类型层面强制分侧：字节流无 mapping_key
+    // Type-level separation: byte streams have no mapping_key
     assert!(matches!(tcp, FlowAssociation::Stream { .. }));
     assert!(matches!(udp, FlowAssociation::Datagram { .. }));
 }

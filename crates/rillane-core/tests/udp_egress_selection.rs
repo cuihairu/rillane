@@ -1,7 +1,7 @@
-//! P0-3 出站 UDP 载荷选路（udp-relay-path.md §3.4/§3.5）。
-//! 覆盖：RoutingUdpConnector 按粘滞决策的最终节点选载体；wg 场景错误
-//! 关键词（MTU 超限→Timeout 保映射 / allowed_ips→Route 拆映射）的
-//! classify_failure 分类经由 send 路径全链路生效。
+//! P0-3 outbound UDP payload routing (udp-relay-path.md §3.4/§3.5).
+//! Covers: RoutingUdpConnector selects the carrier by the sticky decision's final node; wg error
+//! keywords (MTU exceeded -> Timeout keeps mapping / allowed_ips -> Route revokes mapping) drive
+//! classify_failure end to end through the send path.
 
 use bytes::Bytes;
 use rillane_core::udp::{
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-// ---------- 测试基础设施 ----------
+// ---------- test infrastructure ----------
 
 struct MockRouter {
     calls: AtomicUsize,
@@ -42,7 +42,7 @@ impl MockRouter {
 impl rillane_core::FlowRouter for MockRouter {
     async fn route(&self, _ctx: FlowContext) -> anyhow::Result<RouteDecision> {
         if self.fail.load(Ordering::SeqCst) {
-            anyhow::bail!("route 不可用");
+            anyhow::bail!("route unavailable");
         }
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(RouteDecision {
@@ -81,12 +81,15 @@ async fn make_table(node: &str) -> (Arc<UdpSessionTable>, Arc<MockRouter>) {
 async fn wait_until(mut cond: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while !cond() {
-        assert!(tokio::time::Instant::now() < deadline, "wait_until 超时");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wait_until timed out"
+        );
         sleep(Duration::from_millis(10)).await;
     }
 }
 
-/// 可编程出站连接器：关联即返回预置的 MockUdpRelay（hits 记录节点命中）
+/// programmable egress connector: associate returns a preset MockUdpRelay (hits records node selection)
 struct StubConnector {
     relay: Arc<MockUdpRelay>,
     hits: AtomicUsize,
@@ -153,10 +156,10 @@ async fn routing_connector_selects_connector_by_decision_node() {
     assert_eq!(
         ca.hits.load(Ordering::SeqCst),
         1,
-        "node-a 决策应命中连接器 a"
+        "node-a decision should hit connector a"
     );
     assert_eq!(cb.hits.load(Ordering::SeqCst), 0);
-    // 决策选出的 relay 可直接发送（Arc<dyn UdpRelay> 与表侧共享所有权）
+    // the selected relay can send directly (Arc<dyn UdpRelay> shares ownership with the table)
     relay_a
         .send_to(&udp_target("a.test", 1), b"hi")
         .await
@@ -169,25 +172,25 @@ async fn routing_connector_selects_connector_by_decision_node() {
     assert_eq!(
         ca.hits.load(Ordering::SeqCst),
         1,
-        "node-b 决策不应再碰连接器 a"
+        "node-b decision should not touch connector a again"
     );
     assert_eq!(cb.hits.load(Ordering::SeqCst), 1);
 
-    // 未注册节点：错误信息点名（能力表扫描的正常兜底）
+    // unregistered node: the error names it (normal fallback of capability scanning)
     let err = match routing
         .associate(flow_ctx("x.test", 1), &decision_to("node-x"))
         .await
     {
         Err(e) => e,
-        Ok(_) => panic!("未注册节点应关联失败"),
+        Ok(_) => panic!("unregistered node should fail association"),
     };
     assert!(
         format!("{err:#}").contains("node-x"),
-        "错误应包含节点名: {err:#}"
+        "error should name the node: {err:#}"
     );
 }
 
-// ---------- wg 场景错误分类（§3.5 × §3.6）----------
+// ---------- wg error classification (§3.5 x §3.6)----------
 
 #[tokio::test]
 async fn wg_mtu_error_classified_timeout_keeps_mapping() {
@@ -197,7 +200,7 @@ async fn wg_mtu_error_classified_timeout_keeps_mapping() {
     let sref = table.resolve(&key, &t).await.unwrap();
     let (r, _x) = MockUdpRelay::new(t.clone());
     r.fail_with(Some(
-        "wireguard MTU 超限: 1501 字节 > 上限 1420（超出部分按 R8 丢弃）".into(),
+        "wireguard MTU exceeded: 1501 bytes > limit 1420 (excess dropped per R8)".into(),
     ));
     sref.bind_mapping(&t, r).await.unwrap();
 
@@ -213,9 +216,12 @@ async fn wg_mtu_error_classified_timeout_keeps_mapping() {
     sleep(Duration::from_millis(50)).await;
     assert!(
         sref.has_mapping(&t),
-        "MTU 超限归 Timeout：映射保留待空闲回收"
+        "MTU overflow classifies as Timeout: mapping kept for idle reclamation"
     );
-    assert!(sref.decision().is_some(), "MTU 超限不应失效粘滞决策");
+    assert!(
+        sref.decision().is_some(),
+        "MTU overflow should not invalidate the sticky decision"
+    );
     assert_eq!(table.snapshot().dropped.get("send_failed"), Some(&3));
 }
 
@@ -228,7 +234,7 @@ async fn wg_allowed_ips_error_classified_route_revokes_mapping() {
     assert_eq!(router.calls(), 1);
     let (r, _x) = MockUdpRelay::new(t.clone());
     r.fail_with(Some(
-        "路由不可达: 目标 203.0.113.9:53 不在 wireguard allowed_ips 网段内".into(),
+        "route unreachable: target 203.0.113.9:53 not in wireguard allowed_ips subnet".into(),
     ));
     sref.bind_mapping(&t, r).await.unwrap();
     assert!(sref.decision().is_some());
@@ -243,15 +249,19 @@ async fn wg_allowed_ips_error_classified_route_revokes_mapping() {
     wait_until(|| !sref.has_mapping(&t)).await;
     assert!(
         sref.decision().is_none(),
-        "allowed_ips 不含目标应清除决策触发重路由"
+        "allowed_ips not covering the target should clear the decision and trigger rerouting"
     );
     wait_until(|| sref.ledger().status() == SessionStatus::Failed).await;
 
-    // 下一包重路由（决策重建）；映射缺席 → 本包 Miss 由上层重新关联
+    // next packet reroutes (decision rebuilt); no mapping -> this packet Misses and upper layer re-associates
     assert_eq!(
         table.forward_up(&key, &t, Bytes::from_static(b"x")).await,
         rillane_core::udp::UpResult::Miss
     );
     let _ = table.resolve(&key, &t).await.unwrap();
-    assert_eq!(router.calls(), 2, "决策清除后应重新路由");
+    assert_eq!(
+        router.calls(),
+        2,
+        "cleared decision should trigger rerouting"
+    );
 }

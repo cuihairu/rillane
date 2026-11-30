@@ -1,5 +1,7 @@
-//! RIL-143 有界域名嗅探策略契约验收：network.sniff 块 serde 往返 /
-//! 构建期校验门（scope 空端口、双界越界点名拒绝）/ 缺席零差异。
+//! RIL-143 bounded domain sniffing policy contract acceptance: the
+//! network.sniff block serde round-trip / build-time validation gate (scope with
+//! no ports, dual bound violations named and rejected) / absence means zero
+//! difference.
 
 use rillane_config::{
     NetworkBlockConfig, NetworkBlockMode, RillaneConfig, SniffMode, SniffPolicy,
@@ -23,116 +25,136 @@ routing:
   rules: []
 "#;
 
-/// 块缺席（network 不在场）= 整块关；策略缺省按需 + 既有双界（零差异口径）
+/// Block absent (network not present) = whole feature off; policy defaults to
+/// on-demand with the existing dual bounds (zero-diff stance).
 #[test]
 fn absent_network_block_yields_default_on_demand_policy() {
-    let cfg = RillaneConfig::from_str(BASE_YAML, None).expect("解析");
-    assert!(cfg.network.is_none(), "块缺席即 None");
+    let cfg = RillaneConfig::from_str(BASE_YAML, None).expect("parse");
+    assert!(cfg.network.is_none(), "absent block means None");
     let p = SniffPolicy::default();
     assert_eq!(p.mode, SniffMode::OnDemand);
-    assert!(p.applies(true, 443), "缺省按需 = 既有 TUN 嗅探行为");
+    assert!(
+        p.applies(true, 443),
+        "default on-demand = existing TUN sniffing behavior"
+    );
 }
 
-/// network 块在场但 sniff 缺席 = 按需缺省；显式 scope 声明 serde 往返保形
+/// network block present but sniff absent = on-demand default; explicit scope
+/// declaration serde round-trips faithfully.
 #[test]
 fn network_block_sniff_roundtrip() {
     let yaml = format!(
         "{BASE_YAML}\nnetwork:\n  mode: tun\n  sniff:\n    mode: scope\n    ports: [443, 8443]\n    max_bytes: 4096\n    timeout_ms: 200\n"
     );
-    let cfg = RillaneConfig::from_str(&yaml, None).expect("解析");
+    let cfg = RillaneConfig::from_str(&yaml, None).expect("parse");
     let sniff = cfg
         .network
         .as_ref()
         .and_then(|n| n.sniff.as_ref())
-        .expect("策略在场");
+        .expect("policy present");
     assert_eq!(sniff.mode, SniffMode::Scope);
     assert_eq!(sniff.ports, vec![443, 8443]);
     assert_eq!(sniff.max_bytes, 4096);
     assert_eq!(sniff.timeout_ms, 200);
     assert!(sniff.validate().is_ok());
     assert!(sniff.applies(true, 8443));
-    assert!(!sniff.applies(true, 80), "未声明端口不嗅探");
+    assert!(!sniff.applies(true, 80), "undeclared ports are not sniffed");
 
-    // sniff 缺席 → None（消费侧 unwrap_or_default = 按需零差异）
+    // sniff absent -> None (consumer unwrap_or_default = on-demand zero diff)
     let bare_yaml = format!("{BASE_YAML}\nnetwork:\n  mode: tun\n");
-    let bare = RillaneConfig::from_str(&bare_yaml, None).expect("解析");
+    let bare = RillaneConfig::from_str(&bare_yaml, None).expect("parse");
     assert!(bare
         .network
         .as_ref()
         .and_then(|n| n.sniff.as_ref())
         .is_none());
 
-    // 序列化保形：mode snake_case
-    let json = serde_json::to_string(sniff).expect("可序列化");
+    // serialization keeps shape: mode is snake_case
+    let json = serde_json::to_string(sniff).expect("serializable");
     assert!(
         json.contains("\"mode\":\"scope\""),
-        "模式名 snake_case: {json}"
+        "mode name is snake_case: {json}"
     );
 }
 
-/// 校验门（装配前）：scope 空端口具名拒绝——覆盖目标需显式配置
+/// Validation gate (before assembly): scope with no ports is named and
+/// rejected -- coverage targets must be configured explicitly.
 #[test]
 fn validate_refuses_scope_without_ports() {
     let mut cfg = RillaneConfig::from_str(&format!("{BASE_YAML}\nnetwork:\n  mode: tun\n"), None)
-        .expect("解析");
-    let network = cfg.network.as_mut().expect("块在场");
+        .expect("parse");
+    let network = cfg.network.as_mut().expect("block present");
     network.sniff = Some(SniffPolicy {
         mode: SniffMode::Scope,
         ..SniffPolicy::default()
     });
-    let err = network.validate().expect_err("scope 空端口须拒绝");
-    assert!(err.to_string().contains("ports"), "点名 ports: {err}");
+    let err = network
+        .validate()
+        .expect_err("scope with no ports must be rejected");
+    assert!(err.to_string().contains("ports"), "names ports: {err}");
 }
 
-/// 校验门：双界越界（0 与超硬上限）具名拒绝
+/// Validation gate: dual bound violations (0 and above the hard cap) are named
+/// and rejected.
 #[test]
 fn validate_refuses_unbounded_limits() {
     let mut cfg = RillaneConfig::from_str(&format!("{BASE_YAML}\nnetwork:\n  mode: tun\n"), None)
-        .expect("解析");
-    let network = cfg.network.as_mut().expect("块在场");
+        .expect("parse");
+    let network = cfg.network.as_mut().expect("block present");
 
     network.sniff = Some(SniffPolicy {
         max_bytes: 0,
         ..SniffPolicy::default()
     });
-    let err = network.validate().expect_err("0 字节界须拒绝");
+    let err = network
+        .validate()
+        .expect_err("0-byte bound must be rejected");
     assert!(
         err.to_string().contains("max_bytes"),
-        "点名 max_bytes: {err}"
+        "names max_bytes: {err}"
     );
 
     network.sniff = Some(SniffPolicy {
         max_bytes: SNIFF_MAX_BYTES_CAP + 1,
         ..SniffPolicy::default()
     });
-    assert!(network.validate().is_err(), "越字节硬上限须拒绝");
+    assert!(
+        network.validate().is_err(),
+        "above the byte hard cap must be rejected"
+    );
 
     network.sniff = Some(SniffPolicy {
         timeout_ms: 0,
         ..SniffPolicy::default()
     });
-    let err = network.validate().expect_err("0 时间界须拒绝");
+    let err = network
+        .validate()
+        .expect_err("0-time bound must be rejected");
     assert!(
         err.to_string().contains("timeout_ms"),
-        "点名 timeout_ms: {err}"
+        "names timeout_ms: {err}"
     );
 
     network.sniff = Some(SniffPolicy {
         timeout_ms: SNIFF_TIMEOUT_MS_CAP + 1,
         ..SniffPolicy::default()
     });
-    assert!(network.validate().is_err(), "越时间硬上限须拒绝");
+    assert!(
+        network.validate().is_err(),
+        "above the time hard cap must be rejected"
+    );
 
-    // 双界上限本身合法（有界但可配到顶）
+    // The dual hard caps themselves are valid (bounded but configurable to the top)
     network.sniff = Some(SniffPolicy {
         max_bytes: SNIFF_MAX_BYTES_CAP,
         timeout_ms: SNIFF_TIMEOUT_MS_CAP,
         ..SniffPolicy::default()
     });
-    assert!(network.validate().is_ok(), "硬上限内合法");
+    assert!(network.validate().is_ok(), "within hard caps is valid");
 }
 
-/// off 模式忽略端口表（校验不拒绝——多余声明无害）
+/// off mode ignores the port list (validation does not reject -- extra
+/// declarations are harmless).
 #[test]
 fn off_mode_tolerates_declared_ports() {
     let network = NetworkBlockConfig {
@@ -149,5 +171,5 @@ fn off_mode_tolerates_declared_ports() {
         transparent: None,
     };
     assert!(network.validate().is_ok());
-    assert!(!network.sniff.as_ref().expect("在场").applies(true, 443));
+    assert!(!network.sniff.as_ref().expect("present").applies(true, 443));
 }

@@ -1,11 +1,14 @@
-//! 诊断事件契约（RIL-083）：trace/event/collector 三面是 RIL-051 schema
-//! 的线格式（RIL-150 抽取共享发射器——控制面 /trace/* 与 FFI 查询同源）。
-//! `contracts/schema_v1/trace_face_v1.json` 以 **exact 面**（键集恰等）
-//! 钉死：加键减键都要求显式过门（README 的 schema_v2 目录事务），不静默
-//! 扩散到移动端 / 脚本消费者。
+//! Diagnostic event contract (RIL-083): the three trace/event/collector faces
+//! are the wire format of the RIL-051 schema (RIL-150 extracts the shared
+//! emitter — control-plane /trace/* and FFI queries share one source).
+//! `contracts/schema_v1/trace_face_v1.json` pins them as **exact faces**
+//! (key sets exactly equal): adding or removing a key requires an explicit
+//! gate (the README's schema_v2 directory transaction); it must not silently
+//! spread to mobile/script consumers.
 //!
-//! trace_json.rs 内联测试钉字段值样本；本门钉**键集恰等**——补上「加键
-//! 也算漂移」的半边（冻结形 = 字段集冻结，不是字段超集冻结）。
+//! trace_json.rs inline tests pin sample field values; this gate pins
+//! **exact key-set equality** — covering the "extra key is also drift" half
+//! (frozen shape = field set frozen, not field superset frozen).
 
 use rillane_core::collector::CollectorStats;
 use rillane_core::outbound::EvidenceKind;
@@ -23,18 +26,20 @@ fn repo_root(rel: &str) -> std::path::PathBuf {
 fn load_face() -> Value {
     let path = repo_root("contracts/schema_v1/trace_face_v1.json");
     let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("无法读取 trace 面 {}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("trace 面 JSON 解析失败: {e}"))
+        .unwrap_or_else(|e| panic!("cannot read trace face {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("trace face JSON parse failed: {e}"))
 }
 
 fn face_of<'a>(face: &'a Value, id: &str) -> &'a Value {
     face["faces"]
         .get(id)
-        .unwrap_or_else(|| panic!("trace 面文件缺 {id} 登记"))
+        .unwrap_or_else(|| panic!("trace face file missing registration for {id}"))
 }
 
-/// serde_json 值类型词表 → 实测判定；`T|null` 复合声明任一命中即可
-/// （attempt 仅 Attempt 事件携带——缺席面 null、在场面 number）。
+/// serde_json value-type vocabulary → match against the actual value; a
+/// compound `T|null` declaration matches if any branch matches
+/// (attempt is carried only by Attempt events — null when absent, number
+/// when present).
 fn type_matches(actual: &Value, declared: &str) -> bool {
     match declared {
         "object" => actual.is_object(),
@@ -46,37 +51,40 @@ fn type_matches(actual: &Value, declared: &str) -> bool {
         compound if compound.contains('|') => {
             compound.split('|').any(|t| type_matches(actual, t.trim()))
         }
-        other => panic!("trace 面类型词表外声明「{other}」（face 文件自身写错）"),
+        other => panic!("declaration outside trace face type vocabulary: \"{other}\" (face file itself is wrong)"),
     }
 }
 
-/// exact 面：实际键集恰等于声明键集，且每个声明键类型相符。
-/// 加键 = 漂移（冻结形变更须过门）；减键 = 破坏兼容。
+/// Exact face: actual key set equals the declared key set, and each declared
+/// key's type matches. Extra key = drift (frozen-shape change requires a
+/// gate); missing key = compatibility break.
 fn assert_exact_face(actual: &Value, face: &Value, face_id: &str) {
     let declared = face["keys"]
         .as_object()
-        .unwrap_or_else(|| panic!("面 {face_id} 缺 keys 对象"));
+        .unwrap_or_else(|| panic!("face {face_id} missing keys object"));
     let obj = actual
         .as_object()
-        .unwrap_or_else(|| panic!("面 {face_id}：实际投影不是对象"));
+        .unwrap_or_else(|| panic!("face {face_id}: actual projection is not an object"));
     let declared_keys: BTreeSet<&str> = declared.keys().map(String::as_str).collect();
     let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
     let missing: Vec<&str> = declared_keys.difference(&actual_keys).copied().collect();
     let extra: Vec<&str> = actual_keys.difference(&declared_keys).copied().collect();
     assert!(
         missing.is_empty(),
-        "trace 面漂移 @ {face_id}：缺键 {missing:?}（减键=破坏兼容，须过 schema_v2 事务）"
+        "trace face drift @ {face_id}: missing keys {missing:?} (removing keys breaks compatibility; requires a schema_v2 transaction)"
     );
     assert!(
         extra.is_empty(),
-        "trace 面漂移 @ {face_id}：多键 {extra:?}（加键=冻结形变更，须更新 face 并具名理由）"
+        "trace face drift @ {face_id}: extra keys {extra:?} (adding keys changes the frozen shape; update the face with a named reason)"
     );
     for (k, declared) in declared {
-        let declared = declared.as_str().expect("类型声明是字符串");
+        let declared = declared
+            .as_str()
+            .expect("type declaration must be a string");
         let v = &obj[k];
         assert!(
             type_matches(v, declared),
-            "trace 面漂移 @ {face_id}.{k}：类型漂移，声明 {declared}，实际 {v}"
+            "trace face drift @ {face_id}.{k}: type drift, declared {declared}, actual {v}"
         );
     }
 }
@@ -136,10 +144,12 @@ fn trace_faces_are_exactly_frozen() {
     );
 }
 
-/// 对账器自证：face 漏登记一个真实存在的键 → 本门以「多键」点名失败
-/// （face 落后于实际面 = 漂移被放行，同门可查——登记面与实现面互为镜像）。
+/// Comparator self-proof: if the face omits a key that actually exists → this
+/// gate fails naming the "extra keys" (face lagging reality = drift gets
+/// waved through; the same gate can check it — the registered face and the
+/// implemented face are mirrors of each other).
 #[test]
-#[should_panic(expected = "trace 面漂移 @ collector_stats：多键 [\"active_traces\"]")]
+#[should_panic(expected = "trace face drift @ collector_stats: extra keys [\"active_traces\"]")]
 fn comparator_bites_on_face_lagging_reality() {
     let mut face = load_face();
     face["faces"]["collector_stats"]["keys"]
@@ -153,9 +163,10 @@ fn comparator_bites_on_face_lagging_reality() {
     );
 }
 
-/// 对账器自证（加键半边）：实际面多出的键必须点名。
+/// Comparator self-proof (extra-key half): an extra key in the actual face
+/// must be named.
 #[test]
-#[should_panic(expected = "trace 面漂移 @ collector_stats：多键 [\"phantom\"]")]
+#[should_panic(expected = "trace face drift @ collector_stats: extra keys [\"phantom\"]")]
 fn comparator_bites_on_extra_key() {
     let mut stats = serde_json::json!({"phantom": 1});
     let base = collector_stats_json(&CollectorStats::default());

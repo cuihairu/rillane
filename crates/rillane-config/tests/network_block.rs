@@ -1,6 +1,7 @@
-//! P1-3 network-route.md §7.1（R0 半边）：network 块 schema——存量零差异 /
-//! 往返 / deny 收口 / mode 三非法值 / CIDR 与 mtu 非法。转换半边见
-//! rillane-runtime `network_config.rs`。
+//! P1-3 network-route.md §7.1 (R0 half): the network block schema -- zero
+//! difference against existing configs / round-trip / deny closure / three
+//! illegal mode values / illegal CIDRs and mtu. The conversion half lives in
+//! rillane-runtime `network_config.rs`.
 
 use rillane_config::{
     NetworkBlockConfig, NetworkBlockMode, RillaneConfig, RoutingBlockConfig,
@@ -22,78 +23,83 @@ routing:
   rules: []
 "#;
 
-/// §1.5：存量配置无 network: → None，行为零差异；含块可解析且缺省值正确。
+/// §1.5: legacy configs without network: -> None, zero behavior difference;
+/// with a block it parses and defaults are correct.
 #[test]
 fn network_block_defaults_backward_compatible() {
-    let cfg: RillaneConfig = serde_yaml::from_str(BASE_YAML).expect("无 network 块应可解析");
-    assert_eq!(cfg.network, None, "存量配置 network 应为 None");
+    let cfg: RillaneConfig =
+        serde_yaml::from_str(BASE_YAML).expect("without network block it must parse");
+    assert_eq!(cfg.network, None, "legacy config network should be None");
 
     let yaml = format!(
         "{BASE_YAML}network:\n  tun:\n    name: rillane0\n  routing:\n    include:\n      - 203.0.113.0/24\n"
     );
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("含 network 块应可解析");
-    let network = cfg.network.expect("network 块应存在");
-    assert_eq!(network.mode, NetworkBlockMode::Tun, "mode 缺省 tun");
+    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("with network block it must parse");
+    let network = cfg.network.expect("network block should exist");
+    assert_eq!(network.mode, NetworkBlockMode::Tun, "mode defaults to tun");
     assert_eq!(
         network.egress_fwmark, None,
-        "egress_fwmark 缺省 None = 不打 mark 零差异"
+        "egress_fwmark defaults None = no mark, zero difference"
     );
-    let tun = network.tun.expect("tun 块应存在");
+    let tun = network.tun.expect("tun block should exist");
     assert_eq!(tun.name.as_deref(), Some("rillane0"));
-    assert_eq!(tun.mtu, 1500, "mtu 缺省 1500");
+    assert_eq!(tun.mtu, 1500, "mtu defaults to 1500");
     assert_eq!(
         tun.ipv4.as_deref(),
         Some("10.255.0.1/24"),
-        "ipv4 缺省同 §1.1 样例"
+        "ipv4 default matches the §1.1 sample"
     );
     assert_eq!(tun.ipv6, None);
     assert!(tun.dns_servers.is_empty());
-    let routing = network.routing.expect("routing 块应存在");
+    let routing = network.routing.expect("routing block should exist");
     assert_eq!(routing.include, ["203.0.113.0/24"]);
 
-    // 只建设备不设路由 = 合法（E4：纯抓包/测试场景）
+    // Device only, no routes = legal (E4: pure capture/test scenarios)
     let yaml = format!("{BASE_YAML}network:\n  tun:\n    mtu: 1400\n");
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("仅 tun 块应可解析");
+    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("tun-only block must parse");
     assert!(cfg.network.unwrap().routing.is_none());
 
-    // egress_fwmark 显式给值可解析（缺省 None 半边见上）
+    // Explicit egress_fwmark value parses (the None default half is above)
     let yaml = format!("{BASE_YAML}network:\n  egress_fwmark: 24165\n");
-    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("egress_fwmark 应可解析");
+    let cfg: RillaneConfig = serde_yaml::from_str(&yaml).expect("egress_fwmark must parse");
     assert_eq!(
-        cfg.network.expect("network 块").egress_fwmark,
+        cfg.network.expect("network block").egress_fwmark,
         Some(24165),
-        "egress_fwmark 应按值解析"
+        "egress_fwmark should parse by value"
     );
 }
 
-/// §1.5：块级 deny_unknown_fields——拼错子字段构建期即报（B2 定向收口）。
+/// §1.5: block-level deny_unknown_fields -- misspelled sub-fields fail at build
+/// time (targeted B2 closure).
 #[test]
 fn network_block_denies_unknown_fields() {
     let yaml = "mode: tun\nunknwon_field: 1\n";
-    let err = serde_yaml::from_str::<NetworkBlockConfig>(yaml).expect_err("未知字段应被 deny 拒绝");
+    let err =
+        serde_yaml::from_str::<NetworkBlockConfig>(yaml).expect_err("unknown field must be denied");
     assert!(
         err.to_string().contains("unknown field"),
-        "错误应点名未知字段：{err}"
+        "error must name the unknown field: {err}"
     );
 
     let yaml = "mode: tun\ntun:\n  nam: rillane0\n";
-    let err =
-        serde_yaml::from_str::<NetworkBlockConfig>(yaml).expect_err("tun 子块未知字段应被拒绝");
+    let err = serde_yaml::from_str::<NetworkBlockConfig>(yaml)
+        .expect_err("unknown tun sub-block field must be rejected");
     assert!(
         err.to_string().contains("unknown field"),
-        "错误应点名未知字段：{err}"
+        "error must name the unknown field: {err}"
     );
 
     let yaml = "mode: tun\nrouting:\n  inclde: []\n";
-    let err =
-        serde_yaml::from_str::<NetworkBlockConfig>(yaml).expect_err("routing 子块未知字段应被拒绝");
+    let err = serde_yaml::from_str::<NetworkBlockConfig>(yaml)
+        .expect_err("unknown routing sub-block field must be rejected");
     assert!(
         err.to_string().contains("unknown field"),
-        "错误应点名未知字段：{err}"
+        "error must name the unknown field: {err}"
     );
 }
 
-/// 含块配置 serde 往返等价（缺省字段往返后仍保留缺省值）。
+/// Serde round-trip equivalence for configs with the block (default fields retain
+/// their default values after round-trip).
 #[test]
 fn network_block_serde_roundtrip() {
     let cfg = NetworkBlockConfig {
@@ -117,13 +123,16 @@ fn network_block_serde_roundtrip() {
         dns: None,
         transparent: None,
     };
-    let rendered = serde_yaml::to_string(&cfg).expect("应可序列化");
-    let reparsed: NetworkBlockConfig = serde_yaml::from_str(&rendered).expect("序列化结果应可往返");
+    let rendered = serde_yaml::to_string(&cfg).expect("must be serializable");
+    let reparsed: NetworkBlockConfig =
+        serde_yaml::from_str(&rendered).expect("serialized result must round-trip");
     assert_eq!(reparsed, cfg);
 }
 
-/// §1.4 E1：tap/hybrid 无实现面构建期报「未实现」；transparent 已由
-/// RIL-139 交付——无块拒（须配块）、有块通过（transparent 属主裁决）。
+/// §1.4 E1: tap/hybrid have no implementation surface and fail at build time
+/// with "not implemented"; transparent was delivered by RIL-139 -- block absent
+/// is rejected (block required), block present passes (transparent has an owner
+/// decision).
 #[test]
 fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
     for mode in [NetworkBlockMode::Tap, NetworkBlockMode::Hybrid] {
@@ -136,13 +145,15 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             dns: None,
             transparent: None,
         };
-        let err = cfg.validate().expect_err("无实现面 mode 应被拒绝");
+        let err = cfg
+            .validate()
+            .expect_err("unimplemented mode must be rejected");
         assert!(
             err.to_string().contains("not implemented"),
-            "错误应含「未实现」指引：{err}"
+            "error must carry a \"not implemented\" indication: {err}"
         );
     }
-    // transparent 无块：具名拒绝（E1-TP），非「未实现」
+    // transparent without a block: named rejection (E1-TP), not "not implemented"
     let cfg = NetworkBlockConfig {
         sniff: None,
         egress_fwmark: None,
@@ -152,13 +163,15 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
         dns: None,
         transparent: None,
     };
-    let err = cfg.validate().expect_err("transparent 无块应被拒绝");
+    let err = cfg
+        .validate()
+        .expect_err("transparent without a block must be rejected");
     assert!(
         err.to_string()
             .contains("requires a network.transparent block"),
-        "错误应指须配块：{err}"
+        "error must indicate a required block: {err}"
     );
-    // transparent 有块：通过（RIL-139 交付面）
+    // transparent with a block: pass (delivered by RIL-139)
     let cfg = NetworkBlockConfig {
         sniff: None,
         egress_fwmark: None,
@@ -175,8 +188,8 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             rule_backend: Default::default(),
         }),
     };
-    cfg.validate().expect("transparent 有块应通过");
-    // 块出现在 tun 下 = 具名拒绝（不静默忽略）
+    cfg.validate().expect("transparent with a block must pass");
+    // Block under mode=tun = named rejection (never silently ignored)
     let cfg = NetworkBlockConfig {
         sniff: None,
         egress_fwmark: None,
@@ -193,13 +206,15 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             rule_backend: Default::default(),
         }),
     };
-    let err = cfg.validate().expect_err("tun 下带 transparent 块应被拒");
+    let err = cfg
+        .validate()
+        .expect_err("transparent block under tun mode must be rejected");
     assert!(
         err.to_string()
             .contains("only valid with network.mode = transparent"),
-        "错误应指块归属：{err}"
+        "error must indicate block ownership: {err}"
     );
-    // tun 通过（空块 = 最小合法形态）
+    // tun passes (empty block = minimal legal form)
     NetworkBlockConfig {
         sniff: None,
         egress_fwmark: None,
@@ -210,10 +225,11 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
         transparent: None,
     }
     .validate()
-    .expect("空 tun 块应通过");
+    .expect("empty tun block must pass");
 }
 
-/// §1.4 E3：mtu < 68 / 各处 CIDR 非法（坏地址、坏前缀、超上限、裸 IP）带原串报错。
+/// §1.4 E3: mtu < 68 / illegal CIDRs everywhere (bad address, bad prefix,
+/// over-limit, bare IP) -- errors carry the original string.
 #[test]
 fn network_block_validate_rejects_illegal_values() {
     let base = || NetworkBlockConfig {
@@ -234,43 +250,57 @@ fn network_block_validate_rejects_illegal_values() {
         transparent: None,
     };
 
-    // mtu 下界（68 = 最小 IPv4 MTU，TunConfig::validate 口径）
+    // mtu lower bound (68 = minimum IPv4 MTU, per TunConfig::validate)
     let mut cfg = base();
     cfg.tun.as_mut().unwrap().mtu = 67;
-    let err = cfg.validate().expect_err("mtu<68 应被拒绝");
-    assert!(err.to_string().contains("68"), "错误应含下界：{err}");
+    let err = cfg.validate().expect_err("mtu<68 must be rejected");
+    assert!(
+        err.to_string().contains("68"),
+        "error must carry the lower bound: {err}"
+    );
 
-    // tun.ipv4 坏地址
+    // tun.ipv4 bad address
     let mut cfg = base();
     cfg.tun.as_mut().unwrap().ipv4 = Some("10.255.0.300/24".to_string());
-    let err = cfg.validate().expect_err("坏地址应被拒绝");
+    let err = cfg.validate().expect_err("bad address must be rejected");
     assert!(
         err.to_string().contains("10.255.0.300/24"),
-        "应带原串：{err}"
+        "must carry the original string: {err}"
     );
 
-    // tun.ipv6 前缀超上限
+    // tun.ipv6 prefix over the limit
     let mut cfg = base();
     cfg.tun.as_mut().unwrap().ipv6 = Some("fd00:db8::1/129".to_string());
-    let err = cfg.validate().expect_err("v6 前缀超限应被拒绝");
-    assert!(err.to_string().contains("/129"), "应带原串：{err}");
-
-    // include 裸 IP（无前缀）——须报并指引 /32（§9-10：Host 变体不进 schema）
-    let mut cfg = base();
-    cfg.routing.as_mut().unwrap().include = vec!["198.51.100.7".to_string()];
-    let err = cfg.validate().expect_err("裸 IP 应被拒绝");
+    let err = cfg
+        .validate()
+        .expect_err("v6 prefix over the limit must be rejected");
     assert!(
-        err.to_string().contains("198.51.100.7") && err.to_string().contains("/32"),
-        "应带原串与 /32 指引：{err}"
+        err.to_string().contains("/129"),
+        "must carry the original string: {err}"
     );
 
-    // include v4 前缀超上限
+    // include bare IP (no prefix) -- must be reported with a /32 hint (§9-10:
+    // the Host variant does not enter the schema)
+    let mut cfg = base();
+    cfg.routing.as_mut().unwrap().include = vec!["198.51.100.7".to_string()];
+    let err = cfg.validate().expect_err("bare IP must be rejected");
+    assert!(
+        err.to_string().contains("198.51.100.7") && err.to_string().contains("/32"),
+        "must carry the original string and a /32 hint: {err}"
+    );
+
+    // include v4 prefix over the limit
     let mut cfg = base();
     cfg.routing.as_mut().unwrap().include = vec!["203.0.113.0/33".to_string()];
-    let err = cfg.validate().expect_err("v4 前缀超限应被拒绝");
-    assert!(err.to_string().contains("/33"), "应带原串：{err}");
+    let err = cfg
+        .validate()
+        .expect_err("v4 prefix over the limit must be rejected");
+    assert!(
+        err.to_string().contains("/33"),
+        "must carry the original string: {err}"
+    );
 
-    // 合法边界全通过（/0 与 /32、v6 /128）
+    // All legal boundaries pass (/0 and /32, v6 /128)
     let mut cfg = base();
     cfg.routing.as_mut().unwrap().include = vec![
         "0.0.0.0/0".to_string(),
@@ -278,5 +308,5 @@ fn network_block_validate_rejects_illegal_values() {
         "::/0".to_string(),
         "fd00::/128".to_string(),
     ];
-    cfg.validate().expect("合法边界应通过");
+    cfg.validate().expect("legal boundaries must pass");
 }
