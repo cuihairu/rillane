@@ -1,51 +1,59 @@
-//! 来源快照原子替换（RIL-008）：以「来源版本」整体替换旧快照，取代
-//! append-only 合并。一个来源的刷新只有在新内容**完整解析成功**时才
-//! 发布新快照；解析失败旧快照原样保留；同内容 + 同解析器不重复发布
-//! （不无意义发布——解析器版本变化仍可产生新快照）。更新/删除/同名/
-//! 重复刷新语义经 RIL-002 `SourceSnapshot::diff` 显式给出。
+//! Source snapshot atomic replacement (RIL-008): the old snapshot is replaced whole
+//! by a "source version", superseding append-only merging. A source refresh only
+//! publishes a new snapshot when the new content **parses completely**; on parse
+//! failure the old snapshot is preserved as-is; same content + same parser does not
+//! re-publish (no meaningless publishing — a parser version change can still produce
+//! a new snapshot). Update/delete/same-name/repeated-refresh semantics are given
+//! explicitly by RIL-002 `SourceSnapshot::diff`.
 //!
-//! 边界：本层零网络（下载/缓存/退避归 RIL-010），parse 由调用方注入
-//! （Clash/DSL/v2ray 各自的换算链）；内容摘要复用 SHA-256
-//! （`SourceSnapshot::hash_content`），与既有 `Subscription::content_hash`
-//! 同源；代际发布（GenerationStore 接线）归 RIL-019。
+//! Boundary: this layer has zero networking (download/cache/backoff belong to
+//! RIL-010); parse is injected by the caller (each of Clash/DSL/v2ray has its own
+//! conversion chain); the content digest reuses SHA-256
+//! (`SourceSnapshot::hash_content`), same origin as the existing
+//! `Subscription::content_hash`; generational publishing (GenerationStore wiring)
+//! belongs to RIL-019.
 
 use std::collections::BTreeMap;
 
 use rillane_config::{SnapshotDiff, SourceId, SourceObject, SourceSnapshot};
 
-/// 刷新结果（RIL-008）：是否发布、发布差异全显式。
+/// Refresh outcome (RIL-008): whether a publish happened, with the full diff explicit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshOutcome {
-    /// 发布了新快照（携带与旧版的 diff；首刷 diff 为空清单+全量 added 计
-    /// 入 added——首刷视作从零发布）
+    /// Published a new snapshot (carrying the diff against the old version; the first
+    /// refresh's diff is an empty list + the full count lands in added — the first
+    /// refresh is treated as publishing from zero)
     Published {
-        /// 与旧快照的差异
+        /// Diff against the old snapshot
         diff: SnapshotDiff,
     },
-    /// 内容与解析器版本都没变：不发布（重复刷新无新意）
+    /// Neither content nor parser version changed: no publish (a repeated refresh has
+    /// nothing new)
     Unchanged,
 }
 
-/// 刷新错误：新内容解析失败——旧快照保持不变（失败保留旧快照）。
+/// Refresh error: the new content failed to parse — the old snapshot stays unchanged
+/// (failure keeps the old snapshot).
 #[derive(Debug, thiserror::Error)]
-#[error("来源 {} 刷新失败（旧快照保留）: {reason}", source_id.as_str())]
+#[error("source {} refresh failed (old snapshot preserved): {reason}", source_id.as_str())]
 pub struct RefreshError {
-    /// 来源
+    /// The source
     pub source_id: SourceId,
-    /// 失败原因（转换链错误文案）
+    /// Failure reason (conversion-chain error text)
     pub reason: String,
 }
 
-/// 来源快照存储（RIL-008）：按 [`SourceId`] 原子替换。
+/// Source snapshot store (RIL-008): atomic replacement keyed by [`SourceId`].
 #[derive(Debug, Default)]
 pub struct SourceSnapshotStore {
     snapshots: BTreeMap<SourceId, SourceSnapshot>,
-    /// 解析器版本（来源版本参与方：解析器升级后同内容也重新发布）
+    /// Parser version (a participant in the source version: after a parser upgrade the
+    /// same content is re-published too)
     parser_version: u32,
 }
 
 impl SourceSnapshotStore {
-    /// 构造存储；parser_version 随解析链版本演进手动递增
+    /// Build the store; parser_version is incremented manually as the parse chain evolves
     pub fn new(parser_version: u32) -> Self {
         Self {
             snapshots: BTreeMap::new(),
@@ -53,36 +61,39 @@ impl SourceSnapshotStore {
         }
     }
 
-    /// 当前解析器版本
+    /// Current parser version
     pub fn parser_version(&self) -> u32 {
         self.parser_version
     }
 
-    /// 查询某来源当前快照（失败/未刷新时保留的上一个成功版本）
+    /// Query a source's current snapshot (the last good version kept on failure /
+    /// before the first refresh)
     pub fn snapshot(&self, source: &SourceId) -> Option<&SourceSnapshot> {
         self.snapshots.get(source)
     }
 
-    /// 快照数量
+    /// Snapshot count
     pub fn len(&self) -> usize {
         self.snapshots.len()
     }
 
-    /// 是否为空
+    /// Whether empty
     pub fn is_empty(&self) -> bool {
         self.snapshots.is_empty()
     }
 
-    /// 整源移除（删除语义：返回被移除的快照供下游清理由此产生的候选）
+    /// Remove a whole source (delete semantics: returns the removed snapshot so
+    /// downstream can clean up candidates produced by it)
     pub fn remove(&mut self, source: &SourceId) -> Option<SourceSnapshot> {
         self.snapshots.remove(source)
     }
 
-    /// 原子刷新一个来源（RIL-008 验收主路径）：`parse` 把原始内容换算为
-    /// 来源对象（由调用方注入格式转换链）。失败（parse 返回 Err）时旧
-    /// 快照原样保留；成功才整体替换为新快照。同 `content_hash` + 同
-    /// `parser_version` 的重复刷新返回 [`RefreshOutcome::Unchanged`]，
-    /// 不产生新快照对象。
+    /// Atomically refresh one source (the RIL-008 acceptance main path): `parse`
+    /// converts the raw content into source objects (the caller injects the format
+    /// conversion chain). On failure (parse returns Err) the old snapshot is preserved
+    /// as-is; only success replaces it whole with the new snapshot. A repeated refresh
+    /// with the same `content_hash` + same `parser_version` returns
+    /// [`RefreshOutcome::Unchanged`] and produces no new snapshot object.
     pub fn refresh_with<E>(
         &mut self,
         source: SourceId,
@@ -94,14 +105,16 @@ impl SourceSnapshotStore {
     {
         let content_hash = SourceSnapshot::hash_content(content.as_bytes());
 
-        // 同内容 + 同解析器：不无意义发布（fetch/etag 之外的第二道闸）
+        // same content + same parser: no meaningless publish (a second gate beyond
+        // fetch/etag)
         if let Some(old) = self.snapshots.get(&source) {
             if old.content_hash == content_hash && old.parser_version == self.parser_version {
                 return Ok(RefreshOutcome::Unchanged);
             }
         }
 
-        // 解析失败：旧快照不动（验收「失败保留旧快照」）
+        // parse failure: the old snapshot is untouched (acceptance: "failure keeps the
+        // old snapshot")
         let objects = parse(content).map_err(|err| RefreshError {
             source_id: source.clone(),
             reason: err.to_string(),
@@ -115,13 +128,15 @@ impl SourceSnapshotStore {
             objects,
         };
 
-        // diff 与替换一步完成：旧代可被存活引用（快照不可变，替换只换
-        // 存储位指向），更新/删除/改名/同名语义全在 diff 里
+        // diff and replacement in one step: the old generation can be held by live
+        // references (snapshots are immutable, replacement only moves the storage-slot
+        // pointer); update/delete/rename/same-name semantics all live in the diff
         let diff = match self.snapshots.get(&source) {
             Some(old) => match old.diff(&next) {
                 Ok(diff) => diff,
-                // 同源 diff 唯一错误是跨来源不匹配——next.source 就是 source，
-                // 实际不可达；保守按刷新失败处理且不发布
+                // the only diff error for the same source is a cross-source mismatch —
+                // next.source is exactly source, so this is practically unreachable;
+                // conservatively treat it as a refresh failure without publishing
                 Err(err) => {
                     return Err(RefreshError {
                         source_id: source.clone(),
@@ -141,8 +156,8 @@ impl SourceSnapshotStore {
         Ok(RefreshOutcome::Published { diff })
     }
 
-    /// 升级解析器版本：之后同内容刷新也会重新发布（解析器变化可产生
-    /// 新代际，架构 §4.1）
+    /// Bump the parser version: afterwards the same content refreshes are re-published
+    /// too (a parser change can produce a new generation, architecture §4.1)
     pub fn set_parser_version(&mut self, parser_version: u32) {
         self.parser_version = parser_version;
     }
@@ -166,7 +181,8 @@ mod tests {
         SourceId::new(name).unwrap()
     }
 
-    /// 测试对象：内容身份派生 local_id——「香港 01」类同名对象靠身份区分
+    /// Test object: local_id derived from content identity — same-named objects like
+    /// "HK 01" are distinguished by identity
     fn node(source: &SourceId, name: &str, server: &str, pointer: &str) -> SourceObject {
         SourceObject {
             id: ObjectId::new(source.clone(), derive_local_id(&["vmess", server, "443"])),
@@ -176,10 +192,10 @@ mod tests {
         }
     }
 
-    /// 解析桩：内容形如 "server1,server2" → 每台服务器一个节点对象
+    /// Parse stub: content shaped like "server1,server2" → one node object per server
     fn parse_stub(content: &str) -> Result<Vec<SourceObject>, String> {
         if content.trim() == "BAD" {
-            return Err("模拟解析失败".to_string());
+            return Err("stub parse failure".to_string());
         }
         let source = src("airport");
         Ok(content
@@ -189,7 +205,7 @@ mod tests {
             .map(|(i, server)| {
                 node(
                     &source,
-                    &format!("节点-{i}"),
+                    &format!("node-{i}"),
                     server,
                     &format!("proxies/{i}"),
                 )
@@ -204,7 +220,7 @@ mod tests {
             .refresh_with(src("airport"), "1.1.1.1,2.2.2.2", parse_stub)
             .unwrap();
         let RefreshOutcome::Published { diff } = outcome else {
-            panic!("首刷必须发布");
+            panic!("the first refresh must publish");
         };
         assert_eq!(diff.added.len(), 2);
         assert!(diff.removed.is_empty());
@@ -213,7 +229,7 @@ mod tests {
 
     #[test]
     fn repeated_refresh_same_content_is_unchanged() {
-        // 验收：重复刷新——同内容+同解析器不重发
+        // acceptance: repeated refresh — same content + same parser does not re-publish
         let mut store = SourceSnapshotStore::new(1);
         store
             .refresh_with(src("airport"), "1.1.1.1", parse_stub)
@@ -226,36 +242,44 @@ mod tests {
         let after = store.snapshot(&src("airport")).unwrap();
         assert_eq!(
             before.content_hash, after.content_hash,
-            "重复刷新不得产生新快照版本"
+            "a repeated refresh must not produce a new snapshot version"
         );
     }
 
     #[test]
     fn update_delete_and_same_name_are_explicit() {
-        // 验收：更新、删除、同名
+        // acceptance: update, delete, same name
         let mut store = SourceSnapshotStore::new(1);
         store
             .refresh_with(src("airport"), "1.1.1.1,2.2.2.2,3.3.3.3", parse_stub)
             .unwrap();
 
-        // 更新：2.2.2.2 换 9.9.9.9（新增），3.3.3.3 删除（removed），
-        // 1.1.1.1 保留（unchanged）；同名对象「节点-0」身份不变不是改名
+        // update: 2.2.2.2 replaced by 9.9.9.9 (added), 3.3.3.3 deleted (removed),
+        // 1.1.1.1 kept (unchanged); the same-named object "node-0" keeps its identity,
+        // which is not a rename
         let outcome = store
             .refresh_with(src("airport"), "1.1.1.1,9.9.9.9", parse_stub)
             .unwrap();
         let RefreshOutcome::Published { diff } = outcome else {
-            panic!("内容变化必须发布");
+            panic!("a content change must publish");
         };
-        assert_eq!(diff.unchanged, 1, "1.1.1.1 保留");
-        assert_eq!(diff.added.len(), 1, "9.9.9.9 新增");
-        assert_eq!(diff.removed.len(), 2, "2.2.2.2 与 3.3.3.3 显式删除");
-        assert!(diff.renamed.is_empty(), "同名新身份≠改名");
+        assert_eq!(diff.unchanged, 1, "1.1.1.1 kept");
+        assert_eq!(diff.added.len(), 1, "9.9.9.9 added");
+        assert_eq!(
+            diff.removed.len(),
+            2,
+            "2.2.2.2 and 3.3.3.3 explicitly removed"
+        );
+        assert!(
+            diff.renamed.is_empty(),
+            "same name with a new identity != rename"
+        );
         assert_eq!(store.snapshot(&src("airport")).unwrap().objects.len(), 2);
     }
 
     #[test]
     fn failed_refresh_keeps_previous_snapshot() {
-        // 验收：失败保留旧快照
+        // acceptance: failure keeps the old snapshot
         let mut store = SourceSnapshotStore::new(1);
         store
             .refresh_with(src("airport"), "1.1.1.1", parse_stub)
@@ -266,19 +290,20 @@ mod tests {
             .refresh_with(src("airport"), "BAD", parse_stub)
             .unwrap_err();
         assert_eq!(err.source_id, src("airport"));
-        assert!(err.reason.contains("解析失败"));
+        assert!(err.reason.contains("parse failure"));
 
         let after = store.snapshot(&src("airport")).unwrap();
         assert_eq!(
             after.content_hash, before.content_hash,
-            "失败刷新后旧快照原样保留"
+            "after a failed refresh the old snapshot is preserved as-is"
         );
         assert_eq!(after.objects.len(), before.objects.len());
     }
 
     #[test]
     fn parser_version_change_republishes_same_content() {
-        // 解析器升级：同内容重新发布（解析器版本入来源版本）
+        // parser upgrade: the same content is re-published (the parser version joins the
+        // source version)
         let mut store = SourceSnapshotStore::new(1);
         store
             .refresh_with(src("airport"), "1.1.1.1", parse_stub)
@@ -289,19 +314,22 @@ mod tests {
             .unwrap();
         assert!(
             matches!(outcome, RefreshOutcome::Published { .. }),
-            "解析器变化须重新发布"
+            "a parser change must re-publish"
         );
         assert_eq!(store.snapshot(&src("airport")).unwrap().parser_version, 2);
     }
 
     #[test]
     fn remove_source_returns_last_snapshot() {
-        // 验收：删除——整源移除，返回最后成功快照；重复移除为空
+        // acceptance: delete — remove the whole source and return the last good
+        // snapshot; removing again yields None
         let mut store = SourceSnapshotStore::new(1);
         store
             .refresh_with(src("airport"), "1.1.1.1", parse_stub)
             .unwrap();
-        let removed = store.remove(&src("airport")).expect("移除返回旧快照");
+        let removed = store
+            .remove(&src("airport"))
+            .expect("removal returns the old snapshot");
         assert_eq!(removed.objects.len(), 1);
         assert!(store.snapshot(&src("airport")).is_none());
         assert!(store.remove(&src("airport")).is_none());
@@ -310,7 +338,8 @@ mod tests {
 
     #[test]
     fn cross_source_snapshots_coexist() {
-        // 多来源互不干扰；同名对象跨来源共存（RIL-002 语义在存储层保持）
+        // sources do not interfere; same-named objects coexist across sources (RIL-002
+        // semantics preserved at the storage layer)
         let mut store = SourceSnapshotStore::new(1);
         store.refresh_with(src("a"), "1.1.1.1", parse_stub).unwrap();
         store.refresh_with(src("b"), "1.1.1.1", parse_stub).unwrap();
@@ -318,7 +347,8 @@ mod tests {
         let a = store.snapshot(&src("a")).unwrap();
         let b = store.snapshot(&src("b")).unwrap();
         assert_ne!(a.source, b.source);
-        // 稳定码守恒：跨源比较的错在 diff 层（这里直接构造断言一次）
+        // stable-code conservation: the cross-source comparison error lives in the diff
+        // layer (constructed directly here and asserted once)
         let err = a.diff(b).unwrap_err();
         assert_eq!(err.code(), CODE_SOURCE_MISMATCH);
     }

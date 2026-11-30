@@ -261,7 +261,10 @@ fn network_changed_disabled_dns_and_null_handle_fail_named() {
         -1
     );
     let err = last_error();
-    assert!(err.contains("句柄为空"), "NULL 句柄应点名，得到：{err:?}");
+    assert!(
+        err.contains("null handle"),
+        "NULL 句柄应点名，得到：{err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

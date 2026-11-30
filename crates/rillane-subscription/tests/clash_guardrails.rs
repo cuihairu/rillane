@@ -49,7 +49,7 @@ fn relay_group_rejected_in_both_modes() {
             "relay 须点名拒绝（strict={strict}），实际: {err}"
         );
         assert!(
-            err.contains("链式转发"),
+            err.contains("chain forwarding"),
             "拒绝理由须说明链式转发语义（strict={strict}），实际: {err}"
         );
     }
@@ -227,7 +227,7 @@ async fn nodes_only_import_keeps_nodes_strips_policy() {
         result
             .warnings
             .iter()
-            .any(|w| w.contains("nodes-only") && w.contains("剥离")),
+            .any(|w| w.contains("nodes-only") && w.contains("stripped")),
         "剥离条数须显式登记: {:?}",
         result.warnings
     );
@@ -381,7 +381,7 @@ rules:
     // RIL-092 回归：url-test interval 按秒读取
     let ut = config.routing.groups[1].url_test.as_ref().unwrap();
     assert_eq!(ut.interval_secs, 300);
-    assert_eq!(report.summary(), "无损失");
+    assert_eq!(report.summary(), "no loss");
 }
 
 // ---------- 报告渲染 + 管线 wiring ----------
@@ -399,18 +399,18 @@ fn report_summary_renders_counts_and_names() {
     let (_, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
 
     let summary = report.summary();
-    assert!(summary.contains("降级组 1 个"));
+    assert!(summary.contains("degraded groups: 1"));
     assert!(summary.contains("g1"));
     // RIL-015：进程规则不再是跳过项，而是显式降级项
     assert!(
-        summary.contains("降级规则 1 条"),
+        summary.contains("degraded rules: 1"),
         "进程规则须按降级报告: {summary}"
     );
     assert!(summary.contains("rule-1"));
     // 空报告字面量
     assert_eq!(
         rillane_subscription::ConversionReport::default().summary(),
-        "无损失"
+        "no loss"
     );
 }
 
@@ -452,7 +452,7 @@ async fn strict_import_option_propagates_to_pipeline() {
         result
             .warnings
             .iter()
-            .any(|w| w.contains("有损转换报告") && w.contains("fb")),
+            .any(|w| w.contains("lossy conversion report") && w.contains("fb")),
         "损失应进 warnings，实际: {:?}",
         result.warnings
     );

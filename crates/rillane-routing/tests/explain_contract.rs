@@ -303,7 +303,7 @@ fn fixed_group_selection_and_stale_recovery() {
     let out = engine.explain(&snap_stale, &inp).unwrap();
     assert_eq!(out.predicted.as_ref().unwrap().node.as_deref(), Some("A"));
     let note = out.predicted.as_ref().unwrap().note.clone().unwrap();
-    assert!(note.contains("回落"), "回落原因显式: {note}");
+    assert!(note.contains("falling back"), "回落原因显式: {note}");
     assert_eq!(
         snap_stale.selections.get("pick").map(String::as_str),
         Some("GONE"),
@@ -412,7 +412,7 @@ fn latency_group_without_quality_data_is_conditional() {
         .note
         .as_deref()
         .unwrap()
-        .contains("回落"));
+        .contains("falling back"));
     assert_eq!(out.certainty, EgressCertainty::Conditional);
     assert!(out.unknowns.iter().any(|u| u.field == "link_quality:lat"));
 }

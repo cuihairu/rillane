@@ -1,22 +1,23 @@
-//! Rillane → Clash 回导出（subscription.md §7 边界第二条的兑现）。
+//! Rillane → Clash re-export (fulfills the second boundary clause of subscription.md §7).
 //!
-//! 方向与 [`crate::clash`]（Clash → Rillane 导入）对称：`rillane.yaml` 的
-//! egress/policy-groups/rules 映射为 Clash `proxies`/`proxy-groups`/`rules`
-//! YAML，供 Clash 系客户端消费。映射口径（不可线性化处如实登记进
-//! [`ClashExportReport::skipped`]，绝不静默丢弃）：
+//! Direction mirrors [`crate::clash`] (Clash → Rillane import): egress/policy-groups/rules
+//! of `rillane.yaml` map to Clash `proxies`/`proxy-groups`/`rules` YAML for Clash-family
+//! clients. Mapping policy (non-linearizable spots are faithfully logged into
+//! [`ClashExportReport::skipped`], never silently dropped):
 //!
-//! - **规则**：rillane `RouteRule.matches` 为 AND 语义（rillane-routing
-//!   `matches.iter().all`），Clash 规则为首中即停的 OR 列表——单条件规则
-//!   逐值展开为 Clash 规则串；多条件规则跳过并登记。
-//! - **组策略**：`Fixed`→select；`Latency`→url-test；`Fallback`→fallback
-//!   （RIL-012 起同语义往返，url/interval 随行）；`RoundRobin`/
-//!   `Random`/`Bandwidth`/`Weighted`→load-balance(round-robin)，
-//!   `ConsistentHash`→load-balance(consistent-hashing)（Random/Weighted/
-//!   Bandwidth 无精确对应，登记降级）。
-//! - **direct 出口**：不产出 proxy，组内/规则目标映射 Clash 内置 `DIRECT`。
-//! - **字段降级**：rillane 独有字段（vmess/vless `tls_fingerprint`、http `sni`、
-//!   组成员权重、hy1 `protocol/up/down` 的非标值等）无 Clash 对应时不阻塞
-//!   导出，登记到 skipped。
+//! - **Rules**: rillane `RouteRule.matches` is AND semantics (rillane-routing
+//!   `matches.iter().all`), Clash rules are a first-match-stops OR list —
+//!   single-condition rules expand per value into Clash rule strings;
+//!   multi-condition rules are skipped and logged.
+//! - **Group strategies**: `Fixed`→select; `Latency`→url-test; `Fallback`→fallback
+//!   (same-semantics round trip since RIL-012, url/interval included); `RoundRobin`/
+//!   `Random`/`Bandwidth`/`Weighted`→load-balance(round-robin),
+//!   `ConsistentHash`→load-balance(consistent-hashing) (Random/Weighted/
+//!   Bandwidth have no exact counterpart, logged as degradation).
+//! - **direct egress**: produces no proxy; group/rule targets map to the Clash built-in `DIRECT`.
+//! - **Field degradation**: rillane-only fields (vmess/vless `tls_fingerprint`, http `sni`,
+//!   group member weights, non-standard hy1 `protocol/up/down` values, etc.) do not block
+//!   export when Clash has no counterpart; logged into skipped.
 
 use std::collections::BTreeMap;
 
@@ -30,19 +31,20 @@ use serde_yaml::{Mapping, Value};
 
 use crate::clash::{ClashProxyGroup, ClashProxyGroupType};
 
-/// 回导出产物 + 逐条登记（skipped 非空 = 有损导出，调用方应呈现）
+/// Re-export artifact + per-item log (non-empty skipped = lossy export, caller should present)
 #[derive(Debug, Clone, Default)]
 pub struct ClashExportReport {
     pub exported_proxies: Vec<String>,
     pub exported_groups: Vec<String>,
     pub exported_rules: usize,
-    /// 跳过/降级条目（「对象：原因」），不静默
+    /// Skipped/degraded entries ("object: reason"), never silent
     pub skipped: Vec<String>,
 }
 
-/// 回导出文档根（proxies 用裸 Mapping——Clash 规范键为 kebab-case
-/// `skip-cert-verify`/`alterId` 等，与导入侧 `ClashProxy` 的 snake 序列化
-/// 面解耦，保证写出即 Clash 可读）
+/// Re-export document root (proxies use a raw Mapping — Clash canonical keys are
+/// kebab-case `skip-cert-verify`/`alterId` etc., decoupled from the import-side
+/// `ClashProxy` snake serialization face, guaranteeing the output is Clash-readable
+/// as written)
 #[derive(Debug, Serialize)]
 struct ClashExportDoc {
     #[serde(rename = "mixed-port", skip_serializing_if = "Option::is_none")]
@@ -55,9 +57,10 @@ struct ClashExportDoc {
     rules: Vec<String>,
 }
 
-/// rule-provider 声明回导出（RIL-014）：`routing.rule_providers` 声明面
-/// 按 Clash 规范键写出（interval 秒口径原样往返），保证 RULE-SET 引用
-/// 回导出后仍可被 Clash/再次导入解析追踪。
+/// rule-provider declaration re-export (RIL-014): the `routing.rule_providers`
+/// declaration face is written with Clash canonical keys (interval in seconds
+/// round-trips as-is), so RULE-SET references remain traceable by Clash/re-import
+/// after re-export.
 #[derive(Debug, Serialize)]
 struct RuleProviderExport {
     #[serde(rename = "type")]
@@ -73,16 +76,16 @@ struct RuleProviderExport {
     interval: Option<u64>,
 }
 
-/// Rillane → Clash 回导出器（无状态；`export` 纯函数）
+/// Rillane → Clash re-exporter (stateless; `export` is a pure function)
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClashExporter;
 
 impl ClashExporter {
-    /// 导出为 Clash YAML 文本 + 登记报告
+    /// Export as Clash YAML text + log report
     pub fn export(&self, config: &ProjectConfig) -> Result<(String, ClashExportReport)> {
         let mut report = ClashExportReport::default();
         let mut proxies = Vec::new();
-        // direct 出口名集（组/规则目标映射 DIRECT 用）
+        // direct egress name set (for mapping group/rule targets to DIRECT)
         let direct_names: Vec<String> = config
             .egress
             .iter()
@@ -99,19 +102,19 @@ impl ClashExporter {
 
         let mut groups = Vec::new();
         for group in &config.routing.groups {
-            // 无精确对应的策略降级登记（口径见模块注记）
+            // strategies without an exact counterpart are logged as degraded (see module notes)
             if matches!(
                 group.strategy,
                 Strategy::Random | Strategy::Weighted | Strategy::Bandwidth
             ) {
                 report.skipped.push(format!(
-                    "组 {}: 策略 {:?} 无 Clash 精确对应，降级 load-balance(round-robin)",
+                    "group {}: strategy {:?} has no exact Clash counterpart, degraded to load-balance(round-robin)",
                     group.name, group.strategy
                 ));
             }
-            // RIL-009 往返：provider 成员回 Clash `use:` 引用（不是 proxies
-            // 名单里的名字——provider 是来源，不是节点）；其余成员按
-            // 名称直映
+            // RIL-009 round trip: provider members go back to Clash `use:` references
+            // (not names from the proxies list — a provider is a source, not a node);
+            // remaining members map directly by name
             let mut members = Vec::new();
             let mut use_providers = Vec::new();
             for m in &group.members {
@@ -136,7 +139,7 @@ impl ClashExporter {
         for rule in &config.routing.rules {
             if rule.matches.len() != 1 {
                 report.skipped.push(format!(
-                    "规则 {}：rillane 多条件 AND 语义（{} 个条件）不可线性化为 Clash 首中即停列表",
+                    "rule {}: rillane multi-condition AND semantics ({} conditions) cannot linearize into a Clash first-match-stops list",
                     rule.name,
                     rule.matches.len()
                 ));
@@ -148,12 +151,14 @@ impl ClashExporter {
             condition_to_rules(&rule.matches[0], &target, &mut rules, &mut local_skipped);
             let produced = rules.len() - before;
             if produced == 0 && local_skipped.is_empty() {
-                // 条件未产出规则且无具体跳过原因：Any/Not 逻辑条件无法线性化
-                // 为 Clash 首中即停列表。若 local_skipped 非空（如含逗号正则
-                // 被整条跳过），该规则已登记具体原因，不再补登记误导性
-                // 「Any/Not 逻辑条件暂不导出」。
+                // condition produced no rules and there is no concrete skip reason:
+                // Any/Not logical conditions cannot linearize into a Clash
+                // first-match-stops list. If local_skipped is non-empty (e.g. a
+                // comma-containing regex skipped whole), the rule already has a
+                // concrete reason logged; do not add the misleading
+                // "Any/Not logical conditions not exported yet" entry.
                 report.skipped.push(format!(
-                    "规则 {}：Any/Not 逻辑条件暂不导出 Clash",
+                    "rule {}: Any/Not logical conditions not exported to Clash yet",
                     rule.name
                 ));
             } else {
@@ -161,14 +166,15 @@ impl ClashExporter {
                 report.exported_rules += produced;
             }
         }
-        // 默认路由 → MATCH（default_node 指向 direct 出口时映射 DIRECT）
+        // default route → MATCH (maps to DIRECT when default_node points at a direct egress)
         rules.push(format!(
             "MATCH,{}",
             target_name(&config.routing.default_node, &direct_names)
         ));
 
-        // rule-providers 声明回导出（RIL-014）：RULE-SET 引用须有声明面
-        // 才能在 Clash 侧/再次导入时追踪；interval 秒口径原样往返
+        // rule-providers declaration re-export (RIL-014): RULE-SET references need
+        // a declaration face to stay traceable on the Clash side / on re-import;
+        // interval in seconds round-trips as-is
         let mut rule_providers = BTreeMap::new();
         for (name, decl) in &config.routing.rule_providers {
             rule_providers.insert(
@@ -191,12 +197,12 @@ impl ClashExporter {
             rule_providers,
             rules,
         };
-        let yaml = serde_yaml::to_string(&doc).context("Clash 文档序列化失败")?;
+        let yaml = serde_yaml::to_string(&doc).context("failed to serialize Clash document")?;
         Ok((yaml, report))
     }
 }
 
-/// 单出口 → Clash proxy Mapping；Direct 返回 None（内置 DIRECT，不产出）
+/// Single egress → Clash proxy Mapping; Direct returns None (built-in DIRECT, not produced)
 fn proxy_mapping(
     name: &str,
     spec: &EgressConfig,
@@ -206,9 +212,9 @@ fn proxy_mapping(
     ins(&mut m, "name", name);
     match spec {
         EgressConfig::Reject => {
-            report
-                .skipped
-                .push(format!("出口 {name}：reject 无 Clash 对应，跳过"));
+            report.skipped.push(format!(
+                "egress {name}: reject has no Clash counterpart, skipped"
+            ));
             None
         }
         EgressConfig::Direct => None,
@@ -251,12 +257,17 @@ fn proxy_mapping(
             if *skip_cert_verify {
                 ins(&mut m, "skip-cert-verify", true);
             }
-            degrade(report, name, sni.is_some(), "http.sni 无 Clash 对应");
+            degrade(
+                report,
+                name,
+                sni.is_some(),
+                "http.sni has no Clash counterpart",
+            );
             degrade(
                 report,
                 name,
                 tls_fingerprint.is_some(),
-                "http.tls_fingerprint 无 Clash 对应",
+                "http.tls_fingerprint has no Clash counterpart",
             );
             Some(m)
         }
@@ -273,13 +284,14 @@ fn proxy_mapping(
             ins(&mut m, "port", *port as u64);
             ins(&mut m, "cipher", method);
             ins(&mut m, "password", password);
-            // SIP003 插件面无 Clash 等价表达（clash 侧 plugin-opts 为 map，
-            // 语义换算归后续批）：插件字段降级不导出
+            // The SIP003 plugin face has no Clash-equivalent expression (the Clash-side
+            // plugin-opts is a map; semantic conversion deferred to a later batch):
+            // plugin fields degraded, not exported
             degrade(
                 report,
                 name,
                 plugin.is_some() || plugin_opts.is_some(),
-                "shadowsocks.plugin/plugin_opts 无 Clash 对应",
+                "shadowsocks.plugin/plugin_opts has no Clash counterpart",
             );
             Some(m)
         }
@@ -290,8 +302,8 @@ fn proxy_mapping(
             password,
             shadow_tls,
         } => {
-            // mihomo 同形：shadow-tls 即 SS 插件（TCP 面），载具参数走
-            // plugin-opts（host/password/version/skip-cert-verify）
+            // mihomo same shape: shadow-tls is an SS plugin (TCP face); carrier params
+            // go through plugin-opts (host/password/version/skip-cert-verify)
             ins(&mut m, "type", "ss");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -356,7 +368,7 @@ fn proxy_mapping(
                 report,
                 name,
                 tls_fingerprint.is_some(),
-                "vmess.tls_fingerprint 无 Clash 对应",
+                "vmess.tls_fingerprint has no Clash counterpart",
             );
             Some(m)
         }
@@ -386,7 +398,7 @@ fn proxy_mapping(
             if let Some(f) = flow {
                 ins(&mut m, "flow", f);
             }
-            // G1-6：REALITY 选项导出为 reality-opts（Clash 键位），配置不丢
+            // G1-6: REALITY options exported as reality-opts (Clash keys); config not lost
             if let Some(r) = reality {
                 let mut ropts = Mapping::new();
                 ins(&mut ropts, "public-key", r.public_key.as_str());
@@ -416,8 +428,8 @@ fn proxy_mapping(
                 grpc_service_name.as_deref(),
                 grpc_reuse.as_ref(),
             );
-            // RIL-129：XHTTP 选项导出为 xhttp-opts（mihomo 键位），network
-            // 键位 + mode/path/host 不丢（供 mihomo 回读还原载具与载具参数）
+            // RIL-129: XHTTP options exported as xhttp-opts (mihomo keys); the network
+            // key + mode/path/host not lost (lets mihomo read back the carrier and its params)
             if network == "xhttp" {
                 ins(&mut m, "network", "xhttp");
                 let mut xopts = Mapping::new();
@@ -434,8 +446,8 @@ fn proxy_mapping(
                 }
                 ins(&mut m, "xhttp-opts", xopts);
             }
-            // RIL-130：UDP 包编码导出为 packet-encoding（mihomo 键位）；缺省
-            // raw（None）不写键——Clash 缺省即原始编码
+            // RIL-130: UDP packet encoding exported as packet-encoding (mihomo keys);
+            // default raw (None) writes no key — the Clash default is the raw encoding
             if let Some(enc) = packet_encoding {
                 ins(&mut m, "packet-encoding", enc.as_str());
             }
@@ -443,7 +455,7 @@ fn proxy_mapping(
                 report,
                 name,
                 tls_fingerprint.is_some(),
-                "vless.tls_fingerprint 无 Clash 对应",
+                "vless.tls_fingerprint has no Clash counterpart",
             );
             Some(m)
         }
@@ -462,7 +474,7 @@ fn proxy_mapping(
             alpn,
             tls_fingerprint,
         } => {
-            // rillane trojan 缺省 tls=true；Clash trojan 恒 TLS，tls 字段不导
+            // rillane trojan defaults to tls=true; Clash trojan is always TLS, tls field not exported
             ins(&mut m, "type", "trojan");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -487,7 +499,7 @@ fn proxy_mapping(
                 report,
                 name,
                 tls_fingerprint.is_some(),
-                "trojan.tls_fingerprint 无 Clash 对应",
+                "trojan.tls_fingerprint has no Clash counterpart",
             );
             Some(m)
         }
@@ -529,10 +541,11 @@ fn proxy_mapping(
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
             ins(&mut m, "protocol", protocol);
-            // 认证面键位与 IR 字段一一对应：显式 auth_str/auth 才写 auth-str
-            //（导入侧回读同名字段）；纯 password 节点写 password 键——不再
-            // 塌缩成 auth-str（否则重导入把 password 复制进 auth_str，往返
-            // 不逐字段一致）
+            // Auth-face keys map one-to-one to IR fields: only an explicit auth_str/auth
+            // writes auth-str (the import side reads back the same field); pure-password
+            // nodes write the password key — no longer collapsed into auth-str (otherwise
+            // re-import copies password into auth_str and the round trip stops being
+            // field-for-field identical)
             if let Some(a) = auth_str.clone().or_else(|| auth.clone()) {
                 ins(&mut m, "auth-str", a);
             } else {
@@ -626,8 +639,8 @@ fn proxy_mapping(
             Some(m)
         }
         EgressConfig::Snell { server, port, psk } => {
-            // Snell v4（RIL-111）：version 显式落 4（本仓仅交付 v4，clash
-            // schema 兼容 v3——写死避免缺省漂移）
+            // Snell v4 (RIL-111): version explicitly written as 4 (this repo only ships
+            // v4; the clash schema also accepts v3 — hardcode to avoid default drift)
             ins(&mut m, "type", "snell");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -646,13 +659,16 @@ fn proxy_mapping(
             zero_rtt,
             udp_over_stream,
         } => {
-            // ShadowQUIC（RIL-118）：键形随 mihomo schema（kebab 规范键；
-            // congestion-controller 两种写法 mihomo 均读，落规范形）。
-            // zero-rtt 仅显式 true 落键（mihomo 缺省 false 同口径——缺省
-            // 落 false 会给不支持该键的旧解析器添噪）；udp-over-stream
-            // 仅显式 true 落键（UDP 面未交付，显式 true 是用户意图记录，
-            // 缺省不落）；sni 缺省回落 server，回落值不落键（等价缺省）；
-            // alpn 缺省 [h3] 不落键（同 mihomo 缺省口径）
+            // ShadowQUIC (RIL-118): key shape follows the mihomo schema (kebab canonical
+            // keys; mihomo reads both spellings of congestion-controller, the canonical
+            // form is written).
+            // zero-rtt only written when explicitly true (mihomo default false, same
+            // policy — writing false by default would add noise for older parsers that
+            // lack the key); udp-over-stream only written when explicitly true (the UDP
+            // face is not shipped; explicit true records user intent, absent by default);
+            // sni falls back to server by default, the fallback value writes no key
+            // (equivalent default);
+            // alpn defaults to [h3], no key written (same as the mihomo default policy)
             ins(&mut m, "type", "shadowquic");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -681,11 +697,12 @@ fn proxy_mapping(
             username,
             password,
         } => {
-            // Mieru（RIL-116）：键形随 mihomo mieru schema。transport 落
-            // 显式 "tcp"（本仓仅 TCP 载具——落缺省同形键留显式记录）；
-            // multiplexing 不落键（本仓按官方默认 MULTIPLEXING_OFF 同形
-            // 交付，复用面未交付，缺省不落即等价）；udp 不落键（UDP 载具
-            // 未交付）
+            // Mieru (RIL-116): key shape follows the mihomo mieru schema. transport is
+            // written explicitly as "tcp" (this repo only ships the TCP carrier — writing
+            // the default-shaped key leaves an explicit record);
+            // multiplexing writes no key (this repo ships the same shape as the official
+            // MULTIPLEXING_OFF default, the reuse face is not shipped, absent equals
+            // default); udp writes no key (the UDP carrier is not shipped)
             ins(&mut m, "type", "mieru");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -704,9 +721,9 @@ fn proxy_mapping(
             obfs_param,
             protocol_param,
         } => {
-            // SSR（RIL-115）：键形随 mihomo ssr schema（cipher/protocol/obfs/
-            // obfs-param/protocol-param；cipher 为 mihomo ssr 键名，区别于
-            // Shadowsocks 的 cipher 同名但语义为加密方法）
+            // SSR (RIL-115): key shape follows the mihomo ssr schema (cipher/protocol/obfs/
+            // obfs-param/protocol-param; cipher is the mihomo ssr key name, distinct from
+            // the Shadowsocks cipher of the same name whose semantics are the encryption method)
             ins(&mut m, "type", "ssr");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -731,11 +748,13 @@ fn proxy_mapping(
             skip_cert_verify,
             tls_fingerprint,
         } => {
-            // TrustTunnel（RIL-119）：键形随 mihomo trusttunnel schema。
-            // quic 不落键（缺省 false 同形——H3/QUIC 载具未交付）；udp
-            // 不落键（UDP 面按路由需求交付，节点级 udp 开关非 IR 字段）；
-            // 复用三键/health-check 不落键（每流单连接 = mihomo 复用关闭
-            // 缺省同形）；name-cert-verify 不落键（本仓恒 true = 缺省）
+            // TrustTunnel (RIL-119): key shape follows the mihomo trusttunnel schema.
+            // quic writes no key (default false, same shape — the H3/QUIC carrier is not
+            // shipped); udp writes no key (the UDP face ships per routing needs; a
+            // node-level udp toggle is not an IR field);
+            // the three reuse keys/health-check write no key (single connection per flow =
+            // the mihomo reuse-off default, same shape); name-cert-verify writes no key
+            // (this repo always true = default)
             ins(&mut m, "type", "trusttunnel");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -761,9 +780,9 @@ fn proxy_mapping(
             private_key_passphrase,
             host_key,
         } => {
-            // SSH-2（RIL-113）：认证面按恰一选一现值落键（password 或
-            // private-key + private-key-passphrase）；host_key 恒带前缀落
-            // `SHA256:`（mihomo schema 同形）
+            // SSH-2 (RIL-113): the auth face writes exactly one present value (password or
+            // private-key + private-key-passphrase); host_key is always written with the
+            // `SHA256:` prefix (same shape as the mihomo schema)
             ins(&mut m, "type", "ssh");
             ins(&mut m, "server", server);
             ins(&mut m, "port", *port as u64);
@@ -781,72 +800,76 @@ fn proxy_mapping(
             Some(m)
         }
         EgressConfig::Tor { .. } => {
-            // Tor（RIL-114）：mihomo outbound schema 无 tor 类型（sing-box
-            // 同样无 tor 出站——两系均以托管 tor 进程/外部客户端形态消费
-            // Tor），无对应可落键面，按 Reject 同口径具名跳过
-            report
-                .skipped
-                .push(format!("出口 {name}：tor 无 Clash 对应，跳过"));
+            // Tor (RIL-114): the mihomo outbound schema has no tor type (sing-box
+            // likewise has no tor outbound — both ecosystems consume Tor via a managed
+            // tor process/external client), no writable key face, named skip same as Reject
+            report.skipped.push(format!(
+                "egress {name}: tor has no Clash counterpart, skipped"
+            ));
             None
         }
         EgressConfig::Masque { .. } => {
-            // MASQUE（RIL-120）：mihomo `type: masque` 是密钥型客户端隧道
-            // （CONNECT-IP/L4 proxy——private-key/public-key/ip/ipv6），与
-            // 本仓 RFC 9298 CONNECT-UDP 代理客户端面不同协议族；无对应可落
-            // 键面（同名键族语义相反），按 Reject 同口径具名跳过（导入侧
-            // 同边界，见 rillane-subscription 换算臂）
+            // MASQUE (RIL-120): mihomo `type: masque` is a key-based client tunnel
+            // (CONNECT-IP/L4 proxy — private-key/public-key/ip/ipv6), a different protocol
+            // family from this repo's RFC 9298 CONNECT-UDP proxy client face; no writable
+            // key face (the same-named key family has opposite semantics), named skip same
+            // as Reject (same boundary on the import side, see the rillane-subscription
+            // conversion arm)
             report.skipped.push(format!(
-                "出口 {name}：masque 为 RFC 9298 代理客户端面，mihomo 同名键族语义相反，跳过"
+                "egress {name}: masque is an RFC 9298 proxy client face, the mihomo same-named key family has opposite semantics, skipped"
             ));
             None
         }
         EgressConfig::OpenConnect { .. } => {
-            // OpenConnect（RIL-121）：mihomo outbound schema 无 openconnect
-            // 类型（CSTP 为 Cisco AnyConnect 专属协议，Clash 系无对应出站
-            // 面），无对应可落键面，按 Reject 同口径具名跳过（导入侧目录外
-            // 类型按既有类型级不支持口径报损失——mihomo 无同名类型可拒）
+            // OpenConnect (RIL-121): the mihomo outbound schema has no openconnect
+            // type (CSTP is Cisco AnyConnect's proprietary protocol; the Clash family has
+            // no corresponding outbound face), no writable key face, named skip same as
+            // Reject (the import side reports loss for out-of-catalog types under the
+            // existing type-level unsupported policy — mihomo has no same-named type to reject)
             report.skipped.push(format!(
-                "出口 {name}：openconnect 为 CSTP 三层 VPN 客户端面，Clash 无对应出站类型，跳过"
+                "egress {name}: openconnect is a CSTP layer-3 VPN client face, Clash has no corresponding outbound type, skipped"
             ));
             None
         }
         EgressConfig::OpenVpn { .. } => {
-            // OpenVPN（RIL-122）：mihomo outbound schema 无 openvpn 出站
-            // 类型（OpenVPN 为系统级 VPN 协议，Clash 系不做出站面），无对
-            // 应可落键面，按 openconnect 同口径具名跳过（导入侧目录外类型
-            // 按既有类型级不支持口径报损失）
+            // OpenVPN (RIL-122): the mihomo outbound schema has no openvpn outbound
+            // type (OpenVPN is a system-level VPN protocol; the Clash family builds no
+            // outbound face), no writable key face, named skip same as openconnect (the
+            // import side reports loss for out-of-catalog types under the existing
+            // type-level unsupported policy)
             report.skipped.push(format!(
-                "出口 {name}：openvpn 为三层 VPN 客户端面，Clash 无对应出站类型，跳过"
+                "egress {name}: openvpn is a layer-3 VPN client face, Clash has no corresponding outbound type, skipped"
             ));
             None
         }
         EgressConfig::Tailscale { .. } => {
-            // Tailscale（RIL-123）：mihomo outbound schema 无 tailscale 出站
-            // 类型（系统级 mesh VPN，Clash 系不做出站面），无对应可落键面，
-            // 按 openvpn 同口径具名跳过（导入侧目录外类型按既有类型级不支
-            // 持口径报损失）
+            // Tailscale (RIL-123): the mihomo outbound schema has no tailscale outbound
+            // type (system-level mesh VPN; the Clash family builds no outbound face), no
+            // writable key face, named skip same as openvpn (the import side reports loss
+            // for out-of-catalog types under the existing type-level unsupported policy)
             report.skipped.push(format!(
-                "出口 {name}：tailscale 为 mesh VPN 客户端面，Clash 无对应出站类型，跳过"
+                "egress {name}: tailscale is a mesh VPN client face, Clash has no corresponding outbound type, skipped"
             ));
             None
         }
         EgressConfig::Tailcat { .. } => {
-            // Tailcat（RIL-127）：mihomo outbound schema 无 tailcat 出站
-            // 类型（mesh 传输面，Clash 系不做出站面），无对应可落键面，
-            // 按 tailscale 同口径具名跳过（导入侧目录外类型按既有类型级不
-            // 支持口径报损失）
+            // Tailcat (RIL-127): the mihomo outbound schema has no tailcat outbound
+            // type (mesh transport face; the Clash family builds no outbound face), no
+            // writable key face, named skip same as tailscale (the import side reports
+            // loss for out-of-catalog types under the existing type-level unsupported policy)
             report.skipped.push(format!(
-                "出口 {name}：tailcat 为 mesh 传输客户端面，Clash 无对应出站类型，跳过"
+                "egress {name}: tailcat is a mesh transport client face, Clash has no corresponding outbound type, skipped"
             ));
             None
         }
         EgressConfig::Cloudflared { .. } => {
-            // Cloudflared（RIL-128）：mihomo outbound schema 无 cloudflared
-            // 出站类型（Clash 系对 Cloudflare Tunnel 客户端面不建模），无
-            // 对应可落键面，按 tailcat 同口径具名跳过（导入侧目录外类型按
-            // 既有类型级不支持口径报损失）
+            // Cloudflared (RIL-128): the mihomo outbound schema has no cloudflared
+            // outbound type (the Clash family does not model the Cloudflare Tunnel client
+            // face), no writable key face, named skip same as tailcat (the import side
+            // reports loss for out-of-catalog types under the existing type-level
+            // unsupported policy)
             report.skipped.push(format!(
-                "出口 {name}：cloudflared 为隧道客户端面，Clash 无对应出站类型，跳过"
+                "egress {name}: cloudflared is a tunnel client face, Clash has no corresponding outbound type, skipped"
             ));
             None
         }
@@ -862,14 +885,14 @@ fn proxy_mapping(
             mtu,
             dns,
         } => {
-            // endpoint "host:port"（host 允许 IPv6 字面量——右起最后一个冒号切分）
+            // endpoint "host:port" (host allows IPv6 literals — split at the last colon from the right)
             let (server, port) = endpoint
                 .rsplit_once(':')
                 .map(|(h, p)| (h.to_string(), p.to_string()))
                 .unwrap_or_else(|| (endpoint.clone(), String::new()));
             if port.is_empty() || port.parse::<u16>().is_err() {
                 report.skipped.push(format!(
-                    "出口 {name}: wireguard.endpoint「{endpoint}」缺端口或端口非法"
+                    "egress {name}: wireguard.endpoint \"{endpoint}\" has a missing or invalid port"
                 ));
                 return None;
             }
@@ -893,7 +916,9 @@ fn proxy_mapping(
                     report,
                     name,
                     true,
-                    &format!("wireguard.listen_port={p} 无 Clash 对应（客户端自选）"),
+                    &format!(
+                        "wireguard.listen_port={p} has no Clash counterpart (client picks its own)"
+                    ),
                 );
             }
             if let Some(mt) = mtu {
@@ -907,8 +932,9 @@ fn proxy_mapping(
     }
 }
 
-/// ws 传输面（vmess/vless/trojan 共用）：network=ws 且有 path/host 时写
-/// `ws-opts` 块（Host 取首值）；network=tcp 不写 network 键（Clash 缺省 tcp）
+/// ws transport face (shared by vmess/vless/trojan): when network=ws and path/host are
+/// present, write the `ws-opts` block (Host takes the first value); network=tcp writes
+/// no network key (the Clash default is tcp)
 fn ws_opts(m: &mut Mapping, network: &str, path: Option<&str>, host: Option<&[String]>) {
     if network != "ws" {
         return;
@@ -928,8 +954,8 @@ fn ws_opts(m: &mut Mapping, network: &str, path: Option<&str>, host: Option<&[St
     ins(m, "ws-opts", ws);
 }
 
-/// h2 传输导出：`network: h2` + `h2-opts` 块（host 数组 + path）。
-/// trojan 无 h2 传输（Clash 同口径），不调用本助手。
+/// h2 transport export: `network: h2` + `h2-opts` block (host array + path).
+/// trojan has no h2 transport (same policy as Clash); this helper is not called.
 fn h2_opts(m: &mut Mapping, network: &str, path: Option<&str>, host: Option<&[String]>) {
     if network != "h2" {
         return;
@@ -947,10 +973,10 @@ fn h2_opts(m: &mut Mapping, network: &str, path: Option<&str>, host: Option<&[St
     ins(m, "h2-opts", h);
 }
 
-/// httpupgrade 传输导出（vmess/vless）：`network: httpupgrade` +
-/// `httpupgrade-opts` 块（path + headers.Host 伪装位——与导入侧
-/// ClashHttpUpgradeOpts 同形，即 ws-opts 同构口径）。trojan 无
-/// httpupgrade 传输（白名单外），不调用本助手。
+/// httpupgrade transport export (vmess/vless): `network: httpupgrade` +
+/// `httpupgrade-opts` block (path + headers.Host disguise slot — same shape as the
+/// import-side ClashHttpUpgradeOpts, i.e. the ws-opts isomorphic policy). trojan has
+/// no httpupgrade transport (outside the whitelist); this helper is not called.
 fn httpupgrade_opts(m: &mut Mapping, network: &str, path: Option<&str>, host: Option<&[String]>) {
     if network != "httpupgrade" {
         return;
@@ -970,10 +996,11 @@ fn httpupgrade_opts(m: &mut Mapping, network: &str, path: Option<&str>, host: Op
     ins(m, "httpupgrade-opts", h);
 }
 
-/// gRPC 传输导出（RIL-130）：`network` 键 + 服务名 + gun 流复用旋钮
-/// 一并写入（mihomo 键位 max-connections/min-streams/max-streams）；
-/// 旋钮缺省（None）不写键——Clash 缺省即单连接全复用。`network` 键必写：
-/// 导入侧缺省归 tcp，漏写会把 grpc 节点静默降级为 tcp（载具信息丢失）。
+/// gRPC transport export (RIL-130): the `network` key + service name + gun stream-reuse
+/// knobs are all written (mihomo keys max-connections/min-streams/max-streams);
+/// knobs at default (None) write no key — the Clash default is full reuse on a single
+/// connection. The `network` key must be written: the import side defaults to tcp, and
+/// omitting it would silently downgrade grpc nodes to tcp (carrier info lost).
 fn grpc_opts(
     m: &mut Mapping,
     network: &str,
@@ -1027,12 +1054,14 @@ fn condition_to_rules(
         }
         MatchCondition::DomainRegex { patterns } => {
             for p in patterns {
-                // Clash DOMAIN-REGEX 规则串以逗号分字段（审核发现
-                // 2026-11-04）：含逗号的合法正则导出后会被导入侧拆字段
-                // 截断，往返即损。此面不产出损坏规则，整条跳过并登记。
+                // Clash DOMAIN-REGEX rule strings split fields on commas (audit
+                // finding 2026-11-04): a legal regex containing commas gets
+                // field-split and truncated by the import side after export,
+                // losing the round trip. This face produces no corrupted rules;
+                // skip the whole entry and log it.
                 if p.contains(',') {
                     skipped.push(format!(
-                        "DOMAIN-REGEX,{p},{target}（正则含逗号，Clash 规则串分字段无法往返）"
+                        "DOMAIN-REGEX,{p},{target} (regex contains a comma; Clash rule string field-splitting cannot round-trip)"
                     ));
                 } else {
                     rules.push(format!("DOMAIN-REGEX,{p},{target}"));
@@ -1047,7 +1076,7 @@ fn condition_to_rules(
         }
         MatchCondition::Network { cidrs } => {
             for c in cidrs {
-                // IPv6 前缀走 IP-CIDR6（Clash 规范键）；IPv4 走 IP-CIDR
+                // IPv6 prefixes use IP-CIDR6 (the Clash canonical key); IPv4 uses IP-CIDR
                 if c.contains(':') {
                     rules.push(format!("IP-CIDR6,{c},{target}"));
                 } else {
@@ -1074,36 +1103,40 @@ fn condition_to_rules(
                 rules.push(format!("PROCESS-NAME,{v},{target}"));
             }
         }
-        // RIL-015：进程路径独立导出（与 PROCESS-NAME 语义分离）
+        // RIL-015: process path exported independently (semantics split from PROCESS-NAME)
         MatchCondition::ProcessPath { values } => {
             for v in values {
                 rules.push(format!("PROCESS-PATH,{v},{target}"));
             }
         }
-        // RIL-014：源端口独立导出（与 DST-PORT 语义分离，往返保真）
+        // RIL-014: source port exported independently (semantics split from DST-PORT,
+        // round-trip fidelity)
         MatchCondition::SrcPort { values } => {
             for p in values {
                 rules.push(format!("SRC-PORT,{p},{target}"));
             }
         }
-        // RIL-014：规则集引用 → RULE-SET（声明面由 rule-providers 块随
-        // 文档导出，往返后引用仍可追踪）
+        // RIL-014: rule-set reference → RULE-SET (the declaration face is exported with
+        // the document in the rule-providers block; references stay traceable after the
+        // round trip)
         MatchCondition::RuleSetRef { name } => {
             rules.push(format!("RULE-SET,{name},{target}"));
         }
-        // RIL-014：Proto 只存在于 Clash 逻辑规则子条件内（NETWORK），无
-        // 独立规则形态——不产出并登记具体原因（误导性的 Any/Not 文案会
-        // 由调用方兜底，这里先给出精确口径）
+        // RIL-014: Proto exists only inside Clash logical-rule sub-conditions (NETWORK),
+        // with no standalone rule form — produce nothing and log the concrete reason
+        // (the misleading Any/Not wording would be the caller's fallback; here we give
+        // the precise policy)
         MatchCondition::Proto { protocols } => {
             skipped.push(format!(
-                "Proto 条件（{protocols:?}）仅存在于 Clash 逻辑规则内，无法独立导出"
+                "Proto condition ({protocols:?}) exists only inside Clash logical rules and cannot be exported standalone"
             ));
         }
     }
 }
 
-/// 组成员名：指向 direct 出口的成员映射 Clash 内置 DIRECT；权重为 rillane
-/// 侧选择语义，Clash load-balance 无权重面——不阻塞导出
+/// Group member name: members pointing at direct egresses map to the Clash built-in
+/// DIRECT; weights are rillane-side selection semantics and Clash load-balance has no
+/// weight face — export is not blocked
 fn member_name(member: &GroupMember, direct_names: &[String]) -> String {
     let name = match member {
         GroupMember::Node { name } => name,
@@ -1119,7 +1152,7 @@ fn member_name(member: &GroupMember, direct_names: &[String]) -> String {
     }
 }
 
-/// 规则/默认路由目标名（direct 出口 → DIRECT）
+/// Rule/default-route target name (direct egress → DIRECT)
 fn target_name(target: &str, direct_names: &[String]) -> String {
     if direct_names.iter().any(|d| d == target) {
         "DIRECT".to_string()
@@ -1128,12 +1161,12 @@ fn target_name(target: &str, direct_names: &[String]) -> String {
     }
 }
 
-/// 组策略 → Clash 组类型（映射口径见模块注记）
+/// Group strategy → Clash group type (mapping policy in the module notes)
 fn group_type(strategy: &Strategy) -> ClashProxyGroupType {
     match strategy {
         Strategy::Fixed => ClashProxyGroupType::Select,
         Strategy::Latency => ClashProxyGroupType::UrlTest,
-        // RIL-012：fallback 同语义往返
+        // RIL-012: fallback same-semantics round trip
         Strategy::Fallback => ClashProxyGroupType::Fallback,
         Strategy::Random
         | Strategy::Bandwidth
@@ -1143,8 +1176,8 @@ fn group_type(strategy: &Strategy) -> ClashProxyGroupType {
     }
 }
 
-/// url-test/fallback 的探测 URL（Latency 与 Fallback 生成；RIL-012 起
-/// fallback 组也带探活参数，与 Clash 口径一致）
+/// Probe URL for url-test/fallback (generated for Latency and Fallback; since RIL-012
+/// fallback groups also carry probe params, matching the Clash policy)
 fn url_test_url(strategy: &Strategy) -> Option<String> {
     match strategy {
         Strategy::Latency | Strategy::Fallback => {
@@ -1154,9 +1187,10 @@ fn url_test_url(strategy: &Strategy) -> Option<String> {
     }
 }
 
-/// url-test 测速间隔（秒）。Clash/Mihomo 的 `interval` 单位是秒——旧实现写成
-/// 300_000，导出的配置在 Mihomo 侧会变成每 300000 秒探一次，等价于不探活
-/// （RIL-092 同源缺陷，导入/导出两侧统一到秒）。
+/// url-test probe interval (seconds). Clash/Mihomo's `interval` unit is seconds — the
+/// old implementation wrote 300_000, making the exported config probe every 300000
+/// seconds on Mihomo, equivalent to no probing (same-root defect as RIL-092; both the
+/// import and export sides are unified to seconds).
 fn interval_secs(strategy: &Strategy) -> Option<u64> {
     match strategy {
         Strategy::Latency | Strategy::Fallback => Some(300),
@@ -1164,7 +1198,7 @@ fn interval_secs(strategy: &Strategy) -> Option<u64> {
     }
 }
 
-/// load-balance 的 strategy 子键
+/// load-balance strategy sub-key
 fn load_balance_strategy(strategy: &Strategy) -> Option<String> {
     match strategy {
         Strategy::ConsistentHash => Some("consistent-hashing".to_string()),
@@ -1175,7 +1209,8 @@ fn load_balance_strategy(strategy: &Strategy) -> Option<String> {
     }
 }
 
-/// serde_yaml::Value 缺 `From<&String>`：导出面大量借用绑定，此处统一收口
+/// serde_yaml::Value lacks `From<&String>`: the export face has many borrow bindings,
+/// unified here
 trait IntoValue {
     fn into_value(self) -> Value;
 }
@@ -1220,17 +1255,17 @@ impl IntoValue for Mapping {
     }
 }
 
-/// 写键值小工具（统一 Value 包装）
+/// Small key/value write helper (unified Value wrapping)
 fn ins(m: &mut Mapping, key: &str, value: impl IntoValue) {
     m.insert(Value::String(key.to_string()), value.into_value());
 }
 
-/// 字段降级登记（有该字段即记一条；不阻塞导出）
+/// Field degradation log (one entry when the field is present; export not blocked)
 fn degrade(report: &mut ClashExportReport, node: &str, present: bool, reason: &str) {
     if present {
-        report
-            .skipped
-            .push(format!("出口 {node}: {reason}（字段降级不导出）"));
+        report.skipped.push(format!(
+            "egress {node}: {reason} (field degraded, not exported)"
+        ));
     }
 }
 
@@ -1355,8 +1390,8 @@ mod tests {
         }
     }
 
-    /// RIL-015 导出面：Process / ProcessPath 分别回写 PROCESS-NAME /
-    /// PROCESS-PATH，两种语义不互相混写。
+    /// RIL-015 export face: Process / ProcessPath write back PROCESS-NAME /
+    /// PROCESS-PATH respectively; the two semantics are never mixed.
     #[test]
     fn process_conditions_export_distinct_kinds() {
         let cond = MatchCondition::Process {
@@ -1376,27 +1411,30 @@ mod tests {
         assert_eq!(rules, vec!["PROCESS-PATH,/usr/bin/firefox,PROXY"]);
     }
 
-    /// 全类型映射 + 组 + 规则 + MATCH + DIRECT 映射逐项断言
+    /// Full-type mapping + groups + rules + MATCH + DIRECT mapping, asserted item by item
     #[test]
     fn export_maps_proxies_groups_rules() {
         let (yaml, report) = ClashExporter.export(&sample_config()).unwrap();
-        // 导出面：direct 不产 proxy；vm/ss/hy2/wg 四个导出
+        // export face: direct produces no proxy; vm/ss/hy2/wg four exported
         assert_eq!(report.exported_proxies, vec!["vm", "ss", "hy2", "wg"]);
         assert!(report.exported_groups == vec!["auto"]);
-        assert_eq!(report.exported_rules, 1, "多条件规则跳过后仅单条件规则计入");
+        assert_eq!(
+            report.exported_rules, 1,
+            "only the single-condition rule counts after the multi-condition rule is skipped"
+        );
         assert!(
             report
                 .skipped
                 .iter()
                 .any(|s| s.contains("multi-cond") && s.contains("AND")),
-            "多条件规则应登记：{:?}",
+            "multi-condition rule should be logged: {:?}",
             report.skipped
         );
-        // MATCH 落 default_node（direct-out → DIRECT）
+        // MATCH lands on default_node (direct-out → DIRECT)
         assert!(yaml.contains("MATCH,DIRECT"), "{yaml}");
-        // 单条件规则逐值展开 + target 直连映射
+        // single-condition rule expanded per value + target direct mapping
         assert!(yaml.contains("DOMAIN-SUFFIX,example.cn,DIRECT"), "{yaml}");
-        // vmess 键形（kebab/alterId/servername）与 ws-opts 块
+        // vmess key shape (kebab/alterId/servername) and the ws-opts block
         assert!(
             yaml.contains("type: vmess") && yaml.contains("alterId: 0"),
             "{yaml}"
@@ -1407,11 +1445,11 @@ mod tests {
             "{yaml}"
         );
         assert!(yaml.contains("Host: cdn.example.com"), "{yaml}");
-        // hy2 mport→ports、obfs-param→obfs-password、skip-cert-verify kebab
+        // hy2 mport→ports, obfs-param→obfs-password, skip-cert-verify kebab
         assert!(yaml.contains("ports: 36712-36720"), "{yaml}");
         assert!(yaml.contains("obfs-password: obfs-pass"), "{yaml}");
         assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
-        // wireguard 键形与 endpoint 拆分
+        // wireguard key shape and endpoint split
         assert!(
             yaml.contains("type: wireguard") && yaml.contains("private-key: priv"),
             "{yaml}"
@@ -1421,30 +1459,31 @@ mod tests {
             "{yaml}"
         );
         assert!(yaml.contains("persistent-keepalive: 25"), "{yaml}");
-        // 组：Latency → url-test + 测速 URL + direct 成员映射 DIRECT
+        // group: Latency → url-test + probe URL + direct member maps to DIRECT
         assert!(yaml.contains("type: url-test"), "{yaml}");
         assert!(yaml.contains("generate_204"), "{yaml}");
         assert!(yaml.contains("- DIRECT"), "{yaml}");
     }
 
-    /// 回读对账：导出 YAML 可被既有 ClashConverter.parse 完整解析，
-    /// proxies/groups/rules 数量与导出报告一致（真往返证据）
+    /// Read-back reconciliation: the exported YAML parses fully via the existing
+    /// ClashConverter.parse; proxies/groups/rules counts match the export report
+    /// (real round-trip evidence)
     #[test]
     fn exported_yaml_reparses_via_clash_converter() {
         let (yaml, report) = ClashExporter.export(&sample_config()).unwrap();
         let parsed = ClashConverter::new()
             .parse(&yaml)
-            .expect("导出应可被导入侧解析");
+            .expect("export should be parseable by the import side");
         assert_eq!(parsed.proxies.len(), report.exported_proxies.len());
         assert_eq!(parsed.proxy_groups.len(), report.exported_groups.len());
         assert_eq!(parsed.rules.len(), report.exported_rules + 1); // + MATCH
     }
 
-    /// ShadowQUIC 导出往返（RIL-118）：键形落 mihomo schema（kebab 规范键
-    /// congestion-controller / zero-rtt / udp-over-stream），且导出 YAML 经
-    /// ClashConverter 再解析回 ShadowQuic IR 字段等值（真往返证据——
-    /// 缺省面不落键：sni 回落 server、alpn 缺省 h3、zero-rtt/udp-over-stream
-    /// false）
+    /// ShadowQUIC export round trip (RIL-118): the key shape lands in the mihomo schema
+    /// (kebab canonical keys congestion-controller / zero-rtt / udp-over-stream), and the
+    /// exported YAML re-parses via ClashConverter back to equal ShadowQuic IR fields
+    /// (real round-trip evidence — the default face writes no key: sni falls back to
+    /// server, alpn defaults to h3, zero-rtt/udp-over-stream false)
     #[test]
     fn shadowquic_export_roundtrips_via_reparse() {
         let cfg = ProjectConfig {
@@ -1485,20 +1524,23 @@ mod tests {
         };
         let (yaml, report) = ClashExporter.export(&cfg).unwrap();
         assert_eq!(report.exported_proxies, vec!["sq-rt", "sq-def"], "{yaml}");
-        // 显式面键形
+        // explicit-face key shape
         assert!(yaml.contains("type: shadowquic"), "{yaml}");
         assert!(yaml.contains("congestion-controller: new-reno"), "{yaml}");
         assert!(yaml.contains("zero-rtt: true"), "{yaml}");
         assert!(yaml.contains("udp-over-stream: true"), "{yaml}");
         assert!(yaml.contains("sni: camo.example.com"), "{yaml}");
-        // 缺省面不落键（sq2 段无 sni/zero-rtt/udp-over-stream）
-        let sq2 = yaml.split("name: sq-def").nth(1).expect("sq2 段");
-        assert!(!sq2.contains("sni:"), "缺省 sni 回落 server 不落键: {sq2}");
+        // default face writes no key (the sq2 segment has no sni/zero-rtt/udp-over-stream)
+        let sq2 = yaml.split("name: sq-def").nth(1).expect("sq2 segment");
+        assert!(
+            !sq2.contains("sni:"),
+            "default sni falls back to server, no key written: {sq2}"
+        );
         assert!(!sq2.contains("zero-rtt"), "{sq2}");
         assert!(!sq2.contains("udp-over-stream"), "{sq2}");
         assert!(!sq2.contains("congestion-controller"), "{sq2}");
 
-        // 再解析回 IR：字段等值（真往返）
+        // re-parse back to IR: field equality (real round trip)
         let parsed = ClashConverter::new().parse(&yaml).unwrap();
         let rillane = ClashConverter::new().convert_to_rillane(&parsed).unwrap();
         let by_name = |n: &str| {
@@ -1506,7 +1548,7 @@ mod tests {
                 .egress
                 .iter()
                 .find(|e| e.name == n)
-                .unwrap_or_else(|| panic!("egress {n} 缺席"))
+                .unwrap_or_else(|| panic!("egress {n} missing"))
                 .spec
                 .clone()
         };
@@ -1524,7 +1566,7 @@ mod tests {
                 zero_rtt: Some(true),
                 udp_over_stream: Some(true),
             },
-            "sq-rt 往返等值"
+            "sq-rt round-trip equality"
         );
         let expected_def = by_name("sq-def");
         assert_eq!(
@@ -1540,14 +1582,15 @@ mod tests {
                 zero_rtt: None,
                 udp_over_stream: None,
             },
-            "sq-def 缺省面往返等值"
+            "sq-def default-face round-trip equality"
         );
     }
 
-    /// Mieru 导出往返（RIL-116）：键形落 mihomo mieru schema（transport
-    /// 显式 "tcp"——本仓仅 TCP 载具），且导出 YAML 经 ClashConverter 再
-    /// 解析回 Mieru IR 字段等值（真往返证据——multiplexing/udp 复用与
-    /// UDP 载具面未交付，缺省不落键）
+    /// Mieru export round trip (RIL-116): the key shape lands in the mihomo mieru schema
+    /// (transport explicit "tcp" — this repo only ships the TCP carrier), and the exported
+    /// YAML re-parses via ClashConverter back to equal Mieru IR fields (real round-trip
+    /// evidence — multiplexing/udp reuse and the UDP carrier face are not shipped,
+    /// defaults write no key)
     #[test]
     fn mieru_export_roundtrips_via_reparse() {
         let cfg = ProjectConfig {
@@ -1569,10 +1612,16 @@ mod tests {
         assert_eq!(report.exported_proxies, vec!["mi-rt"], "{yaml}");
         assert!(yaml.contains("type: mieru"), "{yaml}");
         assert!(yaml.contains("transport: tcp"), "{yaml}");
-        assert!(!yaml.contains("multiplexing"), "复用面未交付不落键: {yaml}");
-        assert!(!yaml.contains("udp"), "UDP 载具未交付不落键: {yaml}");
+        assert!(
+            !yaml.contains("multiplexing"),
+            "reuse face not shipped, no key written: {yaml}"
+        );
+        assert!(
+            !yaml.contains("udp"),
+            "UDP carrier not shipped, no key written: {yaml}"
+        );
 
-        // 再解析回 IR：字段等值（真往返）
+        // re-parse back to IR: field equality (real round trip)
         let parsed = ClashConverter::new().parse(&yaml).unwrap();
         let rillane = ClashConverter::new().convert_to_rillane(&parsed).unwrap();
         assert_eq!(
@@ -1583,15 +1632,16 @@ mod tests {
                 username: "u".into(),
                 password: "pw".into(),
             },
-            "mi-rt 往返等值"
+            "mi-rt round-trip equality"
         );
     }
 
-    /// TrustTunnel 导出往返（RIL-119）：键形落 mihomo trusttunnel schema
-    /// （SNI/skip-cert-verify/client-fingerprint 现值落键；quic/name-cert-
-    /// verify/复用三键缺省不落键），且导出 YAML 经 ClashConverter 再解析
-    /// 回 TrustTunnel IR 字段等值（真往返证据——含显式 quic: true 与
-    /// name-cert-verify: false 的导入具名拒绝旁证）
+    /// TrustTunnel export round trip (RIL-119): the key shape lands in the mihomo
+    /// trusttunnel schema (SNI/skip-cert-verify/client-fingerprint written at present
+    /// values; quic/name-cert-verify/the three reuse keys write no key by default), and
+    /// the exported YAML re-parses via ClashConverter back to equal TrustTunnel IR fields
+    /// (real round-trip evidence — with the named import rejections of explicit quic:
+    /// true and name-cert-verify: false as corroboration)
     #[test]
     fn trusttunnel_export_roundtrips_via_reparse() {
         let cfg = ProjectConfig {
@@ -1618,17 +1668,20 @@ mod tests {
         assert!(yaml.contains("sni: camo.example.com"), "{yaml}");
         assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
         assert!(yaml.contains("client-fingerprint: chrome"), "{yaml}");
-        assert!(!yaml.contains("quic"), "QUIC 载具未交付不落键: {yaml}");
+        assert!(
+            !yaml.contains("quic"),
+            "QUIC carrier not shipped, no key written: {yaml}"
+        );
         assert!(
             !yaml.contains("name-cert-verify"),
-            "证书校验恒开（缺省同形）不落键: {yaml}"
+            "cert verification always on (default same shape), no key written: {yaml}"
         );
         assert!(
             !yaml.contains("max-connections"),
-            "复用面每流单连接（缺省同形）不落键: {yaml}"
+            "reuse face is single connection per flow (default same shape), no key written: {yaml}"
         );
 
-        // 再解析回 IR：字段等值（真往返）
+        // re-parse back to IR: field equality (real round trip)
         let parsed = ClashConverter::new().parse(&yaml).unwrap();
         let rillane = ClashConverter::new().convert_to_rillane(&parsed).unwrap();
         assert_eq!(
@@ -1642,13 +1695,13 @@ mod tests {
                 skip_cert_verify: true,
                 tls_fingerprint: Some("chrome".into()),
             },
-            "tt-rt 往返等值"
+            "tt-rt round-trip equality"
         );
     }
 
-    /// TrustTunnel 导入边界（RIL-119）：quic: true（H3/QUIC 载具）与
-    /// name-cert-verify: false（降级不校验）导入点名拒绝；alpn 不含 h2
-    /// 点名拒绝（spec 钉死 h2）
+    /// TrustTunnel import boundary (RIL-119): quic: true (H3/QUIC carrier) and
+    /// name-cert-verify: false (degraded, no verification) are named-rejected on
+    /// import; alpn without h2 is named-rejected (the spec pins h2)
     #[test]
     fn trusttunnel_import_boundary_named_rejects() {
         let base = |extra: &str| {
@@ -1666,14 +1719,14 @@ mod tests {
                 .expect_err(needle);
             assert!(
                 format!("{err:#}").contains(needle),
-                "具名拒绝应含 {needle}: {err:#}"
+                "named rejection should contain {needle}: {err:#}"
             );
         }
-        // 缺省（quic/name-cert-verify/alpn 全缺省）与 udp: true 均透传
+        // defaults (quic/name-cert-verify/alpn all default) and udp: true both pass through
         let ok = base("    udp: true\n");
         let rillane = ClashConverter::new()
             .convert_to_rillane(&ClashConverter::new().parse(&ok).unwrap())
-            .expect("udp: true 缺省面透传");
+            .expect("udp: true default face passes through");
         assert_eq!(
             rillane.egress[0].spec,
             EgressConfig::TrustTunnel {
@@ -1685,13 +1738,13 @@ mod tests {
                 skip_cert_verify: false,
                 tls_fingerprint: None,
             },
-            "缺省面透传"
+            "default face passes through"
         );
     }
 
-    /// G0-2 域名正则导出往返：`DomainRegex` 条件 → `DOMAIN-REGEX` 规则串，
-    /// 且导出的 YAML 可被 ClashConverter 重新解析回 `DomainRegex` 变体
-    /// （export → reparse 真往返证据）。
+    /// G0-2 domain regex export round trip: `DomainRegex` condition → `DOMAIN-REGEX`
+    /// rule string, and the exported YAML re-parses via ClashConverter back to the
+    /// `DomainRegex` variant (export → reparse real round-trip evidence).
     #[test]
     fn domain_regex_roundtrips_via_export_and_reparse() {
         let mut cfg = sample_config();
@@ -1705,31 +1758,34 @@ mod tests {
         let (yaml, report) = ClashExporter.export(&cfg).unwrap();
         assert!(
             yaml.contains(r"DOMAIN-REGEX,^ad\d+\.,vm"),
-            "应导出 DOMAIN-REGEX 规则：{yaml}"
+            "DOMAIN-REGEX rule should be exported: {yaml}"
         );
         assert_eq!(report.exported_rules, 1);
 
-        // 导出面产出的规则串应可被导入侧重新解析为 DomainRegex
+        // rule strings produced by the export face should re-parse on the import side
+        // as DomainRegex
         let parsed = ClashConverter::new()
             .parse(&yaml)
-            .expect("导出应可被导入侧解析");
+            .expect("export should be parseable by the import side");
         let regex_rule = parsed
             .rules
             .iter()
             .find(|r| matches!(r, ClashRule::DomainRegex { .. }))
-            .expect("应存在 DomainRegex 规则");
+            .expect("a DomainRegex rule should exist");
         match regex_rule {
             ClashRule::DomainRegex { patterns, .. } => {
                 assert_eq!(patterns, &vec![r"^ad\d+\.".to_string()]);
             }
-            other => panic!("应为 DomainRegex: {other:?}"),
+            other => panic!("should be DomainRegex: {other:?}"),
         }
     }
 
-    /// 审核发现 2026-11-04：`^ad{1,3}\.com$` 是合法正则但含逗号，导出为
-    /// `DOMAIN-REGEX,^ad{1,3}\.com$,vm` 后导入侧按逗号拆字段，正则被截断
-    /// 且 target 变成 `3}\.com$`。回归：含逗号 pattern 不产出损坏规则，
-    /// 整条登记 skipped（调用方可呈现），无 DOMAIN-REGEX 行被导入侧拆坏。
+    /// Audit finding 2026-11-04: `^ad{1,3}\.com$` is a legal regex but contains commas;
+    /// exported as `DOMAIN-REGEX,^ad{1,3}\.com$,vm` the import side field-splits on
+    /// commas, truncating the regex and turning the target into `3}\.com$`. Regression:
+    /// comma-containing patterns produce no corrupted rules; the whole entry is logged
+    /// into skipped (the caller can present it) and no DOMAIN-REGEX line gets field-split
+    /// by the import side.
     #[test]
     fn domain_regex_containing_comma_is_reported_not_corrupted() {
         let mut cfg = sample_config();
@@ -1741,24 +1797,27 @@ mod tests {
             target: "vm".into(),
         }];
         let (yaml, report) = ClashExporter.export(&cfg).unwrap();
-        assert_eq!(report.exported_rules, 0, "含逗号正则不应导出");
+        assert_eq!(
+            report.exported_rules, 0,
+            "comma-containing regex should not be exported"
+        );
         assert!(
-            report
-                .skipped
-                .iter()
-                .any(|s| s.contains("正则含逗号，Clash 规则串分字段无法往返")),
-            "应登记跳过原因：{:?}",
+            report.skipped.iter().any(|s| s.contains(
+                "regex contains a comma; Clash rule string field-splitting cannot round-trip"
+            )),
+            "skip reason should be logged: {:?}",
             report.skipped
         );
         assert!(
             !yaml.contains("DOMAIN-REGEX"),
-            "不得产出会被导入侧拆字段的规则串：{yaml}"
+            "must not produce a rule string the import side would field-split: {yaml}"
         );
     }
 
-    /// G0-2 回归：`DomainFull`/`GeoSite` 导出为 Clash 的 `DOMAIN`/
-    /// `GEOSITE` 行，并可被导入侧解析回对应条件（保持完全域/站点类别
-    /// 语义，不再退化为 suffix 超集或跳过）。
+    /// G0-2 regression: `DomainFull`/`GeoSite` export as Clash `DOMAIN`/
+    /// `GEOSITE` lines and re-parse on the import side into the corresponding conditions
+    /// (exact-domain/site-category semantics preserved, no longer degraded to a suffix
+    /// superset or skipped).
     #[test]
     fn domain_full_and_geosite_roundtrip() {
         let mut cfg = sample_config();
@@ -1783,9 +1842,9 @@ mod tests {
         assert!(yaml.contains("DOMAIN,exact.org,vm"), "{yaml}");
         assert!(yaml.contains("GEOSITE,cn,DIRECT"), "{yaml}");
 
-        let parsed = ClashConverter::new()
-            .parse(&yaml)
-            .unwrap_or_else(|e| panic!("导出 YAML 应可被导入侧解析: {e:#}\n{yaml}"));
+        let parsed = ClashConverter::new().parse(&yaml).unwrap_or_else(|e| {
+            panic!("exported YAML should be parseable by the import side: {e:#}\n{yaml}")
+        });
         assert!(parsed
             .rules
             .iter()
@@ -1795,10 +1854,12 @@ mod tests {
         ));
     }
 
-    /// 审核发现 2026-11-05：含逗号正则被整条跳过时，clash_export 仍走
-    /// `rules.len()==before` 分支再补一条误导性的「Any/Not 逻辑条件暂不
-    /// 导出 Clash」，同一规则被登记两次且第二条原因不实。回归：跳过原因
-    /// 已含具体说明时不再补登记 Any/Not 通用原因（单次登记）。
+    /// Audit finding 2026-11-05: when a comma-containing regex was skipped whole,
+    /// clash_export still took the `rules.len()==before` branch and added a misleading
+    /// "Any/Not logical conditions not exported to Clash yet" entry; the same rule was
+    /// logged twice with a false second reason. Regression: when the skip reason already
+    /// carries a concrete explanation, the generic Any/Not reason is no longer added
+    /// (single log entry).
     #[test]
     fn comma_regex_rule_not_also_reported_as_any_not() {
         let mut cfg = sample_config();
@@ -1813,21 +1874,29 @@ mod tests {
         let comma_notes: Vec<&String> = report
             .skipped
             .iter()
-            .filter(|s| s.contains("正则含逗号，Clash 规则串分字段无法往返"))
+            .filter(|s| {
+                s.contains(
+                    "regex contains a comma; Clash rule string field-splitting cannot round-trip",
+                )
+            })
             .collect();
-        assert_eq!(comma_notes.len(), 1, "含逗号正则应登记一次具体跳过原因");
+        assert_eq!(
+            comma_notes.len(),
+            1,
+            "comma-containing regex should log one concrete skip reason"
+        );
         assert!(
             !report
                 .skipped
                 .iter()
-                .any(|s| s.contains("Any/Not 逻辑条件暂不导出 Clash")),
-            "不应再补登记误导性 Any/Not 通用原因：{:?}",
+                .any(|s| s.contains("Any/Not logical conditions not exported to Clash yet")),
+            "the misleading generic Any/Not reason must not be added: {:?}",
             report.skipped
         );
     }
 
-    /// 组策略映射口径：Fixed→select、ConsistentHash→consistent-hashing、
-    /// Weighted→round-robin（降级登记）
+    /// Group strategy mapping policy: Fixed→select, ConsistentHash→consistent-hashing,
+    /// Weighted→round-robin (degradation logged)
     #[test]
     fn strategy_mapping_and_degrade_notes() {
         assert!(matches!(
@@ -1852,13 +1921,14 @@ mod tests {
             report
                 .skipped
                 .iter()
-                .any(|s| s.contains("组 auto") && s.contains("Weighted")),
-            "Weighted 降级应有登记（成员权重面）：{:?}",
+                .any(|s| s.contains("group auto") && s.contains("Weighted")),
+            "Weighted degradation should be logged (member weight face): {:?}",
             report.skipped
         );
     }
 
-    /// 多出口负形：endpoint 非法登记且不出 proxy；vmess ws 缺 host 不炸
+    /// Multi-egress negative shape: an invalid endpoint is logged and no proxy is
+    /// produced; vmess ws without host does not blow up
     #[test]
     fn export_rejects_bad_endpoint_and_tolerates_missing_host() {
         let mut cfg = sample_config();
@@ -1871,7 +1941,7 @@ mod tests {
                 .skipped
                 .iter()
                 .any(|s| s.contains("wg") && s.contains("endpoint")),
-            "非法 endpoint 应登记：{:?}",
+            "invalid endpoint should be logged: {:?}",
             report.skipped
         );
         assert!(!yaml.contains("type: wireguard"));
@@ -1888,7 +1958,8 @@ mod tests {
         );
     }
 
-    /// grpc 节点导出：grpc-opts.grpc-service-name 落块内键，ws-opts 不产
+    /// grpc node export: grpc-opts.grpc-service-name lands as a key inside the block;
+    /// ws-opts is not produced
     #[test]
     fn grpc_opts_exported_for_grpc_network() {
         let mut cfg = sample_config();
@@ -1939,9 +2010,10 @@ mod tests {
         assert!(!yaml.contains("ws-opts:"), "{yaml}");
     }
 
-    /// SSR 导出往返（RIL-115）：键形落 mihomo ssr schema（cipher/protocol/
-    /// obfs/obfs-param/protocol-param），且导出 YAML 经 ClashConverter 再
-    /// 解析回 SSR IR 字段等值（真往返证据——缺省不落键同口径）
+    /// SSR export round trip (RIL-115): the key shape lands in the mihomo ssr schema
+    /// (cipher/protocol/obfs/obfs-param/protocol-param), and the exported YAML re-parses
+    /// via ClashConverter back to equal SSR IR fields (real round-trip evidence —
+    /// defaults write no key, same policy)
     #[test]
     fn ssr_export_roundtrips_via_reparse() {
         let cfg = ProjectConfig {
@@ -1972,7 +2044,7 @@ mod tests {
         assert!(yaml.contains("obfs-param: cdn.example.com"), "{yaml}");
         assert!(yaml.contains("protocol-param: 3411:abcd"), "{yaml}");
 
-        // 再解析回 IR：字段等值（真往返）
+        // re-parse back to IR: field equality (real round trip)
         let parsed = ClashConverter::new().parse(&yaml).unwrap();
         let rillane = ClashConverter::new().convert_to_rillane(&parsed).unwrap();
         assert_eq!(
@@ -1987,7 +2059,7 @@ mod tests {
                 obfs_param: Some("cdn.example.com".into()),
                 protocol_param: Some("3411:abcd".into()),
             },
-            "ssr-rt 往返等值"
+            "ssr-rt round-trip equality"
         );
     }
 }

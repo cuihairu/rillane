@@ -3,10 +3,10 @@ name = "rillaned"
 version = "0.1.0"
 edition = "2021"
 
-# 构建档位（RIL-040）：`full` 挂 wasmtime/JIT（WASM 插件中间件）。
-# default = full 档；small/mobile 档须 `--no-default-features --features small`
-# （cargo feature 叠加语义下，small 不关 default 仍是全量）——small 依赖图
-# 无 wasmtime/JIT；obfs.plugins 声明在 small 档配置校验期点名硬错误。
+# Build tiers (RIL-040): `full` enables wasmtime/JIT (WASM plugin middleware).
+# default = full tier; small/mobile tiers require `--no-default-features --features small`
+# (under cargo feature unification semantics, small without disabling default is still the full set) - the small dependency graph
+# has no wasmtime/JIT; an obfs.plugins declaration is a named hard error at small-tier config validation.
 [features]
 default = ["full"]
 full = ["rillane-runtime/plugins"]
@@ -26,11 +26,11 @@ serde_json.workspace = true
 uuid.workspace = true
 rillane-config = { path = "../../crates/rillane-config" }
 rillane-core = { path = "../../crates/rillane-core" }
-# 探测执行器 trait 实现（RIL-061 测试桩实现 ProbeExecutor 需要）
+# Probe executor trait impl (needed by the RIL-061 test stub implementing ProbeExecutor)
 async-trait.workspace = true
 rillane-platform = { path = "../../crates/rillane-platform" }
 rillane-runtime = { path = "../../crates/rillane-runtime", default-features = false }
-# 纯路由推演面（RIL-065 `/explain`：ExplainInput 入体 + RouteExplanation 出体）
+# Pure routing explanation surface (RIL-065 `/explain`: ExplainInput request body + RouteExplanation response body)
 rillane-routing = { path = "../../crates/rillane-routing" }
 rillane-telemetry = { path = "../../crates/rillane-telemetry" }
 rillane-mesh = { path = "../../crates/rillane-mesh" }
@@ -38,6 +38,6 @@ rillane-subscription = { path = "../../crates/rillane-subscription" }
 
 [dev-dependencies]
 rcgen.workspace = true
-# 观测轮（plugin-loader.md §0）：/plugins/stats 启用形测试以最小 wat 内联
-# 模块产出 .wasm 落盘；版本随 wasmtime 所引（Cargo.lock wat 1.261.0）
+# Observation round (plugin-loader.md §0): the /plugins/stats enabled-shape test emits a .wasm file
+# from a minimal inline wat module; version follows what wasmtime pulls in (Cargo.lock wat 1.261.0)
 wat = "1.261"

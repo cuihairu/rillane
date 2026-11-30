@@ -1,15 +1,20 @@
-//! GeoIP/GeoSite 数据库接入（G0-2）。
+//! GeoIP/GeoSite database integration (G0-2).
 //!
-//! 本模块持有路由面两类外部数据库：
-//! - **GeoIP**：MaxMind DB 格式（`.mmdb`，GeoLite2/GeoIP2 Country），经
-//!   `maxminddb` 惰性加载，按目标 IP 查询 ISO 3166-1 alpha-2 国家码；
-//! - **GeoSite**：v2fly 格式（`.dat`，protobuf），经 `geosite-rs` 惰性加载，
-//!   按域名查询站点类别（Plain/Domain/Full/Regex 四类匹配语义）。
+//! This module holds the two external databases used by the routing plane:
+//! - **GeoIP**: MaxMind DB format (`.mmdb`, GeoLite2/GeoIP2 Country),
+//!   lazily loaded via `maxminddb`, queried by target IP for an ISO
+//!   3166-1 alpha-2 country code;
+//! - **GeoSite**: v2fly format (`.dat`, protobuf), lazily loaded via
+//!   `geosite-rs`, queried by domain for a site category (Plain/Domain/
+//!   Full/Regex matching semantics).
 //!
-//! 数据库文件路径由配置面给出（`routing.geoip_db` / `routing.geosite_db`）。
-//! 路径缺失时数据库缺席：对应条件恒不命中（与原「无数据库」行为一致），
-//! 不阻塞启动（懒加载 + 缺失即 None）。文件存在但解析失败在首次匹配时
-//! 记录 WARN 并保持未加载（fail-open，不静默吞错——见 `load_once`）。
+//! Database file paths come from the config surface (`routing.geoip_db` /
+//! `routing.geosite_db`). A missing path means the database is absent: the
+//! corresponding conditions never match (same as the original "no database"
+//! behavior) and startup is never blocked (lazy load + absent = None). If a
+//! file exists but fails to parse, a WARN is logged at first match and the
+//! database stays unloaded (fail-open, errors are not silently swallowed —
+//! see `load_once`).
 
 use std::{
     net::IpAddr,
@@ -17,12 +22,14 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-/// 单一 GeoIP/GeoSite 数据库的惰性加载容器。
+/// Lazy-load container for a single GeoIP/GeoSite database.
 ///
-/// `RwLock<Option<Arc<...>>>`：None = 未加载或加载失败（记录 WARN 后保持
-/// None 并置 `failed`，避免每流重复读盘/重复告警）；Some = 已加载句柄。
-/// 加载失败只告警一次（`failed` 位），文件后续被替换需重启（热更不追踪
-/// 数据库 mtime——数据库文件独立于配置热更，属 G0-2 明确范围外）。
+/// `RwLock<Option<Arc<...>>>`: None = not loaded or load failed (after a
+/// WARN the slot stays None and `failed` is set, avoiding repeated disk
+/// reads / repeated warnings per flow); Some = loaded handle. A load failure
+/// warns only once (the `failed` bit); replacing the file later requires a
+/// restart (hot reload does not track database mtimes — database files are
+/// independent of config hot reload, explicitly out of G0-2 scope).
 pub struct GeoDatabases {
     geoip: RwLock<Option<Arc<maxminddb::Reader<Vec<u8>>>>>,
     geosite: RwLock<Option<Arc<GeoSiteDb>>>,
@@ -32,13 +39,14 @@ pub struct GeoDatabases {
     geosite_failed: RwLock<bool>,
 }
 
-/// 解析后的 GeoSite 数据库（v2fly `.dat`）。
+/// Decoded GeoSite database (v2fly `.dat`).
 ///
-/// 预构建「站点类别 → 域条目」索引，匹配热路径不做 protobuf 解析。
-/// 域条目类型沿用 v2fly 语义：Plain=0（子串）、Regex=1（正则 `is_match`）、
-/// Domain=2（根域后缀）、Full=3（完全相等）。未知类型整条跳过。
+/// Pre-builds a "site category -> domain entries" index so the matching hot
+/// path does no protobuf parsing. Domain entry types keep v2fly semantics:
+/// Plain=0 (substring), Regex=1 (regex `is_match`), Domain=2 (root-domain
+/// suffix), Full=3 (exact equality). Unknown types skip the whole entry.
 pub struct GeoSiteDb {
-    /// 类别名（country_code 字段，如 `cn`）→ 条目集。
+    /// Category name (the country_code field, e.g. `cn`) -> entry set.
     groups: std::collections::HashMap<String, GeoSiteGroup>,
 }
 
@@ -50,15 +58,16 @@ pub struct GeoSiteGroup {
     pub regexes: Vec<Arc<regex::Regex>>,
 }
 
-/// GeoSite Domain 条目（加载期预小写并缓存 `.` + 值后缀串，匹配热路径
-/// 不再逐条 `to_ascii_lowercase` / `format!` 分配）。
+/// GeoSite Domain entry (pre-lowercased at load time with the `.` + value
+/// suffix string cached, so the matching hot path does no per-entry
+/// `to_ascii_lowercase` / `format!` allocations).
 pub struct GeoSiteDomain {
     pub value: String,
     pub dotted: String,
 }
 
 impl GeoDatabases {
-    /// 构造空容器（数据库路径可缺省）。
+    /// Build an empty container (database paths are optional).
     pub fn new(geoip_path: Option<PathBuf>, geosite_path: Option<PathBuf>) -> Self {
         Self {
             geoip: RwLock::new(None),
@@ -70,7 +79,7 @@ impl GeoDatabases {
         }
     }
 
-    /// 惰性加载 GeoIP mmdb（首次匹配时）。加载失败仅告警一次。
+    /// Lazy-load the GeoIP mmdb (on first match). Load failure warns once.
     pub fn geoip(&self) -> Option<Arc<maxminddb::Reader<Vec<u8>>>> {
         if let Some(db) = self.geoip.read().expect("geoip lock poisoned").clone() {
             return Some(db);
@@ -91,7 +100,8 @@ impl GeoDatabases {
         None
     }
 
-    /// 惰性加载 GeoSite `.dat`（首次匹配时）。加载失败仅告警一次。
+    /// Lazy-load the GeoSite `.dat` (on first match). Load failure warns
+    /// once.
     pub fn geosite(&self) -> Option<Arc<GeoSiteDb>> {
         if let Some(db) = self.geosite.read().expect("geosite lock poisoned").clone() {
             return Some(db);
@@ -123,7 +133,7 @@ impl GeoDatabases {
                     target: "rillane::routing::geo",
                     path = %path.display(),
                     error = %e,
-                    "GeoIP mmdb 加载失败，geoip 条件恒不命中"
+                    "GeoIP mmdb load failed; geoip conditions never match"
                 );
                 None
             }
@@ -138,7 +148,7 @@ impl GeoDatabases {
                     target: "rillane::routing::geo",
                     path = %path.display(),
                     error = %e,
-                    "GeoSite dat 读取失败，geosite 条件恒不命中"
+                    "GeoSite dat read failed; geosite conditions never match"
                 );
                 return None;
             }
@@ -150,7 +160,7 @@ impl GeoDatabases {
                     target: "rillane::routing::geo",
                     path = %path.display(),
                     error = %e,
-                    "GeoSite dat 解析失败，geosite 条件恒不命中"
+                    "GeoSite dat parse failed; geosite conditions never match"
                 );
                 return None;
             }
@@ -162,8 +172,9 @@ impl GeoDatabases {
                 .or_insert_with(GeoSiteGroup::default);
             for domain in &entry.domain {
                 match domain.r#type {
-                    // v2fly 域条目类型：Plain=0（子串）、Regex=1、Domain=2
-                    // （根域后缀）、Full=3（完全相等）。未知类型整条跳过。
+                    // v2fly domain entry types: Plain=0 (substring),
+                    // Regex=1, Domain=2 (root-domain suffix), Full=3 (exact
+                    // equality). Unknown types skip the whole entry.
                     0 => group.plains.push(domain.value.to_ascii_lowercase()),
                     1 => {
                         if let Ok(re) = regex::RegexBuilder::new(&domain.value)
@@ -188,14 +199,18 @@ impl GeoDatabases {
 }
 
 impl GeoSiteDb {
-    /// 查询指定站点类别（不区分大小写）是否命中目标主机。
-    /// 类别不存在 → false。匹配语义按 v2fly：
-    /// - Plain：子串包含；
-    /// - Domain：主机等于类别值或以其 `.` + 值为后缀（根域及子域）；
-    /// - Full：完全相等；
-    /// - Regex：加载期预编译并启用大小写不敏感，非法正则整条跳过。
+    /// Whether the given site category (case-insensitive) matches the target
+    /// host. Unknown category -> false. Matching semantics follow v2fly:
+    /// - Plain: substring containment;
+    /// - Domain: host equals the entry value or ends with `.` + value (root
+    ///   domain and subdomains);
+    /// - Full: exact equality;
+    /// - Regex: pre-compiled at load time with case-insensitivity enabled;
+    ///   invalid regexes skip the whole entry.
     pub fn matches(&self, group: &str, host: &str) -> bool {
-        // 类别键已按小写存储；常见类别即小写时免分配直查，否则回退小写查。
+        // Category keys are stored lowercased; if the query is already
+        // lowercase, look it up directly without allocating, else fall back
+        // to a lowercased lookup.
         let g = self
             .groups
             .get(group)
@@ -213,8 +228,9 @@ impl GeoSiteDb {
     }
 }
 
-/// 查询 GeoIP mmdb 中某 IP 的 ISO 国家码（大写，如 `CN`）。未命中/解析
-/// 失败返回 None（geoip 条件恒不命中）。
+/// Look up the ISO country code (uppercase, e.g. `CN`) for an IP in the
+/// GeoIP mmdb. Miss / decode failure returns None (geoip conditions never
+/// match).
 pub fn geoip_country(reader: &maxminddb::Reader<Vec<u8>>, ip: IpAddr) -> Option<String> {
     let result = reader.lookup(ip).ok()?;
     let rec: maxminddb::geoip2::Country = result.decode().ok()??;
@@ -228,8 +244,9 @@ pub fn geoip_country(reader: &maxminddb::Reader<Vec<u8>>, ip: IpAddr) -> Option<
         })
 }
 
-/// 目标主机 → 可查询 IP：字面量直接解析；域名不解析（路由面不做 DNS，
-/// GeoIP 仅对 IP 字面量目标生效——与 G0-1 IpCidr 同口径）。
+/// Target host -> queryable IP: literals parse directly; domains are not
+/// resolved (the routing plane does no DNS, GeoIP only applies to IP
+/// literal targets — same semantics as G0-1 IpCidr).
 pub fn host_to_ip(host: &str) -> Option<IpAddr> {
     host.parse::<IpAddr>().ok()
 }
@@ -309,21 +326,21 @@ mod tests {
         let dat = sample_geosite_dat();
         let path = write_temp("sample-geosite.dat", &dat);
         let db = GeoDatabases::new(None, Some(path.clone()));
-        let loaded = db.geosite().expect("应加载成功");
+        let loaded = db.geosite().expect("should load successfully");
 
-        // Domain 后缀：根域及子域命中
+        // Domain suffix: root domain and subdomains hit
         assert!(loaded.matches("cn", "example.com"));
         assert!(loaded.matches("cn", "www.example.com"));
         assert!(!loaded.matches("cn", "notexample.com"));
-        // Full 完全相等，子域不命中
+        // Full exact equality, subdomains miss
         assert!(loaded.matches("cn", "exact.org"));
         assert!(!loaded.matches("cn", "sub.exact.org"));
-        // Plain 子串
+        // Plain substring
         assert!(loaded.matches("cn", "myvideo.net"));
         // Regex
         assert!(loaded.matches("cn", "ad123.example.net"));
         assert!(!loaded.matches("cn", "plain.example.net"));
-        // 类别大小写不敏感；未知类别不命中
+        // Category comparison is case-insensitive; unknown category misses
         assert!(loaded.matches("CN", "example.com"));
         assert!(!loaded.matches("us", "example.com"));
     }
@@ -363,7 +380,7 @@ mod tests {
             &geosite_rs::encode_geosite(list),
         );
         let db = GeoDatabases::new(None, Some(path));
-        let loaded = db.geosite().expect("应加载成功");
+        let loaded = db.geosite().expect("should load successfully");
         assert!(loaded.matches("cn", "MyVideo.Net"));
         assert!(loaded.matches("cn", "WWW.Example.Com"));
         assert!(loaded.matches("cn", "Exact.Org"));
@@ -372,16 +389,17 @@ mod tests {
 
     #[test]
     fn geosite_missing_and_invalid_db_never_match() {
-        // 路径缺失：恒不命中
+        // Path missing: never matches
         let db = GeoDatabases::new(None, None);
         assert!(db.geosite().is_none());
 
-        // 文件不存在：加载失败一次，之后缓存失败位不再重复读盘
+        // File absent: load fails once, then the cached failure bit means no
+        // further disk reads
         let db = GeoDatabases::new(None, Some(temp_dir().join("no-such.dat")));
         assert!(db.geosite().is_none());
-        assert!(db.geosite().is_none(), "失败位应保持");
+        assert!(db.geosite().is_none(), "the failure bit should stay set");
 
-        // 无效文件
+        // Invalid file
         let path = write_temp("bad-geosite.dat", b"not protobuf");
         let db = GeoDatabases::new(None, Some(path));
         assert!(db.geosite().is_none());
@@ -392,13 +410,13 @@ mod tests {
         let mmdb = sample_mmdb();
         let path = write_temp("sample-geoip.mmdb", &mmdb);
         let db = GeoDatabases::new(Some(path.clone()), None);
-        let reader = db.geoip().expect("应加载成功");
+        let reader = db.geoip().expect("should load successfully");
         assert_eq!(
             geoip_country(&reader, "1.2.3.4".parse().unwrap()),
             Some("CN".into())
         );
         assert_eq!(geoip_country(&reader, "8.8.8.8".parse().unwrap()), None);
-        // 域名不解析
+        // Domains are not resolved
         assert_eq!(host_to_ip("example.com"), None);
         assert_eq!(host_to_ip("1.2.3.4"), Some("1.2.3.4".parse().unwrap()));
     }

@@ -1,9 +1,10 @@
-//! Android JNI 桥：Kotlin `RillaneFfi` object（包 `com.rillane.rillane`）直连。
+//! Android JNI bridge: direct link to the Kotlin `RillaneFfi` object (package `com.rillane.rillane`).
 //!
-//! 符号形 `Java_com_rillane_rillane_RillaneFfi_<name>`；句柄以 `jlong` 传指针宽度值
-//! （ARM32 上 jlong 仍 64 位，承载指针无损）。字符串经 JNI UTF-8 往返；
-//! 错误经 `rillane_ffi_last_error` 在调用线程同侧取回（TLS 语义与 JNI 单线程
-//! 调用约定对齐）。本模块仅 `target_os = "android"` 编译，宿主面零负担。
+//! Symbol form `Java_com_rillane_rillane_RillaneFfi_<name>`; handles are passed as pointer-width
+//! values in `jlong` (on ARM32 a jlong is still 64 bits, carrying pointers losslessly). Strings
+//! round-trip via JNI UTF-8; errors are retrieved on the calling thread via `rillane_ffi_last_error`
+//! (TLS semantics align with the single-threaded JNI calling convention). This module compiles
+//! only for `target_os = "android"`, with zero host-side burden.
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jlong, jstring};
@@ -21,15 +22,15 @@ use crate::{
 };
 
 fn handle_from(j: jlong) -> *mut FfiHandle {
-    // jlong(64) → usize → 指针：指针宽度截断安全（指针值本身不超宽度）
+    // jlong(64) -> usize -> pointer: pointer-width truncation is safe (the pointer value itself never exceeds its width)
     j as usize as *mut FfiHandle
 }
 
-// jni 0.21：JNIEnv 方法多取 &mut（保守的 Java 交互面签名）
+// jni 0.21: JNIEnv methods take &mut (conservative Java interaction surface signatures)
 fn jstring_from(env: &mut JNIEnv, s: &str) -> jstring {
     match env.new_string(s) {
         Ok(j) => j.into_raw(),
-        // JString 构造失败（OOM 等）：返回 NULL，Kotlin 侧按可空处理
+        // JString construction failed (OOM etc): return NULL; the Kotlin side treats it as nullable
         Err(_) => std::ptr::null_mut(),
     }
 }
@@ -152,8 +153,8 @@ pub extern "system" fn Java_com_rillane_rillane_RillaneFfi_statsJson(
     jstring_from(&mut env, &raw)
 }
 
-/// 查询面 JSON（RIL-150）：handle-only 六查询共用包装——NULL → 可空 jstring。
-/// 命名口径同 `statsJson`：camelCase 对齐 Kotlin `external fun`。
+/// Query-surface JSON (RIL-150): shared wrapper for the six handle-only queries - NULL -> nullable jstring.
+/// Naming convention matches `statsJson`: camelCase aligned with the Kotlin `external fun`.
 fn query_json(
     env: &mut JNIEnv,
     handle: jlong,
@@ -232,8 +233,8 @@ pub extern "system" fn Java_com_rillane_rillane_RillaneFfi_flowJson(
     handle: jlong,
     flow_id: JString,
 ) -> jstring {
-    // jstring → UTF-8 C 字符串（CString 保 NUL 终止——String 指针直接
-    // 传 CStr::from_ptr 是越界读；id 含 NUL → NULL + last_error）
+    // jstring -> UTF-8 C string (CString keeps the NUL terminator - passing a String pointer
+    // straight to CStr::from_ptr is an out-of-bounds read; id contains NUL -> NULL + last_error)
     let id_bytes = match env.get_string(&flow_id) {
         Ok(s) => s.to_string_lossy().into_owned(),
         Err(_) => return std::ptr::null_mut(),
@@ -253,8 +254,8 @@ pub extern "system" fn Java_com_rillane_rillane_RillaneFfi_flowJson(
     jstring_from(&mut env, &raw)
 }
 
-/// 有界诊断 IPC（RIL-044 第四段）：路径由宿主显式传入（无默认监听面），
-/// jstring → CString 保 NUL 终止（与 flowJson 同纪律）。
+/// Bounded diagnostic IPC (RIL-044 stage 4): path is explicitly passed by the host (no default listening surface),
+/// jstring -> CString keeps the NUL terminator (same discipline as flowJson).
 #[no_mangle]
 pub extern "system" fn Java_com_rillane_rillane_RillaneFfi_diagnosticIpcStart(
     mut env: JNIEnv,

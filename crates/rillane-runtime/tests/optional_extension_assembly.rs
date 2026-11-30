@@ -425,7 +425,7 @@ fn udp_mesh_and_capability_negotiation_refuse_incomplete_security() {
     .expect("受管声明可协商");
     assert!(!out.udp_mesh_allowed, "对端未完成安全承载 → UDP mesh 拒绝");
     assert!(
-        out.notes.iter().any(|n| n.contains("明文")),
+        out.notes.iter().any(|n| n.contains("cleartext")),
         "拒绝原因显式留痕: {:?}",
         out.notes
     );

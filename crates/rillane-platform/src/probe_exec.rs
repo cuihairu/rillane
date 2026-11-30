@@ -1,17 +1,22 @@
-//! 真实探测执行器（RIL-061 运行时装配面）：[`ProbeExecutor`] 的本机
-//! I/O 实现——DNS 解析 / TCP connect / UDP 回显三类测量。取消经令牌
-//! 协作（入口检查点 + 多包回显逐包检查点）；超时归服务面强制
-//! （deadline 内自约束等待）。
+//! Real probe executor (RIL-061 runtime wiring surface): local I/O
+//! implementation of [`ProbeExecutor`] — three measurement kinds: DNS
+//! resolution / TCP connect / UDP echo. Cancellation cooperates via token
+//! (entry checkpoint + per-packet checkpoints for multi-packet echo);
+//! timeouts are enforced by the service layer (self-bounded waits inside the
+//! deadline).
 //!
-//! 诚实边界：
-//! - [`ProbeTarget::ProxyHandshake`] 返回 [`CODE_PROBE_UNSUPPORTED`]——
-//!   内核 `EgressConnector` 是流级 forward 面，无「拨到指定地址并测
-//!   握手」形态；硬造合成流既污染业务会计也测不出握手 RTT，宁可显式
-//!   不支持（配置面也据此不登记 handshake 目标）。
-//! - UDP 回显要求对端真回显：无回应按 replies=0 / rtt=None 如实报告，
-//!   不造 RTT（RIL-059 口径）。
-//! - 测量只含本机到登记目标的往返时延与计数——不含任何「机场内部
-//!   路径」推断（debug-and-mcp.md §3：do not infer provider internals）。
+//! Honesty boundaries:
+//! - [`ProbeTarget::ProxyHandshake`] returns [`CODE_PROBE_UNSUPPORTED`] —
+//!   the core `EgressConnector` is a flow-level forward surface with no
+//!   "dial a given address and measure the handshake" shape; faking a
+//!   synthetic flow would pollute business accounting and still fail to
+//!   measure handshake RTT, so explicit non-support is preferred (the config
+//!   surface likewise does not register handshake targets).
+//! - UDP echo requires a real echo peer: no response is reported honestly as
+//!   replies=0 / rtt=None, no RTT is invented (RIL-059 semantics).
+//! - Measurements cover only local RTT and counts to the registered target —
+//!   no "provider internal path" inference of any kind
+//!   (debug-and-mcp.md §3: do not infer provider internals).
 
 use std::net::IpAddr;
 use std::time::Instant;
@@ -21,14 +26,16 @@ use rillane_core::{
     ProbeExecError, ProbeExecutor, ProbeOutcome, ProbeTarget, CODE_PROBE_CANCELLED,
 };
 
-/// UDP 回显发包数（固定小样本——丢包率由计数可算，样本量如实可见）
+/// UDP echo packet count (fixed small sample — loss rate is computable from
+/// the counts, and the sample size is honestly visible)
 const UDP_ECHO_PROBES: u32 = 3;
 
-/// 单包等待回应上限（毫秒）：受作业 deadline 双重约束——取两者较小。
-/// 回显对端不回包时每个探测槽最多耗这么多。
+/// Per-packet reply wait cap (ms): doubly bounded by the job deadline — the
+/// smaller of the two wins. With a non-echoing peer each probe slot consumes
+/// at most this much.
 const UDP_ECHO_REPLY_WAIT_MS: u64 = 400;
 
-/// 本机真实探测执行器（无状态——测量互不共享）
+/// Local real probe executor (stateless — measurements share nothing)
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalProbeExecutor;
 
@@ -38,7 +45,8 @@ impl LocalProbeExecutor {
     }
 }
 
-/// 取消检查点：置位即协作退出（稳定码 [`CODE_PROBE_CANCELLED`]）
+/// Cancellation checkpoint: a set token cooperatively exits (stable code
+/// [`CODE_PROBE_CANCELLED`])
 fn checkpoint(cancel: &CancelToken) -> Result<(), ProbeExecError> {
     if cancel.is_cancelled() {
         return Err(ProbeExecError {
@@ -49,8 +57,8 @@ fn checkpoint(cancel: &CancelToken) -> Result<(), ProbeExecError> {
     Ok(())
 }
 
-/// 毫秒时长（实测经过——四舍五入到毫秒，回环上可能为 0：0 是真实
-/// 测得不是缺失）
+/// Elapsed milliseconds (measured; rounded down to ms, can be 0 on loopback:
+/// 0 is a real measurement, not a missing one)
 fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
@@ -80,8 +88,9 @@ impl ProbeExecutor for LocalProbeExecutor {
 }
 
 impl LocalProbeExecutor {
-    /// DNS 解析：系统解析器（getaddrinfo）+ 实测 RTT。解析出的地址
-    /// 去重保序（A/AAAA 混合双栈如实并陈）。
+    /// DNS resolution: system resolver (getaddrinfo) + measured RTT.
+    /// Resolved addresses are deduplicated keeping order (A/AAAA mixed dual
+    /// stack reported as observed).
     async fn probe_dns(&self, host: &str) -> Result<ProbeOutcome, ProbeExecError> {
         let start = Instant::now();
         let addrs = tokio::net::lookup_host((host, 0u16))
@@ -99,7 +108,8 @@ impl LocalProbeExecutor {
         })
     }
 
-    /// TCP connect：实测建连 RTT（握手成功即完成——不带业务流量）
+    /// TCP connect: measured connect RTT (done once the handshake succeeds —
+    /// no business payload)
     async fn probe_connect(
         &self,
         addr: std::net::SocketAddr,
@@ -113,10 +123,12 @@ impl LocalProbeExecutor {
         })
     }
 
-    /// UDP 回显：固定 [`UDP_ECHO_PROBES`] 包（载荷 [标记, 序号, 0…]——
-    /// 回包按「等长且标记序号一致」认定为本探测的回应，串扰不误计）。
-    /// RTT 取首个成功回应的实测值；全无回应 rtt=None（不造数）。
-    /// 实耗字节 = 包数 × 载荷（预算双向结算口径）。
+    /// UDP echo: a fixed [`UDP_ECHO_PROBES`] packets (payload [marker, seq,
+    /// 0...] — replies are recognized as this probe's response by equal
+    /// length plus matching marker/seq, so cross-talk is not miscounted).
+    /// RTT is the measured value of the first successful reply; no replies
+    /// at all -> rtt=None (no invented numbers).
+    /// Bytes used = packets x payload (budget accounting on both legs).
     async fn probe_udp_echo(
         &self,
         addr: std::net::SocketAddr,
@@ -125,9 +137,9 @@ impl LocalProbeExecutor {
         cancel: &CancelToken,
     ) -> Result<ProbeOutcome, ProbeExecError> {
         let bind: std::net::SocketAddr = if addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("常量地址")
+            "0.0.0.0:0".parse().expect("constant address")
         } else {
-            "[::]:0".parse().expect("常量地址")
+            "[::]:0".parse().expect("constant address")
         };
         let socket = tokio::net::UdpSocket::bind(bind)
             .await
@@ -143,8 +155,9 @@ impl LocalProbeExecutor {
         let mut buf = vec![0u8; payload_len.max(2)];
         for seq in 0u8..UDP_ECHO_PROBES as u8 {
             checkpoint(cancel)?;
-            // 载荷首字节标记 + 次字节序号（回包认定口径）；payload_len
-            // 为 0/1 时载荷不足标记位——按最小 2 字节发送并如实记账
+            // First payload byte marker + second byte sequence (reply
+            // recognition); when payload_len is 0/1 the payload cannot hold
+            // the marker — send the minimum 2 bytes and account honestly
             let wire_len = payload_len.max(2);
             buf[0] = b'R';
             buf[1] = seq;
@@ -154,7 +167,8 @@ impl LocalProbeExecutor {
                 .map_err(|e| ProbeExecError::failed(format!("udp send failed: {e}")))?;
             sent += 1;
 
-            // 单包等待：受回显等待上限与作业 deadline 双重约束
+            // Per-packet wait: doubly bounded by the echo wait cap and the
+            // job deadline
             let wait = deadline
                 .saturating_duration_since(Instant::now())
                 .min(std::time::Duration::from_millis(UDP_ECHO_REPLY_WAIT_MS));
@@ -167,12 +181,13 @@ impl LocalProbeExecutor {
                             rtt_ms = Some(elapsed_ms(start));
                         }
                     }
-                    // 不匹配的数据报不算回应（同端口串扰不误计丢包）
+                    // A non-matching datagram does not count as a reply
+                    // (same-port cross-talk does not skew loss)
                 }
                 Ok(Err(e)) => {
                     return Err(ProbeExecError::failed(format!("udp recv failed: {e}")));
                 }
-                Err(_) => {} // 本包超时：计丢包，继续下一包
+                Err(_) => {} // this packet timed out: count as loss, continue with the next
             }
         }
         Ok(ProbeOutcome::UdpEcho {
@@ -206,7 +221,8 @@ mod tests {
     async fn connect_measures_loopback_rtt() {
         let listener = tokio::net::TcpListener::bind(loopback(0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // 半连接只等 accept 不影响 connect 成功——测量建连本身
+        // A half-open listener waiting on accept does not affect connect
+        // success — measuring the connect itself
         tokio::spawn(async move {
             loop {
                 if listener.accept().await.is_err() {
@@ -220,17 +236,22 @@ mod tests {
             .unwrap();
         match outcome {
             ProbeOutcome::Connect { rtt_ms } => {
-                // 回环建连亚毫秒很常见——0 是真实测得不是缺失
-                assert!(rtt_ms <= 5_000, "回环建连不应耗秒级: {rtt_ms}");
+                // Sub-millisecond loopback connects are common — 0 is a real
+                // measurement, not a missing one
+                assert!(
+                    rtt_ms <= 5_000,
+                    "loopback connect should not take seconds: {rtt_ms}"
+                );
             }
-            other => panic!("应得 connect 测量，得到 {other:?}"),
+            other => panic!("expected a connect measurement, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn connect_refused_is_failed_with_stable_code() {
-        // 关闭端口：内核回 RST → connect 失败 → 稳定码 exec.failed
-        let addr = loopback(1); // 端口 1 需特权监听，常态关闭
+        // Closed port: kernel returns RST -> connect fails -> stable code
+        // exec.failed
+        let addr = loopback(1); // port 1 needs privileges to listen; normally closed
         let err = LocalProbeExecutor
             .run(&ProbeTarget::Connect { addr }, far_deadline(), &token())
             .await
@@ -243,7 +264,7 @@ mod tests {
     async fn udp_echo_counts_replies_and_measures_rtt() {
         let socket = tokio::net::UdpSocket::bind(loopback(0)).await.unwrap();
         let addr = socket.local_addr().unwrap();
-        // 真回显：原样回发
+        // Real echo: send the payload back verbatim
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             while let Ok((n, from)) = socket.recv_from(&mut buf).await {
@@ -269,15 +290,16 @@ mod tests {
                 rtt_ms,
             } => {
                 assert_eq!((sent, replies, payload_len), (3, 3, 64));
-                assert!(rtt_ms.is_some(), "有回应必有实测 RTT");
+                assert!(rtt_ms.is_some(), "a reply must yield a measured RTT");
             }
-            other => panic!("应得 udp 回显测量，得到 {other:?}"),
+            other => panic!("expected a udp echo measurement, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn udp_echo_without_peer_reports_loss_explicitly() {
-        // 绑定但不回显：三包全丢 → replies=0 / rtt=None（不造数）
+        // Bind but do not echo: all three packets lost -> replies=0 /
+        // rtt=None (no invented numbers)
         let socket = tokio::net::UdpSocket::bind(loopback(0)).await.unwrap();
         let addr = socket.local_addr().unwrap();
         let outcome = LocalProbeExecutor
@@ -299,15 +321,16 @@ mod tests {
                 rtt_ms,
             } => {
                 assert_eq!((sent, replies, payload_len), (3, 0, 32));
-                assert_eq!(rtt_ms, None, "无回应不造 RTT");
+                assert_eq!(rtt_ms, None, "no reply means no fabricated RTT");
             }
-            other => panic!("应得 udp 回显测量，得到 {other:?}"),
+            other => panic!("expected a udp echo measurement, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn udp_echo_budget_bytes_are_payload_times_packets() {
-        // 预算记账口径钉：3 包 × 64B = 192B（测量字节面真实）
+        // Pin the budget accounting: 3 packets x 64B = 192B (measurement
+        // byte surface is honest)
         let socket = tokio::net::UdpSocket::bind(loopback(0)).await.unwrap();
         let addr = socket.local_addr().unwrap();
         tokio::spawn(async move {
@@ -347,7 +370,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_mid_echo_stops_at_checkpoint() {
-        // 对端不回显（每包耗满等待窗）→ 第二包检查点看到置位令牌退出
+        // Peer does not echo (each packet uses the full wait window) -> the
+        // second packet's checkpoint sees the set token and exits
         let socket = tokio::net::UdpSocket::bind(loopback(0)).await.unwrap();
         let addr = socket.local_addr().unwrap();
         let cancel = token();
@@ -365,7 +389,9 @@ mod tests {
             )
             .await
         });
-        // 首包进入等待窗（400ms）后置位——协作检查点应在下个包前退出
+        // Set the token once the first packet is inside its wait window
+        // (400ms) — the cooperative checkpoint should exit before the next
+        // packet
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         cancel.cancel();
         let err = handle.await.unwrap().unwrap_err();
@@ -399,10 +425,16 @@ mod tests {
             .unwrap();
         match outcome {
             ProbeOutcome::Dns { resolved, rtt_ms } => {
-                assert!(!resolved.is_empty(), "localhost 至少解析出环回地址");
-                assert!(rtt_ms.is_some(), "解析完成必有实测 RTT");
+                assert!(
+                    !resolved.is_empty(),
+                    "localhost should resolve to at least a loopback address"
+                );
+                assert!(
+                    rtt_ms.is_some(),
+                    "a completed resolution must have a measured RTT"
+                );
             }
-            other => panic!("应得 dns 测量，得到 {other:?}"),
+            other => panic!("expected a dns measurement, got {other:?}"),
         }
     }
 }

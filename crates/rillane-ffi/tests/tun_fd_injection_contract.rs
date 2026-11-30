@@ -94,7 +94,7 @@ fn invalid_injections_are_named_rejections() {
         );
         let msg = last_error_msg();
         assert!(
-            msg.contains("句柄或 fd 无效"),
+            msg.contains("invalid handle or fd"),
             "NULL 注入缺席理由应点名，实际 {msg:?}"
         );
 
@@ -107,7 +107,7 @@ fn invalid_injections_are_named_rejections() {
         );
         let msg = last_error_msg();
         assert!(
-            msg.contains("句柄或 fd 无效"),
+            msg.contains("invalid handle or fd"),
             "负 fd 缺席理由应点名 fd，实际 {msg:?}"
         );
         assert_eq!(stats_tun_fd(h), -1, "拒绝路径不得写 tun_fd 观测面");
@@ -116,7 +116,7 @@ fn invalid_injections_are_named_rejections() {
         assert_eq!(rillane_ffi::rillane_ffi_tun_stop(std::ptr::null_mut()), -1);
         let msg = last_error_msg();
         assert!(
-            msg.contains("句柄为空"),
+            msg.contains("null handle"),
             "tun_stop NULL 应点名句柄：{msg:?}"
         );
         assert_eq!(rillane_ffi::rillane_ffi_stop(h), 0);
@@ -140,7 +140,7 @@ fn impossible_fd_fails_named_without_tainting_handle() {
         );
         let msg = last_error_msg();
         assert!(
-            msg.contains("TUN 启动失败"),
+            msg.contains("TUN start failed"),
             "坏 fd 失败理由应具名，实际 {msg:?}"
         );
 

@@ -1,4 +1,4 @@
-//! 订阅格式转换器
+//! Subscription format converter
 
 use anyhow::{anyhow, Context, Result};
 use base64::{
@@ -15,20 +15,21 @@ use crate::clash::{
 use crate::rillane_dsl::RillaneDslConverter;
 use crate::{Subscription, SubscriptionType};
 
-/// 通用转换器
+/// General-purpose converter
 pub struct SubscriptionConverter {
-    /// Clash 转换器
+    /// Clash converter
     clash_converter: ClashConverter,
-    /// Rillane DSL 转换器
+    /// Rillane DSL converter
     rillane_converter: RillaneDslConverter,
-    /// 转换选项
+    /// Conversion options
     options: ConversionOptions,
 }
 
-/// 订阅导入模式（RIL-016 本地策略所有权）。FullPolicy = 整份策略照收
-/// （存量行为）；NodesOnly = 只收出口节点——组、规则、规则集/provider
-/// 声明与用户选择面全部不带入（分流策略/游戏规则归用户本地配置，订阅
-/// 只供货节点）。
+/// Subscription import mode (RIL-016 local policy ownership). FullPolicy = take the
+/// whole policy as-is (legacy behavior); NodesOnly = take egress nodes only —
+/// groups, rules, rule sets/provider declarations, and the user-selection face are
+/// all dropped (split-routing policy and game rules belong to the user's local
+/// config; the subscription only supplies nodes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImportMode {
     #[default]
@@ -36,34 +37,35 @@ pub enum ImportMode {
     NodesOnly,
 }
 
-/// 转换选项
+/// Conversion options
 #[derive(Debug, Clone)]
 pub struct ConversionOptions {
-    /// 导入模式（RIL-016）：缺省 FullPolicy（存量行为零差异）
+    /// Import mode (RIL-016): defaults to FullPolicy (zero diff vs legacy behavior)
     pub import_mode: ImportMode,
-    /// 是否启用节点名称规范化
+    /// Whether to normalize node names
     pub normalize_node_names: bool,
-    /// 是否过滤无效节点
+    /// Whether to filter invalid nodes
     pub filter_invalid_nodes: bool,
-    /// 是否过滤重复节点
+    /// Whether to filter duplicate nodes
     pub filter_duplicate_nodes: bool,
-    /// 是否启用组名称规范化
+    /// Whether to normalize group names
     pub normalize_group_names: bool,
-    /// 是否保留原始名称
+    /// Whether to preserve original names
     pub preserve_original_names: bool,
-    /// 自定义节点名称前缀
+    /// Custom node name prefix
     pub node_name_prefix: String,
-    /// 自定义组名称前缀
+    /// Custom group name prefix
     pub group_name_prefix: String,
-    /// 自定义规则名称前缀
+    /// Custom rule name prefix
     pub rule_name_prefix: String,
-    /// 最大节点数
+    /// Max node count
     pub max_nodes: Option<usize>,
-    /// 最大组数
+    /// Max group count
     pub max_groups: Option<usize>,
-    /// 严格导入：任何语义损失（不支持的节点类型/组/规则、无效节点）整体
-    /// 拒绝而不产出半份配置；宽松（缺省）继续导入但损失清单进 warnings
-    /// （RIL-093）
+    /// Strict import: any semantic loss (unsupported node types/groups/rules,
+    /// invalid nodes) rejects the whole import instead of producing half a config;
+    /// lenient (default) keeps importing but the loss list goes into warnings
+    /// (RIL-093)
     pub strict_import: bool,
 }
 
@@ -86,67 +88,67 @@ impl Default for ConversionOptions {
     }
 }
 
-/// 转换结果
+/// Conversion result
 #[derive(Debug, Clone)]
 pub struct ConversionResult {
-    /// 转换后的配置
+    /// Converted config
     pub config: rillane_config::RillaneConfig,
-    /// 转换统计信息
+    /// Conversion stats
     pub stats: ConversionStats,
-    /// 转换警告
+    /// Conversion warnings
     pub warnings: Vec<String>,
 }
 
-/// 转换统计信息
+/// Conversion stats
 #[derive(Debug, Clone, Default)]
 pub struct ConversionStats {
-    /// 输入统计
+    /// Input stats
     pub input: InputStats,
-    /// 输出统计
+    /// Output stats
     pub output: OutputStats,
 }
 
-/// 输入统计
+/// Input stats
 #[derive(Debug, Clone, Default)]
 pub struct InputStats {
-    /// 订阅类型
+    /// Subscription type
     pub subscription_type: Option<SubscriptionType>,
-    /// 原始节点数
+    /// Original node count
     pub original_nodes: usize,
-    /// 原始组数
+    /// Original group count
     pub original_groups: usize,
-    /// 原始规则数
+    /// Original rule count
     pub original_rules: usize,
-    /// 原始配置大小（字节）
+    /// Original config size (bytes)
     pub original_size_bytes: usize,
 }
 
-/// 输出统计
+/// Output stats
 #[derive(Debug, Clone, Default)]
 pub struct OutputStats {
-    /// 有效节点数
+    /// Valid node count
     pub valid_nodes: usize,
-    /// 过滤的节点数
+    /// Filtered node count
     pub filtered_nodes: usize,
-    /// 重复的节点数
+    /// Duplicate node count
     pub duplicate_nodes: usize,
-    /// 转换的组数
+    /// Converted group count
     pub converted_groups: usize,
-    /// 转换的规则数
+    /// Converted rule count
     pub converted_rules: usize,
-    /// 生成配置大小（字节）
+    /// Generated config size (bytes)
     pub converted_size_bytes: usize,
-    /// 转换耗时（毫秒）
+    /// Conversion duration (ms)
     pub conversion_duration_ms: u64,
 }
 
 impl SubscriptionConverter {
-    /// 创建新的转换器
+    /// Create a new converter
     pub fn new() -> Self {
         Self::with_options(ConversionOptions::default())
     }
 
-    /// 使用自定义选项创建转换器
+    /// Create a converter with custom options
     pub fn with_options(options: ConversionOptions) -> Self {
         let clash_converter = ClashConverter::new()
             .with_node_prefix(options.node_name_prefix.clone())
@@ -166,7 +168,7 @@ impl SubscriptionConverter {
         }
     }
 
-    /// 自动检测并转换订阅内容
+    /// Auto-detect and convert subscription content
     pub async fn auto_convert(
         &self,
         subscription: &Subscription,
@@ -174,7 +176,7 @@ impl SubscriptionConverter {
     ) -> Result<ConversionResult> {
         let start_time = std::time::Instant::now();
 
-        // 检测订阅类型
+        // Detect the subscription type
         let detected_type = subscription.r#type.unwrap_or_else(|| {
             if content.is_empty() {
                 SubscriptionType::Custom
@@ -187,10 +189,10 @@ impl SubscriptionConverter {
             target: "rillane::subscription::converter",
             name = %subscription.name,
             detected_type = %detected_type,
-            "开始转换订阅"
+            "starting subscription conversion"
         );
 
-        // 根据类型进行转换
+        // Convert according to type
         let mut result = match detected_type {
             SubscriptionType::Clash => self.convert_clash(content).await?,
             SubscriptionType::Rillane => self.convert_rillane_dsl(content).await?,
@@ -198,9 +200,11 @@ impl SubscriptionConverter {
             SubscriptionType::Custom => self.convert_custom(content).await?,
         };
 
-        // RIL-016 NodesOnly：只收出口节点。组/规则/规则集/provider 声明/
-        // 用户选择面整块剥离并显式登记剥离条数——分流策略与游戏规则归
-        // 用户本地配置，订阅载荷不得携带策略覆盖它
+        // RIL-016 NodesOnly: take egress nodes only. Groups/rules/rule sets/provider
+        // declarations/the user-selection face are stripped wholesale and the
+        // stripped counts are reported explicitly — split-routing policy and game
+        // rules belong to the user's local config, and the subscription payload must
+        // not carry policy that overrides it
         if self.options.import_mode == ImportMode::NodesOnly {
             let groups = result.config.routing.groups.len();
             let rules = result.config.routing.rules.len();
@@ -215,7 +219,7 @@ impl SubscriptionConverter {
             result.config.routing.proxy_providers.clear();
             result.config.routing.selections.clear();
             result.warnings.push(format!(
-                "nodes-only 导入：仅保留 {} 个出口节点，剥离组 {}、规则 {}、规则集 {}、规则 provider 声明 {}、代理 provider 声明 {}、用户选择 {}（策略归本地配置）",
+                "nodes-only import: kept {} egress nodes, stripped groups {}, rules {}, rule sets {}, rule provider declarations {}, proxy provider declarations {}, user selections {} (policy belongs to local config)",
                 result.config.egress.len(),
                 groups,
                 rules,
@@ -230,7 +234,7 @@ impl SubscriptionConverter {
 
         let duration = start_time.elapsed().as_millis() as u64;
 
-        // 更新统计信息
+        // Update stats
         let mut final_result = result;
         final_result.stats.output.conversion_duration_ms = duration;
 
@@ -243,36 +247,36 @@ impl SubscriptionConverter {
             groups = final_result.stats.output.converted_groups,
             rules = final_result.stats.output.converted_rules,
             warnings = final_result.warnings.len(),
-            "订阅转换完成"
+            "subscription conversion finished"
         );
 
         Ok(final_result)
     }
 
-    /// 检测订阅类型
+    /// Detect the subscription type
     pub fn detect_subscription_type(&self, content: &str) -> SubscriptionType {
-        // 去除注释和空行
+        // Strip comments and blank lines
         let cleaned = self.clean_content(content);
 
-        // 检查 Clash 配置
+        // Check Clash config
         if cleaned.contains("proxies:") && cleaned.contains("proxy-groups:") {
             debug!(
                 target: "rillane::subscription::converter",
-                "检测到 Clash 配置格式"
+                "detected Clash config format"
             );
             return SubscriptionType::Clash;
         }
 
-        // 检查 Rillane DSL
+        // Check Rillane DSL
         if cleaned.contains("version:") && cleaned.contains("nodes:") {
             debug!(
                 target: "rillane::subscription::converter",
-                "检测到 Rillane DSL 格式"
+                "detected Rillane DSL format"
             );
             return SubscriptionType::Rillane;
         }
 
-        // 检查 V2Ray 订阅（Base64 编码的链接列表）
+        // Check V2Ray subscription (Base64-encoded link list)
         let lines: Vec<&str> = cleaned.lines().collect();
         let v2ray_lines = lines
             .iter()
@@ -297,20 +301,20 @@ impl SubscriptionConverter {
                 target: "rillane::subscription::converter",
                 v2ray_lines = v2ray_lines,
                 total_lines = lines.len(),
-                "检测到 V2Ray 订阅格式"
+                "detected V2Ray subscription format"
             );
             return SubscriptionType::V2Ray;
         }
 
-        // 默认为自定义格式
+        // Default to custom format
         debug!(
             target: "rillane::subscription::converter",
-            "未知格式，标记为自定义"
+            "unknown format, marking as custom"
         );
         SubscriptionType::Custom
     }
 
-    /// 清理内容
+    /// Clean the content
     fn clean_content(&self, content: &str) -> String {
         content
             .lines()
@@ -326,49 +330,51 @@ impl SubscriptionConverter {
             .join("\n")
     }
 
-    /// 转换 Clash 配置
+    /// Convert a Clash config
     async fn convert_clash(&self, content: &str) -> Result<ConversionResult> {
         debug!(
             target: "rillane::subscription::converter",
-            "开始转换 Clash 配置"
+            "starting Clash config conversion"
         );
 
-        // 解析 Clash 配置
+        // Parse the Clash config
         let clash_config = self
             .clash_converter
             .parse(content)
-            .context("解析 Clash 配置失败")?;
+            .context("failed to parse Clash config")?;
 
         let mut warnings = Vec::new();
 
-        // 统计原始数据
+        // Collect original stats
         let original_nodes = clash_config.proxies.len();
         let original_groups = clash_config.proxy_groups.len();
         let original_rules = clash_config.rules.len();
 
-        // 过滤和去重节点
+        // Filter and dedup nodes
         let filtered_proxies = self.filter_and_dedup_proxies(&clash_config.proxies, &mut warnings);
 
         if filtered_proxies.len() != original_nodes {
             warnings.push(format!(
-                "节点过滤：原始 {} 个，过滤后 {} 个",
+                "node filtering: {} original, {} after filtering",
                 original_nodes,
                 filtered_proxies.len()
             ));
         }
 
-        // 创建修改后的 Clash 配置
+        // Build the modified Clash config
         let mut filtered_config = clash_config.clone();
         filtered_config.proxies = filtered_proxies;
 
-        // 转换为 Rillane 配置：损失清单进 warnings，丢弃/降级内容可见、
-        // 不伪装成无损成功；严格导入时清单非空在上游直接整体拒绝（RIL-093）
+        // Convert to a Rillane config: the loss list goes into warnings so dropped/
+        // degraded content stays visible and is not disguised as a lossless success;
+        // under strict import a non-empty list rejects the whole import upstream
+        // (RIL-093)
         let (rillane_config, report) = self
             .clash_converter
             .convert_to_rillane_with_report(&filtered_config)
-            .context("转换 Clash 配置为 Rillane 配置失败")?;
+            .context("failed to convert Clash config to Rillane config")?;
         if !report.is_empty() {
-            warnings.push(format!("有损转换报告:\n{}", report.summary()));
+            warnings.push(format!("lossy conversion report:\n{}", report.summary()));
         }
 
         let stats = ConversionStats {
@@ -382,13 +388,13 @@ impl SubscriptionConverter {
             output: OutputStats {
                 valid_nodes: rillane_config.egress.len(),
                 filtered_nodes: original_nodes - rillane_config.egress.len(),
-                duplicate_nodes: 0, // 在 filter_and_dedup_proxies 中计算
+                duplicate_nodes: 0, // counted in filter_and_dedup_proxies
                 converted_groups: rillane_config.routing.groups.len(),
                 converted_rules: rillane_config.routing.rules.len(),
                 converted_size_bytes: serde_yaml::to_string(&rillane_config)
                     .unwrap_or_default()
                     .len(),
-                conversion_duration_ms: 0, // 在调用方设置
+                conversion_duration_ms: 0, // set by the caller
             },
         };
 
@@ -399,47 +405,47 @@ impl SubscriptionConverter {
         })
     }
 
-    /// 转换 Rillane DSL 配置
+    /// Convert a Rillane DSL config
     async fn convert_rillane_dsl(&self, content: &str) -> Result<ConversionResult> {
         debug!(
             target: "rillane::subscription::converter",
-            "开始转换 Rillane DSL 配置"
+            "starting Rillane DSL config conversion"
         );
 
-        // 解析 Rillane DSL 配置
+        // Parse the Rillane DSL config
         let rillane_dsl_config = self
             .rillane_converter
             .parse(content)
-            .context("解析 Rillane DSL 配置失败")?;
+            .context("failed to parse Rillane DSL config")?;
 
         let mut warnings = Vec::new();
 
-        // 统计原始数据
+        // Collect original stats
         let original_nodes = rillane_dsl_config.nodes.len();
         let original_groups = rillane_dsl_config.groups.len();
         let original_rules = rillane_dsl_config.rules.len();
 
-        // 过滤和去重节点
+        // Filter and dedup nodes
         let filtered_nodes =
             self.filter_and_dedup_rillane_nodes(&rillane_dsl_config.nodes, &mut warnings);
 
         if filtered_nodes.len() != original_nodes {
             warnings.push(format!(
-                "节点过滤：原始 {} 个，过滤后 {} 个",
+                "node filtering: {} original, {} after filtering",
                 original_nodes,
                 filtered_nodes.len()
             ));
         }
 
-        // 创建修改后的 Rillane DSL 配置
+        // Build the modified Rillane DSL config
         let mut filtered_config = rillane_dsl_config.clone();
         filtered_config.nodes = filtered_nodes;
 
-        // 转换为标准 Rillane 配置
+        // Convert to the standard Rillane config
         let rillane_config = self
             .rillane_converter
             .convert_to_rillane(&filtered_config)
-            .context("转换 Rillane DSL 为标准 Rillane 配置失败")?;
+            .context("failed to convert Rillane DSL to the standard Rillane config")?;
 
         let stats = ConversionStats {
             input: InputStats {
@@ -469,11 +475,11 @@ impl SubscriptionConverter {
         })
     }
 
-    /// 转换 V2Ray 订阅
+    /// Convert a V2Ray subscription
     async fn convert_v2ray(&self, content: &str) -> Result<ConversionResult> {
         debug!(
             target: "rillane::subscription::converter",
-            "开始转换 V2Ray 订阅"
+            "starting V2Ray subscription conversion"
         );
 
         let mut warnings = Vec::new();
@@ -490,20 +496,21 @@ impl SubscriptionConverter {
 
             match self.parse_v2ray_link(line) {
                 Ok(node) => nodes.push(node),
-                Err(err) => warnings.push(format!("行 {}：{}", index + 1, err)),
+                Err(err) => warnings.push(format!("line {}: {}", index + 1, err)),
             }
         }
 
-        // G1-6（2026-11-10 拍板改 M1 拒绝策略）：REALITY/flow 节点不再在
-        // 本层跳过——parse_v2ray_link 捕获的 pbk/sid/flow 随节点保留进
-        // EgressConfig::Vless；不支持面在拨号期点名拒绝（节点级失败不阻塞
-        // 同订阅其余节点）。
+        // G1-6 (2026-11-10 decision, switched to the M1 reject policy): REALITY/flow
+        // nodes are no longer skipped at this layer — pbk/sid/flow captured by
+        // parse_v2ray_link stay on the node into EgressConfig::Vless; unsupported
+        // facets are rejected by name at dial time (a node-level failure does not
+        // block the rest of the same subscription).
 
-        // 过滤和去重
+        // Filter and dedup
         let filtered_nodes = self.filter_and_dedup_v2ray_nodes(nodes, &mut warnings);
         let node_names: Vec<String> = filtered_nodes.iter().map(|p| p.name.clone()).collect();
 
-        // 创建 Clash 配置格式然后转换
+        // Build a Clash config format then convert
         let clash_config = ClashConfig {
             proxies: filtered_nodes,
             proxy_groups: vec![ClashProxyGroup {
@@ -528,11 +535,11 @@ impl SubscriptionConverter {
             rule_providers: Default::default(),
         };
 
-        // 使用 Clash 转换器
+        // Use the Clash converter
         let rillane_config = self
             .clash_converter
             .convert_to_rillane(&clash_config)
-            .context("转换 V2Ray 配置为 Rillane 配置失败")?;
+            .context("failed to convert V2Ray config to Rillane config")?;
 
         let original_lines = content.lines().count();
         let stats = ConversionStats {
@@ -563,17 +570,19 @@ impl SubscriptionConverter {
         })
     }
 
-    /// 转换自定义格式
+    /// Convert a custom format
     async fn convert_custom(&self, _content: &str) -> Result<ConversionResult> {
         warn!(
             target: "rillane::subscription::converter",
-            "自定义格式暂不支持转换"
+            "custom format conversion not supported yet"
         );
 
-        Err(anyhow!("自定义格式暂不支持自动转换，请手动配置"))
+        Err(anyhow!(
+            "custom format does not support automatic conversion yet; configure it manually"
+        ))
     }
 
-    /// 检查内容是否看起来像 Base64
+    /// Check whether the content looks like Base64
     fn looks_like_base64(&self, content: &str) -> bool {
         let trimmed = content.trim();
         // A conservative heuristic:
@@ -586,11 +595,11 @@ impl SubscriptionConverter {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
     }
 
-    /// 解析 V2Ray 链接
+    /// Parse a V2Ray link
     fn parse_v2ray_link(&self, link: &str) -> Result<ClashProxy> {
         let link = link.trim();
         if link.is_empty() {
-            return Err(anyhow!("空链接"));
+            return Err(anyhow!("empty link"));
         }
 
         if let Some(rest) = link.strip_prefix("vmess://") {
@@ -615,7 +624,7 @@ impl SubscriptionConverter {
             return self.parse_hysteria2(link);
         }
 
-        Err(anyhow!("不支持的协议"))
+        Err(anyhow!("unsupported protocol"))
     }
 
     fn expand_v2ray_payload(&self, content: &str, warnings: &mut Vec<String>) -> Vec<String> {
@@ -628,7 +637,9 @@ impl SubscriptionConverter {
         if self.looks_like_base64(cleaned) && !cleaned.contains("://") {
             match self.decode_base64_to_string(cleaned) {
                 Ok(decoded) => return decoded.lines().map(|s| s.trim().to_string()).collect(),
-                Err(e) => warnings.push(format!("订阅内容看似 Base64，但解码失败：{e}")),
+                Err(e) => warnings.push(format!(
+                    "content looks like Base64 but decoding failed: {e}"
+                )),
             }
         }
 
@@ -655,13 +666,13 @@ impl SubscriptionConverter {
 
     fn decode_base64_to_string(&self, input: &str) -> Result<String> {
         let bytes = self.decode_base64_bytes(input)?;
-        String::from_utf8(bytes).context("Base64 解码成功但不是有效的 UTF-8")
+        String::from_utf8(bytes).context("Base64 decoded but not valid UTF-8")
     }
 
     fn decode_base64_bytes(&self, input: &str) -> Result<Vec<u8>> {
         let s = input.trim();
         if s.is_empty() {
-            return Err(anyhow!("空 Base64 字符串"));
+            return Err(anyhow!("empty Base64 string"));
         }
 
         if let Ok(v) = BASE64.decode(s) {
@@ -690,16 +701,17 @@ impl SubscriptionConverter {
             }
         }
 
-        Err(anyhow!("Base64 解码失败"))
+        Err(anyhow!("Base64 decode failed"))
     }
 
     fn parse_vmess(&self, base64_payload: &str) -> Result<ClashProxy> {
         let payload = base64_payload.trim().trim_start_matches("//").trim();
         let decoded = self
             .decode_base64_to_string(payload)
-            .context("VMess Base64 解码失败")?;
+            .context("VMess Base64 decode failed")?;
 
-        let v: serde_json::Value = serde_json::from_str(&decoded).context("VMess JSON 解析失败")?;
+        let v: serde_json::Value =
+            serde_json::from_str(&decoded).context("VMess JSON parse failed")?;
         let get_str = |k: &str| {
             v.get(k)
                 .and_then(|x| x.as_str())
@@ -714,17 +726,17 @@ impl SubscriptionConverter {
 
         let server = get_str("add")
             .or_else(|| get_str("server"))
-            .ok_or_else(|| anyhow!("VMess 缺少 server/add"))?
+            .ok_or_else(|| anyhow!("VMess missing server/add"))?
             .to_string();
 
         let port: u16 = get_str("port")
-            .ok_or_else(|| anyhow!("VMess 缺少 port"))?
+            .ok_or_else(|| anyhow!("VMess missing port"))?
             .parse()
-            .context("VMess port 非法")?;
+            .context("invalid VMess port")?;
 
         let uuid = get_str("id")
             .or_else(|| get_str("uuid"))
-            .ok_or_else(|| anyhow!("VMess 缺少 id/uuid"))?
+            .ok_or_else(|| anyhow!("VMess missing id/uuid"))?
             .to_string();
 
         let network = get_str("net").map(|s| s.to_string());
@@ -771,10 +783,10 @@ impl SubscriptionConverter {
 
     fn parse_socks5(&self, link: &str) -> Result<ClashProxy> {
         let (base, name) = split_fragment(link);
-        let url = Url::parse(base).context("SOCKS5 URL 解析失败")?;
+        let url = Url::parse(base).context("failed to parse SOCKS5 URL")?;
         let server = url
             .host_str()
-            .ok_or_else(|| anyhow!("SOCKS5 缺少 host"))?
+            .ok_or_else(|| anyhow!("SOCKS5 missing host"))?
             .to_string();
         let port = url.port().unwrap_or(1080);
 
@@ -794,10 +806,10 @@ impl SubscriptionConverter {
 
     fn parse_http_proxy(&self, link: &str) -> Result<ClashProxy> {
         let (base, name) = split_fragment(link);
-        let url = Url::parse(base).context("HTTP 代理 URL 解析失败")?;
+        let url = Url::parse(base).context("failed to parse HTTP proxy URL")?;
         let server = url
             .host_str()
-            .ok_or_else(|| anyhow!("HTTP 代理缺少 host"))?
+            .ok_or_else(|| anyhow!("HTTP proxy missing host"))?
             .to_string();
         let scheme = url.scheme();
         let tls = scheme == "https";
@@ -824,15 +836,15 @@ impl SubscriptionConverter {
 
     fn parse_vless(&self, link: &str) -> Result<ClashProxy> {
         let (base, name) = split_fragment(link);
-        let url = Url::parse(base).context("VLESS URL 解析失败")?;
+        let url = Url::parse(base).context("failed to parse VLESS URL")?;
         let server = url
             .host_str()
-            .ok_or_else(|| anyhow!("VLESS 缺少 host"))?
+            .ok_or_else(|| anyhow!("VLESS missing host"))?
             .to_string();
         let port = url.port().unwrap_or(443);
         let uuid = url.username();
         if uuid.is_empty() {
-            return Err(anyhow!("VLESS 缺少 uuid"));
+            return Err(anyhow!("VLESS missing uuid"));
         }
 
         let q = query_map(&url);
@@ -863,10 +875,11 @@ impl SubscriptionConverter {
 
         let alpn = q.get("alpn").map(|s| parse_alpn(s)).unwrap_or_default();
 
-        // REALITY/flow 链接参数（G1-6）：pbk = public-key、sid = short-id、
-        // security=reality、flow；捕获随节点保留进 EgressConfig::Vless
-        //（拨号期对不支持面点名拒绝，防静默降级为普通 TLS VLESS——服务端
-        // 回落伪装站点且无报错）。
+        // REALITY/flow link params (G1-6): pbk = public-key, sid = short-id,
+        // security=reality, flow; captured values stay on the node into
+        // EgressConfig::Vless (unsupported facets are rejected by name at dial time,
+        // preventing a silent downgrade to plain TLS VLESS — the server would fall
+        // back to its disguise site with no error).
         let pbk = q.get("pbk").cloned();
         let sid = q.get("sid").cloned();
         let reality_opts = if security == "reality" || pbk.is_some() {
@@ -911,10 +924,10 @@ impl SubscriptionConverter {
 
     fn parse_trojan(&self, link: &str) -> Result<ClashProxy> {
         let (base, name) = split_fragment(link);
-        let url = Url::parse(base).context("Trojan URL 解析失败")?;
+        let url = Url::parse(base).context("failed to parse Trojan URL")?;
         let server = url
             .host_str()
-            .ok_or_else(|| anyhow!("Trojan 缺少 host"))?
+            .ok_or_else(|| anyhow!("Trojan missing host"))?
             .to_string();
         let port = url.port().unwrap_or(443);
 
@@ -924,7 +937,7 @@ impl SubscriptionConverter {
         } else if let Some(p) = url.password() {
             p.to_string()
         } else {
-            return Err(anyhow!("Trojan 缺少密码"));
+            return Err(anyhow!("Trojan missing password"));
         };
 
         let q = query_map(&url);
@@ -967,10 +980,10 @@ impl SubscriptionConverter {
 
     fn parse_hysteria2(&self, link: &str) -> Result<ClashProxy> {
         let (base, name) = split_fragment(link);
-        let url = Url::parse(base).context("Hysteria2 URL 解析失败")?;
+        let url = Url::parse(base).context("failed to parse Hysteria2 URL")?;
         let server = url
             .host_str()
-            .ok_or_else(|| anyhow!("Hysteria2 缺少 host"))?
+            .ok_or_else(|| anyhow!("Hysteria2 missing host"))?
             .to_string();
         let port = url.port().unwrap_or(443);
 
@@ -980,7 +993,7 @@ impl SubscriptionConverter {
             .or_else(|| q.get("password"))
             .cloned()
             .or_else(|| (!url.username().is_empty()).then(|| url.username().to_string()))
-            .ok_or_else(|| anyhow!("Hysteria2 缺少 auth/password"))?;
+            .ok_or_else(|| anyhow!("Hysteria2 missing auth/password"))?;
 
         let mport = q
             .get("mport")
@@ -1036,44 +1049,45 @@ impl SubscriptionConverter {
         let (without_query, _query_opt) = split_query(without_frag);
         let mut rest = without_query
             .strip_prefix("ss://")
-            .ok_or_else(|| anyhow!("SS 链接必须以 ss:// 开头"))?
+            .ok_or_else(|| anyhow!("SS link must start with ss://"))?
             .trim()
             .trim_start_matches("//")
             .trim()
             .to_string();
 
         if rest.is_empty() {
-            return Err(anyhow!("SS 链接缺少内容"));
+            return Err(anyhow!("SS link has no content"));
         }
 
         // If no '@' exists, treat as legacy base64 of "method:pass@host:port".
         if !rest.contains('@') {
             let decoded = self
                 .decode_base64_to_string(&rest)
-                .context("SS Base64 解码失败")?;
+                .context("SS Base64 decode failed")?;
             rest = decoded.trim().to_string();
         }
 
         let (userinfo, server_part) = rest
             .rsplit_once('@')
-            .ok_or_else(|| anyhow!("SS 链接格式错误（缺少 @ 或 Base64 解码失败）"))?;
+            .ok_or_else(|| anyhow!("malformed SS link (missing @ or Base64 decode failed)"))?;
 
         let (cipher, password) = if userinfo.contains(':') {
             let (c, p) = userinfo
                 .split_once(':')
-                .ok_or_else(|| anyhow!("SS userinfo 格式错误"))?;
+                .ok_or_else(|| anyhow!("malformed SS userinfo"))?;
             (percent_decode(c), percent_decode(p))
         } else {
             let decoded = self
                 .decode_base64_to_string(userinfo)
-                .context("SS userinfo Base64 解码失败")?;
+                .context("SS userinfo Base64 decode failed")?;
             let (c, p) = decoded
                 .split_once(':')
-                .ok_or_else(|| anyhow!("SS userinfo Base64 解码后格式错误"))?;
+                .ok_or_else(|| anyhow!("malformed SS userinfo after Base64 decode"))?;
             (c.trim().to_string(), p.trim().to_string())
         };
 
-        let (server, port) = parse_host_port(server_part).context("SS host:port 解析失败")?;
+        let (server, port) =
+            parse_host_port(server_part).context("failed to parse SS host:port")?;
 
         Ok(ClashProxy {
             name: name_opt.unwrap_or_else(|| "ss".to_string()),
@@ -1086,7 +1100,7 @@ impl SubscriptionConverter {
         })
     }
 
-    /// 过滤和去重 Clash 代理
+    /// Filter and dedup Clash proxies
     fn filter_and_dedup_proxies(
         &self,
         proxies: &[ClashProxy],
@@ -1096,38 +1110,38 @@ impl SubscriptionConverter {
         let mut seen = std::collections::HashSet::new();
 
         for proxy in proxies {
-            // 检查是否有效
+            // Check validity
             if self.options.filter_invalid_nodes && !self.clash_converter.is_valid_proxy(proxy) {
                 continue;
             }
 
-            // 生成唯一键（服务器:端口）
+            // Build the unique key (server:port)
             let key = format!("{}:{}", proxy.server, proxy.port);
 
-            // 检查是否重复
+            // Check for duplicates
             if self.options.filter_duplicate_nodes && seen.contains(&key) {
-                warnings.push(format!("重复节点：{}:{}", proxy.server, proxy.port));
+                warnings.push(format!("duplicate node: {}:{}", proxy.server, proxy.port));
                 continue;
             }
 
             seen.insert(key);
 
-            // 规范化节点名称
+            // Normalize the node name
             let mut normalized_proxy = proxy.clone();
             if self.options.normalize_node_names {
                 normalized_proxy.name = self.normalize_node_name(&proxy.name);
             }
 
-            // 应用前缀
+            // Apply the prefix
             normalized_proxy.name =
                 format!("{}{}", self.options.node_name_prefix, normalized_proxy.name);
 
             filtered.push(normalized_proxy);
 
-            // 检查最大节点数限制
+            // Check the max node limit
             if let Some(max_nodes) = self.options.max_nodes {
                 if filtered.len() >= max_nodes {
-                    warnings.push(format!("达到最大节点数限制：{}", max_nodes));
+                    warnings.push(format!("reached max node limit: {}", max_nodes));
                     break;
                 }
             }
@@ -1136,7 +1150,7 @@ impl SubscriptionConverter {
         filtered
     }
 
-    /// 过滤和去重 Rillane 节点
+    /// Filter and dedup Rillane nodes
     fn filter_and_dedup_rillane_nodes(
         &self,
         nodes: &[crate::rillane_dsl::RillaneNode],
@@ -1146,42 +1160,42 @@ impl SubscriptionConverter {
         let mut seen = std::collections::HashSet::new();
 
         for node in nodes {
-            // 检查是否有效
+            // Check validity
             if self.options.filter_invalid_nodes && !self.rillane_converter.is_valid_node(node) {
                 continue;
             }
 
-            // 生成唯一键
+            // Build the unique key
             let key = format!(
                 "{}:{}",
                 node.server.as_deref().unwrap_or(""),
                 node.port.unwrap_or(0)
             );
 
-            // 检查是否重复
+            // Check for duplicates
             if self.options.filter_duplicate_nodes && seen.contains(&key) {
-                warnings.push(format!("重复节点：{}", key));
+                warnings.push(format!("duplicate node: {}", key));
                 continue;
             }
 
             seen.insert(key);
 
-            // 规范化节点名称
+            // Normalize the node name
             let mut normalized_node = node.clone();
             if self.options.normalize_node_names {
                 normalized_node.name = self.normalize_node_name(&node.name);
             }
 
-            // 应用前缀
+            // Apply the prefix
             normalized_node.name =
                 format!("{}{}", self.options.node_name_prefix, normalized_node.name);
 
             filtered.push(normalized_node);
 
-            // 检查最大节点数限制
+            // Check the max node limit
             if let Some(max_nodes) = self.options.max_nodes {
                 if filtered.len() >= max_nodes {
-                    warnings.push(format!("达到最大节点数限制：{}", max_nodes));
+                    warnings.push(format!("reached max node limit: {}", max_nodes));
                     break;
                 }
             }
@@ -1190,23 +1204,23 @@ impl SubscriptionConverter {
         filtered
     }
 
-    /// 过滤和去重 V2Ray 节点
+    /// Filter and dedup V2Ray nodes
     fn filter_and_dedup_v2ray_nodes(
         &self,
         nodes: Vec<ClashProxy>,
         warnings: &mut Vec<String>,
     ) -> Vec<ClashProxy> {
-        // 重用 Clash 代理的过滤逻辑
+        // Reuse the Clash proxy filtering logic
         self.filter_and_dedup_proxies(&nodes, warnings)
     }
 
-    /// 规范化节点名称
+    /// Normalize a node name
     fn normalize_node_name(&self, name: &str) -> String {
         if self.options.preserve_original_names {
             return name.to_string();
         }
 
-        // 移除特殊字符，替换为下划线
+        // Strip special characters, replacing them with underscores
         let normalized = name
             .chars()
             .map(|c| {
@@ -1220,7 +1234,7 @@ impl SubscriptionConverter {
             .trim_matches('_')
             .to_string();
 
-        // 如果规范化后为空，使用默认名称
+        // Fall back to a default name if normalization yields an empty string
         if normalized.is_empty() {
             "node".to_string()
         } else {
@@ -1228,16 +1242,16 @@ impl SubscriptionConverter {
         }
     }
 
-    /// 获取转换选项
+    /// Get the conversion options
     pub fn options(&self) -> &ConversionOptions {
         &self.options
     }
 
-    /// 更新转换选项
+    /// Update the conversion options
     pub fn update_options(&mut self, options: ConversionOptions) {
         self.options = options;
 
-        // 更新子转换器的选项
+        // Update the sub-converters' options
         self.clash_converter = ClashConverter::new()
             .with_node_prefix(self.options.node_name_prefix.clone())
             .with_group_prefix(self.options.group_name_prefix.clone())
@@ -1249,7 +1263,7 @@ impl SubscriptionConverter {
             .with_filtering(self.options.filter_invalid_nodes);
     }
 
-    /// 创建性能分析报告
+    /// Build a performance report
     pub fn generate_performance_report(&self, results: &[ConversionResult]) -> PerformanceReport {
         let mut total_input_size: usize = 0;
         let mut total_output_size: usize = 0;
@@ -1298,16 +1312,16 @@ impl SubscriptionConverter {
         }
     }
 
-    /// 计算性能等级
+    /// Calculate the performance grade
     fn calculate_performance_grade(&self, compression_ratio: f64, avg_duration: u64) -> char {
         let score = if compression_ratio <= 0.5 && avg_duration <= 1000 {
-            100 // 优秀
+            100 // excellent
         } else if compression_ratio <= 0.8 && avg_duration <= 2000 {
-            80 // 良好
+            80 // good
         } else if compression_ratio <= 1.2 && avg_duration <= 5000 {
-            60 // 一般
+            60 // average
         } else {
-            40 // 较差
+            40 // poor
         };
 
         match score {
@@ -1390,7 +1404,7 @@ fn from_hex(b: u8) -> Option<u8> {
 fn parse_host_port(input: &str) -> Result<(String, u16)> {
     let s = input.trim();
     if s.is_empty() {
-        return Err(anyhow!("空 host:port"));
+        return Err(anyhow!("empty host:port"));
     }
 
     // Strip query if present (ss links sometimes carry plugin params).
@@ -1399,41 +1413,43 @@ fn parse_host_port(input: &str) -> Result<(String, u16)> {
     if let Some(rest) = s.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
-            .ok_or_else(|| anyhow!("IPv6 地址缺少 ]"))?;
-        let tail = tail.strip_prefix(':').ok_or_else(|| anyhow!("缺少端口"))?;
-        let port: u16 = tail.parse().context("端口非法")?;
+            .ok_or_else(|| anyhow!("IPv6 address missing ]"))?;
+        let tail = tail
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("missing port"))?;
+        let port: u16 = tail.parse().context("invalid port")?;
         return Ok((host.to_string(), port));
     }
 
-    let (host, port_str) = s.rsplit_once(':').ok_or_else(|| anyhow!("缺少端口"))?;
-    let port: u16 = port_str.parse().context("端口非法")?;
+    let (host, port_str) = s.rsplit_once(':').ok_or_else(|| anyhow!("missing port"))?;
+    let port: u16 = port_str.parse().context("invalid port")?;
     Ok((host.to_string(), port))
 }
 
-/// 性能报告
+/// Performance report
 #[derive(Debug, Clone)]
 pub struct PerformanceReport {
-    /// 成功转换数
+    /// Successful conversion count
     pub successful_conversions: usize,
-    /// 失败转换数
+    /// Failed conversion count
     pub failed_conversions: usize,
-    /// 总输入大小（字节）
+    /// Total input size (bytes)
     pub total_input_size: usize,
-    /// 总输出大小（字节）
+    /// Total output size (bytes)
     pub total_output_size: usize,
-    /// 压缩比
+    /// Compression ratio
     pub compression_ratio: f64,
-    /// 处理的总节点数
+    /// Total nodes processed
     pub total_nodes_processed: usize,
-    /// 过滤的总节点数
+    /// Total nodes filtered
     pub total_nodes_filtered: usize,
-    /// 总耗时（毫秒）
+    /// Total duration (ms)
     pub total_duration_ms: u64,
-    /// 平均转换耗时（毫秒）
+    /// Average conversion duration (ms)
     pub average_conversion_duration_ms: u64,
-    /// 总警告数
+    /// Total warning count
     pub total_warnings: usize,
-    /// 性能等级
+    /// Performance grade
     pub performance_grade: char,
 }
 
@@ -1452,7 +1468,7 @@ mod tests {
     fn test_subscription_type_detection() {
         let converter = SubscriptionConverter::new();
 
-        // Clash 配置
+        // Clash config
         let clash_content = r#"
 proxies:
   - name: test
@@ -1483,7 +1499,7 @@ rules:
             SubscriptionType::Rillane
         );
 
-        // V2Ray 订阅
+        // V2Ray subscription
         let v2ray_content = r#"
 vmess://eyJ2IjogIjIiLCAicHMiOiAiIn0=
 vless://eyJ2IjogIjIiLCAicHMiOiAiIn0=
@@ -1493,7 +1509,7 @@ vless://eyJ2IjogIjIiLCAicHMiOiAiIn0=
             SubscriptionType::V2Ray
         );
 
-        // 自定义
+        // Custom
         let custom_content = r#"Just some random text"#;
         assert_eq!(
             converter.detect_subscription_type(custom_content),
@@ -1680,11 +1696,11 @@ proxies:
     fn test_base64_detection() {
         let converter = SubscriptionConverter::new();
 
-        // 有效的 Base64
+        // Valid Base64
         assert!(converter.looks_like_base64("SGVsbG8gV29ybGQ="));
         assert!(converter.looks_like_base64("eyJ2IjogIjIiLCAicHMiOiAiIn0="));
 
-        // 无效的 Base64
+        // Invalid Base64
         assert!(!converter.looks_like_base64("Hello World"));
         assert!(!converter.looks_like_base64("Hello@World"));
         assert!(!converter.looks_like_base64("short"));
@@ -1789,18 +1805,22 @@ proxies:
         assert!(['A', 'B', 'C'].contains(&report.performance_grade));
     }
 
-    /// G1-6 REALITY 链接参数捕获：vless:// 的 pbk/sid/flow（及
-    /// security=reality）须进 ClashProxy 字段；批量导入路径按既有约定
-    /// 警告 + 跳过该行，绝不静默降级为普通 TLS VLESS。
+    /// G1-6 REALITY link-param capture: vless:// pbk/sid/flow (and
+    /// security=reality) must land in ClashProxy fields; the bulk import path
+    /// follows the prior convention of warn + skip for that line and never
+    /// silently downgrades to plain TLS VLESS.
     #[test]
     fn test_vless_reality_link_params_captured() {
         let converter = SubscriptionConverter::new();
         let link = "vless://b831381d-6324-4d2a-b1e7-1bf75a1db7b3@example.com:443?security=reality&pbk=PBQh7j2tWxQmZHVub3RUYXJnZXQ&sid=0123ac&flow=xtls-rprx-vision&sni=www.apple.com&fp=chrome#vl-r";
         let p = converter.parse_v2ray_link(link).unwrap();
-        assert!(p.reality_opts.is_some(), "pbk/sid 应进 reality_opts");
+        assert!(
+            p.reality_opts.is_some(),
+            "pbk/sid should land in reality_opts"
+        );
         assert_eq!(p.flow.as_deref(), Some("xtls-rprx-vision"));
 
-        // 无 pbk 且非 security=reality 的普通链接不触发捕获
+        // A plain link without pbk and without security=reality does not trigger capture
         let plain = converter
             .parse_v2ray_link(
                 "vless://b831381d-6324-4d2a-b1e7-1bf75a1db7b3@example.com:443?security=tls&sni=a.com#vl-plain",
@@ -1810,8 +1830,9 @@ proxies:
         assert!(plain.flow.is_none());
     }
 
-    /// G1-6 批量 v2ray 导入（2026-11-10 拍板改 M1 拒绝策略）：REALITY 行
-    /// 照常导入且 pbk/sid/flow 随节点保留，无跳过告警；拨号期才点名拒绝。
+    /// G1-6 bulk v2ray import (2026-11-10 decision, switched to the M1 reject
+    /// policy): REALITY lines import as usual with pbk/sid/flow kept on the node,
+    /// no skip warnings; rejection happens by name at dial time only.
     #[tokio::test]
     async fn test_v2ray_bulk_import_preserves_reality_line() {
         let converter = SubscriptionConverter::new();
@@ -1831,8 +1852,9 @@ proxies:
             content_hash: None,
             last_modified: None,
         };
-        // G1-6（拍板改 M1 拒绝策略）：REALITY 行照常导入且 pbk/sid/flow 随节点
-        // 保留（拨号期才点名拒绝）；节点级失败不拖垮整份批量订阅
+        // G1-6 (switched to the M1 reject policy): REALITY lines import as usual
+        // with pbk/sid/flow kept on the node (rejection happens by name at dial
+        // time); a node-level failure does not drag down the whole bulk subscription
         let result = converter.auto_convert(&sub, content).await.unwrap();
         let names: Vec<&str> = result
             .config
@@ -1840,11 +1862,14 @@ proxies:
             .iter()
             .map(|e| e.name.as_str())
             .collect();
-        assert!(names.contains(&"vl-r"), "REALITY 行应照常导入");
-        assert!(names.contains(&"vl-plain"), "普通行照常导入");
+        assert!(
+            names.contains(&"vl-r"),
+            "REALITY line should import as usual"
+        );
+        assert!(names.contains(&"vl-plain"), "plain line imports as usual");
         assert!(
             result.warnings.is_empty(),
-            "不应再有跳过告警: {:?}",
+            "no skip warnings expected: {:?}",
             result.warnings
         );
         let vl_r = result
@@ -1852,15 +1877,15 @@ proxies:
             .egress
             .iter()
             .find(|e| e.name == "vl-r")
-            .expect("vl-r egress 应存在");
+            .expect("vl-r egress should exist");
         match &vl_r.spec {
             EgressConfig::Vless { reality, flow, .. } => {
-                let r = reality.as_ref().expect("reality 应保留");
+                let r = reality.as_ref().expect("reality should be preserved");
                 assert_eq!(r.public_key, "PBQh7j2tWxQmZHVub3RUYXJnZXQ");
                 assert_eq!(r.short_id.as_deref(), Some("0123ac"));
                 assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
             }
-            other => panic!("应为 Vless: {other:?}"),
+            other => panic!("expected Vless: {other:?}"),
         }
     }
 }

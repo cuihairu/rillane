@@ -17,7 +17,7 @@ bytes.workspace = true
 thiserror.workspace = true
 winapi = { version = "0.3", optional = true }
 dns-lookup = "3.0"
-# set_mark（SO_MARK 旁路面，RIL-020 DNS 上游）在 "all" feature 下
+# set_mark (SO_MARK bypass surface, RIL-020 DNS upstream) lives under the "all" feature
 socket2 = { version = "0.5", features = ["all"] }
 network-interface = "2.0"
 futures.workspace = true
@@ -31,7 +31,7 @@ webpki-roots.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 
-# Linux TUN 真实现（tun-dataplane.md §1.1 TUNSETIFF ioctl + OwnedFd）；
-# 仅 Linux 目标启用，其余平台不引入
+# Real Linux TUN implementation (tun-dataplane.md §1.1 TUNSETIFF ioctl + OwnedFd);
+# enabled only on Linux targets, not introduced on other platforms
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.28", features = ["ioctl", "fs"] }

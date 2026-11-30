@@ -74,7 +74,7 @@ fn stop_is_repeatable_via_null_and_queries_stay_absent() {
         let msg = CStr::from_ptr(err).to_string_lossy().into_owned();
         rillane_ffi::rillane_ffi_free_string(err);
         assert!(
-            msg.contains("句柄为空"),
+            msg.contains("null handle"),
             "NULL stop 缺席理由应点名句柄，实际 {msg:?}"
         );
 

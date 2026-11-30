@@ -3,8 +3,8 @@ name = "rillanectl"
 version = "0.1.0"
 edition = "2021"
 
-# 构建档位（RIL-040）：`full` 挂 wasmtime/JIT；small/mobile = 无 WASM 插件面
-# （ctl 自身无插件调用，仅透传 runtime 档位——依赖图随档位裁剪）。
+# Build tiers (RIL-040): `full` enables wasmtime/JIT; small/mobile = no WASM plugin surface
+# (the ctl itself has no plugin calls, only forwards runtime tiers - the dependency graph is trimmed per tier).
 [features]
 default = ["full"]
 full = ["rillane-runtime/plugins"]
@@ -18,7 +18,7 @@ tokio.workspace = true
 tracing.workspace = true
 rillane-config = { path = "../../crates/rillane-config" }
 rillane-core = { path = "../../crates/rillane-core" }
-# 应用服务边界（RIL-065）：trace/probe/explain 面统一走共享操作集
+# Application service boundary (RIL-065): trace/probe/explain surfaces all go through the shared operation set
 rillane-app = { path = "../../crates/rillane-app", features = ["client-blocking"] }
 rillane-routing = { path = "../../crates/rillane-routing" }
 rillane-protocols = { path = "../../crates/rillane-protocols" }

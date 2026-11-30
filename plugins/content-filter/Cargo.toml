@@ -1,12 +1,12 @@
 [package]
 name = "rillane-plugin-content-filter"
-description = "P3-2 示例插件：首块关键词内容过滤（plugin-loader.md §1.2 ABI）"
+description = "P3-2 example plugin: first-packet keyword content filtering (plugin-loader.md §1.2 ABI)"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
 
-# 独立 workspace：wasm 专属 crate 不随宿主 workspace 编译（plugin-loader.md §7 P-load）
+# Standalone workspace: wasm-specific crates are not compiled with the host workspace (plugin-loader.md §7 P-load)
 [workspace]
 
 [lib]

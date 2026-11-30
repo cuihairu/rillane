@@ -658,7 +658,7 @@ async fn fallback_all_unhealthy_errors() -> Result<()> {
         .await
         .expect_err("全员不健康须报错");
     assert!(
-        err.to_string().contains("无健康成员"),
+        err.to_string().contains("no healthy members"),
         "报错须点名无健康成员，实际: {err}"
     );
     Ok(())
@@ -712,7 +712,7 @@ async fn stale_selection_recovers_to_first_member() -> Result<()> {
     assert_eq!(decision.final_node(), "node1", "陈旧选择回落首健康成员");
     let reason = decision.reason.unwrap_or_default();
     assert!(
-        reason.contains("node-gone") && reason.contains("回落"),
+        reason.contains("node-gone") && reason.contains("falling back"),
         "恢复原因须点名所选成员与回落: {reason}"
     );
 
@@ -724,7 +724,7 @@ async fn stale_selection_recovers_to_first_member() -> Result<()> {
             .reason
             .as_deref()
             .unwrap_or_default()
-            .contains("回落"),
+            .contains("falling back"),
         "清除后不得重复报告恢复: {:?}",
         decision2.reason
     );
@@ -1131,7 +1131,7 @@ async fn global_mode_failure_is_explicit_not_silent_direct() -> Result<()> {
         .await
         .expect_err("全局出口无健康成员须显式失败，不静默改道");
     assert!(
-        err.to_string().contains("无健康成员"),
+        err.to_string().contains("no healthy members"),
         "失败信息须点名组健康面: {err}"
     );
 

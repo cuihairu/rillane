@@ -42,7 +42,7 @@ groups: []
 rules: []
 "#;
     let err = converter.parse(yaml_dup_node).unwrap_err().to_string();
-    assert!(err.contains("重复的节点名称"), "实际: {err}");
+    assert!(err.contains("duplicate node name"), "实际: {err}");
 
     let yaml_dup_group = r#"
 version: "1.0"
@@ -59,7 +59,7 @@ groups:
 rules: []
 "#;
     let err = converter.parse(yaml_dup_group).unwrap_err().to_string();
-    assert!(err.contains("重复的组名称"), "实际: {err}");
+    assert!(err.contains("duplicate group name"), "实际: {err}");
 
     let yaml_dup_ruleset = r#"
 version: "1.0"
@@ -75,7 +75,7 @@ rulesets:
 rules: []
 "#;
     let err = converter.parse(yaml_dup_ruleset).unwrap_err().to_string();
-    assert!(err.contains("重复的规则集名称"), "实际: {err}");
+    assert!(err.contains("duplicate rule set name"), "实际: {err}");
 }
 
 #[test]
@@ -94,7 +94,10 @@ groups:
 rules: []
 "#;
     let err = converter.parse(yaml).unwrap_err().to_string();
-    assert!(err.contains("引用了不存在的节点或组: ghost"), "实际: {err}");
+    assert!(
+        err.contains("references a nonexistent node or group: ghost"),
+        "实际: {err}"
+    );
 
     let yaml_rs = r#"
 version: "1.0"
@@ -108,7 +111,10 @@ rules:
     target: a
 "#;
     let err = converter.parse(yaml_rs).unwrap_err().to_string();
-    assert!(err.contains("规则引用了不存在的规则集"), "实际: {err}");
+    assert!(
+        err.contains("rule references a nonexistent rule set"),
+        "实际: {err}"
+    );
 
     let yaml_rs_in_rs = r#"
 version: "1.0"
@@ -126,7 +132,7 @@ rules: []
 "#;
     let err = converter.parse(yaml_rs_in_rs).unwrap_err().to_string();
     assert!(
-        err.contains("规则集 rs 中的规则引用了不存在的规则集"),
+        err.contains("rules in rule set rs reference a nonexistent rule set"),
         "实际: {err}"
     );
 }
@@ -293,7 +299,7 @@ rules: []
         )
         .unwrap();
     let err = converter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("认证类型错误"), "实际: {err}");
+    assert!(err.contains("auth type error"), "实际: {err}");
 
     // ss 缺认证
     let cfg = converter
@@ -311,7 +317,7 @@ rules: []
         )
         .unwrap();
     let err = converter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("缺少认证信息"), "实际: {err}");
+    assert!(err.contains("missing auth info"), "实际: {err}");
 
     // vmess 缺 UUID
     let cfg = converter
@@ -329,7 +335,7 @@ rules: []
         )
         .unwrap();
     let err = converter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("缺少 UUID"), "实际: {err}");
+    assert!(err.contains("missing UUID"), "实际: {err}");
 
     // reject 节点直接拒绝（filtering 关闭才不被 is_valid_node 静默过滤）
     let cfg = nofilter
@@ -345,7 +351,10 @@ rules: []
         )
         .unwrap();
     let err = nofilter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("Reject 节点类型暂不支持"), "实际: {err}");
+    assert!(
+        err.contains("Reject node type is not supported yet"),
+        "实际: {err}"
+    );
 }
 
 #[test]
@@ -451,7 +460,10 @@ fn process_and_ruleset_rules_rejected_not_silently_dropped() {
         .convert_to_rillane(&cfg.0)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("进程名规则暂不支持"), "实际: {err}");
+    assert!(
+        err.contains("process-name rules not supported yet"),
+        "实际: {err}"
+    );
 
     let cfg = RillaneConfigFixture::with_rules(vec![RillaneRule::RuleSet {
         name: "rs".into(),
@@ -461,7 +473,10 @@ fn process_and_ruleset_rules_rejected_not_silently_dropped() {
         .convert_to_rillane(&cfg.0)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("规则集引用暂不支持"), "实际: {err}");
+    assert!(
+        err.contains("rule set references not supported yet"),
+        "实际: {err}"
+    );
 }
 
 /// 直接构造 DSL RillaneConfig（跳过 YAML）的测试脚手架。

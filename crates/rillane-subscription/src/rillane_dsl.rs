@@ -1,4 +1,4 @@
-//! Rillane DSL 订阅处理
+//! Rillane DSL subscription handling
 
 use std::collections::HashMap;
 
@@ -11,9 +11,9 @@ use rillane_config::{
     RouteRule, RoutingConfig, Strategy,
 };
 
-/// reality-opts JSON 块 → `RealityConfig`（G1-6 配置保留面，与 clash.rs
-/// 的 YAML 版同语义）：键 kebab/snake 兼容；块缺席 = None；缺 public-key
-/// 点名拒绝（不静默造空）。
+/// reality-opts JSON block → `RealityConfig` (G1-6 config-preservation face, same
+/// semantics as the clash.rs YAML variant): kebab/snake keys both accepted; block
+/// absent = None; missing public-key is rejected by name (no silent empty build).
 fn reality_from_json(
     value: &Option<serde_json::Value>,
     node: &str,
@@ -23,19 +23,21 @@ fn reality_from_json(
     };
     let m = v
         .as_object()
-        .ok_or_else(|| anyhow::anyhow!("VLESS 节点 {node} 的 reality-opts 须为映射"))?;
+        .ok_or_else(|| anyhow::anyhow!("reality-opts of VLESS node {node} must be a mapping"))?;
     let get =
         |k: &str| -> Option<String> { m.get(k).and_then(|x| x.as_str()).map(|s| s.to_string()) };
     let public_key = get("public-key")
         .or_else(|| get("public_key"))
-        .ok_or_else(|| anyhow::anyhow!("VLESS 节点 {node} 的 reality-opts 缺少 public-key"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("reality-opts of VLESS node {node} is missing public-key")
+        })?;
     Ok(Some(RealityConfig {
         public_key,
         short_id: get("short-id").or_else(|| get("short_id")),
     }))
 }
 
-/// Rillane DSL 版本
+/// Rillane DSL version
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RillaneVersion {
     #[serde(rename = "1.0")]
@@ -44,7 +46,7 @@ pub enum RillaneVersion {
     V1_1,
 }
 
-/// 节点类型
+/// Node type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeType {
@@ -61,48 +63,50 @@ pub enum NodeType {
     Wireguard,
 }
 
-/// 节点配置
+/// Node config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RillaneNode {
-    /// 节点名称
+    /// Node name
     pub name: String,
-    /// 节点类型
+    /// Node type
     #[serde(rename = "type")]
     pub node_type: NodeType,
-    /// 服务器地址
+    /// Server address
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
-    /// 服务器端口
+    /// Server port
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// 认证信息
+    /// Auth info
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<NodeAuth>,
-    /// 传输协议
+    /// Transport protocol
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportConfig>,
-    /// TLS 配置
+    /// TLS config
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
-    /// 带宽限制（Mbps）
+    /// Bandwidth limit (Mbps)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_limit: Option<u32>,
-    /// 地理位置
+    /// Geographic location
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<NodeLocation>,
-    /// 标签
+    /// Tags
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    /// 元数据
+    /// Metadata
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, String>,
-    /// VLESS flow（如 xtls-rprx-vision；G1-6）。捕获随节点保留（拨号期对
-    /// 不支持面点名拒绝）——静默降级为普通 VLESS 会连不上真节点（xtls 服务
-    /// 端期望 Vision 分帧）。
+    /// VLESS flow (e.g. xtls-rprx-vision; G1-6). Captured values stay on the node
+    /// (rejected by name at dial time for unsupported facets) — a silent downgrade
+    /// to plain VLESS cannot reach the real node (the xtls server side expects
+    /// Vision framing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
-    /// REALITY 选项块（public-key/short-id；G1-6）。捕获随节点保留（拨号
-    /// 期点名拒绝）——静默降级为普通 TLS VLESS 后服务端回落伪装站点。
+    /// REALITY options block (public-key/short-id; G1-6). Captured values stay on
+    /// the node (rejected by name at dial time) — after a silent downgrade to plain
+    /// TLS VLESS the server falls back to its disguise site.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -112,24 +116,24 @@ pub struct RillaneNode {
     pub reality: Option<serde_json::Value>,
 }
 
-/// 节点认证信息
+/// Node auth info
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum NodeAuth {
-    /// 用户名密码
+    /// Username and password
     Password { username: String, password: String },
-    /// UUID（用于 VMess/VLESS/Trojan/Hysteria2 等）
+    /// UUID (for VMess/VLESS/Trojan/Hysteria2 etc.)
     Uuid {
         #[serde(alias = "value")]
         uuid: String,
     },
-    /// 密钥（用于 Shadowsocks）
+    /// Key (for Shadowsocks)
     Key { method: String, password: String },
-    /// 无认证
+    /// No auth
     None,
 }
 
-/// 传输配置
+/// Transport config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TransportConfig {
@@ -168,10 +172,10 @@ pub enum TransportConfig {
     },
 }
 
-/// TLS 配置
+/// TLS config
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TlsConfig {
-    /// 是否启用 TLS
+    /// Whether TLS is enabled
     #[serde(default)]
     pub enabled: bool,
     /// SNI
@@ -180,40 +184,40 @@ pub struct TlsConfig {
     /// ALPN
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alpn: Vec<String>,
-    /// 跳过证书验证
+    /// Skip certificate verification
     #[serde(default)]
     pub skip_cert_verify: bool,
-    /// 指纹
+    /// Fingerprint
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// 证书
+    /// Certificate
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<String>,
-    /// 私钥
+    /// Private key
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
 }
 
-/// 节点位置信息
+/// Node location info
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeLocation {
-    /// 国家代码
+    /// Country code
     pub country: String,
-    /// 国家名称
+    /// Country name
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country_name: Option<String>,
-    /// 城市
+    /// City
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
     /// ISP
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isp: Option<String>,
-    /// 组织
+    /// Organization
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
 }
 
-/// 策略类型
+/// Strategy type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RillaneStrategy {
@@ -226,25 +230,25 @@ pub enum RillaneStrategy {
     RoundRobin,
 }
 
-/// 策略组
+/// Strategy group
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RillaneGroup {
-    /// 组名称
+    /// Group name
     pub name: String,
-    /// 策略类型
+    /// Strategy type
     pub strategy: RillaneStrategy,
-    /// 成员列表
+    /// Member list
     pub members: Vec<GroupMemberRef>,
-    /// 健康检查间隔（秒）
+    /// Health check interval (seconds)
     #[serde(default = "default_health_check_interval")]
     pub health_check_interval: u64,
-    /// 启用故障转移
+    /// Enable failover
     #[serde(default = "default_fallback_enabled")]
     pub fallback_enabled: bool,
-    /// 故障转移超时（秒）
+    /// Failover timeout (seconds)
     #[serde(default = "default_fallback_timeout")]
     pub fallback_timeout: u64,
-    /// 元数据
+    /// Metadata
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, String>,
 }
@@ -259,52 +263,52 @@ fn default_fallback_timeout() -> u64 {
     5
 }
 
-/// 组成员引用
+/// Group member reference
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum GroupMemberRef {
-    /// 节点名称
+    /// Node name
     Node(String),
-    /// 带权重的节点
+    /// Weighted node
     WeightedNode { name: String, weight: u32 },
-    /// 组名称
+    /// Group name
     Group(String),
-    /// 带权重的组
+    /// Weighted group
     WeightedGroup { name: String, weight: u32 },
 }
 
-/// 规则集
+/// Rule set
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RillaneRuleSet {
-    /// 规则集名称
+    /// Rule set name
     pub name: String,
-    /// 规则列表
+    /// Rule list
     pub rules: Vec<RillaneRule>,
-    /// 元数据
+    /// Metadata
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, String>,
 }
 
-/// Rillane 规则
+/// Rillane rule
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum RillaneRule {
-    /// 域名后缀
+    /// Domain suffix
     DomainSuffix {
         domains: Vec<String>,
         target: String,
     },
-    /// 域名关键字
+    /// Domain keyword
     DomainKeyword {
         keywords: Vec<String>,
         target: String,
     },
-    /// 完全域名匹配
+    /// Exact domain match
     Domain {
         domains: Vec<String>,
         target: String,
     },
-    /// 域名正则匹配
+    /// Domain regex match
     DomainRegex {
         patterns: Vec<String>,
         target: String,
@@ -313,39 +317,39 @@ pub enum RillaneRule {
     IpCidr { cidrs: Vec<String>, target: String },
     /// GeoIP
     Geoip { country: String, target: String },
-    /// GeoSite 站点类别（v2fly `.dat` 数据库）
+    /// GeoSite site category (v2fly `.dat` database)
     GeoSite { category: String, target: String },
-    /// 端口范围
+    /// Port range
     Port { ports: Vec<u16>, target: String },
-    /// 进程名
+    /// Process name
     Process {
         processes: Vec<String>,
         target: String,
     },
-    /// 规则集引用
+    /// Rule set reference
     RuleSet { name: String, target: String },
-    /// 默认规则
+    /// Default rule
     Match { target: String },
 }
 
-/// Rillane 配置根结构
+/// Rillane config root structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RillaneConfig {
-    /// 配置版本
+    /// Config version
     pub version: RillaneVersion,
-    /// 元数据
+    /// Metadata
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub meta: HashMap<String, String>,
-    /// 节点列表
+    /// Node list
     pub nodes: Vec<RillaneNode>,
-    /// 策略组列表
+    /// Strategy group list
     pub groups: Vec<RillaneGroup>,
-    /// 规则集列表
+    /// Rule set list
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rulesets: Vec<RillaneRuleSet>,
-    /// 规则列表
+    /// Rule list
     pub rules: Vec<RillaneRule>,
-    /// 默认目标
+    /// Default target
     #[serde(default = "default_target")]
     pub default_target: String,
 }
@@ -354,16 +358,16 @@ fn default_target() -> String {
     "direct".to_string()
 }
 
-/// Rillane DSL 转换器
+/// Rillane DSL converter
 pub struct RillaneDslConverter {
-    /// 是否验证配置
+    /// Whether to validate the config
     validate: bool,
-    /// 是否过滤无效节点
+    /// Whether to filter invalid nodes
     filter_invalid_nodes: bool,
 }
 
 impl RillaneDslConverter {
-    /// 创建新的转换器
+    /// Create a new converter
     pub fn new() -> Self {
         Self {
             validate: true,
@@ -371,27 +375,27 @@ impl RillaneDslConverter {
         }
     }
 
-    /// 设置是否验证配置
+    /// Set whether to validate the config
     pub fn with_validation(mut self, validate: bool) -> Self {
         self.validate = validate;
         self
     }
 
-    /// 设置是否过滤无效节点
+    /// Set whether to filter invalid nodes
     pub fn with_filtering(mut self, filter: bool) -> Self {
         self.filter_invalid_nodes = filter;
         self
     }
 
-    /// 解析 Rillane DSL 配置
+    /// Parse a Rillane DSL config
     pub fn parse(&self, content: &str) -> Result<RillaneConfig> {
         debug!(
             target: "rillane::subscription::rillane_dsl",
-            "开始解析 Rillane DSL 配置"
+            "starting Rillane DSL config parse"
         );
 
         let config: RillaneConfig =
-            serde_yaml::from_str(content).context("解析 Rillane DSL 配置失败")?;
+            serde_yaml::from_str(content).context("failed to parse Rillane DSL config")?;
 
         if self.validate {
             self.validate_config(&config)?;
@@ -404,32 +408,32 @@ impl RillaneDslConverter {
             groups = config.groups.len(),
             rulesets = config.rulesets.len(),
             rules = config.rules.len(),
-            "Rillane DSL 配置解析完成"
+            "Rillane DSL config parse finished"
         );
 
         Ok(config)
     }
 
-    /// 转换为标准 Rillane 配置
+    /// Convert to the standard Rillane config
     pub fn convert_to_rillane(
         &self,
         rillane_config: &RillaneConfig,
     ) -> Result<rillane_config::RillaneConfig> {
         debug!(
             target: "rillane::subscription::rillane_dsl",
-            "开始转换为标准 Rillane 配置"
+            "starting conversion to the standard Rillane config"
         );
 
-        // 转换节点为出口节点
+        // Convert nodes to egress nodes
         let egress = self.convert_nodes_to_egress(&rillane_config.nodes)?;
 
-        // 转换策略组
+        // Convert strategy groups
         let groups = self.convert_groups_to_policy_groups(&rillane_config.groups)?;
 
-        // 转换规则集为规则
+        // Convert rule sets into rules
         let mut rules = Vec::new();
 
-        // 首先处理规则集
+        // Handle rule sets first
         for ruleset in &rillane_config.rulesets {
             for (index, rule) in ruleset.rules.iter().enumerate() {
                 let name = format!("{}-rule-{}", ruleset.name, index + 1);
@@ -442,7 +446,7 @@ impl RillaneDslConverter {
             }
         }
 
-        // 然后处理直接规则
+        // Then handle direct rules
         for (index, rule) in rillane_config.rules.iter().enumerate() {
             let name = format!("rule-{}", index + 1);
             let (matches, target) = self.convert_rillane_rule(rule)?;
@@ -474,13 +478,15 @@ impl RillaneDslConverter {
                 enable_metrics: true,
                 enable_tracing: false,
             },
-            ingress: vec![], // Rillane DSL 不包含入口配置
+            ingress: vec![], // Rillane DSL carries no ingress config
             egress,
             routing,
             udp: rillane_config::UdpConfig::default(),
-            // 订阅转换不产网络虚拟化块（P1-3 归用户主配置）
+            // Subscription conversion produces no network virtualization block (P1-3
+            // belongs to the user's main config)
             network: None,
-            // 订阅转换不产混淆块（P1-4 归用户主配置）
+            // Subscription conversion produces no obfuscation block (P1-4 belongs to
+            // the user's main config)
             obfuscation: None,
             profile: None,
             scenarios: Default::default(),
@@ -494,52 +500,52 @@ impl RillaneDslConverter {
             egress = config.egress.len(),
             groups = config.routing.groups.len(),
             rules = config.routing.rules.len(),
-            "标准 Rillane 配置转换完成"
+            "standard Rillane config conversion finished"
         );
 
         Ok(config)
     }
 
-    /// 验证配置
+    /// Validate the config
     fn validate_config(&self, config: &RillaneConfig) -> Result<()> {
-        // 检查版本
+        // Check the version
         match config.version {
             RillaneVersion::V1_0 | RillaneVersion::V1_1 => {
-                // 支持的版本
+                // supported versions
             }
         }
 
-        // 检查节点名称唯一性
+        // Check node name uniqueness
         let mut node_names = std::collections::HashSet::new();
         for node in &config.nodes {
             if !node_names.insert(node.name.clone()) {
-                return Err(anyhow!("重复的节点名称: {}", node.name));
+                return Err(anyhow!("duplicate node name: {}", node.name));
             }
         }
 
-        // 检查组名称唯一性
+        // Check group name uniqueness
         let mut group_names = std::collections::HashSet::new();
         for group in &config.groups {
             if !group_names.insert(group.name.clone()) {
-                return Err(anyhow!("重复的组名称: {}", group.name));
+                return Err(anyhow!("duplicate group name: {}", group.name));
             }
         }
 
-        // 检查规则集名称唯一性
+        // Check rule set name uniqueness
         let mut ruleset_names = std::collections::HashSet::new();
         for ruleset in &config.rulesets {
             if !ruleset_names.insert(ruleset.name.clone()) {
-                return Err(anyhow!("重复的规则集名称: {}", ruleset.name));
+                return Err(anyhow!("duplicate rule set name: {}", ruleset.name));
             }
         }
 
-        // 检查引用有效性
+        // Check reference validity
         self.validate_references(config)?;
 
         Ok(())
     }
 
-    /// 验证引用有效性
+    /// Validate reference validity
     fn validate_references(&self, config: &RillaneConfig) -> Result<()> {
         let node_names: std::collections::HashSet<_> =
             config.nodes.iter().map(|n| n.name.as_str()).collect();
@@ -550,7 +556,7 @@ impl RillaneDslConverter {
         let ruleset_names: std::collections::HashSet<_> =
             config.rulesets.iter().map(|r| r.name.as_str()).collect();
 
-        // 检查组成员引用
+        // Check group member references
         for group in &config.groups {
             for member in &group.members {
                 let ref_name = match member {
@@ -564,7 +570,7 @@ impl RillaneDslConverter {
                     && !group_names.contains(ref_name.as_str())
                 {
                     return Err(anyhow!(
-                        "组 {} 引用了不存在的节点或组: {}",
+                        "group {} references a nonexistent node or group: {}",
                         group.name,
                         ref_name
                     ));
@@ -572,22 +578,22 @@ impl RillaneDslConverter {
             }
         }
 
-        // 检查规则引用
+        // Check rule references
         for rule in &config.rules {
             if let RillaneRule::RuleSet { name, .. } = rule {
                 if !ruleset_names.contains(name.as_str()) {
-                    return Err(anyhow!("规则引用了不存在的规则集: {}", name));
+                    return Err(anyhow!("rule references a nonexistent rule set: {}", name));
                 }
             }
         }
 
-        // 检查规则集规则引用
+        // Check rule-set rule references
         for ruleset in &config.rulesets {
             for rule in &ruleset.rules {
                 if let RillaneRule::RuleSet { name, .. } = rule {
                     if !ruleset_names.contains(name.as_str()) {
                         return Err(anyhow!(
-                            "规则集 {} 中的规则引用了不存在的规则集: {}",
+                            "rules in rule set {} reference a nonexistent rule set: {}",
                             ruleset.name,
                             name
                         ));
@@ -599,7 +605,7 @@ impl RillaneDslConverter {
         Ok(())
     }
 
-    /// 转换节点为出口节点
+    /// Convert nodes to egress nodes
     fn convert_nodes_to_egress(&self, nodes: &[RillaneNode]) -> Result<Vec<EgressDescriptor>> {
         let mut egress = Vec::new();
 
@@ -609,7 +615,7 @@ impl RillaneDslConverter {
                     target: "rillane::subscription::rillane_dsl",
                     name = %node.name,
                     node_type = ?node.node_type,
-                    "跳过无效节点"
+                    "skipping invalid node"
                 );
                 continue;
             }
@@ -624,24 +630,26 @@ impl RillaneDslConverter {
         Ok(egress)
     }
 
-    /// 转换单个节点为出口配置
+    /// Convert a single node to an egress config
     fn convert_node_to_egress_config(&self, node: &RillaneNode) -> Result<EgressConfig> {
         match node.node_type {
             NodeType::Direct => Ok(EgressConfig::Direct),
-            NodeType::Reject => Err(anyhow!("Reject 节点类型暂不支持")),
+            NodeType::Reject => Err(anyhow!("Reject node type is not supported yet")),
             NodeType::Socks5 => {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("Socks5 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("Socks5 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("Socks5 node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("Socks5 node is missing the port"))?;
 
                 let (username, password) = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Password { username, password } => {
                             (Some(username.clone()), Some(password.clone()))
                         }
-                        _ => return Err(anyhow!("Socks5 节点认证类型错误")),
+                        _ => return Err(anyhow!("Socks5 node auth type error")),
                     }
                 } else {
                     (None, None)
@@ -658,15 +666,17 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("HTTP 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("HTTP 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("HTTP node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("HTTP node is missing the port"))?;
 
                 let (username, password) = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Password { username, password } => {
                             (Some(username.clone()), Some(password.clone()))
                         }
-                        _ => return Err(anyhow!("HTTP 节点认证类型错误")),
+                        _ => return Err(anyhow!("HTTP node auth type error")),
                     }
                 } else {
                     (None, None)
@@ -693,18 +703,18 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("Shadowsocks 节点缺少服务器地址"))?;
+                    .ok_or_else(|| anyhow!("Shadowsocks node is missing the server address"))?;
                 let port = node
                     .port
-                    .ok_or_else(|| anyhow!("Shadowsocks 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("Shadowsocks node is missing the port"))?;
 
                 let (method, password) = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Key { method, password } => (method.clone(), password.clone()),
-                        _ => return Err(anyhow!("Shadowsocks 节点认证类型错误")),
+                        _ => return Err(anyhow!("Shadowsocks node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("Shadowsocks 节点缺少认证信息"));
+                    return Err(anyhow!("Shadowsocks node is missing auth info"));
                 };
 
                 Ok(EgressConfig::Shadowsocks {
@@ -720,16 +730,18 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("VMess 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("VMess 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("VMess node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("VMess node is missing the port"))?;
 
                 let uuid = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Uuid { uuid } => uuid.clone(),
-                        _ => return Err(anyhow!("VMess 节点认证类型错误")),
+                        _ => return Err(anyhow!("VMess node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("VMess 节点缺少 UUID"));
+                    return Err(anyhow!("VMess node is missing UUID"));
                 };
 
                 let (network, path, host, grpc_service_name) =
@@ -750,7 +762,7 @@ impl RillaneDslConverter {
                                 ("ws".to_string(), Some(ws_path.clone()), host, None)
                             }
                             TransportConfig::Grpc { service_name, .. } => {
-                                // gRPC 服务名落专用字段（线上路径 = /{name}/Tun）
+                                // gRPC service name lands in its dedicated field (wire path = /{name}/Tun)
                                 ("grpc".to_string(), None, None, Some(service_name.clone()))
                             }
                             TransportConfig::H2 {
@@ -767,7 +779,7 @@ impl RillaneDslConverter {
                 let tls_config = node
                     .tls
                     .as_ref()
-                    .ok_or_else(|| anyhow!("VMess 节点缺少 TLS 配置"))?;
+                    .ok_or_else(|| anyhow!("VMess node is missing the TLS config"))?;
 
                 Ok(EgressConfig::Vmess {
                     server,
@@ -779,8 +791,8 @@ impl RillaneDslConverter {
                     path,
                     host,
                     grpc_service_name,
-                    // DSL TransportConfig 无 gun 复用键位：本面恒 None（旋钮
-                    // 由 clash/IR 面承载，RIL-130）
+                    // DSL TransportConfig has no gun-reuse key: always None on this
+                    // face (the knob is carried by the clash/IR face, RIL-130)
                     grpc_reuse: None,
                     tls: tls_config.enabled,
                     skip_cert_verify: tls_config.skip_cert_verify,
@@ -797,21 +809,25 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("VLESS 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("VLESS 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("VLESS node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("VLESS node is missing the port"))?;
 
                 let uuid = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Uuid { uuid } => uuid.clone(),
-                        _ => return Err(anyhow!("VLESS 节点认证类型错误")),
+                        _ => return Err(anyhow!("VLESS node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("VLESS 节点缺少 UUID"));
+                    return Err(anyhow!("VLESS node is missing UUID"));
                 };
 
-                // REALITY/flow 配置保留（G1-6，2026-11-10 拍板改 M1 拒绝策略）：
-                // 字段进 EgressConfig::Vless（serde 不再静默丢键）；不支持面
-                // 在拨号期点名拒绝（防静默降级），节点级失败不阻塞其余节点。
+                // REALITY/flow config preservation (G1-6, 2026-11-10 decision switched
+                // to the M1 reject policy): fields land in EgressConfig::Vless (serde
+                // no longer silently drops keys); unsupported facets are rejected by
+                // name at dial time (no silent downgrade), and a node-level failure
+                // does not block the remaining nodes.
                 let reality = reality_from_json(&node.reality, &node.name)?;
 
                 let (network, path, host, grpc_service_name) =
@@ -829,7 +845,7 @@ impl RillaneDslConverter {
                                 ("ws".to_string(), Some(ws_path.clone()), host, None)
                             }
                             TransportConfig::Grpc { service_name, .. } => {
-                                // gRPC 服务名落专用字段（线上路径 = /{name}/Tun）
+                                // gRPC service name lands in its dedicated field (wire path = /{name}/Tun)
                                 ("grpc".to_string(), None, None, Some(service_name.clone()))
                             }
                             TransportConfig::Tcp { path: tcp_path, .. } => {
@@ -849,7 +865,7 @@ impl RillaneDslConverter {
                 let tls_config = node
                     .tls
                     .as_ref()
-                    .ok_or_else(|| anyhow!("VLESS 节点缺少 TLS 配置"))?;
+                    .ok_or_else(|| anyhow!("VLESS node is missing the TLS config"))?;
 
                 Ok(EgressConfig::Vless {
                     server,
@@ -861,12 +877,13 @@ impl RillaneDslConverter {
                     path,
                     host,
                     grpc_service_name,
-                    // DSL TransportConfig 无 xhttp 载具与 UDP 包编码键位：
-                    // 本面恒 None（xhttp/包编码由 clash/IR 面承载，RIL-129/130）
+                    // DSL TransportConfig has no xhttp carrier or UDP packet-encoding
+                    // keys: always None on this face (xhttp/packet encoding are
+                    // carried by the clash/IR face, RIL-129/130)
                     xhttp_mode: None,
                     packet_encoding: None,
-                    // DSL TransportConfig 无 gun 复用键位：本面恒 None（旋钮
-                    // 由 clash/IR 面承载，RIL-130）
+                    // DSL TransportConfig has no gun-reuse key: always None on this
+                    // face (the knob is carried by the clash/IR face, RIL-130)
                     grpc_reuse: None,
                     tls: tls_config.enabled,
                     skip_cert_verify: tls_config.skip_cert_verify,
@@ -883,16 +900,18 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("Trojan 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("Trojan 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("Trojan node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("Trojan node is missing the port"))?;
 
                 let password = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Uuid { uuid } => uuid.clone(),
-                        _ => return Err(anyhow!("Trojan 节点认证类型错误")),
+                        _ => return Err(anyhow!("Trojan node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("Trojan 节点缺少密码"));
+                    return Err(anyhow!("Trojan node is missing the password"));
                 };
 
                 let (network, path, host, grpc_service_name) =
@@ -910,7 +929,7 @@ impl RillaneDslConverter {
                                 ("ws".to_string(), Some(ws_path.clone()), host, None)
                             }
                             TransportConfig::Grpc { service_name, .. } => {
-                                // gRPC 服务名落专用字段（线上路径 = /{name}/Tun）
+                                // gRPC service name lands in its dedicated field (wire path = /{name}/Tun)
                                 ("grpc".to_string(), None, None, Some(service_name.clone()))
                             }
                             TransportConfig::Tcp { path: tcp_path, .. } => {
@@ -925,7 +944,7 @@ impl RillaneDslConverter {
                 let tls_config = node
                     .tls
                     .as_ref()
-                    .ok_or_else(|| anyhow!("Trojan 节点缺少 TLS 配置"))?;
+                    .ok_or_else(|| anyhow!("Trojan node is missing the TLS config"))?;
 
                 Ok(EgressConfig::Trojan {
                     server,
@@ -935,8 +954,8 @@ impl RillaneDslConverter {
                     path,
                     host,
                     grpc_service_name,
-                    // DSL TransportConfig 无 gun 复用键位：本面恒 None（旋钮
-                    // 由 clash/IR 面承载，RIL-130）
+                    // DSL TransportConfig has no gun-reuse key: always None on this
+                    // face (the knob is carried by the clash/IR face, RIL-130)
                     grpc_reuse: None,
                     tls: tls_config.enabled,
                     skip_cert_verify: tls_config.skip_cert_verify,
@@ -953,16 +972,18 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("Hysteria 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("Hysteria 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("Hysteria node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("Hysteria node is missing the port"))?;
 
                 let password = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Uuid { uuid } => uuid.clone(),
-                        _ => return Err(anyhow!("Hysteria 节点认证类型错误")),
+                        _ => return Err(anyhow!("Hysteria node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("Hysteria 节点缺少密码"));
+                    return Err(anyhow!("Hysteria node is missing the password"));
                 };
 
                 Ok(EgressConfig::Hysteria {
@@ -1005,16 +1026,18 @@ impl RillaneDslConverter {
                 let server = node
                     .server
                     .clone()
-                    .ok_or_else(|| anyhow!("Hysteria2 节点缺少服务器地址"))?;
-                let port = node.port.ok_or_else(|| anyhow!("Hysteria2 节点缺少端口"))?;
+                    .ok_or_else(|| anyhow!("Hysteria2 node is missing the server address"))?;
+                let port = node
+                    .port
+                    .ok_or_else(|| anyhow!("Hysteria2 node is missing the port"))?;
 
                 let password = if let Some(auth) = &node.auth {
                     match auth {
                         NodeAuth::Uuid { uuid } => uuid.clone(),
-                        _ => return Err(anyhow!("Hysteria2 节点认证类型错误")),
+                        _ => return Err(anyhow!("Hysteria2 node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("Hysteria2 节点缺少密码"));
+                    return Err(anyhow!("Hysteria2 node is missing the password"));
                 };
 
                 let mport = node
@@ -1070,10 +1093,10 @@ impl RillaneDslConverter {
                             method: _,
                             password,
                         } => password.clone(),
-                        _ => return Err(anyhow!("WireGuard 节点认证类型错误")),
+                        _ => return Err(anyhow!("WireGuard node auth type error")),
                     }
                 } else {
-                    return Err(anyhow!("WireGuard 节点缺少私钥"));
+                    return Err(anyhow!("WireGuard node is missing the private key"));
                 };
 
                 let endpoint = format!(
@@ -1085,7 +1108,7 @@ impl RillaneDslConverter {
                 Ok(EgressConfig::Wireguard {
                     endpoint,
                     private_key,
-                    public_key: "unknown".to_string(), // Rillane DSL 暂不提供
+                    public_key: "unknown".to_string(), // not provided by Rillane DSL yet
                     address: "10.0.0.2/32".to_string(),
                     allowed_ips: None,
                     preshared_key: None,
@@ -1098,17 +1121,17 @@ impl RillaneDslConverter {
         }
     }
 
-    /// 验证节点是否有效
+    /// Check whether a node is valid
     pub fn is_valid_node(&self, node: &RillaneNode) -> bool {
-        // 检查必需字段
+        // Check required fields
         if node.name.is_empty() {
             return false;
         }
 
-        // 根据节点类型检查特定字段
+        // Check type-specific fields
         match node.node_type {
             NodeType::Direct => true,
-            NodeType::Reject => false, // 暂不支持
+            NodeType::Reject => false, // not supported yet
             NodeType::Socks5
             | NodeType::Http
             | NodeType::Shadowsocks
@@ -1123,7 +1146,7 @@ impl RillaneDslConverter {
         }
     }
 
-    /// 转换策略组
+    /// Convert strategy groups
     fn convert_groups_to_policy_groups(&self, groups: &[RillaneGroup]) -> Result<Vec<PolicyGroup>> {
         let mut policy_groups = Vec::new();
 
@@ -1135,9 +1158,11 @@ impl RillaneDslConverter {
                 name: group.name.clone(),
                 strategy,
                 members,
-                // 订阅不产 SLO 目标（归用户主配置，P1-3/P1-4 同判）
+                // Subscriptions produce no SLO targets (belongs to the user's main
+                // config, same verdict as P1-3/P1-4)
                 slo: None,
-                // Rillane DSL 组无探测目标字段，url-test 探测目标归主配置
+                // Rillane DSL groups have no probe-target field; the url-test probe
+                // target belongs to the main config
                 url_test: None,
             });
         }
@@ -1145,7 +1170,7 @@ impl RillaneDslConverter {
         Ok(policy_groups)
     }
 
-    /// 转换 Rillane 策略为标准策略
+    /// Convert a Rillane strategy to the standard strategy
     fn convert_rillane_strategy(&self, strategy: RillaneStrategy) -> Strategy {
         match strategy {
             RillaneStrategy::Fixed => Strategy::Fixed,
@@ -1158,7 +1183,7 @@ impl RillaneDslConverter {
         }
     }
 
-    /// 转换组成员引用
+    /// Convert group member references
     fn convert_group_member_refs(&self, refs: &[GroupMemberRef]) -> Vec<GroupMember> {
         refs.iter()
             .map(|member| match member {
@@ -1176,7 +1201,7 @@ impl RillaneDslConverter {
             .collect()
     }
 
-    /// 转换 Rillane 规则
+    /// Convert a Rillane rule
     fn convert_rillane_rule(&self, rule: &RillaneRule) -> Result<(Vec<MatchCondition>, String)> {
         let (matches, target) = match rule {
             RillaneRule::DomainSuffix { domains, target } => {
@@ -1231,20 +1256,20 @@ impl RillaneDslConverter {
                 processes: _,
                 target: _,
             } => {
-                // Rillane 暂不支持进程名匹配
+                // Rillane does not support process-name matching yet
                 warn!(
                     target: "rillane::subscription::rillane_dsl",
-                    "跳过进程名规则，Rillane 暂不支持"
+                    "skipping process-name rule, not supported by Rillane yet"
                 );
-                return Err(anyhow!("进程名规则暂不支持"));
+                return Err(anyhow!("process-name rules not supported yet"));
             }
             RillaneRule::RuleSet { name: _, target: _ } => {
-                // Rillane 暂不支持规则集
+                // Rillane does not support rule sets yet
                 warn!(
                     target: "rillane::subscription::rillane_dsl",
-                    "跳过规则集引用，Rillane 暂不支持"
+                    "skipping rule set reference, not supported by Rillane yet"
                 );
-                return Err(anyhow!("规则集引用暂不支持"));
+                return Err(anyhow!("rule set references not supported yet"));
             }
             RillaneRule::Match { target } => {
                 let matches = vec![];
@@ -1255,7 +1280,7 @@ impl RillaneDslConverter {
         Ok((matches, target))
     }
 
-    /// 获取节点类型描述
+    /// Get the node type description
     pub fn get_node_type_description(node_type: NodeType) -> &'static str {
         match node_type {
             NodeType::Direct => "Direct",
@@ -1272,7 +1297,7 @@ impl RillaneDslConverter {
         }
     }
 
-    /// 统计节点类型分布
+    /// Count the node type distribution
     pub fn count_node_types(nodes: &[RillaneNode]) -> HashMap<NodeType, usize> {
         let mut counts = HashMap::new();
 
@@ -1500,7 +1525,7 @@ rulesets: []
         let rillane_config = converter.convert_to_rillane(&rillane_dsl).unwrap();
         assert!(
             rillane_config.control.admin_token.is_none(),
-            "订阅转换不得生成硬编码 admin_token"
+            "subscription conversion must not generate a hardcoded admin_token"
         );
 
         let hy2 = rillane_config
@@ -1517,8 +1542,9 @@ rulesets: []
         }
     }
 
-    /// G1-6 REALITY/flow 配置保留（Rillane DSL 面，与 clash 面同口径；拍板改
-    /// M1 拒绝策略——转换成功且字段保留，拨号期才点名拒绝）。
+    /// G1-6 REALITY/flow config preservation (Rillane DSL face, same standard as
+    /// the clash face; decision switched to the M1 reject policy — conversion
+    /// succeeds with fields preserved, rejection happens by name at dial time).
     #[test]
     fn test_vless_reality_and_flow_nodes_preserved_on_convert() {
         let converter = RillaneDslConverter::new();
@@ -1550,21 +1576,22 @@ rulesets: []
             "public-key": "PBQh7j2tWxQmZHVub3RUYXJnZXQ",
             "short-id": "0123ac"
         }));
-        // G1-6（拍板改 M1 拒绝策略）：转换不再拒绝，reality 字段完整保留
-        //（serde 不静默丢键）；缺 public-key 仍点名报错
+        // G1-6 (decision switched to the M1 reject policy): conversion no longer
+        // rejects, the reality fields are fully preserved (serde does not silently
+        // drop keys); a missing public-key still errors by name
         let ok = converter
             .convert_node_to_egress_config(&reality)
-            .expect("REALITY 节点应转换成功（配置保留）");
+            .expect("REALITY node should convert successfully (config preserved)");
         match ok {
             EgressConfig::Vless { reality, .. } => {
-                let r = reality.expect("reality 应保留");
+                let r = reality.expect("reality should be preserved");
                 assert_eq!(r.public_key, "PBQh7j2tWxQmZHVub3RUYXJnZXQ");
                 assert_eq!(r.short_id.as_deref(), Some("0123ac"));
             }
-            other => panic!("应为 Vless: {other:?}"),
+            other => panic!("expected Vless: {other:?}"),
         }
 
-        // reality-opts 缺 public-key → 转换期点名报错
+        // reality-opts missing public-key → named error at conversion time
         let mut bad = base();
         bad.name = "vl-reality".to_string();
         bad.reality = Some(serde_json::json!({ "short-id": "0123ac" }));
@@ -1572,30 +1599,31 @@ rulesets: []
         let msg = err.to_string();
         assert!(
             msg.contains("public-key") && msg.contains("vl-reality"),
-            "应点名缺 public-key 与节点名: {msg}"
+            "should name the missing public-key and the node: {msg}"
         );
 
-        // flow（XTLS-Vision 等流控）
+        // flow (XTLS-Vision and other flow controls)
         let mut flow = base();
         flow.name = "vl-vision".to_string();
         flow.flow = Some("xtls-rprx-vision".to_string());
         let ok = converter
             .convert_node_to_egress_config(&flow)
-            .expect("flow 节点应转换成功（配置保留）");
+            .expect("flow node should convert successfully (config preserved)");
         match ok {
             EgressConfig::Vless { flow, .. } => {
                 assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
             }
-            other => panic!("应为 Vless: {other:?}"),
+            other => panic!("expected Vless: {other:?}"),
         }
 
-        // 普通 VLESS 不受影响
+        // Plain VLESS is unaffected
         let ok = converter.convert_node_to_egress_config(&base()).unwrap();
         assert!(matches!(ok, EgressConfig::Vless { .. }));
     }
 
-    /// G1-6 字段捕获：DSL `flow:` 与 `reality-opts:`（含下划线别名）须真的
-    /// 进字段而非被 serde 静默丢弃——否则拒绝逻辑根本不会触发。
+    /// G1-6 field capture: DSL `flow:` and `reality-opts:` (including the
+    /// underscore alias) must actually land in fields instead of being silently
+    /// dropped by serde — otherwise the rejection logic would never trigger.
     #[test]
     fn test_rillane_node_captures_reality_and_flow_keys() {
         let node: RillaneNode = serde_yaml::from_str(
@@ -1617,7 +1645,7 @@ reality-opts:
         )
         .unwrap();
         assert_eq!(node.flow.as_deref(), Some("xtls-rprx-vision"));
-        assert!(node.reality.is_some(), "reality-opts 应被捕获");
+        assert!(node.reality.is_some(), "reality-opts should be captured");
 
         let node: RillaneNode = serde_yaml::from_str(
             r#"
@@ -1635,6 +1663,9 @@ reality_opts:
         "#,
         )
         .unwrap();
-        assert!(node.reality.is_some(), "reality_opts 下划线别名应被捕获");
+        assert!(
+            node.reality.is_some(),
+            "reality_opts underscore alias should be captured"
+        );
     }
 }

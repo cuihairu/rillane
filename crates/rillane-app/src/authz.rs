@@ -1,16 +1,23 @@
-//! MCP 服务端范围鉴权（RIL-068，debug-and-mcp.md §5）：授权档与
-//! 速率限制的**纯引擎**——stdio 装配面（rillane-mcp）在启动时一次性
-//! 构造授权态，请求面没有任何字段能改它（模型声称授权不能升级范围
-//! 是结构性保证：GrantedScopes 只来自启动配置）。
+//! MCP server-side scope authorization (RIL-068, debug-and-mcp.md §5): a
+//! **pure engine** for scopes and rate limiting — the stdio assembly surface
+//! (rillane-mcp) builds the authorization state once at startup, and the
+//! request surface has no field that can change it (the model being unable
+//! to escalate scopes by claiming so is a structural guarantee:
+//! GrantedScopes comes only from startup config).
 //!
-//! 契约要点：
-//! - 授权只读 [`crate::tools::ToolContract::scope`]（服务端内部口径），
-//!   工具注解（hint 字段）永不参与任何授权判断；
-//! - 凭证（admin token）留在适配器执行器私有字段——授权面见范围，
-//!   不见凭证；拒绝答复只带稳定码与所需档名，不带凭证、不带请求体；
-//! - 速率限制是**固定窗口**计数（默认按分钟窗）——超限稳定码
-//!   [`RATE_LIMITED_CODE`]，窗口推进即恢复；
-//! - 拒绝先于执行：越权/超限的请求不进入任何工具执行（更不到控制面）。
+//! Contract points:
+//! - Authorization reads only [`crate::tools::ToolContract::scope`] (the
+//!   server-internal source of truth); tool annotations (hint fields) never
+//!   participate in any authorization decision;
+//! - Credentials (admin token) stay in the adapter executor's private field
+//!   — the authorization surface sees scopes, not credentials; denial
+//!   replies carry only the stable code and the required scope name, no
+//!   credentials, no request body;
+//! - Rate limiting is a **fixed-window** counter (default per-minute
+//!   window) — over-limit gets stable code [`RATE_LIMITED_CODE`], and the
+//!   window advancing restores capacity;
+//! - Denial precedes execution: out-of-scope / over-limit requests never
+//!   enter any tool execution (let alone reach the control plane).
 
 use crate::mcp::JsonRpcError;
 use crate::tools::Scope;
@@ -18,15 +25,17 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-/// 越权拒绝稳定码（服务端区间 -32001——协议面 -32602/-32022 已被
-/// 参数与版本语义占用，授权是另一档）
+/// Out-of-scope denial stable code (server range -32001 — the protocol
+/// range -32602/-32022 is taken by parameter and version semantics;
+/// authorization is a separate tier)
 pub const SCOPE_DENIED_CODE: i32 = -32001;
 
-/// 速率超限稳定码（服务端区间 -32002）
+/// Rate over-limit stable code (server range -32002)
 pub const RATE_LIMITED_CODE: i32 = -32002;
 
-/// 越权拒绝答复形：data 只带所需档名（机器口径）——不带凭证、不带
-/// 请求体、不带工具参数回显
+/// Out-of-scope denial reply shape: data carries only the required scope
+/// name (machine form) — no credentials, no request body, no echo of tool
+/// arguments
 pub fn scope_denied_error(scope: Scope) -> JsonRpcError {
     JsonRpcError {
         code: SCOPE_DENIED_CODE,
@@ -35,7 +44,7 @@ pub fn scope_denied_error(scope: Scope) -> JsonRpcError {
     }
 }
 
-/// 速率超限答复形：data 带窗口秒数（机器口径）
+/// Rate over-limit reply shape: data carries the window seconds (machine form)
 pub fn rate_limited_error(window: Duration) -> JsonRpcError {
     JsonRpcError {
         code: RATE_LIMITED_CODE,
@@ -47,7 +56,7 @@ pub fn rate_limited_error(window: Duration) -> JsonRpcError {
     }
 }
 
-/// 授权档的线上名（CLI/错误 data 共用此口径）
+/// Wire name of an authorization scope (shared by CLI and error data)
 pub fn scope_name(scope: Scope) -> &'static str {
     match scope {
         Scope::Read => "read",
@@ -57,15 +66,17 @@ pub fn scope_name(scope: Scope) -> &'static str {
     }
 }
 
-/// 已授范围集（**只**来自启动配置——请求面没有能改变它的字段）
+/// Granted scope set (**only** from startup config — the request surface
+/// has no field that can change it)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantedScopes {
     inner: HashSet<Scope>,
 }
 
 impl GrantedScopes {
-    /// 解析逗号分隔档名（`read,detailed,probe`）。未知档名/空串拒绝
-    /// （启动期失败——装配面 exit 1，不带病运行）。
+    /// Parse comma-separated scope names (`read,detailed,probe`). Unknown
+    /// names / empty strings are rejected (startup-time failure — the
+    /// assembly surface exits 1 rather than run degraded).
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut inner = HashSet::new();
         for part in spec.split(',') {
@@ -89,7 +100,8 @@ impl GrantedScopes {
         Ok(Self { inner })
     }
 
-    /// 默认授权：只读（最小面——不显式给参就没有越权可能）
+    /// Default grant: read-only (minimal surface — no explicit grant means no
+    /// escalation is possible)
     pub fn read_only() -> Self {
         Self {
             inner: HashSet::from([Scope::Read]),
@@ -101,8 +113,9 @@ impl GrantedScopes {
     }
 }
 
-/// 固定窗口速率限制器（每窗 max_calls 次；窗口边界推进即恢复）。
-/// `try_acquire_at` 收注入时钟——测试不睡真实时间。
+/// Fixed-window rate limiter (max_calls per window; the window boundary
+/// advancing restores capacity). `try_acquire_at` takes an injected clock —
+/// tests never sleep in real time.
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
     max_calls: u32,
@@ -112,7 +125,8 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// `max_calls == 0` = 不限速（显式关闸；其余值至少 1）
+    /// `max_calls == 0` = unlimited (explicitly disables limiting; other
+    /// values mean at least 1)
     pub fn new(max_calls: u32, window: Duration, now: Instant) -> Self {
         Self {
             max_calls,
@@ -122,8 +136,9 @@ impl RateLimiter {
         }
     }
 
-    /// 尝试占一个配额：窗口内超限 → false（并答 [`rate_limited_error`]）；
-    /// 窗口过期 → 推进窗口重置计数。
+    /// Try to claim one slot: over limit within the window → false (and
+    /// answer [`rate_limited_error`]); window expired → advance the window
+    /// and reset the counter.
     pub fn try_acquire_at(&mut self, now: Instant) -> bool {
         if self.max_calls == 0 {
             return true;
@@ -156,7 +171,8 @@ mod tests {
         assert!(!g.grants(Scope::Probe));
         assert!(!g.grants(Scope::Write));
 
-        // write 档可授（当前无 write 工具——授了也无面，语义如实）
+        // the write scope is grantable (no write tool exists yet —
+        // granting it exposes nothing; the semantics are honest)
         let g = GrantedScopes::parse("write").expect("parse");
         assert!(g.grants(Scope::Write));
 
@@ -164,7 +180,7 @@ mod tests {
         assert!(GrantedScopes::parse("").is_err());
         assert!(GrantedScopes::parse("  ").is_err());
 
-        // 默认 = 只读（最小面）
+        // default = read-only (minimal surface)
         assert!(GrantedScopes::read_only().grants(Scope::Read));
         assert!(!GrantedScopes::read_only().grants(Scope::Probe));
     }
@@ -177,7 +193,7 @@ mod tests {
         let data = err.data.as_ref().expect("data");
         assert_eq!(data["code"], "mcp.scope.denied");
         assert_eq!(data["required"], "probe");
-        // data 形只有 code + required——不带请求参数回显
+        // the data shape is only code + required — no echo of request arguments
         assert_eq!(data.as_object().map(|o| o.len()), Some(2));
     }
 
@@ -189,12 +205,12 @@ mod tests {
         assert!(limiter.try_acquire_at(at(0)));
         assert!(limiter.try_acquire_at(at(1)));
         assert!(limiter.try_acquire_at(at(2)));
-        // 窗口内第 4 次 → 超限
+        // 4th call within the window → over limit
         assert!(!limiter.try_acquire_at(at(3)));
         assert_eq!(limiter.window(), Duration::from_secs(60));
-        // 窗口推进 → 重置
+        // window advanced → reset
         assert!(limiter.try_acquire_at(at(61)));
-        // 窗口内又能连续 3 次
+        // 3 more calls fit within the window
         assert!(limiter.try_acquire_at(at(62)));
         assert!(limiter.try_acquire_at(at(63)));
         assert!(!limiter.try_acquire_at(at(64)));

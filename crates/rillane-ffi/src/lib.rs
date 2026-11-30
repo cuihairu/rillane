@@ -1,23 +1,28 @@
-//! rillane-ffi —— 移动端 C ABI 最小通路（P3-4）
+//! rillane-ffi - mobile C ABI minimal path (P3-4)
 //!
-//! 面向 Android（VpnService）/iOS（NEPacketTunnelProvider）暴露的 C ABI：
-//! 配置 YAML 字符串 → 启动完整 rillane runtime（与 rillaned 同一条 `RuntimeBuilder`
-//! 路径），TUN fd 交由本层持有并跑**最小数据通路**——ICMP echo 应答轮转，
-//! 供「VpnService 建 tun → 内核路由 → FFI 应答 → ping 通」的一轮流量验收。
+//! The C ABI exposed to Android (VpnService) / iOS (NEPacketTunnelProvider):
+//! a config YAML string -> starts the full rillane runtime (the same `RuntimeBuilder`
+//! path as rillaned), with the TUN fd held by this layer running the **minimal data
+//! path** - ICMP echo reply rotation, for one round of traffic acceptance of
+//! "VpnService creates tun -> kernel routes -> FFI replies -> ping succeeds".
 //!
-//! ## 边界（如实说明）
-//! - TCP/UDP 的真实代理路径（IP 流重组 → FlowRouter → egress）随 P1-2
-//!   TunIngress 落地接入；本层 `tun_start` 的 fd 持有与轮询循环即其接管点，
-//!   届时以 TunIngress 替换 `echo_reply` 的位置，C ABI 形状不变。
-//! - 异步任务内的运行时错误不进 `last_error`（TLS 只记录 FFI 调用同步错误，
-//!   与 rillaned 控制面 rt_task 呈现路径同界）。
+//! ## Boundaries (stated honestly)
+//! - The real TCP/UDP proxy path (IP stream reassembly -> FlowRouter -> egress) lands
+//!   with P1-2 TunIngress; this layer's `tun_start` fd holding and polling loop is its
+//!   takeover point - at that point TunIngress replaces `echo_reply`, and the C ABI
+//!   shape stays unchanged.
+//! - Runtime errors inside async tasks do not enter `last_error` (TLS only records
+//!   FFI-call synchronous errors, same boundary as the rillaned control-plane rt_task
+//!   presentation path).
 //!
-//! ## 内存与线程约定
-//! - 返回给 C 的字符串（`version`/`stats_json`/`last_error`）一律以
-//!   `rillane_ffi_free_string` 归还；`last_error` 的指针在同线程下一次错误
-//!   覆盖前有效。
-//! - 所有句柄入参来自 `rillane_ffi_start`，`rillane_ffi_stop` 后即悬空，不得复用。
-//! - 单实例独立 tokio runtime（worker 2——移动端省电取舍，见 `start`）。
+//! ## Memory and threading conventions
+//! - Strings returned to C (`version`/`stats_json`/`last_error`) must always be returned
+//!   via `rillane_ffi_free_string`; the `last_error` pointer is valid until overwritten by
+//!   the next error on the same thread.
+//! - All handle inputs come from `rillane_ffi_start` and dangle after `rillane_ffi_stop`;
+//!   never reuse them.
+//! - One dedicated tokio runtime per instance (2 workers - a mobile power-saving tradeoff,
+//!   see `start`).
 
 use std::ffi::{c_char, CStr, CString};
 #[cfg(unix)]
@@ -34,14 +39,15 @@ use rillane_core::trace::FlowId;
 use rillane_core::trace_json::{collector_stats_json, trace_json};
 use rillane_runtime::runtime_builder::RuntimeBuilder;
 
-// TUN 接管面（fd 持有 + poll 循环）为 unix 语义（Android/iOS/Linux）；
-// 非 unix 编译面留空壳（tun_start 运行期 Err，口径同平台面非 Linux 恒 Err）
+// The TUN takeover surface (fd holding + poll loop) is unix-semantics (Android/iOS/Linux);
+// the non-unix compilation surface keeps an empty shell (tun_start Errs at runtime, same
+// policy as the platform surface always Erring on non-Linux)
 #[cfg(unix)]
 mod tun;
 #[cfg(unix)]
 pub use tun::echo_reply;
 
-// 有界诊断 IPC（RIL-044 第四段）：unix 域套接字只读桥，宿主显式起停
+// Bounded diagnostic IPC (RIL-044 stage 4): unix domain socket read-only bridge, explicitly started/stopped by the host
 #[cfg(unix)]
 mod diagnostic_ipc;
 
@@ -49,21 +55,21 @@ mod diagnostic_ipc;
 mod jni_bridge;
 
 // ---------------------------------------------------------------------------
-// 内部实例
+// Internal instance
 // ---------------------------------------------------------------------------
 
-/// FFI 句柄（对 C 侧不透明；头文件里是 `typedef struct rillane_ffi_handle ...`）
+/// FFI handle (opaque to the C side; the header declares `typedef struct rillane_ffi_handle ...`)
 pub struct FfiHandle {
-    /// 实例私有 tokio runtime：单实例隔离，stop 时 shutdown_timeout 收尾
+    /// Instance-private tokio runtime: single-instance isolation; shutdown_timeout wind-down on stop
     tokio_rt: tokio::runtime::Runtime,
-    /// `Arc` 共享：诊断 IPC 桥的 accept 线程按只读快照取数（RIL-044 第四段），
-    /// `Runtime` 查询面全部 `&self`，共享零可变面
+    /// `Arc` shared: the diagnostic IPC bridge's accept thread reads from a read-only snapshot
+    /// (RIL-044 stage 4); the `Runtime` query surface is all `&self`, zero mutable shared surface
     rillane: Arc<rillane_runtime::runtime_builder::Runtime>,
-    /// TUN 线程停止旗标（poll 超时 200ms 内可见，见 tun::spawn）
+    /// TUN thread stop flag (visible within the 200ms poll timeout, see tun::spawn)
     tun_stop: Arc<AtomicBool>,
-    /// 当前 TUN 线程（Some = 在跑）；stop/rillane_ffi_tun_stop 时 join
+    /// Current TUN thread (Some = running); joined on stop/rillane_ffi_tun_stop
     tun_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// 持有的 TUN fd（-1 = 未挂），仅观测面；所有权在线程内的 OwnedFd
+    /// Held TUN fd (-1 = not attached), observation only; ownership is in the thread's OwnedFd
     tun_fd: Arc<AtomicI32>,
 }
 
@@ -74,7 +80,7 @@ impl FfiHandle {
 }
 
 // ---------------------------------------------------------------------------
-// last_error（TLS）
+// last_error (TLS)
 // ---------------------------------------------------------------------------
 
 thread_local! {
@@ -88,11 +94,14 @@ fn set_last_error(msg: String) {
 }
 
 fn take_last_error_str() -> Option<&'static str> {
-    // 取走消息：错误是“一次性”的，读后即清，避免陈旧错误跨调用误报
+    // Take the message away: errors are one-shot, cleared on read to avoid stale errors
+    // misreporting across calls
     LAST_ERROR.with(|slot| {
         slot.borrow_mut().take().map(|c| {
             let leaked: &'static CStr = Box::leak(c.into_boxed_c_str());
-            leaked.to_str().expect("last_error 恒由 String 构造，UTF-8")
+            leaked
+                .to_str()
+                .expect("last_error is always built from a String, UTF-8")
         })
     })
 }
@@ -101,22 +110,23 @@ fn take_last_error_str() -> Option<&'static str> {
 // C ABI
 // ---------------------------------------------------------------------------
 
-/// 版本串（workspace version），指针静态有效
+/// Version string (workspace version); pointer is statically valid
 ///
 /// # Safety
-/// 返回的指针生命周期为进程级，无需释放；仅读。
+/// The returned pointer lives for the process lifetime, no free needed; read-only.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_version() -> *const c_char {
     static VERSION: OnceLock<CString> = OnceLock::new();
     VERSION
-        .get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).expect("version 无 NUL"))
+        .get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).expect("version has no NUL"))
         .as_ptr()
 }
 
-/// 读取并清空同线程最近一次 FFI 错误（读后即清）；无错误返回 NULL
+/// Reads and clears the most recent FFI error on the same thread (cleared on read); NULL when no error
 ///
 /// # Safety
-/// 返回指针有效至同线程下一次错误设置前；用 `rillane_ffi_free_string` 释放。
+/// The returned pointer is valid until the next error is set on the same thread; free it with
+/// `rillane_ffi_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_last_error() -> *mut c_char {
     match take_last_error_str() {
@@ -128,11 +138,11 @@ pub unsafe extern "C" fn rillane_ffi_last_error() -> *mut c_char {
     }
 }
 
-/// 以配置 YAML 启动完整 rillane runtime，返回不透明句柄（失败 NULL + last_error）
+/// Starts the full rillane runtime from config YAML, returning an opaque handle (NULL + last_error on failure)
 ///
 /// # Safety
-/// `config_yaml` 须指向 ≥ `config_len` 字节的合法 UTF-8（可含尾随 NUL，
-/// 尾 NUL 会被剔除）；返回句柄只能配对一次 `rillane_ffi_stop`。
+/// `config_yaml` must point to at least `config_len` bytes of valid UTF-8 (a trailing NUL is
+/// tolerated, the trailing NUL is stripped); the returned handle pairs with exactly one `rillane_ffi_stop`.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_start(
     config_yaml: *const c_char,
@@ -141,11 +151,12 @@ pub unsafe extern "C" fn rillane_ffi_start(
     let Some(yaml) = (unsafe { read_config_str(config_yaml, config_len) }) else {
         return ptr::null_mut();
     };
-    // 直通路径不含解析面：配置里出现秘密引用 = 宿主走错启动口，
-    // 把引用字面量当密码用是静默错误配置——fail-closed 指向正确入口。
+    // The pass-through path has no resolution surface: a secret reference in the config means
+    // the host called the wrong start entry; treating a reference literal as a password is a
+    // silent misconfiguration - fail-closed points at the correct entry.
     if yaml.contains(SECRET_REF_MARKER) {
         set_last_error(
-            "config_yaml 含秘密引用，须经 rillane_ffi_start_with_secrets 提供 [secret.ref.missing]"
+            "config_yaml contains secret references; they must be provided via rillane_ffi_start_with_secrets [secret.ref.missing]"
                 .into(),
         );
         return ptr::null_mut();
@@ -153,21 +164,22 @@ pub unsafe extern "C" fn rillane_ffi_start(
     start_from_yaml(yaml)
 }
 
-/// 读取并校验配置 YAML（两个启动口共用）：null/空、尾随 NUL 容忍、UTF-8。
-/// 失败时已写入 last_error 并返回 None（口径同原 `rillane_ffi_start` 文案）。
+/// Reads and validates the config YAML (shared by both start entries): null/empty, trailing NUL
+/// tolerance, UTF-8. On failure, last_error has been written and None is returned
+/// (same wording as the original `rillane_ffi_start`).
 ///
 /// # Safety
-/// `config_yaml` 须指向 ≥ `config_len` 字节（可含尾随 NUL）。
+/// `config_yaml` must point to at least `config_len` bytes (a trailing NUL is tolerated).
 unsafe fn read_config_str<'a>(config_yaml: *const c_char, config_len: usize) -> Option<&'a str> {
     if config_yaml.is_null() || config_len == 0 {
-        set_last_error("config_yaml 为空".into());
+        set_last_error("config_yaml is null/empty".into());
         return None;
     }
     let bytes = unsafe { std::slice::from_raw_parts(config_yaml.cast::<u8>(), config_len) };
-    // 容忍调用方传带尾随 NUL 的 C 字符串（Kotlin jstring→UTF-8 常见形态）
+    // Tolerate callers passing a C string with a trailing NUL (common from Kotlin jstring->UTF-8)
     let bytes = match bytes.iter().position(|&b| b == 0) {
         Some(0) => {
-            set_last_error("config_yaml 以 NUL 开头".into());
+            set_last_error("config_yaml starts with NUL".into());
             return None;
         }
         Some(i) => &bytes[..i],
@@ -176,39 +188,42 @@ unsafe fn read_config_str<'a>(config_yaml: *const c_char, config_len: usize) -> 
     match std::str::from_utf8(bytes) {
         Ok(s) => Some(s),
         Err(e) => {
-            set_last_error(format!("config_yaml 非 UTF-8：{e}"));
+            set_last_error(format!("config_yaml is not UTF-8: {e}"));
             None
         }
     }
 }
 
-/// 捕获启动 panic 并收敛到 NULL + last_error（两个启动口共用收尾）
+/// Catches a start panic and folds it into NULL + last_error (shared wind-down for both start entries)
 fn start_from_yaml(yaml: &str) -> *mut FfiHandle {
     match catch_unwind(AssertUnwindSafe(|| start_inner(yaml))) {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
-            set_last_error(format!("启动失败：{e:#}"));
+            set_last_error(format!("start failed: {e:#}"));
             ptr::null_mut()
         }
         Err(_) => {
-            set_last_error("启动过程 panic（已拦截）".into());
+            set_last_error("panic during start (intercepted)".into());
             ptr::null_mut()
         }
     }
 }
 
-/// `${secret:<name>}` 引用标记（RIL-044 配置/秘密引用注入面）
+/// `${secret:<name>}` reference marker (RIL-044 config/secret reference injection surface)
 const SECRET_REF_MARKER: &str = "${secret:";
 
-/// 解析配置 YAML 里的 `${secret:<name>}` 秘密引用（RIL-044）。
+/// Resolves `${secret:<name>}` secret references in the config YAML (RIL-044).
 ///
-/// 纪律（模块头与头文件同名口径）：
-/// - **单遍扫描、替换值不重扫**——替换进输出的秘密值即使长得像引用
-///   （值里含 `${secret:`）也按字面量对待，绝不二次展开（防递归注入）；
-/// - **fail-closed**——缺右括号/空名/表值非字符串 → `secret.ref.malformed`，
-///   表里没有对应键 → `secret.ref.missing`，绝不静默替换成空串；
-/// - **表漂移不静默**——表里未被引用的键（模板改了引用名或键拼错）
-///   → `secret.map.unused` 点名，不让宿主误以为秘密已接线。
+/// Discipline (same wording as the module header and header file):
+/// - **Single pass, no re-scan of substituted values** - even if a secret value substituted into
+///   the output looks like a reference (contains `${secret:`), it is treated as a literal and never
+///   expanded a second time (guards against recursive injection);
+/// - **fail-closed** - missing closing brace / empty name / non-string map value ->
+///   `secret.ref.malformed`; missing key in the map -> `secret.ref.missing`; never silently
+///   substituted with an empty string;
+/// - **No silent map drift** - keys in the map never referenced (the template renamed a reference
+///   or a key is misspelled) -> named as `secret.map.unused`, so the host never believes the
+///   secret is wired when it is not.
 fn resolve_secret_refs(
     yaml: &str,
     secrets: &serde_json::Map<String, serde_json::Value>,
@@ -221,22 +236,24 @@ fn resolve_secret_refs(
         let tail = &rest[pos + SECRET_REF_MARKER.len()..];
         let Some(close) = tail.find('}') else {
             anyhow::bail!(
-                "秘密引用缺右括号 [secret.ref.malformed]：{}…",
+                "secret reference missing closing brace [secret.ref.malformed]: {}...",
                 &rest[pos..(pos + 40).min(rest.len())]
             );
         };
         let name = &tail[..close];
         if name.is_empty() {
-            anyhow::bail!("秘密引用名字为空 [secret.ref.malformed]");
+            anyhow::bail!("secret reference name is empty [secret.ref.malformed]");
         }
         match secrets.get(name) {
             Some(serde_json::Value::String(value)) => {
                 used.insert(name);
-                // 字面量插入，不重扫（非递归）
+                // Insert verbatim, no re-scan (non-recursive)
                 out.push_str(value);
             }
-            Some(_) => anyhow::bail!("秘密引用值须为字符串 [secret.ref.malformed]：{name}"),
-            None => anyhow::bail!("秘密引用未提供 [secret.ref.missing]：{name}"),
+            Some(_) => anyhow::bail!(
+                "secret reference value must be a string [secret.ref.malformed]: {name}"
+            ),
+            None => anyhow::bail!("secret reference not provided [secret.ref.missing]: {name}"),
         }
         rest = &tail[close + 1..];
     }
@@ -246,21 +263,22 @@ fn resolve_secret_refs(
         .filter(|k| !used.contains(k.as_str()))
         .collect();
     if !unused.is_empty() {
-        anyhow::bail!("秘密表含未使用键 [secret.map.unused]：{unused:?}");
+        anyhow::bail!("secret map has unused keys [secret.map.unused]: {unused:?}");
     }
     Ok(out)
 }
 
-/// 以配置 YAML + 秘密引用表启动完整 runtime（RIL-044 配置/秘密引用注入面）。
+/// Starts the full runtime from config YAML + a secret reference table (RIL-044 config/secret reference injection surface).
 ///
-/// config YAML 内 `${secret:<name>}` 由 `secrets_json`（JSON 对象，值全为
-/// 字符串）解析替换：单遍非递归、fail-closed（稳定码 `secret.ref.missing` /
-/// `secret.ref.malformed` / `secret.map.invalid` / `secret.map.unused`）。
-/// 无引用的配置 + 空表 `{}` 等价 `rillane_ffi_start` 的直通路径。
+/// `${secret:<name>}` references in the config YAML are resolved from `secrets_json` (a JSON
+/// object whose values are all strings): single-pass, non-recursive, fail-closed (stable codes
+/// `secret.ref.missing` / `secret.ref.malformed` / `secret.map.invalid` / `secret.map.unused`).
+/// A config with no references + the empty table `{}` is equivalent to the `rillane_ffi_start`
+/// pass-through path.
 ///
 /// # Safety
-/// 两对指针同 `rillane_ffi_start` 口径（≥ len 字节 UTF-8，可含尾随 NUL）；
-/// 返回句柄只能配对一次 `rillane_ffi_stop`。
+/// Both pointer/length pairs follow the `rillane_ffi_start` rules (>= len bytes of UTF-8, trailing
+/// NUL tolerated); the returned handle pairs with exactly one `rillane_ffi_stop`.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_start_with_secrets(
     config_yaml: *const c_char,
@@ -272,13 +290,13 @@ pub unsafe extern "C" fn rillane_ffi_start_with_secrets(
         return ptr::null_mut();
     };
     if secrets_json.is_null() || secrets_len == 0 {
-        set_last_error("secrets_json 为空".into());
+        set_last_error("secrets_json is null/empty".into());
         return ptr::null_mut();
     }
     let sbytes = unsafe { std::slice::from_raw_parts(secrets_json.cast::<u8>(), secrets_len) };
     let sbytes = match sbytes.iter().position(|&b| b == 0) {
         Some(0) => {
-            set_last_error("secrets_json 以 NUL 开头".into());
+            set_last_error("secrets_json starts with NUL".into());
             return ptr::null_mut();
         }
         Some(i) => &sbytes[..i],
@@ -287,23 +305,25 @@ pub unsafe extern "C" fn rillane_ffi_start_with_secrets(
     let stext = match std::str::from_utf8(sbytes) {
         Ok(s) => s,
         Err(e) => {
-            set_last_error(format!("secrets_json 非 UTF-8：{e}"));
+            set_last_error(format!("secrets_json is not UTF-8: {e}"));
             return ptr::null_mut();
         }
     };
     let parsed: serde_json::Value = match serde_json::from_str(stext) {
         Ok(v) => v,
         Err(e) => {
-            set_last_error(format!("secrets_json 非法 JSON [secret.map.invalid]：{e}"));
+            set_last_error(format!(
+                "secrets_json is invalid JSON [secret.map.invalid]: {e}"
+            ));
             return ptr::null_mut();
         }
     };
     let Some(map) = parsed.as_object() else {
-        set_last_error("secrets_json 须为 JSON 对象 [secret.map.invalid]".into());
+        set_last_error("secrets_json must be a JSON object [secret.map.invalid]".into());
         return ptr::null_mut();
     };
     if map.values().any(|v| !v.is_string()) {
-        set_last_error("secrets_json 值须全为字符串 [secret.map.invalid]".into());
+        set_last_error("secrets_json values must all be strings [secret.map.invalid]".into());
         return ptr::null_mut();
     }
     let resolved = match resolve_secret_refs(yaml, map) {
@@ -316,7 +336,7 @@ pub unsafe extern "C" fn rillane_ffi_start_with_secrets(
     start_from_yaml(&resolved)
 }
 
-/// JSON 值 → C 字符串（`into_raw`；调用方以 `rillane_ffi_free_string` 归还）
+/// JSON value -> C string (`into_raw`; the caller returns it via `rillane_ffi_free_string`)
 fn json_to_raw(value: serde_json::Value) -> *mut c_char {
     match CString::new(value.to_string()) {
         Ok(c) => c.into_raw(),
@@ -324,8 +344,9 @@ fn json_to_raw(value: serde_json::Value) -> *mut c_char {
     }
 }
 
-/// C 查询面与有界诊断 IPC 共用的 DTO 构造（同一份字段口径——两面漂移即
-/// 宿主诊断读到的形状与 C ABI 不同，契约门按逐字 JSON 相等钉死）。
+/// DTO construction shared by the C query surface and the bounded diagnostic IPC (one field
+/// contract - if the two surfaces drift, the shape the host reads via diagnostics differs from
+/// the C ABI; the contract gate pins this down with verbatim JSON equality).
 type CoreRuntime = rillane_runtime::runtime_builder::Runtime;
 
 fn stats_value(r: &CoreRuntime, tun_fd: &AtomicI32) -> serde_json::Value {
@@ -521,8 +542,9 @@ fn flows_value(r: &CoreRuntime, offset: usize, limit: usize) -> serde_json::Valu
     })
 }
 
-/// IPC 只读句柄：仅持有 runtime 的 `Arc` 与 TUN fd 观测计数器，不含可变面。
-/// `Clone` 只增加引用计数——accept 线程与调用句柄的生命周期解耦。
+/// IPC read-only handle: holds only the runtime `Arc` and the TUN fd observation counter, no mutable
+/// surface. `Clone` only bumps the reference count - the accept thread's lifetime decouples from the
+/// calling handle's.
 #[derive(Clone)]
 pub(crate) struct IpcHandle {
     rillane: Arc<CoreRuntime>,
@@ -530,7 +552,7 @@ pub(crate) struct IpcHandle {
 }
 
 impl IpcHandle {
-    /// 动词白名单内分派；返回与 C 查询面逐字相同的 JSON 形状。
+    /// Dispatch within the verb allowlist; returns a JSON shape verbatim-identical to the C query surface.
     fn dispatch(&self, verb: &str) -> Result<String, &'static str> {
         let value = match verb {
             "stats" => stats_value(&self.rillane, &self.tun_fd),
@@ -538,7 +560,7 @@ impl IpcHandle {
             "nodes" => nodes_value(&self.rillane),
             "dns_stats" => dns_stats_value(&self.rillane),
             "dns_resolvers" => dns_resolvers_value(&self.rillane),
-            // 行帧协议无参数面：固定首页分页（0/100），与 C 面同 DTO
+            // Line-frame protocol has no argument surface: fixed first-page pagination (0/100), same DTO as the C surface
             "flows" => flows_value(&self.rillane, 0, 100),
             _ => return Err("ipc.request.unknown_verb"),
         };
@@ -546,7 +568,7 @@ impl IpcHandle {
     }
 }
 
-/// 从 FFI 句柄抽取 IPC 只读投影（不复制 tokio runtime，不移交所有权）
+/// Extracts the IPC read-only projection from the FFI handle (no tokio runtime copy, no ownership transfer)
 #[cfg(unix)]
 fn clone_handle_for_ipc(handle: &FfiHandle) -> IpcHandle {
     IpcHandle {
@@ -555,20 +577,20 @@ fn clone_handle_for_ipc(handle: &FfiHandle) -> IpcHandle {
     }
 }
 
-/// 读取 NUL 结尾 C 串（IPC 路径入参）；NULL/非 UTF-8 一律 None（已写 last_error）
+/// Reads a NUL-terminated C string (the IPC path argument); NULL/non-UTF-8 is always None (last_error written)
 ///
 /// # Safety
-/// `s` 须为有效 NUL 结尾 C 串或 NULL。
+/// `s` must be a valid NUL-terminated C string or NULL.
 #[cfg(unix)]
 unsafe fn read_c_string(s: *const c_char) -> Option<String> {
     if s.is_null() {
-        set_last_error("ipc.start.path 空指针".into());
+        set_last_error("ipc.start.path null pointer".into());
         return None;
     }
     match unsafe { CStr::from_ptr(s) }.to_str() {
         Ok(v) => Some(v.to_string()),
         Err(e) => {
-            set_last_error(format!("ipc.start.path 非 UTF-8：{e}"));
+            set_last_error(format!("ipc.start.path is not UTF-8: {e}"));
             None
         }
     }
@@ -576,8 +598,9 @@ unsafe fn read_c_string(s: *const c_char) -> Option<String> {
 
 fn start_inner(yaml: &str) -> anyhow::Result<*mut FfiHandle> {
     let config: RillaneConfig = serde_yaml::from_str(yaml)?;
-    // 移动端 worker=2：ingress/DNS/订阅面任务量小，多核让位省电（桌面 rillaned
-    // 用默认 num_cpus，此处是 FFI 面的显式取舍）
+    // Mobile workers=2: the ingress/DNS/subscription surface task volume is small, so more cores
+    // yield to power saving (desktop rillaned uses the default num_cpus; this is the FFI surface's
+    // explicit tradeoff)
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -593,54 +616,58 @@ fn start_inner(yaml: &str) -> anyhow::Result<*mut FfiHandle> {
     })))
 }
 
-/// 停止并释放句柄（TUN 线程先行收尾，句柄此后悬空）；0 成功 / -1 失败
+/// Stops and frees the handle (the TUN thread winds down first; the handle dangles afterward);
+/// 0 on success / -1 on failure
 ///
 /// # Safety
-/// `handle` 必须是 `rillane_ffi_start` 返回且尚未 stop 的指针；NULL 容忍
-/// （-1 + last_error，供幂等收尾）。
+/// `handle` must be a pointer returned by `rillane_ffi_start` that has not been stopped; NULL is
+/// tolerated (-1 + last_error, for idempotent wind-down).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_stop(handle: *mut FfiHandle) -> i32 {
     if handle.is_null() {
-        set_last_error("rillane_ffi_stop：句柄为空".into());
+        set_last_error("rillane_ffi_stop: null handle".into());
         return -1;
     }
     let boxed = unsafe { Box::from_raw(handle) };
     match catch_unwind(AssertUnwindSafe(|| stop_inner(boxed))) {
         Ok(()) => 0,
         Err(_) => {
-            set_last_error("停止过程 panic（已拦截）".into());
+            set_last_error("panic during stop (intercepted)".into());
             -1
         }
     }
 }
 
 fn stop_inner(h: Box<FfiHandle>) {
-    // 有界诊断 IPC 先行收桥：accept 线程持 `Arc<Runtime>` 与句柄同生，
-    // 收桥后 stop 期间不再产生新查询连接（RIL-044 第四段）
+    // Wind down the bounded diagnostic IPC bridge first: the accept thread holds an
+    // `Arc<Runtime>` co-living with the handle; once the bridge is down, no new query
+    // connections appear during stop (RIL-044 stage 4)
     #[cfg(unix)]
     let _ = diagnostic_ipc::ipc_stop();
     tun_stop_inner(&h);
     let _ = h.tokio_rt.block_on(h.rillane.stop());
-    // 收尾 shutdown：上限 2s，防个别收尾任务拖住调用线程（普通 async 任务
-    // 在 await 点被取消，无阻塞线程滞留面）；Box 部分移出 tokio_rt 合法
-    // （FfiHandle 无 Drop）
+    // Wind-down shutdown: 2s cap, so an occasional straggler task cannot pin the calling
+    // thread (plain async tasks are cancelled at await points, no lingering blocked-thread
+    // surface); moving the tokio_rt out of the Box here is legal (FfiHandle has no Drop)
     h.tokio_rt.shutdown_timeout(Duration::from_secs(2));
 }
 
-/// 有界诊断 IPC 启动（RIL-044 第四段）：在宿主自选 UDS 路径上起只读诊断桥。
+/// Bounded diagnostic IPC start (RIL-044 stage 4): starts a read-only diagnostic bridge on a host-chosen UDS path.
 ///
-/// 设计边界（`docs/design/debug-and-mcp.md`）：移动端不默认跑 MCP/手机入站
-/// 管理端口；本面是**授权宿主 IPC**——宿主显式传路径才起监听，进程默认零
-/// 监听面。行帧协议（一请求一行）、动词白名单只读（stats/routing/nodes/
-/// dns_stats/dns_resolvers/flows）、双向长度上限、一连接一请求；稳定错误码
-/// 见 last_error（`ipc.start.duplicate_path` / `ipc.request.oversize` /
-/// `ipc.request.unknown_verb` 等）。与 C 查询面逐字同形状（同一 DTO 构造）。
+/// Design boundary (`docs/design/debug-and-mcp.md`): mobile does not run MCP / an inbound
+/// management port on the phone by default; this surface is the **authorized host IPC** -
+/// listening starts only when the host explicitly passes a path, and the process has zero
+/// listening surface by default. Line-frame protocol (one request per line), a read-only verb
+/// allowlist (stats/routing/nodes/dns_stats/dns_resolvers/flows), bidirectional length caps, one
+/// request per connection; stable error codes appear in last_error (`ipc.start.duplicate_path` /
+/// `ipc.request.oversize` / `ipc.request.unknown_verb`, etc.). Verbatim-same shape as the C query
+/// surface (same DTO construction).
 ///
-/// 返回 0 成功 / -1 失败（NULL 句柄 / 路径非法 / 重复路径 / 绑定失败）。
+/// Returns 0 on success / -1 on failure (NULL handle / invalid path / duplicate path / bind failure).
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → -1 + last_error）；`path` 须为
-/// 有效 NUL 结尾 C 串（宿主显式路径，无默认路径）。
+/// `handle` must be a valid handle or NULL (NULL -> -1 + last_error); `path` must be a valid
+/// NUL-terminated C string (host-explicit path, no default path).
 #[no_mangle]
 #[cfg(unix)]
 pub unsafe extern "C" fn rillane_ffi_diagnostic_ipc_start(
@@ -653,7 +680,7 @@ pub unsafe extern "C" fn rillane_ffi_diagnostic_ipc_start(
     }
     let path = match unsafe { read_c_string(path) } {
         Some(p) => p,
-        None => return -1, // read_c_string 已写 last_error
+        None => return -1, // read_c_string has written last_error
     };
     match diagnostic_ipc::ipc_start(unsafe { &*handle }, &path) {
         Ok(()) => 0,
@@ -664,12 +691,13 @@ pub unsafe extern "C" fn rillane_ffi_diagnostic_ipc_start(
     }
 }
 
-/// 停止诊断桥（幂等可重复；未起 = -1 + `ipc.stop.already_stopped` 稳定码）
+/// Stops the diagnostic bridge (idempotent, repeatable; not started = -1 + the
+/// `ipc.stop.already_stopped` stable code)
 ///
-/// 返回 0 成功 / -1 未运行。
+/// Returns 0 on success / -1 when not running.
 ///
 /// # Safety
-/// 无入参；句柄停用另以 `rillane_ffi_stop` 收尾（自动先收桥）。
+/// No inputs; the handle is separately wound down via `rillane_ffi_stop` (which reaps the bridge first).
 #[no_mangle]
 #[cfg(unix)]
 pub unsafe extern "C" fn rillane_ffi_diagnostic_ipc_stop() -> i32 {
@@ -682,22 +710,25 @@ pub unsafe extern "C" fn rillane_ffi_diagnostic_ipc_stop() -> i32 {
     }
 }
 
-/// 通知核心宿主底层网络已变化（RIL-044 生命周期契约「网络变化」面的核心半边）
+/// Notifies the core that the host's underlying network changed (the core half of the RIL-044 lifecycle
+/// contract's "network changed" surface)
 ///
-/// 当下语义：冲刷 DNS 缓存（`DnsService::clear_cache` 透传）——换网后旧网
-/// 缓存应答不再复用，后续解析走新网重查；DNS 块缺席/关闭 = 诚实 no-op 仍
-/// 0（冲刷空即成功）。可重复调用（无状态、幂等）。在途转发流不主动斩断：
-/// 会话排空边界归 RIL-022/023 消费侧（publisher 只记账），网络变化沿同一
-/// 边界——旧网流自然失败，宿主不必也不得依赖本面斩流。
+/// Semantics today: flush the DNS cache (`DnsService::clear_cache` pass-through) - after a network
+/// switch, stale cached answers from the old network are no longer reused and later resolutions
+/// re-query on the new network; a missing/disabled DNS block = an honest no-op still returning 0
+/// (flushing nothing is success). Repeatable (stateless, idempotent). In-flight forwarded flows are
+/// not cut proactively: the session-drain boundary belongs to the RIL-022/023 consumer side (the
+/// publisher only keeps accounts), and network changes follow the same boundary - old-network flows
+/// fail naturally; the host need not, and must not, rely on this surface to cut flows.
 ///
-/// 返回 0 成功 / -1 句柄无效（NULL → -1 + last_error）。
+/// Returns 0 on success / -1 on an invalid handle (NULL -> -1 + last_error).
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → -1）。
+/// `handle` must be a valid handle or NULL (NULL -> -1).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_network_changed(handle: *const FfiHandle) -> i32 {
     if handle.is_null() {
-        set_last_error("rillane_ffi_network_changed：句柄为空".into());
+        set_last_error("rillane_ffi_network_changed: null handle".into());
         return -1;
     }
     let h = unsafe { &*handle };
@@ -708,16 +739,16 @@ pub unsafe extern "C" fn rillane_ffi_network_changed(handle: *const FfiHandle) -
     })) {
         Ok(()) => 0,
         Err(_) => {
-            set_last_error("网络变化处理 panic（已拦截）".into());
+            set_last_error("panic during network-changed handling (intercepted)".into());
             -1
         }
     }
 }
 
-/// 运行状态（1 运行 / 0 停止 / -1 句柄无效）
+/// Running state (1 running / 0 stopped / -1 invalid handle)
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → -1）。
+/// `handle` must be a valid handle or NULL (NULL -> -1).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_is_running(handle: *const FfiHandle) -> i32 {
     if handle.is_null() {
@@ -731,14 +762,14 @@ pub unsafe extern "C" fn rillane_ffi_is_running(handle: *const FfiHandle) -> i32
     }
 }
 
-/// 运行统计 JSON（调用方以 `rillane_ffi_free_string` 释放；句柄无效返回 NULL）
+/// Running-stats JSON (the caller frees it with `rillane_ffi_free_string`; NULL on an invalid handle)
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL。
+/// `handle` must be a valid handle or NULL.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_stats_json(handle: *const FfiHandle) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_stats_json：句柄为空".into());
+        set_last_error("rillane_ffi_stats_json: null handle".into());
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
@@ -746,76 +777,78 @@ pub unsafe extern "C" fn rillane_ffi_stats_json(handle: *const FfiHandle) -> *mu
 }
 
 // ---------------------------------------------------------------------------
-// 查询面（RIL-150）：Android 四 Tab 数据源——与 rillaned 控制面同一字段
-// 口径（routing/nodes/dns 缺席如实、flows 分页、flow 详情），移动端脚本
-// 可直接复用控制面 DTO 字段名。全部 `handle -> *mut c_char`，`free_string`。
+// Query surface (RIL-150): the Android four-tab data sources - the same field
+// contract as the rillaned control plane (honest routing/nodes/dns absence,
+// flows pagination, flow detail), so mobile clients can directly reuse the
+// control-plane DTO field names. All are `handle -> *mut c_char`, `free_string`.
 // ---------------------------------------------------------------------------
 
-/// 路由概要 JSON（选路模式/默认与全局/直连出口/组/规则计数——首页模式
-/// 只读面；`mode` 经 serde snake_case（rule/global/direct））
+/// Routing summary JSON (selection mode / default-global-direct egress / groups / rule count - the
+/// home mode read-only surface; `mode` via serde snake_case (rule/global/direct))
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → NULL + last_error）。
+/// `handle` must be a valid handle or NULL (NULL -> NULL + last_error).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_routing_json(handle: *const FfiHandle) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_routing_json：句柄为空".into());
+        set_last_error("rillane_ffi_routing_json: null handle".into());
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
     json_to_raw(routing_value(&h.rillane))
 }
 
-/// 节点 JSON（组实时质量报告 + 出口节点名/类型 + 订阅源——节点 Tab；
-/// 组质量已 `Serialize`，出口只取 name/type 不泄凭证）
+/// Nodes JSON (live group quality reports + egress node names/types + subscription sources - the nodes
+/// tab; group quality is already `Serialize`, and egress takes only name/type so no credentials leak)
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → NULL + last_error）。
+/// `handle` must be a valid handle or NULL (NULL -> NULL + last_error).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_nodes_json(handle: *const FfiHandle) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_nodes_json：句柄为空".into());
+        set_last_error("rillane_ffi_nodes_json: null handle".into());
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
     json_to_raw(nodes_value(&h.rillane))
 }
 
-/// DNS 统计 JSON（`/dns/stats` DTO 同款字段——设置 DNS 卡；
-/// `network.dns` 块缺席 = enabled:false 零值如实）
+/// DNS stats JSON (same fields as the `/dns/stats` DTO - the settings DNS card; a missing
+/// `network.dns` block = enabled:false with honest zero values)
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → NULL + last_error）。
+/// `handle` must be a valid handle or NULL (NULL -> NULL + last_error).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_dns_stats_json(handle: *const FfiHandle) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_dns_stats_json：句柄为空".into());
+        set_last_error("rillane_ffi_dns_stats_json: null handle".into());
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
     json_to_raw(dns_stats_value(&h.rillane))
 }
 
-/// DNS 解析器形状 JSON（`/dns/resolvers` DTO 同款字段——设置 DNS 卡；
-/// 块缺席 = enabled:false 空形态，`/dns/stats` 同款）
+/// DNS resolver-shape JSON (same fields as the `/dns/resolvers` DTO - the settings DNS card; a
+/// missing block = enabled:false empty shape, same as `/dns/stats`)
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → NULL + last_error）。
+/// `handle` must be a valid handle or NULL (NULL -> NULL + last_error).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_dns_resolvers_json(handle: *const FfiHandle) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_dns_resolvers_json：句柄为空".into());
+        set_last_error("rillane_ffi_dns_resolvers_json: null handle".into());
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
     json_to_raw(dns_resolvers_value(&h.rillane))
 }
 
-/// 活动/近期连接分页 JSON（`/trace/flows` 同款信封与项字段——连接 Tab）。
-/// `limit=0` 显式拒绝 → 信封内 `"error":"query.page.invalid"`（非 NULL）。
+/// Active/recent connections paginated JSON (same envelope and item fields as `/trace/flows` - the
+/// connections tab). `limit=0` is explicitly refused -> `"error":"query.page.invalid"` inside the
+/// envelope (not NULL).
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → NULL + last_error）。
+/// `handle` must be a valid handle or NULL (NULL -> NULL + last_error).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_flows_json(
     handle: *const FfiHandle,
@@ -823,35 +856,35 @@ pub unsafe extern "C" fn rillane_ffi_flows_json(
     limit: usize,
 ) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_flows_json：句柄为空".into());
+        set_last_error("rillane_ffi_flows_json: null handle".into());
         return ptr::null_mut();
     }
     let h = unsafe { &*handle };
     json_to_raw(flows_value(&h.rillane, offset, limit))
 }
 
-/// 单流详情 JSON（`/trace/flow` 同款信封——连接详情；未知/无效 ID =
-/// found:false + 稳定码 + 采集器计数，从不「未发包」结论）
+/// Single-flow detail JSON (same envelope as `/trace/flow` - the connection detail; unknown/invalid
+/// ID = found:false + stable code + collector counts, never a "no packets sent" conclusion)
 ///
 /// # Safety
-/// `handle`/`flow_id` 须有效（NULL → NULL + last_error）。
+/// `handle`/`flow_id` must be valid (NULL -> NULL + last_error).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_flow_json(
     handle: *const FfiHandle,
     flow_id: *const c_char,
 ) -> *mut c_char {
     if handle.is_null() {
-        set_last_error("rillane_ffi_flow_json：句柄为空".into());
+        set_last_error("rillane_ffi_flow_json: null handle".into());
         return ptr::null_mut();
     }
     if flow_id.is_null() {
-        set_last_error("rillane_ffi_flow_json：flow_id 为空".into());
+        set_last_error("rillane_ffi_flow_json: null flow_id".into());
         return ptr::null_mut();
     }
     let id = match unsafe { CStr::from_ptr(flow_id) }.to_str() {
         Ok(s) => s,
         Err(_) => {
-            set_last_error("rillane_ffi_flow_json：flow_id 非 UTF-8".into());
+            set_last_error("rillane_ffi_flow_json: flow_id is not UTF-8".into());
             return ptr::null_mut();
         }
     };
@@ -891,27 +924,28 @@ pub unsafe extern "C" fn rillane_ffi_flow_json(
     json_to_raw(dto)
 }
 
-/// 挂载 TUN fd 并起最小数据通路（ICMP echo 轮转）；0 成功 / -1 失败
+/// Attaches a TUN fd and starts the minimal data path (ICMP echo rotation); 0 on success / -1 on failure
 ///
-/// fd 所有权转移至本层（调用方 detach 后不得再关闭）；重复挂载先停旧再起新。
+/// fd ownership transfers to this layer (the caller must not close it again after detaching); a
+/// repeated attach stops the old thread before starting the new one.
 ///
 /// # Safety
-/// `handle` 须为有效句柄；`fd` 须为合法打开的 TUN（或测试替身）fd。
+/// `handle` must be a valid handle; `fd` must be a legally opened TUN (or test double) fd.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_tun_start(handle: *mut FfiHandle, fd: i32) -> i32 {
     if handle.is_null() || fd < 0 {
-        set_last_error("rillane_ffi_tun_start：句柄或 fd 无效".into());
+        set_last_error("rillane_ffi_tun_start: invalid handle or fd".into());
         return -1;
     }
     let h = unsafe { &*handle };
     match catch_unwind(AssertUnwindSafe(|| tun_start_inner(h, fd))) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
-            set_last_error(format!("TUN 启动失败：{e:#}"));
+            set_last_error(format!("TUN start failed: {e:#}"));
             -1
         }
         Err(_) => {
-            set_last_error("TUN 启动 panic（已拦截）".into());
+            set_last_error("panic during TUN start (intercepted)".into());
             -1
         }
     }
@@ -920,16 +954,17 @@ pub unsafe extern "C" fn rillane_ffi_tun_start(handle: *mut FfiHandle, fd: i32) 
 #[cfg(unix)]
 fn tun_start_inner(h: &FfiHandle, fd: i32) -> anyhow::Result<()> {
     tun_stop_inner(h);
-    // 注入面健壮性：宿主可能传来已关闭/伪造 fd（double-detach 等宿主侧
-    // 缺陷）。OwnedFd 接管前先以 F_GETFD 确认 fd 真实打开——坏 fd 若
-    // 直接接管，try_clone 失败后 File drop 的 close(EBADF) 会触发 std
-    // IO safety abort（整进程崩溃）而非本层的具名拒绝。
+    // Injection-surface robustness: the host may pass an already-closed/fake fd (double-detach and
+    // other host-side defects). Before OwnedFd takes over, F_GETFD confirms the fd is genuinely
+    // open - if a bad fd were taken over directly, the close(EBADF) from File drop after a
+    // try_clone failure would trigger a std IO safety abort (a whole-process crash) instead of
+    // this layer's named refusal.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
         let err = std::io::Error::last_os_error();
-        anyhow::bail!("fd {fd} 未打开（F_GETFD：{err}）");
+        anyhow::bail!("fd {fd} is not open (F_GETFD: {err})");
     }
-    // 所有权转移：OwnedFd 接管 fd（Android 侧 pfd.detachFd() 后传入；线程
-    // 结束时随 File drop 关闭）
+    // Ownership transfer: OwnedFd takes over the fd (passed in after pfd.detachFd() on the Android
+    // side; closed when the thread ends via File drop)
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let file = std::fs::File::from(owned);
     let writer = file.try_clone()?;
@@ -940,7 +975,7 @@ fn tun_start_inner(h: &FfiHandle, fd: i32) -> anyhow::Result<()> {
     let mut guard = match h.tun_thread.lock() {
         Ok(g) => g,
         Err(p) => {
-            set_last_error("tun_thread lock 曾被毒化，恢复使用".into());
+            set_last_error("tun_thread lock was poisoned, recovering".into());
             p.into_inner()
         }
     };
@@ -950,17 +985,18 @@ fn tun_start_inner(h: &FfiHandle, fd: i32) -> anyhow::Result<()> {
 
 #[cfg(not(unix))]
 fn tun_start_inner(_h: &FfiHandle, _fd: i32) -> anyhow::Result<()> {
-    anyhow::bail!("TUN 接管仅 unix 平台（Android/iOS/Linux）")
+    anyhow::bail!("TUN takeover is unix-only (Android/iOS/Linux)")
 }
 
-/// 停 TUN 线程（fd 随线程收尾关闭）；0 成功。未挂载亦返回 0（幂等）
+/// Stops the TUN thread (the fd closes as the thread winds down); 0 on success. Also returns 0
+/// when nothing is attached (idempotent)
 ///
 /// # Safety
-/// `handle` 须为有效句柄或 NULL（NULL → -1）。
+/// `handle` must be a valid handle or NULL (NULL -> -1).
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_tun_stop(handle: *mut FfiHandle) -> i32 {
     if handle.is_null() {
-        set_last_error("rillane_ffi_tun_stop：句柄为空".into());
+        set_last_error("rillane_ffi_tun_stop: null handle".into());
         return -1;
     }
     let h = unsafe { &*handle };
@@ -973,21 +1009,22 @@ fn tun_stop_inner(h: &FfiHandle) {
     let mut guard = match h.tun_thread.lock() {
         Ok(g) => g,
         Err(p) => {
-            set_last_error("tun_thread lock 曾被毒化，恢复使用".into());
+            set_last_error("tun_thread lock was poisoned, recovering".into());
             p.into_inner()
         }
     };
     let join = guard.take();
     if let Some(j) = join {
-        // poll 200ms 超时兜底，正常 <300ms 返回；join 失败仅忽略（线程自然退出）
+        // The 200ms poll timeout is the backstop; normally returns in <300ms; a join failure is
+        // merely ignored (the thread exits on its own)
         let _ = j.join();
     }
 }
 
-/// 释放 `rillane_ffi_last_error`/`rillane_ffi_stats_json` 返回的字符串；NULL 容忍
+/// Frees strings returned by `rillane_ffi_last_error`/`rillane_ffi_stats_json`; NULL tolerated
 ///
 /// # Safety
-/// `s` 须来自本 crate 的 `into_raw`，且未释放过。
+/// `s` must come from this crate's `into_raw` and must not have been freed already.
 #[no_mangle]
 pub unsafe extern "C" fn rillane_ffi_free_string(s: *mut c_char) {
     if !s.is_null() {
@@ -1001,8 +1038,8 @@ mod tests {
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
-    /// FFI 测试面最小配置（端口取 rillane-ffi 专属段防撞；runtime 不绑 control 面，
-    /// api_bind 仅配置承载）
+    /// Minimal config for the FFI test surface (ports come from the rillane-ffi dedicated range to
+    /// avoid clashes; the runtime does not bind the control surface, api_bind is config-carried only)
     fn test_config() -> String {
         r#"
 control:
@@ -1032,12 +1069,13 @@ routing:
         unsafe { rillane_ffi_start(yaml.as_ptr().cast::<c_char>(), yaml.len()) }
     }
 
-    /// 读取 C 字符串 JSON 并释放
+    /// Reads the C-string JSON and frees it
     unsafe fn read_json(s: *mut c_char) -> serde_json::Value {
         let raw = unsafe { CStr::from_ptr(s) }
             .to_str()
-            .expect("返回串应为 UTF-8 JSON");
-        let v: serde_json::Value = serde_json::from_str(raw).expect("返回串应为合法 JSON");
+            .expect("returned string should be UTF-8 JSON");
+        let v: serde_json::Value =
+            serde_json::from_str(raw).expect("returned string should be valid JSON");
         unsafe { rillane_ffi_free_string(s) };
         v
     }
@@ -1046,20 +1084,20 @@ routing:
     fn version_matches_cargo_pkg() {
         let v = unsafe { CStr::from_ptr(rillane_ffi_version()) }
             .to_str()
-            .expect("版本串 UTF-8");
+            .expect("version string UTF-8");
         assert_eq!(v, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
     fn start_bad_config_sets_last_error_once() {
         let h = unsafe { start_from("control: { not-a-field: true }\n") };
-        assert!(h.is_null(), "坏配置应返回 NULL");
+        assert!(h.is_null(), "bad config should return NULL");
         let err = unsafe { rillane_ffi_last_error() };
-        assert!(!err.is_null(), "错误应已记录");
+        assert!(!err.is_null(), "the error should have been recorded");
         let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().to_string();
         unsafe { rillane_ffi_free_string(err) };
         assert!(!msg.is_empty());
-        // 读后即清：第二次读取应为 NULL
+        // Cleared on read: a second read should be NULL
         assert!(unsafe { rillane_ffi_last_error() }.is_null());
     }
 
@@ -1078,9 +1116,11 @@ routing:
     fn start_stop_roundtrip_with_stats() {
         let yaml = test_config();
         let h = unsafe { start_from(&yaml) };
-        assert!(!h.is_null(), "合法配置应启动成功：{:?}", unsafe {
-            rillane_ffi_last_error()
-        });
+        assert!(
+            !h.is_null(),
+            "a valid config should start successfully: {:?}",
+            unsafe { rillane_ffi_last_error() }
+        );
         unsafe { assert_eq!(rillane_ffi_is_running(h), 1) };
 
         let stats = unsafe { rillane_ffi_stats_json(h) };
@@ -1088,28 +1128,43 @@ routing:
         let raw = unsafe { CStr::from_ptr(stats) }
             .to_str()
             .expect("stats UTF-8");
-        let v: serde_json::Value = serde_json::from_str(raw).expect("stats 应为合法 JSON");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("stats should be valid JSON");
         assert_eq!(v["is_running"], serde_json::json!(true));
         assert!(v["uptime_seconds"].is_u64());
         assert_eq!(
             v["tun_fd"],
             serde_json::json!(-1),
-            "未挂 TUN 时 fd 观测面为 -1"
+            "fd observation is -1 when no TUN is attached"
         );
         unsafe { rillane_ffi_free_string(stats) };
 
-        // 尾随 NUL 形态（Kotlin jstring 常见）也应被容忍
+        // The trailing-NUL form (common from Kotlin jstring) should be tolerated too
         let mut yaml_nul = test_config().into_bytes();
         yaml_nul.push(0);
         let h2 = unsafe { rillane_ffi_start(yaml_nul.as_ptr().cast::<c_char>(), yaml_nul.len()) };
-        assert!(!h2.is_null(), "带尾随 NUL 的配置应启动成功");
+        assert!(
+            !h2.is_null(),
+            "config with a trailing NUL should start successfully"
+        );
 
         unsafe {
-            assert_eq!(rillane_ffi_tun_start(h, -1), -1, "非法 fd 应被拒");
+            assert_eq!(
+                rillane_ffi_tun_start(h, -1),
+                -1,
+                "an invalid fd should be refused"
+            );
             rillane_ffi_free_string(rillane_ffi_last_error());
-            assert_eq!(rillane_ffi_stop(h), 0, "首个句柄应正常停止");
+            assert_eq!(
+                rillane_ffi_stop(h),
+                0,
+                "the first handle should stop cleanly"
+            );
             assert_eq!(rillane_ffi_stop(h2), 0);
-            assert_eq!(rillane_ffi_stop(ptr::null_mut()), -1, "空句柄停止应报错");
+            assert_eq!(
+                rillane_ffi_stop(ptr::null_mut()),
+                -1,
+                "stopping a null handle should error"
+            );
             rillane_ffi_free_string(rillane_ffi_last_error());
         }
     }
@@ -1120,7 +1175,7 @@ routing:
             assert!(rillane_ffi_stats_json(ptr::null()).is_null());
             assert_eq!(rillane_ffi_is_running(ptr::null()), -1);
             rillane_ffi_free_string(rillane_ffi_last_error());
-            rillane_ffi_free_string(ptr::null_mut()); // NULL 容忍不炸
+            rillane_ffi_free_string(ptr::null_mut()); // NULL tolerated, no crash
         }
     }
 
@@ -1132,18 +1187,18 @@ routing:
         unsafe {
             assert_eq!(rillane_ffi_tun_start(ptr::null_mut(), 3), -1);
             rillane_ffi_free_string(rillane_ffi_last_error());
-            // 未挂载时 stop 幂等返回 0
+            // stop is idempotent and returns 0 when nothing is attached
             assert_eq!(rillane_ffi_tun_stop(h), 0);
-            // socketpair fd 可挂（真轮转路径已在 tun.rs 单测覆盖，此处只验
-            // 挂载/卸载与句柄观测面）
+            // A socketpair fd can attach (the real rotation path is covered by tun.rs unit tests;
+            // here we only verify attach/detach and handle observation)
             let (a, b) = UnixStream::pair().expect("socketpair");
-            drop(a); // 关掉测试侧半边，轮转线程读尽即自然退出
+            drop(a); // Close the test-side half; the rotation thread reads to EOF and exits naturally
             assert_eq!(rillane_ffi_tun_start(h, b.into_raw_fd()), 0);
-            std::thread::sleep(Duration::from_millis(500)); // 等 EOF 收尾
+            std::thread::sleep(Duration::from_millis(500)); // Wait for the EOF wind-down
             assert_eq!(
                 (*h).tun_fd.load(Ordering::Relaxed),
                 -1,
-                "EOF 后 fd 观测面归 -1"
+                "fd observation returns -1 after EOF"
             );
             assert_eq!(rillane_ffi_tun_stop(h), 0);
             assert_eq!(rillane_ffi_stop(h), 0);
@@ -1151,11 +1206,12 @@ routing:
     }
 
     // ------------------------------------------------------------------
-    // 查询面（RIL-150）：六 Tab 数据源——字段口径与控制面 DTO 一致
+    // Query surface (RIL-150): the six-tab data sources - field contract matches
+    // the control-plane DTO
     // ------------------------------------------------------------------
 
-    /// 查询面最小配置：direct 出口 + 空组 + 空规则（无 network.dns 块——
-    /// DNS 缺席形态即该配置下验收）
+    /// Minimal query-surface config: direct egress + empty groups + empty rules (no network.dns
+    /// block - the DNS-absent shape is accepted under this config)
     fn query_config() -> String {
         test_config()
     }
@@ -1183,8 +1239,12 @@ routing:
         assert!(!h.is_null());
         let v = unsafe { read_json(rillane_ffi_nodes_json(h)) };
         assert_eq!(v["schema_version"], 1u32);
-        assert_eq!(v["groups"], serde_json::json!([]), "空组质量报告如实空");
-        let egress = v["egress"].as_array().expect("egress 数组");
+        assert_eq!(
+            v["groups"],
+            serde_json::json!([]),
+            "empty group quality reports honestly empty"
+        );
+        let egress = v["egress"].as_array().expect("egress array");
         assert_eq!(egress.len(), 1);
         assert_eq!(egress[0]["name"], "direct-main");
         assert_eq!(egress[0]["type"], "direct", "EgressConfig tag=type");
@@ -1198,7 +1258,10 @@ routing:
         let h = unsafe { start_from(&yaml) };
         assert!(!h.is_null());
         let stats = unsafe { read_json(rillane_ffi_dns_stats_json(h)) };
-        assert_eq!(stats["enabled"], false, "无 network.dns 块 → 缺席如实");
+        assert_eq!(
+            stats["enabled"], false,
+            "missing network.dns block -> honest absence"
+        );
         assert_eq!(stats["listen"], serde_json::Value::Null);
         assert_eq!(stats["total_queries"], 0u64);
         let resolvers = unsafe { read_json(rillane_ffi_dns_resolvers_json(h)) };
@@ -1214,11 +1277,11 @@ routing:
         let yaml = query_config();
         let h = unsafe { start_from(&yaml) };
         assert!(!h.is_null());
-        // limit=0 → 非 NULL 错误信封（Kotlin 侧恒可解析 JSON）
+        // limit=0 -> a non-NULL error envelope (the Kotlin side can always parse JSON)
         let v = unsafe { read_json(rillane_ffi_flows_json(h, 0, 0)) };
         assert_eq!(v["error"], "query.page.invalid");
         assert_eq!(v["schema_version"], 1u32);
-        // 合法分页 → 信封形态齐全（demo 数据面无业务流 → items 空）
+        // Valid pagination -> a complete envelope shape (no business flows in the demo data plane -> empty items)
         let page = unsafe { read_json(rillane_ffi_flows_json(h, 0, 20)) };
         assert_eq!(page["schema_version"], 1u32);
         assert_eq!(page["total_matching"], 0u64);
@@ -1233,7 +1296,7 @@ routing:
         let yaml = query_config();
         let h = unsafe { start_from(&yaml) };
         assert!(!h.is_null());
-        let id = std::ffi::CString::new("flow-does-not-exist").expect("无 NUL");
+        let id = std::ffi::CString::new("flow-does-not-exist").expect("no NUL");
         let v = unsafe { read_json(rillane_ffi_flow_json(h, id.as_ptr())) };
         assert_eq!(v["found"], false);
         assert!(v["trace"].is_null());
@@ -1243,11 +1306,11 @@ routing:
                 .as_str()
                 .map(|s| !s.is_empty())
                 .unwrap_or(false),
-            "缺席须带稳定码：{absence}"
+            "absence must carry a stable code: {absence}"
         );
         assert!(
             absence["collector"]["active_traces"].is_u64(),
-            "缺席答复带采集器计数（可对账）"
+            "absence reply carries collector counts (reconcilable)"
         );
         unsafe { assert_eq!(rillane_ffi_stop(h), 0) };
     }
@@ -1262,7 +1325,7 @@ routing:
             assert!(rillane_ffi_flows_json(ptr::null(), 0, 20).is_null());
             assert!(rillane_ffi_flow_json(ptr::null(), c"x".as_ptr()).is_null());
             rillane_ffi_free_string(rillane_ffi_last_error());
-            // 句柄有效但 flow_id 为空 → NULL + last_error（参数错误）
+            // Valid handle but null flow_id -> NULL + last_error (argument error)
             let yaml = query_config();
             let h = start_from(&yaml);
             assert!(!h.is_null());

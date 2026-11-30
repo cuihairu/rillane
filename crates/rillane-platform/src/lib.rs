@@ -7,11 +7,12 @@ use tracing::info;
 // Re-export network module
 pub mod network;
 
-/// 真实探测执行器（RIL-061）：ProbeExecutor 的本机 I/O 装配面
+/// Real probe executor (RIL-061): local I/O wiring surface for ProbeExecutor
 pub mod probe_exec;
 
-/// 流媒体探测执行器（RIL-145）：出口拨号 HTTP 探测——注入拨号面，
-/// HTTP/1.1 机械 + 证据抽取 + 探测字节单计，回报决策层
+/// Streaming probe executor (RIL-145): egress-dialed HTTP probing — the
+/// dial surface is injected, plus HTTP/1.1 mechanics + evidence extraction +
+/// separate probe byte accounting, reported back to the decision layer
 pub mod streaming_exec;
 
 #[derive(Debug, Clone, Copy)]

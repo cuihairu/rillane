@@ -323,11 +323,11 @@ fn lossy_sample_and_unknown_version_rejected() {
         .expect_err("有损样本严格导入必须整体拒绝");
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("严格导入拒绝有损转换"),
+        rendered.contains("strict import rejected a lossy conversion"),
         "拒绝头显式: {rendered}"
     );
     assert!(
-        rendered.contains("UNKNOWN-RULE-TYPE") && rendered.contains("规则类型不支持"),
+        rendered.contains("UNKNOWN-RULE-TYPE") && rendered.contains("unsupported rule type"),
         "清单定位到被丢规则及原因: {rendered}"
     );
 

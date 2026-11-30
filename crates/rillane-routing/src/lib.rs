@@ -28,12 +28,16 @@ pub use explain::{
 };
 pub use geo::{geoip_country, host_to_ip, GeoDatabases, GeoSiteDb};
 
-/// G0-2 域名正则热路径编译缓存（审核发现 2026-11-04）：同一 pattern 反复
-/// 出现的规则源在每流逐条 `Regex::new` 会重复编译并占用 Tokio 工作线程。
-/// 引擎级缓存只编译一次；命中 O(1)（DashMap get + clone Arc）。并发 miss
-/// 经 `entry` 单例编译——后者等待前者，返回的 Arc 恒为 map 内实例，不多次
-/// 编译同一 pattern（审核发现 2026-11-05）。`reload` 按新配置保留仍用
-/// pattern、剔除失效 pattern，不随历史规则集差异累积（审核发现 2026-11-05）。
+/// G0-2 hot-path compile cache for domain regexes (review finding
+/// 2026-11-04): rule sources that repeat the same pattern re-run
+/// `Regex::new` per flow and repeatedly occupy Tokio worker threads. The
+/// engine-level cache compiles each pattern once; hits are O(1) (DashMap
+/// get + clone Arc). Concurrent misses go through `entry` for singleton
+/// compilation — the later waiter waits on the former, so the returned Arc
+/// is always the instance inside the map and one pattern is never compiled
+/// twice (review finding 2026-11-05). `reload` keeps patterns still
+/// referenced by the new config and prunes stale ones, without accumulating
+/// differences from historical rule sets (review finding 2026-11-05).
 fn cached_regex(
     cache: &DashMap<String, Arc<regex::Regex>>,
     pattern: &str,
@@ -65,7 +69,8 @@ fn cached_regex_with(
     }
 }
 
-/// 递归收集条件树内全部 `DomainRegex` pattern（`prune_regex_cache` 用）。
+/// Recursively collect every `DomainRegex` pattern in the condition tree
+/// (used by `prune_regex_cache`).
 fn collect_regex_patterns(conds: &[MatchCondition], out: &mut HashSet<String>) {
     for cond in conds {
         match cond {
@@ -87,9 +92,10 @@ fn collect_regex_patterns(conds: &[MatchCondition], out: &mut HashSet<String>) {
     }
 }
 
-/// 判断 IP 是否落在 CIDR 内（G0-1 目的 IP-CIDR 匹配）。仅支持 IP 字面量
-/// CIDR（`a.b.c.d/nn` 或 `::/nn`）；host 形式（无 `/`）按主机 /32 或 /128 处理；
-/// 无法解析返回 false（路由面不解析 DNS）。
+/// Whether an IP falls inside a CIDR (G0-1 destination IP-CIDR match).
+/// Only IP-literal CIDRs are supported (`a.b.c.d/nn` or `::/nn`); a host
+/// form (no `/`) is treated as a /32 or /128 host address; unparseable
+/// input returns false (the routing plane never resolves DNS).
 fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
     let Some((addr_str, prefix_str)) = cidr.split_once('/') else {
         return ip.to_string() == cidr;
@@ -127,37 +133,39 @@ fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
     }
 }
 
-/// 单成员实时质量（O-slo1 观测面：控制面 `/routing/stats` 与 `rillanectl group`
-/// 取数；取数/门/评分口径与 [`RoutingEngine::select_latency_member`] 同源）
+/// Per-member live quality (O-slo1 observation surface: consumed by the
+/// control plane `/routing/stats` and `rillanectl group`; data source /
+/// gate / scoring semantics match [`RoutingEngine::select_latency_member`])
 #[derive(Debug, Clone, Serialize)]
 pub struct MemberQuality {
     pub name: String,
     pub healthy: bool,
-    /// 数据源：`"real"`（link_quality TTL 内）/ `"legacy"`（latency_stats）/
-    /// `"unknown"`（两者皆无）
+    /// Data source: `"real"` (link_quality within TTL) / `"legacy"`
+    /// (latency_stats) / `"unknown"` (neither)
     pub source: &'static str,
     pub p95_ms: Option<u64>,
     pub loss_ratio: Option<f64>,
-    /// score = p95 + loss × penalty（D-1 加性形；仅 latency 组计算）
+    /// score = p95 + loss × penalty (D-1 additive form; computed for latency
+    /// groups only)
     pub score: Option<f64>,
-    /// 门判定（D-2）：仅 latency 组 + 有门 + real 数据成员有值；
-    /// legacy/unknown 自动合规记 `None`
+    /// Gate verdict (D-2): only latency groups + a gate + members with real
+    /// data get a value; legacy/unknown are auto-compliant and record `None`
     pub gate_pass: Option<bool>,
 }
 
-/// 单组实时质量报告（O-slo1）
+/// Per-group live quality report (O-slo1)
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupQuality {
     pub name: String,
-    /// 策略名（serde snake_case 口径，与配置一致）
+    /// Strategy name (serde snake_case, matching the config)
     pub strategy: String,
-    /// 当前数据下 latency 策略的确定性选点（与 select_latency_member
-    /// 同口径）；非 latency 组 = `None`
+    /// Deterministic latency pick under the current data (same semantics as
+    /// select_latency_member); non-latency groups = `None`
     pub selected: Option<String>,
     pub members: Vec<MemberQuality>,
 }
 
-/// 策略显示名（serde snake_case 口径）
+/// Strategy display name (serde snake_case)
 fn strategy_name(s: &Strategy) -> &'static str {
     match s {
         Strategy::Fixed => "fixed",
@@ -175,37 +183,45 @@ pub struct RoutingEngine {
     config: RwLock<RoutingConfig>,
     group_cache: RwLock<HashMap<String, GroupDescriptor>>,
     round_robin_counters: RwLock<HashMap<String, usize>>,
-    // 节点健康状态缓存 (node_name -> (is_healthy, last_check_time))
+    // Node health status cache (node_name -> (is_healthy, last_check_time))
     health_status: DashMap<String, (bool, std::time::Instant)>,
-    // 节点延迟统计缓存 (node_name -> latency_ms)
+    // Node latency stats cache (node_name -> latency_ms)
     latency_stats: DashMap<String, u32>,
-    // 节点带宽统计缓存 (node_name -> (bandwidth_kbps, last_update_time))
+    // Node bandwidth stats cache (node_name -> (bandwidth_kbps, last_update_time))
     bandwidth_stats: DashMap<String, (u32, std::time::Instant)>,
-    // 节点真链路质量缓存 (node_name -> (p95_ms, loss_ratio, last_update))
-    // ——slo-scoring.md §2 D-3：rillane-runtime 桥自 MeshRegistry 聚合推进
-    // （update_link_quality），rillane-routing 保持零 rillane-mesh 依赖（D-4）
+    // Node real link quality cache (node_name -> (p95_ms, loss_ratio, last_update))
+    // -- slo-scoring.md §2 D-3: the rillane-runtime bridge aggregates and
+    // pushes this from the MeshRegistry (update_link_quality);
+    // rillane-routing keeps zero rillane-mesh dependency (D-4)
     link_quality: DashMap<String, (u32, f64, std::time::Instant)>,
-    // 域名正则编译缓存（G0-2）：`DomainRegex` pattern → 编译后 Regex。
-    // 引擎级缓存，`reload` 时按新配置 prune 失效 pattern，避免热更新/订阅
-    // 刷新后历史 pattern 占内存累积（审核发现 2026-11-05）。
+    // Domain regex compile cache (G0-2): `DomainRegex` pattern -> compiled
+    // Regex. Engine-level cache; `reload` prunes stale patterns per the new
+    // config so historical patterns do not accumulate in memory after hot
+    // reloads / subscription refreshes (review finding 2026-11-05).
     regex_cache: DashMap<String, Arc<regex::Regex>>,
-    // GeoIP/GeoSite 数据库容器（G0-2）：懒加载，路径取配置
-    // `routing.geoip_db`/`routing.geosite_db`。`reload` 时路径未变复用已
-    // 加载句柄；路径变化重建容器（热更路径切换生效）。`RwLock` 使
-    // `reload(&self)` 可原地替换（route 面读锁取当前容器）。
+    // GeoIP/GeoSite database container (G0-2): lazy-loaded, paths come from
+    // config `routing.geoip_db`/`routing.geosite_db`. On `reload`, unchanged
+    // paths reuse the loaded handle; changed paths rebuild the container
+    // (hot-swapping paths takes effect). The `RwLock` lets `reload(&self)`
+    // replace it in place (route reads the current container under a read
+    // lock).
     geo: RwLock<Arc<GeoDatabases>>,
-    // url-test 成员探测句柄（G1-9）：运行时注入——按节点名经其出口对
-    // 探测目标做 HTTP 探测，返回 RTT 毫秒。None = 未注入（无探测，默认
-    // 健康兜底；此前此处的随机 mock 已删——随机假数据比无数据更害）。
+    // url-test member probe handle (G1-9): injected at runtime — probes the
+    // target over the member's egress by node name and returns RTT in ms.
+    // None = not injected (no probing, default-healthy fallback; the random
+    // mock that lived here was removed — random fake data is worse than
+    // none).
     probe: RwLock<Option<NodeProbeFn>>,
-    // 组级最近探测轮时刻（G1-9）：组名 → 最近一轮 perform 的 Instant，
-    // url_test.interval_secs 到期才探测（任务 tick 10s 粒度对齐组间隔）。
+    // Last probe round per group (G1-9): group name -> Instant of the last
+    // perform round; probing only runs once url_test.interval_secs elapses
+    // (the task's 10s tick granularity aligns with group intervals).
     urltest_last: RwLock<HashMap<String, std::time::Instant>>,
 }
 
-/// 成员探测句柄类型（G1-9）：（节点名, 探测 host, 端口, 路径, 超时）→
-/// RTT 毫秒 / Err（不健康）。运行时注入——内部经该节点出口以探测目标为
-/// target 走 forward 管道（见 rillane-core `probe_via_output`）。
+/// Member probe handle type (G1-9): (node name, probe host, port, path,
+/// timeout) -> RTT ms / Err (unhealthy). Injected at runtime — internally
+/// forwards through that node's egress with the probe target as the target
+/// (see rillane-core `probe_via_output`).
 pub type NodeProbeFn = Arc<
     dyn Fn(
             &str,
@@ -218,9 +234,11 @@ pub type NodeProbeFn = Arc<
         + Sync,
 >;
 
-/// 拆分探测目标 `host:port`（G1-9）：与 rillane-config `UrlTestConfig::validate`
-/// 同一语义（最后一个 `:` 分隔；IPv6 字面量本方案不支持，validate 已挡）。
-/// 解析失败返回 None——探测循环整组跳过而非用坏数据污染健康表。
+/// Split a probe target `host:port` (G1-9): same semantics as
+/// rillane-config `UrlTestConfig::validate` (split at the last `:`; IPv6
+/// literals are not supported here and are rejected by validate). Returns
+/// None on parse failure — the probe loop skips the whole group instead of
+/// polluting the health table with bad data.
 fn split_probe_target(probe: &str) -> Option<(String, u16)> {
     let (host, port_str) = probe.rsplit_once(':')?;
     let host = host.trim_matches(|c| c == '[' || c == ']');
@@ -234,11 +252,11 @@ fn split_probe_target(probe: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port))
 }
 
-/// 拼接路由原因与恢复说明（RIL-011）：两者都有时以「；」衔接，
-/// 恢复说明不吞掉原有 reason。
+/// Join a routing reason with a recovery note (RIL-011): when both exist
+/// they are joined with "; "; the note never swallows the original reason.
 fn merge_reason(reason: Option<String>, note: Option<String>) -> Option<String> {
     match (reason, note) {
-        (Some(r), Some(n)) => Some(format!("{r}；{n}")),
+        (Some(r), Some(n)) => Some(format!("{r}; {n}")),
         (Some(r), None) => Some(r),
         (None, Some(n)) => Some(n),
         (None, None) => None,
@@ -268,15 +286,17 @@ impl RoutingEngine {
         engine
     }
 
-    /// 注入成员探测句柄（G1-9）：运行时构建出口面后调用一次；重复注入
-    /// 覆盖旧句柄（热更重建出口面场景）。
+    /// Inject the member probe handle (G1-9): call once after the runtime
+    /// builds the egress surface; re-injection overwrites the old handle
+    /// (hot reload rebuilding the egress surface).
     pub fn set_probe_handler(&self, probe: NodeProbeFn) {
         *self.probe.write().expect("probe lock poisoned") = Some(probe);
     }
 
     pub fn reload(&self, next: RoutingConfig) {
-        // G0-2：GeoIP/GeoSite 路径随配置热更。路径未变保留已加载句柄
-        // （懒加载只做一次）；路径变化重建容器（新路径下次匹配时加载）。
+        // G0-2: GeoIP/GeoSite paths hot-reload with the config. Unchanged
+        // paths keep the loaded handle (lazy load happens once); changed
+        // paths rebuild the container (the new path loads on the next match).
         let need_new_geo = {
             let cur = self.config.read().expect("routing poisoned");
             cur.geoip_db != next.geoip_db || cur.geosite_db != next.geosite_db
@@ -287,9 +307,11 @@ impl RoutingEngine {
                 next.geosite_db.clone(),
             ));
         }
-        // RIL-011：更新不随意清空有效选择——selections 是用户运行态，
-        // 新配置未携带的组保留旧选择（新配置显式携带的键以新配置为准）。
-        // 所选成员已删除的陈旧选择由 Fixed 求值期恢复策略清除。
+        // RIL-011: an update must not casually wipe valid selections —
+        // selections are user runtime state; groups absent from the new
+        // config keep their old selection (keys explicitly carried by the
+        // new config win). Stale selections whose member was deleted are
+        // cleared by the Fixed evaluation recovery policy.
         let next = {
             let cur = self.config.read().expect("routing poisoned");
             let mut next = next;
@@ -306,9 +328,11 @@ impl RoutingEngine {
         self.prune_regex_cache();
     }
 
-    /// 按当前配置保留仍被引用的正则 pattern，剔除失效 pattern（配置热更新/
-    /// 订阅刷新后旧规则集 pattern 不再占内存）。O(patterns) 遍历取仍用集合，
-    /// O(cache) 剔除；热更新低频，不构成热路径开销。
+    /// Keep regex patterns still referenced by the current config and prune
+    /// stale ones (after config hot reload / subscription refresh, patterns
+    /// from old rule sets no longer occupy memory). An O(patterns) pass
+    /// builds the live set, then an O(cache) prune; hot reloads are rare, so
+    /// this adds no hot-path cost.
     fn prune_regex_cache(&self) {
         let config = self.snapshot();
         let mut live = HashSet::new();
@@ -323,15 +347,15 @@ impl RoutingEngine {
         self.config.read().expect("routing poisoned").clone()
     }
 
-    /// 构建组描述符缓存
+    /// Build the group descriptor cache
     fn build_group_cache(&self) {
         let config = self.snapshot();
         let mut cache = self.group_cache.write().expect("group cache poisoned");
         cache.clear();
 
-        // 多轮解析以支持组嵌套
+        // Multiple passes to support group nesting
         let mut resolved_groups = std::collections::HashSet::new();
-        let mut max_iterations = config.groups.len() * 2; // 防止循环依赖
+        let mut max_iterations = config.groups.len() * 2; // guard against circular deps
 
         while resolved_groups.len() < config.groups.len() && max_iterations > 0 {
             max_iterations -= 1;
@@ -349,7 +373,7 @@ impl RoutingEngine {
         }
     }
 
-    /// 递归解析组描述符
+    /// Recursively resolve a group descriptor
     fn resolve_group_descriptor(
         &self,
         config: &RoutingConfig,
@@ -406,9 +430,12 @@ impl RoutingEngine {
                         }
                     }
                 }
-                // RIL-009：provider 成员展开为 provider 当前提供的节点集。
-                // 库未装入/来源失效 = 空集，即失效成员退出新流候选——
-                // 该组不因此伪装出成员（与 RuleSetRef 缺库恒不命中同语义）。
+                // RIL-009: provider members expand to the node set the
+                // provider currently offers. Library not loaded / source
+                // dead = empty set, i.e. a dead member leaves the candidate
+                // pool for new flows — the group does not fake members
+                // because of it (same semantics as RuleSetRef never matching
+                // with a missing library).
                 rillane_config::GroupMember::Provider { name } => {
                     for node in config.provider_nodes.nodes(name) {
                         let is_healthy = self.get_node_health(&node);
@@ -434,13 +461,13 @@ impl RoutingEngine {
         }
     }
 
-    /// 获取组描述符
+    /// Get a group descriptor
     fn get_group_descriptor(&self, name: &str) -> Option<GroupDescriptor> {
         let cache = self.group_cache.read().expect("group cache poisoned");
         cache.get(name).cloned()
     }
 
-    /// 清理轮询计数器
+    /// Clear round-robin counters
     fn clear_round_robin_counters(&self) {
         let mut counters = self
             .round_robin_counters
@@ -449,7 +476,7 @@ impl RoutingEngine {
         counters.clear();
     }
 
-    /// 获取下一个轮询索引
+    /// Get the next round-robin index
     fn get_next_round_robin_index(&self, group_name: &str, member_count: usize) -> usize {
         let mut counters = self
             .round_robin_counters
@@ -461,26 +488,28 @@ impl RoutingEngine {
         current
     }
 
-    /// 获取节点健康状态
+    /// Get node health status
     fn get_node_health(&self, node_name: &str) -> bool {
         const HEALTH_CHECK_TTL: Duration = Duration::from_secs(30);
 
         if let Some(entry) = self.health_status.get(node_name) {
             let (is_healthy, last_check) = entry.value();
-            // 如果缓存仍然有效，返回缓存的状态
+            // If the cache is still fresh, return the cached state
             if last_check.elapsed() < HEALTH_CHECK_TTL {
                 return *is_healthy;
             }
         }
 
-        // 默认健康，实际应用中应该执行健康检查
+        // Default healthy; a real deployment should run health checks
         true
     }
 
-    /// 手动标记节点健康态（RIL-011 求值面：控制面/运维手动摘除节点；
-    /// 与探活任务写入同一健康缓存，TTL 内生效）。RIL-012：写入后重建
-    /// 组描述符缓存——成员 `is_healthy` 在构建期烙进描述符，不重建则
-    /// 摘除/恢复对后续路由不可见（健康状态必须可核验）。
+    /// Manually mark node health (RIL-011 evaluation surface: control plane /
+    /// ops manually drain a node; writes the same health cache as the probe
+    /// task, effective within the TTL). RIL-012: rebuild the group descriptor
+    /// cache after writing — member `is_healthy` is baked into descriptors at
+    /// build time, so without a rebuild a drain/restore stays invisible to
+    /// later routing (health state must be verifiable).
     pub fn set_node_health(&self, node_name: &str, is_healthy: bool) {
         self.health_status.insert(
             node_name.to_string(),
@@ -489,7 +518,7 @@ impl RoutingEngine {
         self.build_group_cache();
     }
 
-    /// 启动健康检查任务
+    /// Start the health check task
     pub async fn start_health_check_task(self: Arc<Self>) {
         let health_check_interval = interval(Duration::from_secs(10));
         tokio::pin!(health_check_interval);
@@ -500,10 +529,12 @@ impl RoutingEngine {
         }
     }
 
-    /// 执行健康检查（G1-9）：只探测配置了 `url_test` 的策略组，组级按
-    /// `interval_secs` 门控轮转（探测任务 10s tick 粒度）；其余组不动。
-    /// 未注入探测句柄时整体 no-op——不产生任何假健康/延迟数据（此前
-    /// 此处的随机 mock 已删：随机假数据比无数据更害选路）。
+    /// Run health checks (G1-9): only probe policy groups configured with
+    /// `url_test`, gated per group by `interval_secs` (probe task ticks at
+    /// 10s granularity); other groups untouched. Without an injected probe
+    /// handle the whole thing is a no-op — no fake health/latency data is
+    /// produced (the random mock that lived here was removed: random fake
+    /// data hurts routing more than no data).
     pub async fn perform_health_checks(&self) {
         let probe = self.probe.read().expect("probe lock poisoned").clone();
         let Some(probe) = probe else {
@@ -517,7 +548,7 @@ impl RoutingEngine {
                 continue;
             };
 
-            // 组级间隔门控：未到期整组跳过本轮
+            // Per-group interval gating: skip the whole group this round if not due
             {
                 let last = self
                     .urltest_last
@@ -540,10 +571,11 @@ impl RoutingEngine {
             let path = url_test.path.clone();
             let timeout = Duration::from_millis(url_test.timeout_ms);
 
-            // 逐成员串行探测：并发探测互相抢带宽会失真 RTT
+            // Probe members serially: concurrent probes compete for bandwidth and skew RTT
             for member in &group.members {
-                // RIL-009：provider 成员是来源引用而非节点，不能作为
-                // 探测目标（其展开节点随库装入，装入后按节点名探测）
+                // RIL-009: provider members are source references, not
+                // nodes, and cannot be probe targets (their expanded nodes
+                // are probed by name once the library is loaded)
                 if matches!(member, rillane_config::GroupMember::Provider { .. }) {
                     continue;
                 }
@@ -560,13 +592,14 @@ impl RoutingEngine {
                 }
             }
         }
-        // RIL-012：探测结果写入健康缓存后重建组描述符缓存，让本轮
-        // 探活在下一次路由即刻可见（否则描述符烙的是上一轮健康态，
-        // url-test/fallback 探活形同虚设）
+        // RIL-012: rebuild the group descriptor cache after probe results
+        // land in the health cache so this round is visible to the very next
+        // route (otherwise descriptors bake in the previous round's health
+        // and url-test/fallback probing is pointless)
         self.build_group_cache();
     }
 
-    /// 基于带宽选择成员
+    /// Select a member by bandwidth
     fn select_bandwidth_member<'a>(
         &self,
         members: &'a [&GroupDescriptorMember],
@@ -578,7 +611,7 @@ impl RoutingEngine {
         let now = std::time::Instant::now();
         const BANDWIDTH_TTL: Duration = Duration::from_secs(60);
 
-        // 过滤出有有效带宽统计的成员
+        // Filter members that have fresh bandwidth stats
         let members_with_bandwidth: Vec<(&GroupDescriptorMember, u32)> = members
             .iter()
             .filter_map(|member| {
@@ -593,19 +626,20 @@ impl RoutingEngine {
             .collect();
 
         if members_with_bandwidth.is_empty() {
-            // 如果没有带宽统计，返回第一个健康成员
+            // Without bandwidth stats, return the first healthy member
             return members.first().copied();
         }
 
-        // 选择带宽最高的成员
+        // Pick the member with the highest bandwidth
         members_with_bandwidth
             .into_iter()
             .max_by_key(|(_, bandwidth)| *bandwidth)
             .map(|(member, _)| member)
     }
 
-    /// 更新节点真链路质量（slo-scoring.md §2 D-3：rillane-runtime 桥推进，
-    /// p95 = 相邻链路最差跳，loss = Σerrors/Σconnections）
+    /// Update a node's real link quality (slo-scoring.md §2 D-3: pushed by
+    /// the rillane-runtime bridge, p95 = worst hop over adjacent links,
+    /// loss = Σerrors/Σconnections)
     pub fn update_link_quality(&self, node_name: &str, p95_ms: u32, loss_ratio: f64) {
         self.link_quality.insert(
             node_name.to_string(),
@@ -613,7 +647,8 @@ impl RoutingEngine {
         );
     }
 
-    /// 节点真链路质量快照 (node, p95_ms, loss_ratio)（测试与 O-slo1 观测面）
+    /// Node real link quality snapshot (node, p95_ms, loss_ratio) (tests and
+    /// the O-slo1 observation surface)
     pub fn link_quality_snapshot(&self) -> Vec<(String, u32, f64)> {
         self.link_quality
             .iter()
@@ -621,8 +656,9 @@ impl RoutingEngine {
             .collect()
     }
 
-    /// 取数候选（D-3 优先级：真链路质量 TTL 内 → legacy latency_stats；
-    /// 缺席者不入候选）——select_latency_member 与 group_quality_report 共用
+    /// Quality candidates (D-3 priority: real link quality within TTL ->
+    /// legacy latency_stats; absent members are not candidates) — shared by
+    /// select_latency_member and group_quality_report
     fn quality_candidates(
         &self,
         member_names: impl Iterator<Item = String>,
@@ -631,8 +667,10 @@ impl RoutingEngine {
         const QUALITY_TTL: Duration = Duration::from_secs(60);
         member_names
             .filter_map(|name| {
-                // 取数：真链路质量优先；缺席回退 legacy 最后样本（loss 未知记
-                // 0——语义 = legacy 源无丢包观测，§9 语义变化注记）
+                // Data source: real link quality first; fall back to the last
+                // legacy sample when absent (loss unknown recorded as 0 —
+                // semantics = the legacy source has no loss observation, §9
+                // semantic-change note)
                 if let Some(entry) = self.link_quality.get(&name) {
                     let (p95, loss, at) = entry.value();
                     if now.duration_since(*at) < QUALITY_TTL {
@@ -646,8 +684,9 @@ impl RoutingEngine {
             .collect()
     }
 
-    /// 门 + 评分选点（D-1/D-2）：仅 real 成员受门约束（legacy/unknown 自动
-    /// 合规）；门内空 → 全体候选（不 dead-end）；score = p95 + loss × penalty
+    /// Gate + score pick (D-1/D-2): only real members are gate-constrained
+    /// (legacy/unknown are auto-compliant); empty gated set -> all
+    /// candidates (never dead-ends); score = p95 + loss × penalty
     fn gate_and_pick<'a>(
         &self,
         candidates: &'a [(String, f64, f64, bool)],
@@ -677,9 +716,9 @@ impl RoutingEngine {
             .min_by(|a, b| (a.1 + a.2 * penalty).total_cmp(&(b.1 + b.2 * penalty)))
     }
 
-    /// 基于延迟选择成员（slo-scoring.md §2 D-2/D-3 升级：SLO 目标门 + 加性
-    /// 罚分评分；取数优先级 = 真链路质量（TTL 内）→ legacy latency_stats →
-    /// 首个健康成员）
+    /// Select a member by latency (slo-scoring.md §2 D-2/D-3 upgrade: SLO
+    /// target gates + additive penalty scoring; data priority = real link
+    /// quality (within TTL) -> legacy latency_stats -> first healthy member)
     fn select_latency_member<'a>(
         &self,
         members: &'a [&GroupDescriptorMember],
@@ -700,21 +739,26 @@ impl RoutingEngine {
         members.iter().find(|m| m.as_name() == chosen.0).copied()
     }
 
-    /// 组实时质量报告（O-slo1 观测面）：逐组列出成员数据源/质量/门/评分，
-    /// latency 组附当前确定性选点。只读，无副作用。
+    /// Per-group live quality report (O-slo1 observation surface): lists
+    /// each member's data source / quality / gate / score per group, with the
+    /// current deterministic pick for latency groups. Read-only, no side
+    /// effects.
     pub fn group_quality_report(&self) -> Vec<GroupQuality> {
         let config = self.snapshot();
         config
             .groups
             .iter()
             .map(|group| {
-                // score/gate/selected 仅 latency 组有语义（其余策略不消费
-                // SLO 数据），如实留空不误导
+                // score/gate/selected only carry meaning for latency groups
+                // (other strategies do not consume SLO data); leave them
+                // empty honestly rather than mislead
                 let is_latency = matches!(group.strategy, Strategy::Latency);
                 let slo = if is_latency { group.slo.as_ref() } else { None };
                 let penalty = slo.map(SloPolicy::penalty_or_default).unwrap_or(1000.0);
-                // RIL-009：provider 成员按节点库展开，观测面与求值面同口径
-                // （库未装入 = 空集，该 provider 不贡献候选）
+                // RIL-009: provider members expand via the node library; the
+                // observation surface matches the evaluation surface
+                // (library not loaded = empty set, that provider contributes
+                // no candidates)
                 let mut names: Vec<String> = Vec::new();
                 for m in &group.members {
                     match m {
@@ -734,8 +778,9 @@ impl RoutingEngine {
                     }
                 }
                 let candidates = self.quality_candidates(names.iter().cloned());
-                // selected 仅 latency 组计算（gate_and_pick 对 slo=None 也会
-                // 取最低分，非 latency 组的确定性选点无意义）
+                // selected is computed for latency groups only (gate_and_pick
+                // still picks the lowest score for slo=None; a deterministic
+                // pick is meaningless for non-latency groups)
                 let chosen = if is_latency {
                     self.gate_and_pick(&candidates, slo).map(|c| c.0.clone())
                 } else {
@@ -793,7 +838,7 @@ impl RoutingEngine {
             .collect()
     }
 
-    /// 更新节点带宽统计
+    /// Update node bandwidth stats
     pub fn update_bandwidth_stats(&self, node_name: &str, bandwidth_kbps: u32) {
         self.bandwidth_stats.insert(
             node_name.to_string(),
@@ -801,7 +846,7 @@ impl RoutingEngine {
         );
     }
 
-    /// 获取节点健康状态统计
+    /// Get node health status stats
     pub fn get_health_stats(&self) -> (usize, usize) {
         let total = self.health_status.len();
         let healthy = self
@@ -812,8 +857,9 @@ impl RoutingEngine {
         (healthy, total)
     }
 
-    /// 获取节点最近探测 RTT（毫秒）（G1-9 url-test 写入，探测失败不清除
-    /// 旧值——健康表已单独标不健康，选路看健康位）
+    /// Get a node's latest probe RTT in ms (written by G1-9 url-test; a
+    /// failed probe does not clear the old value — the health table already
+    /// marks the node unhealthy and routing looks at the health bit)
     pub fn get_node_latency(&self, node_name: &str) -> Option<u32> {
         self.latency_stats.get(node_name).map(|v| *v.value())
     }
@@ -825,13 +871,19 @@ impl FlowRouter for RoutingEngine {
         let config = self.snapshot();
         let geo = self.geo.read().expect("geo lock poisoned").clone();
 
-        // RIL-140 统一选路模式入口（设计 ui-prototype-v1.md §3）：模式决定
-        // **已接管**业务流如何选出口——规则（默认）= 场景→规则→默认原路径；
-        // 全局/直连 = 模式入口短路，普通场景/规则面暂停（不评估）。全局/
-        // 直连目标解析失败按显式失败上抛（组无健康成员等）——**不静默落
-        // 直连/规则面**；选路前的身份认证、资源限制、硬性安全拒绝与防环
-        // 在路由之前、不受模式影响；模式不改变 DNS 应答（DNS 面独立）。
-        // 新流按当下模式求值，既有流钉在原代际（SessionPin 既有契约）。
+        // RIL-140 unified selection mode entry (design ui-prototype-v1.md
+        // §3): the mode decides how **taken-over** business flows pick an
+        // egress — rule (default) = scenario -> rule -> default original
+        // path; global/direct = short-circuit at the mode entry, the normal
+        // scenario/rule planes pause (not evaluated). Global/direct target
+        // resolution failure surfaces as an explicit error (group with no
+        // healthy members etc.) — **never silently fall through to the
+        // direct/rule planes**; identity checks, resource limits, hard
+        // security rejections and loop prevention happen before routing and
+        // are unaffected by the mode; the mode does not change DNS answers
+        // (the DNS plane is independent). New flows evaluate under the
+        // current mode; existing flows stay pinned to their generation
+        // (existing SessionPin contract).
         match config.mode {
             SelectionMode::Global => {
                 let target = config
@@ -840,7 +892,10 @@ impl FlowRouter for RoutingEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("选路模式为 global 时缺少 routing.global_node（全局出口）")
+                        anyhow::anyhow!(
+                            "routing.global_node (global egress) is missing while the \
+                             selection mode is global"
+                        )
                     })?;
                 return self
                     .resolve_target(target, Some("mode:global".into()), Some(&ctx))
@@ -853,7 +908,10 @@ impl FlowRouter for RoutingEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        anyhow::anyhow!("选路模式为 direct 时缺少 routing.direct_node（直连出口）")
+                        anyhow::anyhow!(
+                            "routing.direct_node (direct egress) is missing while the \
+                             selection mode is direct"
+                        )
                     })?;
                 return self
                     .resolve_target(target, Some("mode:direct".into()), Some(&ctx))
@@ -862,13 +920,17 @@ impl FlowRouter for RoutingEngine {
             SelectionMode::Rule => {}
         }
 
-        // RIL-021 并列场景面：声明的场景意图先于泛化规则。优先级数值小者
-        // 先评估（stable sort——同优先级按声明序，不重排）；条件合取（AND
-        // 全中，复用规则匹配面：process/proto/domain 同一语义）即命中，
-        // 命中场景的 target 即决策入口（reason 带 scenario:<名> 可追溯）。
-        // 失败动作：目标解析失败（组无健康成员等）时 fallback = 落回规则
-        // 面继续评估（warn 点名场景与原因，不静默）；reject = 显式上抛，
-        // 不悄悄改道。
+        // RIL-021 parallel scenario plane: declared scenario intent precedes
+        // generalized rules. Lower priority numbers evaluate first (stable
+        // sort — equal priorities keep declaration order, no reordering); a
+        // conjunction of conditions (all ANDs, reusing the rule matching
+        // surface: process/proto/domain share the same semantics) matches,
+        // and the matched scenario's target is the decision entry (reason
+        // carries scenario:<name> for traceability). Failure actions: when
+        // target resolution fails (group with no healthy members etc.),
+        // fallback = drop back to the rule plane and keep evaluating (warn
+        // names the scenario and reason, never silent); reject = explicit
+        // error, no quiet rerouting.
         if !config.scenarios.is_empty() {
             let mut ordered: Vec<&rillane_config::ScenarioRule> = config.scenarios.iter().collect();
             ordered.sort_by_key(|s| s.priority);
@@ -893,13 +955,14 @@ impl FlowRouter for RoutingEngine {
                                     target: "rillane::routing",
                                     scenario = %scenario.name,
                                     target = %scenario.target,
-                                    "场景目标不可用，fallback 落回规则面: {e:#}"
+                                    "scenario target unavailable, fallback to the rule plane: {e:#}"
                                 );
                                 continue;
                             }
                             ScenarioFailureAction::Reject => {
                                 return Err(anyhow!(
-                                    "场景 {} 目标 {} 不可用（on_failure: reject）: {e}",
+                                    "scenario {} target {} unavailable (on_failure: \
+                                     reject): {e}",
                                     scenario.name,
                                     scenario.target
                                 ));
@@ -911,8 +974,9 @@ impl FlowRouter for RoutingEngine {
         }
 
         for rule in &config.rules {
-            // RIL-014：规则按数组序首匹配——先声明的规则先参与匹配，
-            // RULE-SET 引用按 config.rule_sets 库解析（载荷缺席恒不命中）。
+            // RIL-014: rules first-match in array order — earlier-declared
+            // rules match first; RULE-SET references resolve via the
+            // config.rule_sets library (missing payload never matches).
             if matches_rule(&self.regex_cache, &geo, &config.rule_sets, rule, &ctx) {
                 return self
                     .resolve_target(&rule.target, Some(rule.name.clone()), Some(&ctx))
@@ -926,29 +990,33 @@ impl FlowRouter for RoutingEngine {
 }
 
 impl RoutingEngine {
-    /// 解析目标并返回路由决策
+    /// Resolve a target and return the routing decision
     async fn resolve_target(
         &self,
         target: &str,
         reason: Option<String>,
         ctx: Option<&FlowContext>,
     ) -> Result<RouteDecision> {
-        // 如果是组，则从组描述符中选择
+        // If it is a group, select from the group descriptor
         if let Some(descriptor) = self.get_group_descriptor(target) {
             self.select_from_group(&descriptor, reason, ctx).await
         } else {
-            // 直接节点
+            // Direct node
             let mut decision = RouteDecision::direct(target.to_string());
             decision.reason = reason;
             Ok(decision)
         }
     }
 
-    /// RIL-011 select 保真：`Strategy::Fixed` 的用户选择面。
-    /// 选择命中组成员集（**全成员集，含不健康**——显式手动点选不被健康
-    /// 门槛二次猜测，与 Clash select 语义一致）；所选成员已被更新/删除
-    /// 移除 → 明确恢复策略：清除引擎配置副本里的陈旧选择、回落首健康
-    /// 成员、回落原因显式返回（由调用方并入 decision.reason，不静默）。
+    /// RIL-011 select fidelity: the user selection surface for
+    /// `Strategy::Fixed`. A selection that hits the group's member set
+    /// (**the full member set, including unhealthy** — an explicit manual
+    /// pick is not second-guessed by the health gate, matching Clash select
+    /// semantics); if the selected member was removed by an update/delete ->
+    /// explicit recovery policy: clear the stale selection from the engine's
+    /// config copy, fall back to the first healthy member, and return the
+    /// fallback reason explicitly (the caller merges it into
+    /// decision.reason, never silently).
     fn apply_fixed_selection<'a>(
         &self,
         descriptor: &'a GroupDescriptor,
@@ -964,7 +1032,8 @@ impl RoutingEngine {
         if let Some(member) = descriptor.members.iter().find(|m| m.as_name() == selected) {
             return (Some(member), None);
         }
-        // 恢复策略：陈旧选择清除（不反复报告同一失效选择）
+        // Recovery policy: clear the stale selection (do not re-report the
+        // same dead selection)
         {
             let mut config = self.config.write().expect("routing poisoned");
             config.selections.remove(&descriptor.name);
@@ -972,13 +1041,14 @@ impl RoutingEngine {
         (
             healthy.first().copied(),
             Some(format!(
-                "组 {} 所选成员 `{selected}` 已不存在（更新/删除），清除选择并回落首健康成员",
+                "group {} selected member `{selected}` no longer exists (updated/\
+                 deleted); selection cleared, falling back to the first healthy member",
                 descriptor.name
             )),
         )
     }
 
-    /// 从组中选择成员
+    /// Select a member from the group
     async fn select_from_group(
         &self,
         descriptor: &GroupDescriptor,
@@ -987,14 +1057,16 @@ impl RoutingEngine {
     ) -> Result<RouteDecision> {
         let healthy_members = descriptor.healthy_members();
         if healthy_members.is_empty() {
-            return Err(anyhow!("组 {} 无健康成员", descriptor.name));
+            return Err(anyhow!("group {} has no healthy members", descriptor.name));
         }
 
         let mut fixed_note: Option<String> = None;
         let selected_member = match descriptor.strategy {
             Strategy::Fixed => {
-                // RIL-011 select 保真：用户选择优先；所选成员已被移除走
-                // 明确恢复策略（清除选择 + 回落首健康成员 + 原因显式）
+                // RIL-011 select fidelity: user selection wins; a removed
+                // selected member takes the explicit recovery policy (clear
+                // selection + fall back to first healthy member + explicit
+                // reason)
                 let (member, note) = self.apply_fixed_selection(descriptor, &healthy_members);
                 fixed_note = note;
                 member
@@ -1014,21 +1086,23 @@ impl RoutingEngine {
             Strategy::Latency => {
                 self.select_latency_member(&healthy_members, descriptor.slo.as_ref())
             }
-            // RIL-012 按序回退：healthy_members 保声明序（filter 不重排），
-            // 首个健康成员即答案——首位下线顺延次位，首位恢复即回首位；
-            // 随机性在此策略无位置（Clash fallback 口径）
+            // RIL-012 ordered fallback: healthy_members keeps declaration
+            // order (filter does not reorder); the first healthy member is
+            // the answer — if the head goes down the next steps up, and when
+            // it recovers it returns to the head; randomness has no place in
+            // this strategy (Clash fallback semantics)
             Strategy::Fallback => healthy_members.first().copied(),
         };
 
-        let selected_member =
-            selected_member.ok_or_else(|| anyhow!("组 {} 选择成员失败", descriptor.name))?;
+        let selected_member = selected_member
+            .ok_or_else(|| anyhow!("failed to select a member for group {}", descriptor.name))?;
 
         match selected_member {
             GroupDescriptorMember::Node { name, .. } => {
                 let mut decision = RouteDecision::through_group(
                     descriptor.name.clone(),
                     name.clone(),
-                    Vec::new(), // 中间节点目前为空
+                    Vec::new(), // intermediate nodes currently empty
                 );
                 decision.reason = merge_reason(reason, fixed_note);
                 Ok(decision)
@@ -1037,13 +1111,13 @@ impl RoutingEngine {
                 descriptor: nested_desc,
                 ..
             } => {
-                // 递归选择嵌套组的成员
+                // Recursively select a member of the nested group
                 Box::pin(self.select_from_group(nested_desc.as_ref(), reason, ctx)).await
             }
         }
     }
 
-    /// 一致性哈希选择
+    /// Consistent-hash selection
     fn select_consistent_hash_member<'a>(
         &self,
         members: &'a [&GroupDescriptorMember],
@@ -1053,11 +1127,13 @@ impl RoutingEngine {
             return None;
         }
 
-        // 获取哈希键，优先使用目标主机，否则使用节点名的组合
+        // Get the hash key: prefer the target host, else the combination of
+        // node names
         let hash_key = match ctx {
             Some(ctx) => ctx.target.host.clone(),
             None => {
-                // 如果没有上下文，使用所有成员名的组合作为哈希键
+                // Without context, use the combination of all member names
+                // as the hash key
                 members
                     .iter()
                     .map(|m| m.as_name())
@@ -1066,18 +1142,18 @@ impl RoutingEngine {
             }
         };
 
-        // 计算哈希值
+        // Compute the hash
         let hash = Sha256::digest(hash_key.as_bytes());
         let hash_num = u64::from_be_bytes([
             hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
         ]);
 
-        // 使用哈希值选择成员
+        // Select the member using the hash value
         let index = (hash_num as usize) % members.len();
         members.get(index).copied()
     }
 
-    /// 加权随机选择
+    /// Weighted random selection
     fn select_weighted_member<'a>(
         &self,
         members: &'a [&GroupDescriptorMember],
@@ -1117,7 +1193,8 @@ fn matches_rule(
         .all(|matcher| matches_condition(regex_cache, geo, rule_sets, matcher, ctx))
 }
 
-/// 单条件匹配（递归支持 Any/Not 逻辑组合与 RuleSetRef 引用展开）。
+/// Match a single condition (recursion supports Any/Not logic combinations
+/// and RuleSetRef reference expansion).
 fn matches_condition(
     regex_cache: &DashMap<String, Arc<regex::Regex>>,
     geo: &GeoDatabases,
@@ -1149,17 +1226,21 @@ fn matches_condition(
             values.iter().any(|v| host == v.to_ascii_lowercase())
         }
         MatchCondition::DomainRegex { patterns } => patterns.iter().any(|pattern| {
-            // 构建期 `RoutingConfig::validate` 已拦截非法 pattern；此处
-            // `unwrap_or(false)` 仅为防御面（程序化构造绕过 validate 时
-            // 不 panic）。编译结果走引擎级缓存（`regex_cache`），同一
-            // pattern 只编译一次，`reload` 时按新配置 prune 失效 pattern。
+            // Build-time `RoutingConfig::validate` already rejects invalid
+            // patterns; `unwrap_or(false)` here is purely defensive (no
+            // panic when programmatically constructed configs bypass
+            // validate). Compiled results go through the engine-level cache
+            // (`regex_cache`): one pattern compiles once, and `reload`
+            // prunes stale patterns per the new config.
             cached_regex(regex_cache, pattern)
                 .map(|re| re.is_match(&ctx.target.host))
                 .unwrap_or(false)
         }),
         MatchCondition::Geoip { country } => {
-            // G0-2：数据库查询替换注解等价物。目标为域名时不解析 DNS
-            // （路由面不做解析），恒不命中；IP 字面量查 mmdb 国家码。
+            // G0-2: database query replaces the annotation equivalent. For
+            // domain targets never resolve DNS (the routing plane does no
+            // resolution) and never match; IP literals look up the mmdb
+            // country code.
             let Some(ip) = host_to_ip(&ctx.target.host) else {
                 return false;
             };
@@ -1171,9 +1252,10 @@ fn matches_condition(
                 .unwrap_or(false)
         }
         MatchCondition::GeoSite { category } => {
-            // G0-2：GeoSite 站点类别按目标主机查询 `.dat` 数据库。
-            // 域名/IP 均可查询（域名条目按域名比较；IP 字面量对域名
-            // 条目恒不命中——v2fly 站点库仅域名面）。
+            // G0-2: query the `.dat` database for the GeoSite category by
+            // target host. Domains and IPs are both queryable (domain
+            // entries compare by domain; an IP literal never matches a
+            // domain entry — the v2fly site library is domain-only).
             let Some(db) = geo.geosite() else {
                 return false;
             };
@@ -1192,27 +1274,33 @@ fn matches_condition(
             cidrs.iter().any(|cidr| ip_in_cidr(ip, cidr))
         }
         MatchCondition::Port { values } => values.contains(&ctx.target.port),
-        // tun-dataplane.md §2.5：TUN 首包归因注入的 process.name 注解
-        // （= /proc/<pid>/comm，内核截断 15 字节）精确匹配（区分大小写
-        // ——RIL-015 大小写语义独立，不折叠）；注解缺席恒不命中
+        // tun-dataplane.md §2.5: exact match on the process.name annotation
+        // injected by TUN first-packet attribution (= /proc/<pid>/comm,
+        // kernel-truncated to 15 bytes; case-sensitive — RIL-015 keeps case
+        // semantics independent, no folding); missing annotation never
+        // matches
         MatchCondition::Process { values } => ctx
             .metadata
             .annotations
             .get("process.name")
             .map(|name| values.iter().any(|v| v == name))
             .unwrap_or(false),
-        // RIL-015：进程可执行路径——`process.path` 注解全串精确比较
-        // （区分大小写、不做 comm 截断）；路径不可得时注解缺席恒不命中，
-        // 不以短名冒充路径（ProcessIdentity 同口径）
+        // RIL-015: process executable path — full-string exact comparison on
+        // the `process.path` annotation (case-sensitive, no comm truncation);
+        // when the path is unavailable the missing annotation never matches,
+        // and a short name never impersonates the path (same as
+        // ProcessIdentity)
         MatchCondition::ProcessPath { values } => ctx
             .metadata
             .annotations
             .get("process.path")
             .map(|path| values.iter().any(|v| v == path))
             .unwrap_or(false),
-        // RIL-014：源端口——本机五元组源端口经 `net.src_port` 注解进入
-        // 求值面（与 client.cidr/process.name 同一注入先例）；注解缺席
-        // 恒不命中。与 `Port`（目标端口）语义严格分离。
+        // RIL-014: source port — the local five-tuple source port enters the
+        // evaluation surface via the `net.src_port` annotation (same
+        // injection precedent as client.cidr/process.name); a missing
+        // annotation never matches. Strictly separate from `Port`
+        // (destination port).
         MatchCondition::SrcPort { values } => ctx
             .metadata
             .annotations
@@ -1220,8 +1308,9 @@ fn matches_condition(
             .and_then(|v| v.parse::<u16>().ok())
             .map(|src| values.contains(&src))
             .unwrap_or(false),
-        // RIL-014：传输协议——目标 proto 精确归类（tcp/udp/quic），大小写
-        // 不敏感；Quic 属 UDP 面，但此处按 proto 字面归类不折叠。
+        // RIL-014: transport protocol — exact target proto classification
+        // (tcp/udp/quic), case-insensitive; Quic belongs to the UDP plane
+        // but is classified by its literal proto here, without folding.
         MatchCondition::Proto { protocols } => {
             let actual = match ctx.target.proto {
                 TargetProto::Tcp => "tcp",
@@ -1230,9 +1319,11 @@ fn matches_condition(
             };
             protocols.iter().any(|p| p.eq_ignore_ascii_case(actual))
         }
-        // RIL-014：规则集引用——按名查 `routing.rule_sets` 库，库中条件
-        // 任一命中即命中（递归支持逻辑组合）；无此名（载荷未加载/来源
-        // 失效）恒不命中——与 GeoSite 缺数据库同一语义，不伪装命中。
+        // RIL-014: rule set reference — look up the `routing.rule_sets`
+        // library by name; any hit among the library's conditions counts as
+        // a hit (recursion supports logic combinations); an unknown name
+        // (payload not loaded / source dead) never matches — same semantics
+        // as GeoSite without a database, no fake matches.
         MatchCondition::RuleSetRef { name } => rule_sets
             .get(name)
             .map(|entry| {
@@ -1249,7 +1340,8 @@ fn matches_condition(
 mod tests {
     use super::*;
 
-    /// 双成员健康组直构（slo-scoring.md §7-2：选择翻转断言面）
+    /// Directly built two-member healthy group (slo-scoring.md §7-2:
+    /// selection-flip assertion surface)
     fn two_member_group() -> Vec<GroupDescriptorMember> {
         vec![
             GroupDescriptorMember::Node {
@@ -1265,7 +1357,8 @@ mod tests {
         ]
     }
 
-    /// §7-2：真链路质量注入驱动选择——低 p95 成员入选；注入劣化后翻转
+    /// §7-2: injected real link quality drives selection — the low-p95
+    /// member wins; selection flips once degradation is injected
     #[test]
     fn latency_strategy_flips_on_real_quality_degradation() {
         let engine = RoutingEngine::new(RoutingConfig {
@@ -1278,7 +1371,7 @@ mod tests {
         let members = two_member_group();
         let refs: Vec<&GroupDescriptorMember> = members.iter().collect();
 
-        // 初始：good p95 30ms / bad p95 80ms（loss 皆 0）→ 选 good
+        // Initial: good p95 30ms / bad p95 80ms (loss 0 for both) -> pick good
         engine.update_link_quality("good", 30, 0.0);
         engine.update_link_quality("bad", 80, 0.0);
         assert_eq!(
@@ -1286,7 +1379,8 @@ mod tests {
             "good"
         );
 
-        // 劣化注入：good p95 升至 120 → 选 bad（验收「模拟链路劣化」选择面）
+        // Degradation injection: good p95 rises to 120 -> pick bad
+        // (acceptance "simulate link degradation" selection surface)
         engine.update_link_quality("good", 120, 0.0);
         assert_eq!(
             engine.select_latency_member(&refs, None).unwrap().as_name(),
@@ -1294,8 +1388,10 @@ mod tests {
         );
     }
 
-    /// §7-1/D-1：丢包罚分参与排序——同 p95 下高丢包成员落选；
-    /// 门（D-2）：越门真数据成员被过滤，门内空不 dead-end 回全体
+    /// §7-1/D-1: loss penalty participates in ranking — with equal p95 the
+    /// high-loss member loses; gate (D-2): real-data members over the gate
+    /// are filtered, and an empty gated set falls back to all candidates
+    /// without dead-ending
     #[test]
     fn slo_gate_filters_violators_and_never_dead_ends() {
         let engine = RoutingEngine::new(RoutingConfig {
@@ -1308,8 +1404,9 @@ mod tests {
         let members = two_member_group();
         let refs: Vec<&GroupDescriptorMember> = members.iter().collect();
 
-        // 罚分翻转到胜利方向：bad p95 20 分 70（20+0.05×1000）< good p95 80
-        // 分 80 → 无门选 bad（丢包罚分不改变此处排序，仅垫高劣化者）
+        // Penalty flips the winner: bad p95 20 scores 70 (20+0.05×1000) <
+        // good p95 80 scores 80 -> pick bad without a gate (the loss penalty
+        // does not change ordering here, it only pads the degraded member)
         engine.update_link_quality("good", 80, 0.0);
         engine.update_link_quality("bad", 20, 0.05);
         let slo = SloPolicy {
@@ -1325,8 +1422,9 @@ mod tests {
             "bad"
         );
 
-        // 罚分压倒性形：good p95 50 loss 0 分 50 < bad p95 45 loss 5% 分 95
-        // → 高丢包成员落选（D-1 罚分参与排序）
+        // Overwhelming penalty shape: good p95 50 loss 0 scores 50 < bad p95
+        // 45 loss 5% scores 95 -> the high-loss member loses (D-1 penalty
+        // participates in ranking)
         engine.update_link_quality("good", 50, 0.0);
         engine.update_link_quality("bad", 45, 0.05);
         assert_eq!(
@@ -1337,7 +1435,8 @@ mod tests {
             "good"
         );
 
-        // 门（D-2）：bad loss 5% 越门 1% → 被过滤只剩 good（尽管 bad 分更低）
+        // Gate (D-2): bad loss 5% exceeds the 1% gate -> filtered, only good
+        // remains (despite bad's lower score)
         engine.update_link_quality("good", 80, 0.0);
         engine.update_link_quality("bad", 20, 0.05);
         let slo_strict = SloPolicy {
@@ -1353,7 +1452,8 @@ mod tests {
             "good"
         );
 
-        // 门全破不 dead-end：两成员皆越门 → 回全体取最低分（bad 70 < good 580）
+        // Broken gates never dead-end: both members over the gate -> back to
+        // all candidates, lowest score wins (bad 70 < good 580)
         engine.update_link_quality("good", 80, 0.5);
         assert_eq!(
             engine
@@ -1364,8 +1464,10 @@ mod tests {
         );
     }
 
-    /// §7-2/§6 E1：无真数据成员视为合规（门不误杀）+ 取数优先级——真数据
-    /// 在场压过 legacy；真数据缺席回 legacy 最后样本；皆缺席回首个成员
+    /// §7-2/§6 E1: members without real data count as compliant (the gate
+    /// does not misfire) + data priority — real data beats legacy when
+    /// present; without real data fall back to the last legacy sample; with
+    /// neither, fall back to the first member
     #[test]
     fn quality_source_priority_and_unknown_compliance() {
         let engine = RoutingEngine::new(RoutingConfig {
@@ -1378,13 +1480,13 @@ mod tests {
         let members = two_member_group();
         let refs: Vec<&GroupDescriptorMember> = members.iter().collect();
 
-        // 皆无数据 → 首个健康成员
+        // No data at all -> first healthy member
         assert_eq!(
             engine.select_latency_member(&refs, None).unwrap().as_name(),
             "good"
         );
 
-        // 仅 legacy：bad 20ms < good 60ms → 选 bad（旧路径保持）
+        // Legacy only: bad 20ms < good 60ms -> pick bad (old path preserved)
         engine.latency_stats.insert("good".into(), 60);
         engine.latency_stats.insert("bad".into(), 20);
         assert_eq!(
@@ -1392,17 +1494,19 @@ mod tests {
             "bad"
         );
 
-        // 成员级真数据优先（D-3）：真数据只覆盖本成员的 legacy 值——good
-        // legacy 60 被真数据 10ms 覆盖后以 10 分入选（若仍读 legacy 60 则
-        // bad 20 胜）；bad 无真数据继续用 legacy 20
+        // Per-member real-data priority (D-3): real data only overrides this
+        // member's legacy value — good's legacy 60 is overridden by a real
+        // 10ms and wins with a score of 10 (bad's 20 would win if legacy 60
+        // were still read); bad keeps using legacy 20
         engine.update_link_quality("good", 10, 0.0);
         assert_eq!(
             engine.select_latency_member(&refs, None).unwrap().as_name(),
             "good"
         );
 
-        // §6 E1：strict 门下 good 真数据越门、bad 无真数据（unknown 合规）
-        // → bad 以 legacy 分入选（unknown 不被门误杀）
+        // §6 E1: under the strict gate good's real data violates it while bad
+        // has no real data (unknown compliant) -> bad wins with its legacy
+        // score (unknown members are not mis-killed by the gate)
         engine.update_link_quality("good", 100, 0.5);
         let slo_strict = SloPolicy {
             p95_ms: Some(50),
@@ -1418,7 +1522,7 @@ mod tests {
         );
     }
 
-    /// §7-1：SloPolicy 值域 validate（rillane-config 层）
+    /// §7-1: SloPolicy value-range validate (rillane-config layer)
     #[test]
     fn slo_policy_validate_ranges() {
         use rillane_config::RoutingConfig as Cfg;
@@ -1456,8 +1560,11 @@ mod tests {
             ..ok.clone()
         };
         let err = bad_loss.validate().unwrap_err().to_string();
-        assert!(err.contains("g"), "错误应点名组：{err}");
-        assert!(err.contains("loss_ratio"), "错误应带原值维：{err}");
+        assert!(err.contains("g"), "error should name the group: {err}");
+        assert!(
+            err.contains("loss_ratio"),
+            "error should carry the original value dimension: {err}"
+        );
 
         let bad_penalty = Cfg {
             groups: vec![PolicyGroup {
@@ -1476,9 +1583,12 @@ mod tests {
         assert!(bad_penalty.validate().is_err());
     }
 
-    /// §2.5 Process 条件钉测（tun-dataplane.md §2.5 实施二选一 = comm 精确匹配）：
-    /// process.name 注解精确相等命中规则；comm 不同 / 注解缺席均不命中（落默认节点）。
-    /// 注解由 TunIngress 首包归因注入——无 TUN 面的 ingress 流恒不命中本条件。
+    /// §2.5 Process condition pin test (tun-dataplane.md §2.5 implementation
+    /// choice = comm exact match): a process.name annotation exactly equal
+    /// hits the rule; a different comm / missing annotation both miss (fall
+    /// to the default node). The annotation is injected by TunIngress
+    /// first-packet attribution — ingress flows without a TUN plane never
+    /// match this condition.
     #[tokio::test]
     async fn process_condition_matches_on_process_name_annotation() {
         use rillane_core::{FlowId, FlowMetadata, FlowTarget, TargetProto};
@@ -1506,44 +1616,52 @@ mod tests {
             metadata: FlowMetadata::default(),
         };
 
-        // 命中：注解 = comm 精确相等
+        // Hit: annotation = comm exact equality
         ctx.metadata
             .annotations
             .insert("process.name".into(), "cs2".into());
         let decision = engine.route(ctx.clone()).await.expect("route");
-        assert_eq!(decision.final_node(), "game-node", "comm 命中走规则目标");
+        assert_eq!(
+            decision.final_node(),
+            "game-node",
+            "comm hit routes to the rule target"
+        );
 
-        // 不命中：comm 不同 → 落默认
+        // Miss: different comm -> fall to default
         ctx.metadata
             .annotations
             .insert("process.name".into(), "firefox".into());
         assert_eq!(
             engine.route(ctx.clone()).await.expect("route").final_node(),
             "direct",
-            "comm 不匹配应落默认节点"
+            "a non-matching comm should fall to the default node"
         );
 
-        // 不命中：仅大小写不同（comm 比较区分大小写，不折叠）
+        // Miss: case difference only (comm comparison is case-sensitive, no
+        // folding)
         ctx.metadata
             .annotations
             .insert("process.name".into(), "CS2".into());
         assert_eq!(
             engine.route(ctx.clone()).await.expect("route").final_node(),
             "direct",
-            "comm 比较区分大小写"
+            "comm comparison is case-sensitive"
         );
 
-        // 不命中：注解缺席（非 TUN 流 / 归因 miss）→ 落默认
+        // Miss: annotation absent (non-TUN flow / attribution miss) -> fall
+        // to default
         ctx.metadata.annotations.clear();
         assert_eq!(
             engine.route(ctx).await.expect("route").final_node(),
             "direct",
-            "注解缺席应落默认节点"
+            "a missing annotation should fall to the default node"
         );
     }
 
-    /// RIL-015：进程路径条件——`process.path` 注解全串精确相等命中；
-    /// 仅短名（comm）不得冒充路径；大小写不同不命中；注解缺席恒不命中。
+    /// RIL-015: process path condition — a `process.path` annotation exactly
+    /// equal to the full string hits; a short name (comm) must not
+    /// impersonate the path; case differences miss; a missing annotation
+    /// never matches.
     #[tokio::test]
     async fn process_path_condition_matches_full_path_exactly() {
         use rillane_core::{FlowId, FlowMetadata, FlowTarget, TargetProto};
@@ -1570,7 +1688,7 @@ mod tests {
             metadata: FlowMetadata::default(),
         };
 
-        // 命中：全串路径精确相等
+        // Hit: full-string path exact equality
         ctx.metadata
             .annotations
             .insert("process.path".into(), "/usr/bin/firefox".into());
@@ -1579,7 +1697,7 @@ mod tests {
             "browse-node"
         );
 
-        // 不命中：只有短名（comm），不得冒充路径
+        // Miss: only a short name (comm), must not impersonate the path
         ctx.metadata.annotations.clear();
         ctx.metadata
             .annotations
@@ -1587,20 +1705,20 @@ mod tests {
         assert_eq!(
             engine.route(ctx.clone()).await.expect("route").final_node(),
             "direct",
-            "短名不得替代全路径命中"
+            "a short name must not substitute for a full-path hit"
         );
 
-        // 不命中：大小写不同（不折叠）
+        // Miss: case difference (no folding)
         ctx.metadata
             .annotations
             .insert("process.path".into(), "/usr/bin/Firefox".into());
         assert_eq!(
             engine.route(ctx.clone()).await.expect("route").final_node(),
             "direct",
-            "路径比较区分大小写"
+            "path comparison is case-sensitive"
         );
 
-        // 不命中：注解缺席
+        // Miss: annotation absent
         ctx.metadata.annotations.clear();
         assert_eq!(
             engine.route(ctx).await.expect("route").final_node(),
@@ -1608,8 +1726,9 @@ mod tests {
         );
     }
 
-    /// RIL-014：源端口条件——`net.src_port` 注解命中/不命中/缺席三态，
-    /// 与目标端口（Port）语义分离。
+    /// RIL-014: source port condition — the three states of the
+    /// `net.src_port` annotation (hit/miss/absent), semantically separate
+    /// from the destination port (Port).
     #[tokio::test]
     async fn src_port_matches_annotation_only() {
         use rillane_core::{FlowId, FlowMetadata, FlowTarget, TargetProto};
@@ -1643,7 +1762,7 @@ mod tests {
         assert_eq!(
             engine.route(hit).await.expect("route").final_node(),
             "src-node",
-            "源端口在区间内命中"
+            "source port inside the range hits"
         );
 
         let mut miss = ctx;
@@ -1653,10 +1772,11 @@ mod tests {
         assert_eq!(
             engine.route(miss).await.expect("route").final_node(),
             "direct",
-            "源端口不在区间落默认"
+            "source port outside the range falls to default"
         );
 
-        // 目标端口 443 不得让 SrcPort 规则误命中（语义分离）
+        // A destination port of 443 must not make the SrcPort rule hit
+        // (semantic separation)
         let no_annotation = FlowContext {
             id: FlowId::new(),
             target: FlowTarget {
@@ -1673,11 +1793,13 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "direct",
-            "注解缺席恒不命中——目标端口值不得串入源端口条件"
+            "a missing annotation never matches — the destination port value \
+             must not leak into the source port condition"
         );
     }
 
-    /// RIL-014：传输协议条件按目标 proto 精确归类。
+    /// RIL-014: the transport protocol condition classifies by target proto
+    /// exactly.
     #[tokio::test]
     async fn proto_condition_matches_target_proto() {
         use rillane_core::{FlowId, FlowMetadata, FlowTarget, TargetProto};
@@ -1719,12 +1841,14 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "direct",
-            "tcp 不命中 udp 条件"
+            "tcp does not match the udp condition"
         );
     }
 
-    /// RIL-014：规则集引用按 `routing.rule_sets` 库解析——命中、不命中、
-    /// 悬空引用（库中无此名）恒不命中不 panic；首匹配顺序 = 声明顺序。
+    /// RIL-014: rule set references resolve via the `routing.rule_sets`
+    /// library — hits, misses, and dangling references (no such name in the
+    /// library) never match and never panic; first-match order equals
+    /// declaration order.
     #[tokio::test]
     async fn rule_set_ref_resolves_library_and_first_match_order() {
         use rillane_core::{FlowId, FlowMetadata, FlowTarget, TargetProto};
@@ -1780,7 +1904,8 @@ mod tests {
             metadata: FlowMetadata::default(),
         };
 
-        // 首匹配：域名命中第一条（规则集任一条件命中即命中）
+        // First match: domain hits the first rule (any condition in a rule
+        // set matching counts as a hit)
         assert_eq!(
             engine
                 .route(ctx_for("sub.ads.example", 443))
@@ -1788,10 +1913,12 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "reject",
-            "首条规则集引用命中"
+            "the first rule set reference hits"
         );
-        // 第二条端口条件（同 reject 目标，用默认旁证顺序：改经端口命中需
-        // 上面域名不命中——tracker.example 只落 full 条件仍在 ads 库）
+        // Second rule's port condition (same reject target; the default
+        // result is used as side evidence of order: a port hit requires the
+        // domain above to miss — tracker.example only hits the full
+        // condition, still inside the ads library)
         assert_eq!(
             engine
                 .route(ctx_for("other.example", 6881))
@@ -1799,9 +1926,9 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "reject",
-            "第二条规则集（端口）命中"
+            "the second rule set (port) hits"
         );
-        // 悬空引用恒不命中 → 落默认
+        // Dangling reference never matches -> fall to default
         assert_eq!(
             engine
                 .route(ctx_for("nothing.example", 80))
@@ -1809,10 +1936,10 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "direct",
-            "库中无此名的引用恒不命中"
+            "a reference with no library entry never matches"
         );
-        // 规则集内 full 相等（不含子域）验证：host=tracker.example 命中，
-        // host=sub.tracker.example 不命中（走默认）
+        // Full equality inside a rule set (no subdomains): host=tracker.example
+        // hits, host=sub.tracker.example misses (goes to default)
         assert_eq!(
             engine
                 .route(ctx_for("sub.tracker.example", 443))
@@ -1820,7 +1947,7 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "direct",
-            "DomainFull 不含子域语义在规则集内保持"
+            "DomainFull's no-subdomain semantics hold inside rule sets"
         );
         assert_eq!(
             engine
@@ -1829,11 +1956,12 @@ mod tests {
                 .expect("route")
                 .final_node(),
             "reject",
-            "DomainFull 精确相等命中"
+            "DomainFull exact equality hits"
         );
     }
 
-    /// O-slo1 观测面：报告逐成员标注数据源（real/legacy/unknown）
+    /// O-slo1 observation surface: the report labels each member's data
+    /// source (real/legacy/unknown)
     #[test]
     fn quality_report_marks_sources() {
         let engine = RoutingEngine::new(RoutingConfig {
@@ -1879,17 +2007,18 @@ mod tests {
         assert_eq!(unknown.source, "unknown");
         assert_eq!(unknown.p95_ms, None);
         assert_eq!(unknown.loss_ratio, None);
-        // 无门 → gate_pass 缺席；score 与 penalty 缺省 1000 口径
+        // No gate -> gate_pass absent; score uses the default penalty of 1000
         assert_eq!(real.gate_pass, None);
         assert_eq!(real.score, Some(30.0));
         assert_eq!(legacy.gate_pass, None);
         assert_eq!(legacy.score, Some(40.0));
         assert_eq!(unknown.score, None);
-        // 选点与 select 同源：real(30) < legacy(40)
+        // pick shares the select path: real(30) < legacy(40)
         assert_eq!(g.selected.as_deref(), Some("real"));
     }
 
-    /// O-slo1 观测面：门判定仅在 real + 有门时给值；legacy/unknown 合规
+    /// O-slo1 observation surface: a gate verdict is only given for real
+    /// members with a gate; legacy/unknown are compliant
     #[test]
     fn quality_report_gate_marks_only_real_members() {
         let engine = RoutingEngine::new(RoutingConfig {
@@ -1928,15 +2057,19 @@ mod tests {
         let by_name = |n: &str| g.members.iter().find(|m| m.name == n).unwrap();
         assert_eq!(by_name("ok").gate_pass, Some(true));
         assert_eq!(by_name("violator").gate_pass, Some(false));
-        // legacy/unknown 自动合规但无门判定语义 → None
+        // legacy/unknown are auto-compliant but have no gate-verdict
+        // semantics -> None
         assert_eq!(by_name("legacy").gate_pass, None);
         assert_eq!(by_name("unknown").gate_pass, None);
-        // 选点：violator 越门被过滤 → ok(30) 胜 legacy(90)（与 select 同源）
+        // Pick: violator is filtered by the gate -> ok(30) beats legacy(90)
+        // (shares the select path)
         assert_eq!(g.selected.as_deref(), Some("ok"));
     }
 
-    /// O-slo1 观测面：门内空 → 回全体候选（不 dead-end）；非 latency 组
-    /// 不产 score/gate/selected（数据如实列出，选路语义不外推）
+    /// O-slo1 observation surface: an empty gated set -> back to all
+    /// candidates (never dead-end); non-latency groups produce no
+    /// score/gate/selected (data is listed honestly, routing semantics are
+    /// not extrapolated)
     #[test]
     fn quality_report_no_dead_end_and_non_latency_neutral() {
         let engine = RoutingEngine::new(RoutingConfig {
@@ -1978,7 +2111,7 @@ mod tests {
 
         let report = engine.group_quality_report();
         let all_bad = &report[0];
-        // 门内空 → 全体候选取最低分：b(60) < a(80)
+        // Empty gated set -> lowest score among all candidates: b(60) < a(80)
         assert_eq!(all_bad.selected.as_deref(), Some("b"));
         assert_eq!(
             all_bad
@@ -1994,14 +2127,15 @@ mod tests {
         assert_eq!(fixed.strategy, "fixed");
         assert_eq!(fixed.selected, None);
         let x = fixed.members.iter().find(|m| m.name == "x").unwrap();
-        // 非 latency：原始质量如实，score/gate 不计算
+        // Non-latency: raw quality listed honestly, no score/gate computed
         assert_eq!(x.source, "real");
         assert_eq!(x.score, None);
         assert_eq!(x.gate_pass, None);
     }
 
-    /// G0-1 目的 IP-CIDR 匹配回归：IP 字面量按前缀命中/不命中；主机形式
-    /// 按精确地址；域名目标不命中（路由面不做 DNS）。
+    /// G0-1 destination IP-CIDR match regression: IP literals hit/miss by
+    /// prefix; host form uses exact address; domain targets never hit (the
+    /// routing plane does no DNS).
     #[tokio::test]
     async fn ip_cidr_matches_target_ip_prefix() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2037,37 +2171,42 @@ mod tests {
             engine.route(ctx).await.unwrap().final_node().to_string()
         }
 
-        assert_eq!(hit(&engine, "10.1.2.3").await, "proxy", "IPv4 前缀命中");
+        assert_eq!(hit(&engine, "10.1.2.3").await, "proxy", "IPv4 prefix hit");
         assert_eq!(
             hit(&engine, "192.168.1.254").await,
             "proxy",
-            "IPv4 边界内命中"
+            "IPv4 inside boundary hit"
         );
         assert_eq!(
             hit(&engine, "2001:db8:1::9").await,
             "proxy",
-            "IPv6 前缀命中"
+            "IPv6 prefix hit"
         );
         assert_eq!(
             hit(&engine, "203.0.113.9").await,
             "proxy",
-            "主机形式精确命中"
+            "host form exact hit"
         );
-        assert_eq!(hit(&engine, "11.0.0.1").await, "direct", "CIDR 外不命中");
+        assert_eq!(
+            hit(&engine, "11.0.0.1").await,
+            "direct",
+            "outside the CIDR misses"
+        );
         assert_eq!(
             hit(&engine, "203.0.113.10").await,
             "direct",
-            "主机形式不匹配"
+            "host form does not match"
         );
         assert_eq!(
             hit(&engine, "example.com").await,
             "direct",
-            "域名目标不命中"
+            "domain targets never hit"
         );
     }
 
-    /// G0-2 逻辑规则回归：`Any`（OR）与 `Not`（NOT）语义——顶层 `matches`
-    /// 仍为 AND；Any 内任一命中即命中；Not 内不命中即命中。
+    /// G0-2 logic rule regression: `Any` (OR) and `Not` (NOT) semantics —
+    /// top-level `matches` is still AND; any hit inside Any counts as a hit;
+    /// a miss inside Not counts as a hit.
     #[tokio::test]
     async fn logical_any_not_condition_semantics() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2119,34 +2258,36 @@ mod tests {
         assert_eq!(
             route_to(&engine, "x.ads.com").await,
             "block",
-            "Any: 首项命中"
+            "Any: first item hits"
         );
         assert_eq!(
             route_to(&engine, "y.game.net").await,
             "block",
-            "Any: 次项命中"
+            "Any: second item hits"
         );
         assert_eq!(
             route_to(&engine, "other.com").await,
             "proxy",
-            "Any: 均不命中 → 下条"
+            "Any: all miss -> next rule"
         );
-        // NOT(private): 非 10/8 命中 proxy；10/8 不命中 NOT → 落到 default
+        // NOT(private): outside 10/8 hits proxy; 10/8 misses NOT -> falls to
+        // default
         assert_eq!(
             route_to(&engine, "8.8.8.8").await,
             "proxy",
-            "Not: 非私网命中"
+            "Not: non-private hits"
         );
         assert_eq!(
             route_to(&engine, "10.0.0.1").await,
             "direct",
-            "Not: 私网反选"
+            "Not: private is inverted"
         );
     }
 
-    /// G0-2 域名正则匹配回归：`DomainRegex` 按 Rust `regex` 对目标 host
-    /// `is_match`；合法 pattern 命中/不命中符合预期；非法 pattern 恒不命中
-    /// （路由面不做构建期拒绝），落默认节点。
+    /// G0-2 domain regex match regression: `DomainRegex` uses Rust `regex`
+    /// `is_match` on the target host; valid patterns hit/miss as expected;
+    /// invalid patterns never hit (the routing plane does no build-time
+    /// rejection) and fall to the default node.
     #[tokio::test]
     async fn domain_regex_matches_target_host() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2180,18 +2321,20 @@ mod tests {
         assert_eq!(
             route_to(&engine, "ad123.example.com").await,
             "block",
-            "^ad 前缀命中"
+            "^ad prefix hits"
         );
         assert_eq!(
             route_to(&engine, "x.doubleclick.net").await,
             "block",
-            "suffix 正则命中"
+            "suffix regex hits"
         );
-        assert_eq!(route_to(&engine, "ads.com").await, "direct", "正则不命中");
+        assert_eq!(route_to(&engine, "ads.com").await, "direct", "regex misses");
     }
 
-    /// G0-2 域名正则负形：非法 pattern（未闭合括号）恒不命中，落默认节点
-    /// ——路由面惰性编译不做拒绝（构建期校验面拦截）。
+    /// G0-2 domain regex negative shape: an invalid pattern (unclosed
+    /// parenthesis) never hits and falls to the default node — the routing
+    /// plane compiles lazily and does not reject it (build-time validation
+    /// catches that).
     #[tokio::test]
     async fn domain_regex_invalid_pattern_never_matches() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2221,9 +2364,11 @@ mod tests {
         assert_eq!(decision.final_node(), "direct");
     }
 
-    /// G0-2 正则编译缓存回归（审核发现 2026-11-04：每流逐条同步重编译
-    /// 增大连接建立延迟）：同一 pattern 首流编译后，次流经缓存命中——
-    /// 结果一致即可观测缓存语义（DashMap 首写 + 后续读）。
+    /// G0-2 regex compile cache regression (review finding 2026-11-04:
+    /// per-flow synchronous recompilation inflates connection-setup
+    /// latency): after the first flow compiles a pattern, the next flow hits
+    /// the cache — consistent results make the cache semantics observable
+    /// (DashMap first write + subsequent reads).
     #[tokio::test]
     async fn domain_regex_cached_across_flows() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2253,17 +2398,23 @@ mod tests {
             async { engine.route(ctx).await.unwrap().final_node().to_string() }
         };
 
-        assert_eq!(route_once("cached.example.com").await, "proxy", "首流命中");
         assert_eq!(
             route_once("cached.example.com").await,
             "proxy",
-            "次流经缓存命中"
+            "first flow hits"
         );
-        assert_eq!(route_once("other.example.com").await, "direct", "不命中");
+        assert_eq!(
+            route_once("cached.example.com").await,
+            "proxy",
+            "next flow hits via the cache"
+        );
+        assert_eq!(route_once("other.example.com").await, "direct", "misses");
     }
 
-    /// G0-2 域名匹配大小写口径回归：Suffix/Keyword/Full/Regex 四类统一
-    /// ASCII 小写匹配——旧实现仅 Full 小写、Regex 原始大小写，四类分裂。
+    /// G0-2 domain matching case-semantics regression: Suffix/Keyword/Full/
+    /// Regex all unify on ASCII-lowercase matching — the old implementation
+    /// lowercased only Full and kept Regex case-sensitive, splitting the four
+    /// types.
     #[tokio::test]
     async fn domain_match_conditions_are_case_insensitive() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2296,10 +2447,13 @@ mod tests {
                 RouteRule {
                     name: "regex".into(),
                     matches: vec![MatchCondition::DomainRegex {
-                        // 审核发现 2026-11-05：pattern 含大写（`^AD\d+\.`）须仍
-                        // 命中大写 host（`AD123.example.net`）——旧实现仅对
-                        // host 小写而保留 pattern 大小写敏感，`^AD` 匹配
-                        // `ad123` 失败，代理/拦截规则静默失效。
+                        // Review finding 2026-11-05: a pattern containing
+                        // uppercase (`^AD\d+\.`) must still hit an uppercase
+                        // host (`AD123.example.net`) — the old
+                        // implementation lowercased only the host while
+                        // keeping the pattern case-sensitive, so `^AD`
+                        // failed to match `ad123` and proxy/block rules
+                        // silently died.
                         patterns: vec![r"^AD\d+\.".into()],
                     }],
                     target: "regex-node".into(),
@@ -2327,9 +2481,11 @@ mod tests {
         assert_eq!(route_to(&engine, "AD123.example.net").await, "regex-node");
     }
 
-    /// 审核发现 2026-11-05：进程级缓存永不剔除，热更新后旧规则集的
-    /// pattern 永久残留并随差异缓慢累积。回归：`reload` 换新规则集后，
-    /// 失效 pattern 被剔除，仍用 pattern 保留，且新旧路由语义正常。
+    /// Review finding 2026-11-05: the process-level cache was never pruned,
+    /// so patterns from old rule sets lingered forever after hot reloads and
+    /// slowly accumulated. Regression: after `reload` swaps in a new rule
+    /// set, stale patterns are pruned, live patterns are kept, and both
+    /// old and new routing semantics work.
     #[tokio::test]
     async fn reload_prunes_stale_domain_regex_cache() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2346,7 +2502,8 @@ mod tests {
             }],
             ..Default::default()
         });
-        // 先经旧规则集路由，把旧 pattern 编入缓存。
+        // Route through the old rule set first, compiling the old pattern
+        // into the cache.
         let ctx = FlowContext {
             id: FlowId::new(),
             target: FlowTarget {
@@ -2359,7 +2516,7 @@ mod tests {
         assert_eq!(engine.route(ctx).await.unwrap().final_node(), "proxy");
         assert!(
             engine.regex_cache.contains_key(r"^old\.example\.com$"),
-            "旧 pattern 应先入缓存"
+            "the old pattern should enter the cache first"
         );
         engine.reload(RoutingConfig {
             default_node: "direct".into(),
@@ -2376,9 +2533,10 @@ mod tests {
         });
         assert!(
             !engine.regex_cache.contains_key(r"^old\.example\.com$"),
-            "reload 后失效 pattern 应被剔除"
+            "stale patterns should be pruned after reload"
         );
-        // 新 pattern 路由仍正常（缓存可再入新规则）。
+        // Routing with the new pattern still works (the cache accepts the
+        // new rule again).
         let ctx = FlowContext {
             id: FlowId::new(),
             target: FlowTarget {
@@ -2391,11 +2549,13 @@ mod tests {
         assert_eq!(engine.route(ctx).await.unwrap().final_node(), "proxy");
     }
 
-    /// 审核发现 2026-11-05：并发 miss 时两个线程各编译一次再 insert，后者
-    /// 覆盖前者，返回的 Arc 与 map 内实例可能不同。回归：用引擎级 `entry`
-    /// 单例写入，并发 miss 后 map 内恰有一条且返回同一 Arc 语义。由于
-    /// `cached_regex` 私有，本测试通过缓存 map 数量 + 并发路由结果稳定性
-    /// 验证。
+    /// Review finding 2026-11-05: on concurrent misses two threads each
+    /// compiled once and then inserted, the later overwriting the former, so
+    /// the returned Arc could differ from the instance in the map. Regression:
+    /// write via the engine-level `entry` singleton; after concurrent misses
+    /// the map holds exactly one entry and the same-Arc semantics hold. Since
+    /// `cached_regex` is private, this test verifies via the cache map count
+    /// plus the stability of concurrent routing results.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn cached_regex_concurrent_miss_is_single_instance_semantics() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2434,12 +2594,14 @@ mod tests {
         assert_eq!(
             engine.regex_cache.len(),
             1,
-            "并发 miss 后缓存内应恰有一条 pattern"
+            "the cache should hold exactly one pattern after concurrent misses"
         );
     }
 
-    /// G0-2 回归：并发 miss 时同一 pattern 只编译一次。可注入 `compile`
-    /// 计数使旧「get 后无条件 insert」实现的并发双编译确定性失败。
+    /// G0-2 regression: on concurrent misses one pattern compiles exactly
+    /// once. An injectable `compile` counter makes the old "get then
+    /// unconditionally insert" implementation fail deterministically on
+    /// double compilation.
     #[test]
     fn cached_regex_concurrent_miss_compiles_once() {
         let cache = std::sync::Arc::new(DashMap::<String, Arc<regex::Regex>>::new());
@@ -2463,14 +2625,16 @@ mod tests {
         assert_eq!(cache.len(), 1);
     }
 
-    /// G0-2 路由面 GeoIP/GeoSite 集成：合成 mmdb/.dat 写入临时文件，引擎
-    /// 以对应配置加载；IP 字面量按国家码分流、域名按 geosite 类别分流；
-    /// 无数据库时条件恒不命中落默认节点。
+    /// G0-2 routing-plane GeoIP/GeoSite integration: a synthetic mmdb/.dat
+    /// pair is written to a temp dir and loaded via the corresponding config;
+    /// IP literals split by country code, domains by geosite category;
+    /// without databases the conditions never hit and traffic falls to the
+    /// default node.
     #[tokio::test]
     async fn geoip_geosite_routes_through_databases() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
 
-        // 合成 GeoIP Country mmdb：1.0.0.0/8 → CN。
+        // Synthetic GeoIP Country mmdb: 1.0.0.0/8 -> CN.
         let mmdb_dir =
             std::env::temp_dir().join(format!("rillane-rt-geoip-{}", std::process::id()));
         std::fs::create_dir_all(&mmdb_dir).unwrap();
@@ -2497,7 +2661,8 @@ mod tests {
         mmdb.write_to(&mut mmdb_buf).unwrap();
         std::fs::write(&mmdb_path, &mmdb_buf).unwrap();
 
-        // 合成 GeoSite dat：cn 类别含 Domain=example.com、Full=exact.org。
+        // Synthetic GeoSite dat: the cn category contains Domain=example.com
+        // and Full=exact.org.
         let dat_path = mmdb_dir.join("cn.dat");
         let geosite = geosite_rs::GeoSiteList {
             entry: vec![geosite_rs::GeoSite {
@@ -2556,42 +2721,47 @@ mod tests {
             engine.route(ctx).await.unwrap().final_node().to_string()
         }
 
-        // GeoIP：IP 字面量命中 CN；非 CN 不命中（域名不解析）。
+        // GeoIP: IP literals hit CN; non-CN misses (domains are not resolved).
         assert_eq!(
             route_to(&engine, "1.2.3.4").await,
             "cn-node",
-            "GeoIP CN 命中"
+            "GeoIP CN hit"
         );
-        assert_eq!(route_to(&engine, "8.8.8.8").await, "direct", "非 CN 不命中");
+        assert_eq!(
+            route_to(&engine, "8.8.8.8").await,
+            "direct",
+            "non-CN misses"
+        );
         assert_eq!(
             route_to(&engine, "example.com").await,
             "cn-node",
-            "GeoSite 后缀命中"
+            "GeoSite suffix hit"
         );
         assert_eq!(
             route_to(&engine, "www.example.com").await,
             "cn-node",
-            "GeoSite 子域命中"
+            "GeoSite subdomain hit"
         );
         assert_eq!(
             route_to(&engine, "exact.org").await,
             "full-node",
-            "DomainFull 命中"
+            "DomainFull hit"
         );
         assert_eq!(
             route_to(&engine, "sub.exact.org").await,
             "direct",
-            "DomainFull 子域不命中"
+            "DomainFull subdomain misses"
         );
         assert_eq!(
             route_to(&engine, "other.net").await,
             "direct",
-            "均不命中落默认"
+            "nothing hits, falls to default"
         );
     }
 
-    /// G0-2 无数据库（路径缺省 None）时 GeoIP/GeoSite 条件恒不命中——
-    /// 与原「注解等价物无生产者」行为一致，不阻塞路由。
+    /// G0-2 without databases (paths default to None), GeoIP/GeoSite
+    /// conditions never hit — matching the original "annotation equivalent
+    /// with no producer" behavior and never blocking routing.
     #[tokio::test]
     async fn geo_conditions_never_match_without_db() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2629,8 +2799,9 @@ mod tests {
         assert_eq!(engine.route(ctx).await.unwrap().final_node(), "direct");
     }
 
-    /// G0-2 数据库路径热更：`reload` 换新数据库路径后，新路径在下次匹配
-    /// 时生效（容器重建）；路径未变则复用已加载句柄。
+    /// G0-2 database path hot reload: after `reload` swaps in a new database
+    /// path, the new path takes effect on the next match (container rebuilt);
+    /// an unchanged path reuses the loaded handle.
     #[tokio::test]
     async fn reload_swaps_geo_database_path() {
         use rillane_core::{FlowId, FlowTarget, TargetProto};
@@ -2647,7 +2818,7 @@ mod tests {
             }],
             ..Default::default()
         });
-        // 无数据库：不命中。
+        // No database yet: no match.
         let ctx = FlowContext {
             id: FlowId::new(),
             target: FlowTarget {
@@ -2659,7 +2830,8 @@ mod tests {
         };
         assert_eq!(engine.route(ctx).await.unwrap().final_node(), "direct");
 
-        // 热更到合成 mmdb 路径：下次匹配加载并命中。
+        // Hot-reload to the synthetic mmdb path: loads and hits on the next
+        // match.
         let mmdb_dir =
             std::env::temp_dir().join(format!("rillane-rt-reload-{}", std::process::id()));
         std::fs::create_dir_all(&mmdb_dir).unwrap();
@@ -2713,8 +2885,9 @@ mod tests {
         assert_eq!(engine.route(ctx).await.unwrap().final_node(), "cn-node");
     }
 
-    /// G1-9：探测目标拆分——host:port 正常、IPv6 方括号剥除；空 host /
-    /// 缺端口 / 端口 0 / 非数字端口拒绝。
+    /// G1-9: probe target splitting — plain host:port and bracket-stripped
+    /// IPv6 are accepted; empty host / missing port / port 0 / non-numeric
+    /// port are rejected.
     #[test]
     fn split_probe_target_forms() {
         assert_eq!(

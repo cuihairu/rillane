@@ -4,15 +4,15 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "RILLANE 移动端 FFI：C ABI 最小通路（P3-4）——cdylib 供 Android JNI / iOS NEPacketTunnel 接入"
+description = "RILLANE mobile FFI: minimal C ABI path (P3-4) - cdylib for Android JNI / iOS NEPacketTunnel integration"
 
 [lib]
-# cdylib：Android/iOS 侧动态库；rlib：宿主机测试与复用
+# cdylib: dynamic library for Android/iOS; rlib: host tests and reuse
 crate-type = ["cdylib", "rlib"]
 
-# 构建档位（RIL-040）：`full` 挂 wasmtime/JIT；mobile 档 = 无 WASM 插件面
-# （small 语义同名转发——移动 cdylib 依赖图无 wasmtime）。default = full 档，
-# 移动宿主构建须 `--no-default-features --features mobile`。
+# Build tiers (RIL-040): `full` enables wasmtime/JIT; mobile tier = no WASM plugin surface
+# (small forwards the same semantics - the mobile cdylib dependency graph has no wasmtime). default = full tier,
+# mobile host builds must use `--no-default-features --features mobile`.
 [features]
 default = ["full"]
 full = ["rillane-runtime/plugins"]
@@ -20,8 +20,8 @@ mobile = ["rillane-runtime/small"]
 
 [dependencies]
 rillane-config = { path = "../rillane-config" }
-# RIL-150：诊断查询面（FlowId/FlowQueryService/trace_json 发射器）——
-# 控制面 /trace/* 与 FFI 同一查询契约
+# RIL-150: diagnostic query surface (FlowId/FlowQueryService/trace_json emitter) -
+# the control plane /trace/* and the FFI share the same query contract
 rillane-core = { path = "../rillane-core" }
 rillane-runtime = { path = "../rillane-runtime", default-features = false }
 anyhow.workspace = true
@@ -31,10 +31,10 @@ tokio.workspace = true
 libc = "0.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
-# JNI 桥（Kotlin System.loadLibrary 直连）；仅 android 目标编译，宿主面零负担
+# JNI bridge (Kotlin System.loadLibrary direct); compiled only for the android target, zero burden on host surface
 jni = "0.21"
 
 [dev-dependencies]
-# RIL-044 第三段：network_changed 契约门的 DNS mock 复用平台 DNS 线格式
-# 编解码（encode_query/encode_response）——mock 与解析器同一方言，零失配面
+# RIL-044 stage 3: the network_changed contract gate's DNS mock reuses the platform DNS wire-format
+# encode/decode (encode_query/encode_response) - the mock and resolver share the same dialect, zero mismatch surface
 rillane-platform = { path = "../rillane-platform" }

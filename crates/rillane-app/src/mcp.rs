@@ -1,75 +1,98 @@
-//! MCP 协议契约（RIL-066，debug-and-mcp.md §5）：固定协议版本与
-//! JSON-RPC 2.0 信封语义。本模块是**纯契约**——只定义线上形状与校验
-//! 规则，不做 IO、不装配进程（RIL-067 的 `apps/rillane-mcp` 消费此处）。
+//! MCP protocol contract (RIL-066, debug-and-mcp.md §5): a fixed protocol
+//! version and JSON-RPC 2.0 envelope semantics. This module is a **pure
+//! contract** — it only defines wire shapes and validation rules, doing no
+//! IO and assembling no process (`apps/rillane-mcp` from RIL-067 consumes
+//! it).
 //!
-//! SDK 策略：不引入任何 MCP SDK（内核独立性承 RIL-065）——协议面以
-//! 本模块直接对齐官方规范修订版。版本一次钉死：升级 = 显式改常量 +
-//! 契约测试对照官方文本，不随传递依赖漂移。
+//! SDK policy: no MCP SDK is introduced (kernel independence per RIL-065) —
+//! the protocol surface aligns directly with the official spec revision in
+//! this module. The version is pinned once: upgrading = explicitly changing
+//! the constant + contract tests checked against the official text; no
+//! drift through transitive dependencies.
 //!
-//! 对照锚点（官方规范 **modern era** 修订版 2026-07-28，2026-11-16 对
-//! modelcontextprotocol.io 在线核对——stdio/tools/cancellation/
-//! versioning/schema 逐页；debug-and-mcp.md §5 所引三链接同版）：
-//! - **无 initialize 握手**（modern era：2026-07-28 起废除 legacy
-//!   initialize——`ping`/`notifications/initialized` 同废）；每个请求
-//!   在 `params._meta["io.modelcontextprotocol/protocolVersion"]` 声明
-//!   协议版本，服务端逐请求接受或拒绝；
-//! - 版本不支持的请求 MUST 答 `UnsupportedProtocolVersionError`
-//!   （-32022，data 携带 `supported` 列表 + `requested`）；服务端 MUST
-//!   实现 `server/discover`（客户端 era 探测 + 版本预查——stdio 客户端
-//!   以它先行探测，答错非现代错误即回退 legacy）；
-//! - `server/discover` 本身不要求版本声明（它就是探测面）；
-//! - stdio 传输：换行分隔 JSON（一条消息不得内嵌换行）、stdout 只走
-//!   协议、日志走 stderr；
-//! - 取消：`notifications/cancelled`{requestId, reason?}——接收方
-//!   SHOULD 停止处理、释放关联资源、**不**答复被取消请求；可忽略
-//!   （未知/已完成/不可取消）；客户端丢弃迟到答复；
-//! - 错误语义：协议面畸形（未知工具、不合 CallToolRequest schema 的
-//!   参数）→ JSON-RPC -32602；工具执行失败 → result.isError=true
-//!   （带内）；版本错误 → -32022。
+//! Reference anchors (official spec **modern era** revision 2026-07-28,
+//! checked online against modelcontextprotocol.io on 2026-11-16 — the
+//! stdio/tools/cancellation/versioning/schema pages; the three links cited
+//! in debug-and-mcp.md §5 are the same revision):
+//! - **no initialize handshake** (modern era: legacy initialize was removed
+//!   as of 2026-07-28 — `ping`/`notifications/initialized` removed too);
+//!   every request declares its protocol version in
+//!   `params._meta["io.modelcontextprotocol/protocolVersion"]`, and the
+//!   server accepts or rejects it per request;
+//! - version-unsupported requests MUST answer
+//!   `UnsupportedProtocolVersionError` (-32022, data carrying the
+//!   `supported` list + `requested`); the server MUST implement
+//!   `server/discover` (client era detection + version pre-check — stdio
+//!   clients probe with it first and fall back to legacy if the answer is
+//!   not a modern error);
+//! - `server/discover` itself requires no version declaration (it is the
+//!   probing surface);
+//! - stdio transport: newline-delimited JSON (one message must not embed a
+//!   newline), stdout carries protocol only, logs go to stderr;
+//! - cancellation: `notifications/cancelled`{requestId, reason?} — the
+//!   receiver SHOULD stop processing, release associated resources, and
+//!   **not** answer the cancelled request; it may ignore the notification
+//!   (unknown/already done/not cancellable); clients discard late replies;
+//! - error semantics: protocol-surface malformations (unknown tool,
+//!   arguments not matching the CallToolRequest schema) → JSON-RPC -32602;
+//!   tool execution failure → result.isError=true (in-band); version error →
+//!   -32022.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 钉死的协议版本（官方规范 modern era 修订版 2026-07-28；2026-11-16
-/// 在线核对为当前最新修订版）。每请求声明、服务端只认此值。
+/// Pinned protocol version (official spec modern era revision 2026-07-28;
+/// checked online on 2026-11-16 as the latest revision). Declared per
+/// request, and the server accepts only this value.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
-/// stdio 帧行上限（字节）：超长行按解析失败处理——超长输入进不了
-/// 工具层（执行器侧硬闸；本常量是契约口径，装配面引用它）。
+/// stdio frame line cap (bytes): over-length lines count as parse failures —
+/// over-long input never reaches the tool layer (a hard gate on the executor
+/// side; this constant is the contract source of truth, referenced by the
+/// assembly surface).
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 
-/// tools/call arguments 序列化字节上限：超限在**分派前**以
-/// -32602 + `mcp.input.oversize` 拒绝（请求不进入任何工具执行）。
+/// tools/call argument serialization byte cap: over-limit is rejected
+/// **before dispatch** with -32602 + `mcp.input.oversize` (the request never
+/// enters any tool execution).
 pub const MAX_ARGUMENTS_BYTES: usize = 64 * 1024;
 
-/// 工具答复字节上限：超限按截断策略处理（带内标注，非错误）——
-/// 响应限长是工具面契约（RIL-069/070 落实），常量在此钉住口径。
+/// Tool reply byte cap: over-limit is handled by the truncation policy
+/// (marked in-band, not an error) — response size limiting is a tool-surface
+/// contract (implemented per RIL-069/070), with the constant pinned here as
+/// the source of truth.
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 
-/// 请求 `_meta` 中声明协议版本的保留键（官方 modern era 契约）
+/// Reserved key in request `_meta` for declaring the protocol version
+/// (official modern era contract)
 pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 
-/// `_meta` 中自述服务端身份的保留键（clientInfo 同形；自报值仅作
-/// 展示/日志——服务端不得依赖它改行为，更不得用于安全判断）
+/// Reserved key in `_meta` for the server's self-declared identity (clientInfo
+/// has the same shape; self-reported values are for display/logging only —
+/// the server must not depend on them to change behavior, let alone use them
+/// for security decisions)
 pub const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
-/// JSON-RPC 2.0 / MCP 规定错误码
+/// Error codes defined by JSON-RPC 2.0 / MCP
 pub mod codes {
     pub const PARSE_ERROR: i32 = -32700;
     pub const INVALID_REQUEST: i32 = -32600;
     pub const METHOD_NOT_FOUND: i32 = -32601;
     pub const INVALID_PARAMS: i32 = -32602;
     pub const INTERNAL_ERROR: i32 = -32603;
-    /// 服务端自定义码区间起点（-32000..=-32099 预留）
+    /// Start of the server custom code range (-32000..=-32099 reserved)
     pub const SERVER_ERROR_RANGE_START: i32 = -32000;
     pub const SERVER_ERROR_RANGE_END: i32 = -32099;
-    /// UnsupportedProtocolVersionError（modern era 版本协商失败固定码）
+    /// UnsupportedProtocolVersionError (fixed code for modern era version
+    /// negotiation failure)
     pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 }
 
-/// 本服务端接的请求方法全集（之外一律 -32601——含 legacy 时代的
-/// `initialize`：modern 服务端不识别）。通知面另计
-/// （`notifications/cancelled`；未知通知静默丢弃）。
+/// Full set of request methods accepted by this server (everything else →
+/// -32601, including the legacy-era `initialize`: a modern server does not
+/// recognize it). Notifications are counted separately
+/// (`notifications/cancelled`; unknown notifications are silently
+/// discarded).
 pub mod methods {
     pub const DISCOVER: &str = "server/discover";
     pub const TOOLS_LIST: &str = "tools/list";
@@ -77,7 +100,7 @@ pub mod methods {
     pub const CANCELLED_NOTIFICATION: &str = "notifications/cancelled";
 }
 
-/// 服务端可分派的请求方法（未知方法 → -32601）
+/// Request methods the server can dispatch (unknown method → -32601)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerMethod {
     Discover,
@@ -85,7 +108,8 @@ pub enum ServerMethod {
     ToolsCall,
 }
 
-/// 请求方法 → 分派面（None = 未知方法，调用方答 -32601）
+/// Request method → dispatch surface (None = unknown method, caller answers
+/// -32601)
 pub fn classify_request(method: &str) -> Option<ServerMethod> {
     match method {
         methods::DISCOVER => Some(ServerMethod::Discover),
@@ -95,9 +119,9 @@ pub fn classify_request(method: &str) -> Option<ServerMethod> {
     }
 }
 
-/// JSON-RPC id（MCP：请求 id 必须为字符串或整数——null/布尔/数组/
-/// 对象一律 -32600；官方 schema：Unlike base JSON-RPC, the ID MUST
-/// NOT be null）
+/// JSON-RPC id (MCP: a request id must be a string or integer — null/bool/
+/// array/object all get -32600; official schema: "Unlike base JSON-RPC, the
+/// ID MUST NOT be null")
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum RequestId {
@@ -105,8 +129,8 @@ pub enum RequestId {
     Str(String),
 }
 
-/// JSON-RPC 错误对象（协议面错误；与带内工具错误 [`crate::reply::
-/// AppError`] 分立）
+/// JSON-RPC error object (protocol-surface error; kept separate from the
+/// in-band tool error [`crate::reply::AppError`])
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JsonRpcError {
     pub code: i32,
@@ -124,7 +148,8 @@ impl JsonRpcError {
         }
     }
 
-    /// 附稳定码数据（`data.code` 是机器口径——客户端按码分支，不解析文案）
+    /// Attach stable-code data (`data.code` is the machine source of truth —
+    /// clients branch on the code, not on parsing prose)
     pub fn with_code_data(mut self, code: &str, extra: Value) -> Self {
         self.data = Some(serde_json::json!({"code": code, "detail": extra}));
         self
@@ -149,8 +174,9 @@ impl JsonRpcError {
         Self::new(codes::INVALID_PARAMS, message)
     }
 
-    /// UnsupportedProtocolVersionError（-32022）：data 列出本服务端
-    /// 支持的版本 + 被拒版本——客户端从 supported 里挑共同版本重试
+    /// UnsupportedProtocolVersionError (-32022): data lists the versions
+    /// supported by this server + the rejected version — the client picks a
+    /// common version from `supported` and retries
     pub fn unsupported_protocol_version(requested: Option<&str>) -> Self {
         Self {
             code: codes::UNSUPPORTED_PROTOCOL_VERSION,
@@ -163,7 +189,7 @@ impl JsonRpcError {
     }
 }
 
-/// 入站消息三分（请求 / 通知 / 答复）
+/// Three kinds of inbound message (request / notification / reply)
 #[derive(Debug, Clone, PartialEq)]
 pub enum IncomingMessage {
     Request {
@@ -175,14 +201,16 @@ pub enum IncomingMessage {
         method: String,
         params: Option<Value>,
     },
-    /// 本服务端从不发起请求；客户端答复到达即丢弃（分派层忽略），
-    /// 不答错（防错误应答风暴）
+    /// This server never initiates requests; an arriving client reply is
+    /// discarded (ignored by dispatch) and never answered with an error
+    /// (prevents error-reply storms)
     Response { id: Option<RequestId> },
 }
 
-/// 单行 → 消息（stdio 传输：一行一条消息）。返回 `Ok(None)` = 静默
-/// 丢弃（畸形通知——通知无 id 不可答错）；`Err` = 协议面错误（调用
-/// 方以原 id 或 null id 答 JSON-RPC error）。
+/// Single line → message (stdio transport: one message per line). `Ok(None)`
+/// = silently discarded (malformed notification — notifications have no id,
+/// so they cannot be answered with an error); `Err` = protocol-surface error
+/// (the caller answers a JSON-RPC error with the original id or a null id).
 pub fn parse_line(line: &str) -> Result<Option<IncomingMessage>, JsonRpcError> {
     if line.len() > MAX_LINE_BYTES {
         return Err(JsonRpcError::parse_error());
@@ -201,8 +229,10 @@ pub fn parse_line(line: &str) -> Result<Option<IncomingMessage>, JsonRpcError> {
         let method = method
             .as_str()
             .ok_or_else(|| JsonRpcError::invalid_request("method must be a string"))?;
-        // params 形合法性与 id 位联动：通知（无 id）不可答错——畸形
-        // params 直接丢弃（Ok(None)）；请求可答错（-32602）
+        // params shape validity is tied to the id slot: a notification (no
+        // id) cannot be answered with an error — malformed params are
+        // discarded outright (Ok(None)); a request can be answered with an
+        // error (-32602)
         let params_is_object = obj.get("params").is_none_or(Value::is_object);
         match id {
             None => {
@@ -227,8 +257,9 @@ pub fn parse_line(line: &str) -> Result<Option<IncomingMessage>, JsonRpcError> {
             }
         }
     } else {
-        // 无 method：只有 id 位合法时才算答复（客户端→服务端答复本
-        // 服务端不消费——分派层丢弃）
+        // no method: counts as a reply only when the id slot is valid
+        // (client→server replies are not consumed by this server — dispatch
+        // discards them)
         match id {
             Some(raw) => {
                 let id = parse_request_id(raw)?;
@@ -241,25 +272,28 @@ pub fn parse_line(line: &str) -> Result<Option<IncomingMessage>, JsonRpcError> {
     }
 }
 
-/// id 校验：字符串或整数；null/布尔/数组/对象 → -32600
+/// id validation: string or integer; null/bool/array/object → -32600
 fn parse_request_id(raw: &Value) -> Result<RequestId, JsonRpcError> {
     serde_json::from_value::<RequestId>(raw.clone())
         .map_err(|_| JsonRpcError::invalid_request("id must be a string or number"))
 }
 
-/// 请求答复信封
+/// Request reply envelope
 pub fn result_response(id: &RequestId, result: &Value) -> Value {
     serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-/// 错误答复信封（id 不可知时以 null 应答——JSON-RPC 2.0 规定）
+/// Error reply envelope (when the id is unknowable, answer with null — per
+/// JSON-RPC 2.0)
 pub fn error_response(id: Option<&RequestId>, error: &JsonRpcError) -> Value {
     serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
-/// `server/discover` 答复形（官方 DiscoverResult 契约：版本支持列表、
-/// capabilities 与 `_meta` 自述服务端身份）。本服务端不做多版本兼容
-/// 面——支持列表恒为单元素（钉死版本策略）。
+/// `server/discover` reply shape (official DiscoverResult contract: the
+/// supported-version list, capabilities, and `_meta` self-declared server
+/// identity). This server does not offer a multi-version compatibility
+/// surface — the supported list is always a single element (pinned-version
+/// policy).
 pub fn discover_result() -> Value {
     serde_json::json!({
         "resultType": "complete",
@@ -269,9 +303,10 @@ pub fn discover_result() -> Value {
     })
 }
 
-/// 逐请求版本校验（`params._meta` 声明协议版本；`server/discover`
-/// 除外——它就是探测面）。缺失或不符 → -32022（supported 列表指引
-/// 客户端重试）。
+/// Per-request version check (the protocol version is declared in
+/// `params._meta`; `server/discover` is excepted — it is the probing
+/// surface). Missing or mismatched → -32022 (the supported list tells the
+/// client what to retry with).
 pub fn check_request_version(params: Option<&Value>) -> Result<(), JsonRpcError> {
     let requested = params
         .and_then(|p| p.get("_meta"))
@@ -283,17 +318,20 @@ pub fn check_request_version(params: Option<&Value>) -> Result<(), JsonRpcError>
     }
 }
 
-/// 取消通知载荷（`notifications/cancelled`）
+/// Cancellation notification payload (`notifications/cancelled`)
 #[derive(Debug, Clone, PartialEq)]
 pub struct CancelNotice {
     pub request_id: RequestId,
     pub reason: Option<String>,
 }
 
-/// 解析取消通知参数。畸形（缺 requestId / requestId 非字符串或整数）
-/// → None（通知不可答错，静默丢弃）。语义契约：接收方 SHOULD 停止
-/// 处理、释放关联资源、不答复被取消请求；可忽略（未知/已完成/不可
-/// 取消）；客户端丢弃迟到答复。
+/// Parse cancellation notification params. Malformed (missing requestId /
+/// requestId not a string or integer) → None (notifications cannot be
+/// answered with an error, so they are silently discarded). Semantic
+/// contract: the receiver SHOULD stop processing, release associated
+/// resources, and not answer the cancelled request; it may ignore the
+/// notification (unknown/already done/not cancellable); clients discard late
+/// replies.
 pub fn parse_cancelled(params: Option<&Value>) -> Option<CancelNotice> {
     let params = params?;
     let request_id = params.get("requestId")?;
@@ -340,34 +378,36 @@ mod tests {
         let err = parse_line(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#).unwrap_err();
         assert_eq!(err.code, codes::INVALID_REQUEST);
 
-        // id:null（官方 schema：请求 ID MUST NOT be null）
+        // id:null (official schema: request ID MUST NOT be null)
         let err = parse_line(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap_err();
         assert_eq!(err.code, codes::INVALID_REQUEST);
 
-        // id 数组
+        // id array
         let err = parse_line(r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#).unwrap_err();
         assert_eq!(err.code, codes::INVALID_REQUEST);
 
-        // params 非对象（请求可答错）
+        // params not an object (a request can be answered with an error)
         let err = parse_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":[1]}"#)
             .unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
 
-        // 既无 method 又无 id
+        // neither method nor id
         let err = parse_line(r#"{"jsonrpc":"2.0"}"#).unwrap_err();
         assert_eq!(err.code, codes::INVALID_REQUEST);
     }
 
     #[test]
     fn notifications_are_never_answered_with_errors() {
-        // 未知通知：解析为通知形（分派层忽略——不会答错）
+        // unknown notification: parsed as a notification (dispatch ignores it
+        // — no error answer)
         let unknown = parse_line(r#"{"jsonrpc":"2.0","method":"resources/updated"}"#).expect("ok");
         assert!(matches!(
             unknown,
             Some(IncomingMessage::Notification { .. })
         ));
-        // 畸形取消通知（params 形合法但缺 requestId）：通知形保留——
-        // 分派层 parse_cancelled 得 None 后忽略
+        // malformed cancellation notification (valid params shape but no
+        // requestId): kept as a notification — dispatch's parse_cancelled
+        // returns None and ignores it
         let bad_cancel =
             parse_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#)
                 .expect("ok");
@@ -375,7 +415,8 @@ mod tests {
             bad_cancel,
             Some(IncomingMessage::Notification { .. })
         ));
-        // params 非对象的通知：不可答错——直接丢弃（Ok(None)）
+        // notification with non-object params: cannot be answered with an
+        // error — discarded outright (Ok(None))
         let bad_params =
             parse_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":[]}"#)
                 .expect("ok");
@@ -407,11 +448,11 @@ mod tests {
         let out = error_response(Some(&id), &err);
         assert_eq!(out["error"]["code"], codes::METHOD_NOT_FOUND);
 
-        // id 不可知 → null id
+        // id unknowable → null id
         let out = error_response(None, &JsonRpcError::parse_error());
         assert_eq!(out["id"], serde_json::Value::Null);
 
-        // 字符串 id 原样往返（不做数值化）
+        // string id round-trips verbatim (no numeric coercion)
         let req = parse_line(r#"{"jsonrpc":"2.0","id":"9","method":"tools/list"}"#)
             .expect("parses")
             .expect("request");
@@ -426,10 +467,17 @@ mod tests {
         let d = discover_result();
         assert_eq!(d["resultType"], "complete");
         let versions = d["supportedVersions"].as_array().expect("versions");
-        assert_eq!(versions.len(), 1, "钉死版本策略：supported 恒单元素");
+        assert_eq!(
+            versions.len(),
+            1,
+            "pinned-version policy: supported is always one element"
+        );
         assert_eq!(versions[0], PROTOCOL_VERSION);
         assert_eq!(versions[0], "2026-07-28");
-        assert!(d["capabilities"]["tools"].is_object(), "tools 能力面声明");
+        assert!(
+            d["capabilities"]["tools"].is_object(),
+            "tools capability declared"
+        );
         let info = &d["_meta"][META_SERVER_INFO_KEY];
         assert_eq!(info["name"], "rillane");
         assert!(info["version"].is_string());
@@ -437,11 +485,11 @@ mod tests {
 
     #[test]
     fn per_request_version_gate_answers_unsupported_protocol_version() {
-        // 正确版本放行
+        // correct version passes
         let ok_params = json!({"_meta": {META_PROTOCOL_VERSION_KEY: "2026-07-28"}});
         assert!(check_request_version(Some(&ok_params)).is_ok());
 
-        // 未知版本 → -32022 + supported 列表 + requested 回显
+        // unknown version → -32022 + supported list + requested echo
         let old = json!({"_meta": {META_PROTOCOL_VERSION_KEY: "2025-11-25"}});
         let err = check_request_version(Some(&old)).unwrap_err();
         assert_eq!(err.code, codes::UNSUPPORTED_PROTOCOL_VERSION);
@@ -452,12 +500,13 @@ mod tests {
         );
         assert_eq!(err.data.expect("data")["requested"], "2025-11-25");
 
-        // 缺版本声明同样 -32022（requested:null——客户端可从 supported
-        // 挑版本重试）
+        // missing version declaration is also -32022 (requested:null — the
+        // client can pick a version from supported and retry)
         let err = check_request_version(Some(&json!({}))).unwrap_err();
         assert_eq!(err.code, codes::UNSUPPORTED_PROTOCOL_VERSION);
 
-        // legacy 握手方法在现代服务端是未知方法 → -32601（分类面拒绝）
+        // the legacy handshake method is unknown on a modern server → -32601
+        // (rejected by classification)
         assert_eq!(classify_request("initialize"), None);
     }
 
@@ -475,7 +524,8 @@ mod tests {
             classify_request("tools/call"),
             Some(ServerMethod::ToolsCall)
         );
-        // 资源/提示/采样等未开放面 → None（分派层答 -32601）
+        // resources/prompts/sampling and other unopened surfaces → None
+        // (dispatch answers -32601)
         assert_eq!(classify_request("resources/list"), None);
         assert_eq!(classify_request("sampling/createMessage"), None);
         assert_eq!(classify_request("ping"), None);

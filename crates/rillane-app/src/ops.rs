@@ -1,15 +1,18 @@
-//! 闭合操作集（RIL-065）：每一个诊断/配置调用都有名有型有界。请求
-//! 行由 [`AppOperation::request`] 纯函数构造——路径是 `&'static str`
-//! 常量、参数是类型化字段，**不存在**「任意方法+路径」的构造入口；
-//! 新增操作必须在此枚举登记并通过形状契约测试（tests/app_contract.rs
-//! 穷尽匹配无通配臂——漏臂编译失败）。
+//! Closed operation set (RIL-065): every diagnostic/config call has a name,
+//! a type, and bounds. The request line is built by the
+//! [`AppOperation::request`] pure function — paths are `&'static str`
+//! constants and parameters are typed fields; **no** construction entry for
+//! "arbitrary method+path" exists. New operations must register in this
+//! enum and pass the shape contract tests (tests/app_contract.rs matches
+//! exhaustively with no wildcard arm — a missing arm fails compilation).
 
 use rillane_core::redact::sanitize_untrusted;
 use rillane_routing::ExplainInput;
 use serde::Serialize;
 
-/// HTTP 方法面（本边界只读为主 + 显式动作 POST——无 DELETE/PUT；
-/// 原始管理员面（订阅增删/配置写/历史清除）不在本边界）
+/// HTTP method surface (this boundary is mostly reads + explicit POST
+/// actions — no DELETE/PUT; raw admin surfaces (subscription add/remove,
+/// config writes, history clearing) are outside this boundary)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -17,7 +20,7 @@ pub enum Method {
 }
 
 impl Method {
-    /// 线上方法名（恒定大写）
+    /// Wire method name (always uppercase)
     pub fn as_str(&self) -> &'static str {
         match self {
             Method::Get => "GET",
@@ -26,8 +29,9 @@ impl Method {
     }
 }
 
-/// 由操作构造的请求行：固定路径 + 类型化参数 + 版本化体。
-/// 执行器（CLI blocking / 未来 MCP 异步）只负责发出去——不做任何决策。
+/// Request line built from an operation: fixed path + typed parameters +
+/// versioned body. Executors (CLI blocking / future MCP async) only send it
+/// out — they make no decisions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpRequest {
     pub method: Method,
@@ -36,7 +40,7 @@ pub struct OpRequest {
     pub body: Option<serde_json::Value>,
 }
 
-/// 流状态过滤（线值冻结：active | closed）
+/// Flow state filter (wire values frozen: active | closed)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateFilter {
     Active,
@@ -52,7 +56,7 @@ impl StateFilter {
     }
 }
 
-/// 流起止语义过滤（线值冻结：stream | association）
+/// Flow origin filter (wire values frozen: stream | association)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OriginFilter {
     Stream,
@@ -68,7 +72,8 @@ impl OriginFilter {
     }
 }
 
-/// 流列表过滤（逐字段可选；generation 经不可信文本消毒入查询串）
+/// Flow list filter (each field optional; generation is sanitized as
+/// untrusted text before entering the query string)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlowListFilter {
     pub state: Option<StateFilter>,
@@ -79,8 +84,10 @@ pub struct FlowListFilter {
 }
 
 impl FlowListFilter {
-    /// 构造 + 客户端侧校验（值面冻结——非法值不发请求；limit=0 服务端
-    /// 按 `query.page.invalid` 拒绝，客户端先行同码拒绝）
+    /// Construction + client-side validation (values frozen — invalid values
+    /// never hit the wire; limit=0 is rejected server-side with
+    /// `query.page.invalid`, and the client rejects first with the same
+    /// code)
     pub fn new(
         state: Option<StateFilter>,
         origin: Option<OriginFilter>,
@@ -104,7 +111,7 @@ impl FlowListFilter {
     }
 }
 
-/// 事件增量读取参数
+/// Incremental event read parameters
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowEventsParams {
     pub id: String,
@@ -128,8 +135,9 @@ impl FlowEventsParams {
     }
 }
 
-/// 探测提交规格（线形与控制面提交体同构：显式 `kind` 标签、addr 为
-/// `ip:port` 文本、无自由文本目标——范围校验在服务端登记表）
+/// Probe submission spec (wire shape is isomorphic to the control plane's
+/// submission body: explicit `kind` tag, addr as `ip:port` text, no
+/// free-text targets — range validation lives in the server registry)
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProbeJobSpec {
@@ -138,73 +146,86 @@ pub enum ProbeJobSpec {
     UdpEcho { addr: String, payload_len: usize },
 }
 
-/// MCP 配置提案的所有者标签（适配器固定——模型不能自选 owner，冒充
-/// 他人提案在结构上不可能；批准与应用仍是操作员/独立授权面的事）。
+/// Owner label for MCP config proposals (fixed by the adapter — the model
+/// cannot choose its own owner, so impersonating another's proposal is
+/// structurally impossible; approval and apply remain the operator's /
+/// separate authorization surface's business).
 pub const MCP_PROPOSAL_OWNER: &str = "mcp";
 
-/// MCP 配置提案默认有效期（毫秒；与 CLI 默认同口径）。
+/// Default TTL for MCP config proposals (milliseconds; same as the CLI
+/// default).
 pub const MCP_PROPOSE_TTL_MS: u64 = 60_000;
 
-/// 闭合操作集：CLI/UI/MCP 能对本边界发出的**全部**调用。
-/// （配置变更面经 RIL-073+ 提案生命周期另行进入；原始配置读/
-/// 订阅 URL 是管理员-grade 面，刻意不在本边界。）
+/// Closed operation set: **every** call CLI/UI/MCP can make against this
+/// boundary. (Config changes enter via the RIL-073+ proposal lifecycle;
+/// raw config reads / subscription URLs are admin-grade surfaces, kept
+/// outside this boundary deliberately.)
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppOperation {
-    /// 运行时总览（GET /runtime/stats）
+    /// Runtime overview (GET /runtime/stats)
     RuntimeStats,
-    /// 组实时质量（GET /routing/stats——get_policy_quality 面）
+    /// Per-group live quality (GET /routing/stats — get_policy_quality surface)
     RoutingQuality,
-    /// 活动/近期连接分页列表（GET /trace/flows）
+    /// Paginated list of active/recent connections (GET /trace/flows)
     FlowList(FlowListFilter),
-    /// 单流完整轨迹或显式缺席（GET /trace/flow）
+    /// Full trace of one flow or explicit absence (GET /trace/flow)
     FlowTrace { id: String },
-    /// 流事件增量读取（GET /trace/events）
+    /// Incremental flow event reads (GET /trace/events)
     FlowEvents(FlowEventsParams),
-    /// 流路径图 SVG（GET /trace/flow.svg）
+    /// Flow path diagram SVG (GET /trace/flow.svg)
     FlowSvg { id: String },
-    /// 纯路由推演（POST /explain——生产求值器 + 冻结快照，无副作用）
+    /// Pure routing explanation (POST /explain — production evaluator +
+    /// frozen snapshot, no side effects)
     Explain(Box<ExplainInput>),
-    /// 探测作业列表（GET /probe——纯读，网络副作用只经 Submit）
+    /// Probe job list (GET /probe — pure read; network side effects only via
+    /// Submit)
     ProbeList,
-    /// 显式发起探测（POST /probe——本边界唯一的网络副作用入口，
-    /// 授权/配额在服务端）
+    /// Explicitly start a probe (POST /probe — the only network side-effect
+    /// entry in this boundary; authorization/quota live server-side)
     ProbeSubmit(ProbeJobSpec),
-    /// 取消探测作业（POST /probe/cancel）
+    /// Cancel a probe job (POST /probe/cancel)
     ProbeCancel { id: u64 },
-    /// 探测作业结果（GET /probe/result）
+    /// Probe job result (GET /probe/result)
     ProbeResult { id: u64 },
-    /// 配置补丁预检（POST /config/preview——只读投影：现役为基的
-    /// 规范化 diff/诊断/范围越界，秘密值脱敏；不落提案、不激活任何
-    /// 配置。RIL-080）
+    /// Config patch pre-check (POST /config/preview — read-only projection:
+    /// normalized diff/diagnostics/scope violations against the active
+    /// config, secret values redacted; creates no proposal and activates no
+    /// config. RIL-080)
     ConfigPreview {
         patch: serde_json::Value,
         scope: Option<Vec<String>>,
     },
-    /// 配置变更提案（POST /config/proposals——服务端提案 ID + 提案期
-    /// 预检投影；owner 由适配器固定 [`MCP_PROPOSAL_OWNER`]，不经模型；
-    /// 批准与应用不在本操作——激活须操作员另行完成。RIL-080）
+    /// Config change proposal (POST /config/proposals — server proposal ID +
+    /// pre-check projection during the proposal window; owner is fixed by
+    /// the adapter as [`MCP_PROPOSAL_OWNER`], never via the model; approval
+    /// and apply are not part of this operation — activation requires the
+    /// operator separately. RIL-080)
     ConfigPropose {
         patch: serde_json::Value,
         scope: Vec<String>,
         ttl_ms: u64,
     },
-    /// 配置审计（GET /config/receipts——回执链 seq 降序 + reconcile
-    /// 对账摘要，只读。RIL-081）
+    /// Config audit (GET /config/receipts — receipt chain by seq descending
+    /// + reconcile summaries, read-only. RIL-081)
     ConfigAudit,
-    /// 应用配置提案（POST /config/apply——消费**操作员签发**的批准
-    /// 凭证；幂等键由 dispatch 缺省派生 [`MCP_PROPOSAL_OWNER`] 归属
-    /// 不变。凭证签发不在本边界。RIL-081）
+    /// Apply a config proposal (POST /config/apply — consumes an approval
+    /// credential **issued by the operator**; the idempotency key defaults
+    /// via dispatch derivation, [`MCP_PROPOSAL_OWNER`] ownership unchanged.
+    /// Credential issuance is outside this boundary. RIL-081)
     ConfigApply {
         proposal_id: String,
         approval_id: String,
         idempotency_key: String,
     },
-    /// 回滚准备（POST /config/rollback-proposal——目标回执须在册、
-    /// Applied 且属于 [`MCP_PROPOSAL_OWNER`]；答复是待批准提案，
-    /// 激活仍须操作员批准。RIL-081）
+    /// Rollback prepare (POST /config/rollback-proposal — the target receipt
+    /// must be on record, Applied, and owned by [`MCP_PROPOSAL_OWNER`]; the
+    /// reply is a proposal awaiting approval, activation still requires
+    /// operator approval. RIL-081)
     ConfigRollbackPrepare { target_key: String },
-    /// 回滚执行（POST /config/rollback——消费操作员对回滚提案的凭证；
-    /// 盲覆盖防线/候选恢复/连接真相归服务端。RIL-081）
+    /// Rollback execute (POST /config/rollback — consumes the operator's
+    /// credential for the rollback proposal; blind-overwrite defenses /
+    /// candidate recovery / connection ground truth live server-side.
+    /// RIL-081)
     ConfigRollbackExecute {
         target_key: String,
         proposal_id: String,
@@ -215,7 +236,8 @@ pub enum AppOperation {
 }
 
 impl AppOperation {
-    /// 操作的稳定机器名（错误消息与后续 MCP 工具名共用此口径）
+    /// Stable machine name of the operation (shared by error messages and
+    /// the MCP tool names)
     pub fn name(&self) -> &'static str {
         match self {
             AppOperation::RuntimeStats => "runtime_stats",
@@ -238,8 +260,9 @@ impl AppOperation {
         }
     }
 
-    /// 请求行构造（纯函数）：消毒只发生在进入查询串的不可信字段——
-    /// 控制字符进不了 URL，长度有界，同输入同输出。
+    /// Request line construction (pure function): sanitization only touches
+    /// untrusted fields entering the query string — control characters never
+    /// reach the URL, length is bounded, same input same output.
     pub fn request(&self) -> Result<OpRequest, crate::reply::AppError> {
         match self {
             AppOperation::RuntimeStats => Ok(OpRequest {
@@ -300,8 +323,9 @@ impl AppOperation {
                 let mut body = serde_json::to_value(input.as_ref()).map_err(|e| {
                     crate::reply::AppError::param("explain.input.invalid", &e.to_string())
                 })?;
-                // 序列化后消毒回显面字段（host/ingress/进程证据/注解——
-                // 不可信文本进不了诊断输出）
+                // sanitize echo-surface fields after serialization
+                // (host/ingress/process evidence/annotations — untrusted
+                // text cannot enter diagnostic output)
                 sanitize_explain_body(&mut body);
                 Ok(OpRequest {
                     method: Method::Post,
@@ -359,8 +383,9 @@ impl AppOperation {
                 method: Method::Post,
                 path: "/config/proposals",
                 query: Vec::new(),
-                // owner 适配器固定（[`MCP_PROPOSAL_OWNER`]）——模型请求
-                // 面没有 owner 字段，冒充他人在结构上不可能
+                // owner fixed by the adapter ([`MCP_PROPOSAL_OWNER`]) — the
+                // model request surface has no owner field, so impersonating
+                // others is structurally impossible
                 body: Some(serde_json::json!({
                     "owner": MCP_PROPOSAL_OWNER,
                     "scope": scope,
@@ -382,8 +407,9 @@ impl AppOperation {
                 method: Method::Post,
                 path: "/config/apply",
                 query: Vec::new(),
-                // owner 恒适配器标签：只能消费为本归属签发的凭证——
-                // CLI 为其他所有者签发的凭证在此结构性失配
+                // owner is always the adapter label: only credentials issued
+                // for this ownership can be consumed — credentials issued by
+                // the CLI for other owners structurally mismatch here
                 body: Some(serde_json::json!({
                     "idempotency_key": idempotency_key,
                     "proposal_id": proposal_id,
@@ -429,9 +455,11 @@ impl AppOperation {
     }
 }
 
-/// explain 体回显面消毒：host/ingress/generation/进程证据/注解逐字段
-/// 过不可信文本闸（服务端入口另有同语义消毒——双层不冲突：客户端先
-/// 消毒保证日志/调试形态干净，服务端不信任任何来体）
+/// explain body echo-surface sanitization: host/ingress/generation/process
+/// evidence/annotations each pass through the untrusted-text gate (the
+/// server entry point applies the same sanitization — the two layers do not
+/// conflict: client-side sanitization keeps logs/debug shapes clean, and the
+/// server trusts no incoming body)
 fn sanitize_explain_body(body: &mut serde_json::Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
@@ -450,7 +478,9 @@ fn sanitize_explain_body(body: &mut serde_json::Value) {
         }
     }
     if let Some(serde_json::Value::Object(annotations)) = obj.get_mut("annotations") {
-        // 键值双消毒重建（键消毒可能改变键名——一次性重建避免迭代中改表）
+        // rebuild with both keys and values sanitized (key sanitization may
+        // change key names — rebuild in one pass to avoid mutating the map
+        // during iteration)
         let cleaned: serde_json::Map<String, serde_json::Value> = annotations
             .iter()
             .map(|(key, value)| {

@@ -25,16 +25,16 @@ pub use negotiation::{
 pub type NodeId = String;
 pub type SessionId = Uuid;
 
-/// 节点角色定义
+/// Node role definitions
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeRole {
-    /// 客户端节点 - 只能发起连接
+    /// Client node - can only initiate connections
     Client,
-    /// 中继节点 - 只转发流量，不处理流量内容
+    /// Relay node - forwards traffic only, does not process traffic content
     Relay,
-    /// 出口节点 - 处理并发起最终连接
+    /// Exit node - processes and initiates the final connection
     Exit,
-    /// 混合节点 - 可同时作为中继和出口
+    /// Hybrid node - can act as both relay and exit simultaneously
     Hybrid,
 }
 
@@ -49,28 +49,28 @@ impl fmt::Display for NodeRole {
     }
 }
 
-/// 节点能力描述
+/// Node capability description
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeCapability {
-    /// 带宽容量 (Mbps)
+    /// Bandwidth capacity (Mbps)
     pub bandwidth_mbps: Option<u32>,
-    /// 节点所在国家
+    /// Country the node is in
     pub country: Option<String>,
-    /// ISP 提供商
+    /// ISP provider
     pub isp: Option<String>,
-    /// 标签
+    /// Tags
     pub tags: Vec<String>,
-    /// 地理位置坐标
+    /// Geographic coordinates
     pub location: Option<GeoLocation>,
-    /// 最大并发连接数
+    /// Maximum concurrent connections
     pub max_connections: Option<u32>,
-    /// 支持的协议
+    /// Supported protocols
     pub supported_protocols: Vec<String>,
-    /// 硬件规格
+    /// Hardware specs
     pub hardware_spec: Option<HardwareSpec>,
 }
 
-/// 地理位置
+/// Geographic location
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeoLocation {
     pub latitude: f64,
@@ -79,7 +79,7 @@ pub struct GeoLocation {
     pub region: Option<String>,
 }
 
-/// 硬件规格
+/// Hardware specs
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareSpec {
     pub cpu_cores: u32,
@@ -87,44 +87,44 @@ pub struct HardwareSpec {
     pub storage_gb: u32,
 }
 
-/// 节点配额限制
+/// Node quota limits
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NodeQuota {
-    /// 每日带宽限制 (GB)
+    /// Daily bandwidth limit (GB)
     pub daily_bandwidth_gb: Option<u32>,
-    /// 每月带宽限制 (GB)
+    /// Monthly bandwidth limit (GB)
     pub monthly_bandwidth_gb: Option<u32>,
-    /// 每分钟连接数限制
+    /// Connections-per-minute limit
     pub connections_per_minute: Option<u32>,
-    /// 同时连接数限制
+    /// Simultaneous connection limit
     pub max_concurrent_connections: Option<u32>,
-    /// 数据包大小限制
+    /// Packet size limit
     pub max_packet_size: Option<usize>,
 }
 
-/// 节点 ACL 规则
+/// Node ACL rules
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NodeACL {
-    /// 允许的客户端 CIDR 列表
+    /// Allowed client CIDR list
     pub allowed_client_cidrs: Vec<String>,
-    /// 禁止的客户端 CIDR 列表
+    /// Denied client CIDR list
     pub denied_client_cidrs: Vec<String>,
-    /// 允许的目标域名模式
+    /// Allowed target domain patterns
     pub allowed_target_domains: Vec<String>,
-    /// 禁止的目标域名模式
+    /// Denied target domain patterns
     pub denied_target_domains: Vec<String>,
-    /// 允许的目标端口范围
+    /// Allowed target port ranges
     pub allowed_target_ports: Vec<(u16, u16)>,
-    /// 禁止的目标端口范围
+    /// Denied target port ranges
     pub denied_target_ports: Vec<(u16, u16)>,
 }
 
-/// per-link RTT 样本环容量（P2-1 §3.1：尾进尾出，覆盖最旧）
+/// per-link RTT sample ring capacity (P2-1 §3.1: tail in, tail out, overwriting the oldest)
 pub const RTT_RING_CAP: usize = 256;
 
-/// per-link RTT 样本环（P2-1 §3.1）：分位数快照时就地排序取最近秩
-/// （256 样本开销可忽略，不引直方图桶配置）；环空返回 None（E3：无样本
-/// 链路不渲染序列——画 0ms 是误导）。
+/// per-link RTT sample ring (P2-1 §3.1): quantile snapshots sort in place and take the nearest rank
+/// (256 samples cost is negligible, no histogram bucket config introduced); an empty ring returns
+/// None (E3: links with no samples render no series - drawing 0ms is misleading).
 #[derive(Debug, Default)]
 pub struct RttRing {
     samples: VecDeque<u32>,
@@ -138,7 +138,7 @@ impl RttRing {
         self.samples.push_back(rtt_ms);
     }
 
-    /// 最近秩分位：排序副本后 `idx = ceil(p * n) - 1`（p∈(0,1]）
+    /// Nearest-rank quantile: sort a copy then `idx = ceil(p * n) - 1` (p in (0,1])
     pub fn quantile(&self, p: f64) -> Option<u32> {
         if self.samples.is_empty() {
             return None;
@@ -159,7 +159,7 @@ impl RttRing {
     }
 }
 
-/// 链路 RTT 分位快照（P2-1 §5 控制面数据源）
+/// Link RTT quantile snapshot (P2-1 §5 control-plane data source)
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkRttSnapshot {
     pub from: NodeId,
@@ -169,7 +169,7 @@ pub struct LinkRttSnapshot {
     pub samples: usize,
 }
 
-/// 链路状态信息
+/// Link state information
 #[derive(Debug, Clone)]
 pub struct LinkState {
     pub source: NodeId,
@@ -193,7 +193,7 @@ impl LinkState {
     }
 }
 
-/// 节点记录
+/// Node record
 #[derive(Debug, Clone)]
 pub struct NodeRecord {
     pub id: NodeId,
@@ -229,35 +229,35 @@ impl NodeRecord {
     }
 }
 
-/// 网络拓扑图类型
+/// Network topology graph type
 type MeshTopology = Graph<NodeId, LinkState, Directed>;
 
-/// Mesh 注册表
+/// Mesh registry
 #[derive(Default)]
 pub struct MeshRegistry {
-    /// 节点注册信息
+    /// Node registration info
     nodes: RwLock<HashMap<NodeId, NodeRecord>>,
-    /// 活跃会话
+    /// Active sessions
     sessions: DashMap<SessionId, MeshSession>,
-    /// 链路状态
+    /// Link states
     link_states: DashMap<(NodeId, NodeId), LinkState>,
-    /// 链路流量统计（按方向）
+    /// Link traffic stats (per direction)
     link_traffic: DashMap<(NodeId, NodeId), LinkTrafficStats>,
-    /// per-link RTT 样本环（P2-1 D-1）
+    /// per-link RTT sample ring (P2-1 D-1)
     link_rtt: DashMap<(NodeId, NodeId), RttRing>,
-    /// 网络拓扑
+    /// Network topology
     topology: RwLock<MeshTopology>,
-    /// 统计信息
+    /// Statistics
     stats: RwLock<MeshStats>,
 }
 
-/// 链路流量统计
+/// Link traffic stats
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LinkTrafficStats {
     pub bytes_total: u64,
     pub connections_total: u64,
     pub errors_total: u64,
-    /// 最后更新时间（Unix epoch seconds）
+    /// Last update time (Unix epoch seconds)
     pub last_updated_epoch_seconds: u64,
 }
 
@@ -271,7 +271,7 @@ pub struct LinkTrafficSnapshot {
     pub age_seconds: u64,
 }
 
-/// Mesh 会话信息
+/// Mesh session info
 #[derive(Debug, Clone)]
 pub struct MeshSession {
     pub id: SessionId,
@@ -284,7 +284,7 @@ pub struct MeshSession {
     pub status: SessionStatus,
 }
 
-/// 会话状态
+/// Session status
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStatus {
     Active,
@@ -293,7 +293,7 @@ pub enum SessionStatus {
     Failed,
 }
 
-/// Mesh 网络统计
+/// Mesh network stats
 #[derive(Debug, Clone, Default)]
 pub struct MeshStats {
     pub total_nodes: usize,
@@ -317,9 +317,9 @@ impl MeshRegistry {
         }
     }
 
-    /// 注册或更新节点
+    /// Registers or updates a node
     pub fn register_node(&self, mut record: NodeRecord) -> Result<()> {
-        // 验证节点配置
+        // Validate the node configuration
         self.validate_node_record(&record)?;
 
         record.last_seen = Instant::now();
@@ -332,14 +332,14 @@ impl MeshRegistry {
             .expect("mesh registry poisoned")
             .insert(node_id.clone(), record);
 
-        // 更新拓扑
+        // Update the topology
         self.update_topology(&node_id);
 
-        info!(target: "rillane::mesh", node = %node_id, "节点注册成功");
+        info!(target: "rillane::mesh", node = %node_id, "node registered");
         Ok(())
     }
 
-    /// 更新节点健康状态
+    /// Updates node health state
     pub fn update_node_health(&self, node_id: &str, health_score: f32) -> Result<()> {
         let mut nodes = self.nodes.write().expect("mesh registry poisoned");
         if let Some(record) = nodes.get_mut(node_id) {
@@ -347,15 +347,16 @@ impl MeshRegistry {
             record.last_seen = Instant::now();
             Ok(())
         } else {
-            Err(anyhow!("节点 {} 未注册", node_id))
+            Err(anyhow!("node {} is not registered", node_id))
         }
     }
 
-    /// 更新链路状态
+    /// Updates link state
     pub fn update_link_state(&self, link_state: LinkState) -> Result<()> {
         let key = (link_state.source.clone(), link_state.target.clone());
-        // P2-1 D-1 采样源：上报值即样本（0 值 = 上报方未测，不入环避免
-        // 拉偏分位数；真 RTT 待探测源 O-link-obs1）
+        // P2-1 D-1 sampling source: a reported value is a sample (a 0 value = the reporter did not
+        // measure; excluded from the ring to avoid skewing quantiles; real RTT awaits the probe
+        // source O-link-obs1)
         if link_state.latency_ms > 0 {
             self.link_rtt
                 .entry(key.clone())
@@ -369,31 +370,31 @@ impl MeshRegistry {
             from = %link_state.source,
             to = %link_state.target,
             latency = link_state.latency_ms,
-            "链路状态更新"
+            "link state updated"
         );
         Ok(())
     }
 
-    /// 获取链路状态
+    /// Gets link state
     pub fn get_link_state(&self, source: &NodeId, target: &NodeId) -> Option<LinkState> {
         self.link_states
             .get(&(source.clone(), target.clone()))
             .map(|v| v.clone())
     }
 
-    /// 获取全部链路状态
+    /// Gets all link states
     pub fn get_all_link_states(&self) -> Vec<LinkState> {
         self.link_states.iter().map(|e| e.value().clone()).collect()
     }
 
-    /// 创建会话
+    /// Creates a session
     pub fn create_session(
         &self,
         client_node: NodeId,
         path: Vec<NodeId>,
         target_addr: SocketAddr,
     ) -> Result<SessionId> {
-        // 验证路径有效性
+        // Validate the path
         self.validate_path(&client_node, &path)?;
 
         let session_id = SessionId::new_v4();
@@ -411,11 +412,11 @@ impl MeshRegistry {
         self.sessions.insert(session_id, session);
         self.update_stats();
 
-        info!(target: "rillane::mesh", session = %session_id, "会话创建成功");
+        info!(target: "rillane::mesh", session = %session_id, "session created");
         Ok(session_id)
     }
 
-    /// 更新会话统计
+    /// Updates session stats
     pub fn update_session_stats(
         &self,
         session_id: SessionId,
@@ -432,22 +433,22 @@ impl MeshRegistry {
                 session.status = SessionStatus::Active;
                 Ok(())
             }
-            Entry::Vacant(_) => Err(anyhow!("会话 {:?} 不存在", session_id)),
+            Entry::Vacant(_) => Err(anyhow!("session {:?} does not exist", session_id)),
         }
     }
 
-    /// 终止会话
+    /// Terminates a session
     pub fn terminate_session(&self, session_id: SessionId) -> Result<()> {
         if self.sessions.remove(&session_id).is_some() {
             self.update_stats();
-            info!(target: "rillane::mesh", session = %session_id, "会话终止");
+            info!(target: "rillane::mesh", session = %session_id, "session terminated");
             Ok(())
         } else {
-            Err(anyhow!("会话 {:?} 不存在", session_id))
+            Err(anyhow!("session {:?} does not exist", session_id))
         }
     }
 
-    /// 获取在线节点列表
+    /// Gets the online node list
     pub fn get_online_nodes(&self) -> Vec<NodeRecord> {
         self.nodes
             .read()
@@ -458,7 +459,7 @@ impl MeshRegistry {
             .collect()
     }
 
-    /// 获取节点监听地址
+    /// Gets a node's listen address
     pub fn get_node_addr(&self, node_id: &NodeId) -> Option<SocketAddr> {
         self.nodes
             .read()
@@ -467,7 +468,7 @@ impl MeshRegistry {
             .map(|r| r.addr)
     }
 
-    /// 获取节点记录（快照）
+    /// Gets a node record (snapshot)
     pub fn get_node(&self, node_id: &NodeId) -> Option<NodeRecord> {
         self.nodes
             .read()
@@ -476,7 +477,7 @@ impl MeshRegistry {
             .cloned()
     }
 
-    /// 记录链路连接
+    /// Records a link connection
     pub fn record_link_connection(&self, from: &NodeId, to: &NodeId) {
         let now = current_epoch_seconds();
         let key = (from.clone(), to.clone());
@@ -493,7 +494,7 @@ impl MeshRegistry {
             });
     }
 
-    /// 记录链路流量（字节）
+    /// Records link traffic (bytes)
     pub fn record_link_bytes(&self, from: &NodeId, to: &NodeId, bytes: u64) {
         if bytes == 0 {
             return;
@@ -513,7 +514,7 @@ impl MeshRegistry {
             });
     }
 
-    /// 记录链路 RTT 样本（P2-1 D-1 公开写点：探测源接线预留，O-link-obs1）
+    /// Records a link RTT sample (P2-1 D-1 public write point: reserved for probe source wiring, O-link-obs1)
     pub fn record_link_rtt(&self, from: &NodeId, to: &NodeId, rtt_ms: u32) {
         if rtt_ms == 0 {
             return;
@@ -524,7 +525,7 @@ impl MeshRegistry {
             .record(rtt_ms);
     }
 
-    /// 全部链路 RTT 分位快照（环空链路不产出，E3）
+    /// RTT quantile snapshots for all links (links with empty rings produce none, E3)
     pub fn get_all_link_rtt(&self) -> Vec<LinkRttSnapshot> {
         self.link_rtt
             .iter()
@@ -542,7 +543,7 @@ impl MeshRegistry {
             .collect()
     }
 
-    /// 记录链路错误
+    /// Records a link error
     pub fn record_link_error(&self, from: &NodeId, to: &NodeId) {
         let now = current_epoch_seconds();
         let key = (from.clone(), to.clone());
@@ -559,7 +560,7 @@ impl MeshRegistry {
             });
     }
 
-    /// 获取全部链路流量统计（快照）
+    /// Gets all link traffic stats (snapshot)
     pub fn get_all_link_traffic(&self) -> Vec<LinkTrafficSnapshot> {
         let now = current_epoch_seconds();
         self.link_traffic
@@ -579,7 +580,7 @@ impl MeshRegistry {
             .collect()
     }
 
-    /// 按角色获取节点
+    /// Gets nodes by role
     pub fn get_nodes_by_role(&self, role: NodeRole) -> Vec<NodeRecord> {
         self.nodes
             .read()
@@ -590,75 +591,75 @@ impl MeshRegistry {
             .collect()
     }
 
-    /// 查找最优路径（暂时简化实现）
+    /// Finds the optimal path (simplified for now)
     pub fn find_optimal_path(&self, _from: &NodeId, to: &NodeId) -> Result<Vec<NodeId>> {
-        // 简化实现：直接返回目标节点
-        // 在实际应用中应该使用 Dijkstra 算法
+        // Simplified implementation: return the target node directly
+        // A real implementation should use the Dijkstra algorithm
         Ok(vec![to.clone()])
     }
 
-    /// 验证节点记录
+    /// Validates a node record
     fn validate_node_record(&self, record: &NodeRecord) -> Result<()> {
-        // 验证配额配置
+        // Validate the quota configuration
         if let Some(daily) = record.quota.daily_bandwidth_gb {
             if daily == 0 {
-                return Err(anyhow!("日带宽配额不能为0"));
+                return Err(anyhow!("daily bandwidth quota must not be 0"));
             }
         }
 
         if let Some(max_conn) = record.quota.max_concurrent_connections {
             if max_conn == 0 {
-                return Err(anyhow!("最大并发连接数不能为0"));
+                return Err(anyhow!("max concurrent connections must not be 0"));
             }
         }
 
-        // 验证 ACL 配置
+        // Validate the ACL configuration
         for cidr in &record.acl.allowed_client_cidrs {
             if !self.is_valid_cidr(cidr) {
-                return Err(anyhow!("无效的 CIDR: {}", cidr));
+                return Err(anyhow!("invalid CIDR: {}", cidr));
             }
         }
 
         Ok(())
     }
 
-    /// 验证 CIDR 格式
+    /// Validates the CIDR format
     fn is_valid_cidr(&self, cidr: &str) -> bool {
-        // 简单的 CIDR 验证，实际应用中应使用更完整的验证
+        // Simple CIDR validation; a real implementation should validate more thoroughly
         cidr.contains('/') && cidr.split('.').count() >= 4
     }
 
-    /// 验证路径有效性
+    /// Validates the path
     fn validate_path(&self, client_node: &NodeId, path: &[NodeId]) -> Result<()> {
         if path.is_empty() {
-            return Err(anyhow!("路径不能为空"));
+            return Err(anyhow!("path must not be empty"));
         }
 
         let nodes = self.nodes.read().expect("mesh registry poisoned");
 
-        // 验证所有节点都存在且在线
+        // Verify all nodes exist and are online
         if !nodes.contains_key(client_node) {
-            return Err(anyhow!("客户端节点 {} 不存在", client_node));
+            return Err(anyhow!("client node {} does not exist", client_node));
         }
 
         for node_id in path {
             if !nodes.contains_key(node_id) {
-                return Err(anyhow!("节点 {} 不存在", node_id));
+                return Err(anyhow!("node {} does not exist", node_id));
             }
 
             if !nodes[node_id].online {
-                return Err(anyhow!("节点 {} 离线", node_id));
+                return Err(anyhow!("node {} is offline", node_id));
             }
         }
 
         Ok(())
     }
 
-    /// 更新网络拓扑
+    /// Updates the network topology
     fn update_topology(&self, node_id: &NodeId) {
         let mut topology = self.topology.write().expect("mesh topology poisoned");
 
-        // 添加节点到拓扑（如果不存在）
+        // Add the node to the topology (if absent)
         if topology
             .node_indices()
             .find(|i| topology[*i] == *node_id)
@@ -668,12 +669,12 @@ impl MeshRegistry {
         }
     }
 
-    /// 重建网络拓扑
+    /// Rebuilds the network topology
     fn rebuild_topology(&self) {
         let mut topology = self.topology.write().expect("mesh topology poisoned");
         *topology = Graph::new();
 
-        // 重新添加所有节点
+        // Re-add all nodes
         let nodes = self.nodes.read().expect("mesh registry poisoned");
         let mut node_indices = HashMap::new();
 
@@ -682,7 +683,7 @@ impl MeshRegistry {
             node_indices.insert(node_id.clone(), idx);
         }
 
-        // 添加所有链路
+        // Add all links
         for entry in self.link_states.iter() {
             let (source, target) = entry.key();
             let link_state = entry.value();
@@ -695,7 +696,7 @@ impl MeshRegistry {
         }
     }
 
-    /// 更新统计信息
+    /// Updates statistics
     fn update_stats(&self) {
         let nodes = self.nodes.read().expect("mesh registry poisoned");
         let online_count = nodes.values().filter(|r| r.online).count();
@@ -706,7 +707,7 @@ impl MeshRegistry {
         stats.online_nodes = online_count;
         stats.active_sessions = session_count;
 
-        // 计算平均延迟
+        // Compute average latency
         let links: Vec<LinkState> = self
             .link_states
             .iter()
@@ -720,7 +721,7 @@ impl MeshRegistry {
         }
     }
 
-    /// 获取统计信息
+    /// Gets statistics
     pub fn get_stats(&self) -> MeshStats {
         self.update_stats();
         self.stats.read().expect("mesh stats poisoned").clone()
@@ -734,7 +735,7 @@ fn current_epoch_seconds() -> u64 {
         .as_secs()
 }
 
-/// 节点快照结构
+/// Node snapshot structure
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeRecordSnapshot {
     pub id: NodeId,
@@ -748,7 +749,7 @@ pub struct NodeRecordSnapshot {
     pub total_bytes_transferred: u64,
 }
 
-/// 会话快照结构
+/// Session snapshot structure
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionSnapshot {
     pub id: SessionId,
@@ -762,27 +763,27 @@ pub struct SessionSnapshot {
     pub duration_seconds: u64,
 }
 
-/// Mesh 错误类型
+/// Mesh error types
 #[derive(Debug, Error)]
 pub enum MeshError {
-    #[error("节点 {0} 未注册")]
+    #[error("node {0} is not registered")]
     NotFound(String),
-    #[error("节点 {0} 不在线")]
+    #[error("node {0} is offline")]
     Offline(String),
-    #[error("节点 {0} 配置无效: {1}")]
+    #[error("node {0} has an invalid configuration: {1}")]
     InvalidConfig(String, String),
-    #[error("路径 {0:?} 无效: {1}")]
+    #[error("path {0:?} is invalid: {1}")]
     InvalidPath(Vec<NodeId>, String),
-    #[error("会话 {0:?} 不存在")]
+    #[error("session {0:?} does not exist")]
     SessionNotFound(SessionId),
-    #[error("配额超限: {0}")]
+    #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
-    #[error("ACL 拒绝访问: {0}")]
+    #[error("ACL denied access: {0}")]
     AccessDenied(String),
 }
 
 impl MeshRegistry {
-    /// 获取节点快照
+    /// Gets a node snapshot
     pub fn get_node_snapshot(&self, node_id: &NodeId) -> Option<NodeRecordSnapshot> {
         let nodes = self.nodes.read().expect("mesh registry poisoned");
         nodes.get(node_id).map(|record| NodeRecordSnapshot {
@@ -798,7 +799,7 @@ impl MeshRegistry {
         })
     }
 
-    /// 获取所有节点快照
+    /// Gets all node snapshots
     pub fn get_all_node_snapshots(&self) -> Vec<NodeRecordSnapshot> {
         let nodes = self.nodes.read().expect("mesh registry poisoned");
         nodes
@@ -817,7 +818,7 @@ impl MeshRegistry {
             .collect()
     }
 
-    /// 获取会话快照
+    /// Gets a session snapshot
     pub fn get_session_snapshot(&self, session_id: SessionId) -> Option<SessionSnapshot> {
         self.sessions
             .get(&session_id)
@@ -834,7 +835,7 @@ impl MeshRegistry {
             })
     }
 
-    /// 获取所有会话快照
+    /// Gets all session snapshots
     pub fn get_all_session_snapshots(&self) -> Vec<SessionSnapshot> {
         self.sessions
             .iter()
@@ -855,7 +856,7 @@ impl MeshRegistry {
             .collect()
     }
 
-    /// 标记节点为离线
+    /// Marks a node offline
     pub fn mark_node_offline(&self, node_id: &NodeId) -> Result<()> {
         {
             let mut nodes = self.nodes.write().expect("mesh registry poisoned");
@@ -867,18 +868,19 @@ impl MeshRegistry {
         }
 
         self.rebuild_topology();
-        info!(target: "rillane::mesh", node = %node_id, "节点标记为离线");
+        info!(target: "rillane::mesh", node = %node_id, "node marked offline");
         Ok(())
     }
 
-    /// 健康检查单轮（快照收集 + 写锁复检 + 拓扑重建）。
-    /// 返回被标记离线的节点数。公开供测试确定性注入「快照后心跳刷新」竞态。
+    /// A single health-check pass (snapshot collection + write-lock recheck + topology rebuild).
+    /// Returns the number of nodes marked offline. Public so tests can deterministically inject the
+    /// "heartbeat refresh after snapshot" race.
     pub fn health_check_once(&self, ttl: Duration) -> usize {
         let stale_ids = self.stale_candidates(ttl);
         self.mark_stale_offline(&stale_ids, ttl)
     }
 
-    /// 快照：收集当前超时（online 且 last_seen 超过 ttl）的节点候选。
+    /// Snapshot: collects candidate nodes currently stale (online with last_seen older than ttl).
     fn stale_candidates(&self, ttl: Duration) -> Vec<NodeId> {
         let stale_ids: Vec<NodeId> = {
             let nodes = self.nodes.read().expect("mesh registry poisoned");
@@ -891,13 +893,14 @@ impl MeshRegistry {
         stale_ids
     }
 
-    /// 写锁复检 + 标记离线 + 拓扑重建。
+    /// Write-lock recheck + mark offline + topology rebuild.
     fn mark_stale_offline(&self, stale_ids: &[NodeId], ttl: Duration) -> usize {
         if stale_ids.is_empty() {
             return 0;
         }
-        // 写锁下复检：快照释放读锁后可能有心跳刷新 last_seen，
-        // 无条件标记会误杀刚续期的节点，致拓扑/路由抖动。
+        // Recheck under the write lock: after the snapshot releases the read lock, a heartbeat may
+        // have refreshed last_seen; marking unconditionally would wrongly kill freshly renewed
+        // nodes, causing topology/routing churn.
         let mut marked = 0;
         {
             let mut nodes = self.nodes.write().expect("mesh registry poisoned");
@@ -916,38 +919,42 @@ impl MeshRegistry {
                 target: "rillane::mesh",
                 stale = ?stale_ids,
                 marked = marked,
-                "节点超时，标记为离线"
+                "node timed out, marked offline"
             );
             self.rebuild_topology();
         }
         marked
     }
 
-    /// 检查配额限制
+    /// Checks quota limits
     pub fn check_quota(&self, node_id: &NodeId, additional_bytes: u64) -> Result<()> {
         let nodes = self.nodes.read().expect("mesh registry poisoned");
         if let Some(record) = nodes.get(node_id) {
-            // 检查日配额
+            // Check the daily quota
             if let Some(daily_gb) = record.quota.daily_bandwidth_gb {
                 let daily_bytes = daily_gb as u64 * 1024 * 1024 * 1024;
                 if record.total_bytes_transferred + additional_bytes > daily_bytes {
-                    return Err(
-                        MeshError::QuotaExceeded(format!("日配额超限: {}GB", daily_gb)).into(),
-                    );
+                    return Err(MeshError::QuotaExceeded(format!(
+                        "daily quota exceeded: {}GB",
+                        daily_gb
+                    ))
+                    .into());
                 }
             }
 
-            // 检查月配额
+            // Check the monthly quota
             if let Some(monthly_gb) = record.quota.monthly_bandwidth_gb {
                 let monthly_bytes = monthly_gb as u64 * 1024 * 1024 * 1024;
                 if record.total_bytes_transferred + additional_bytes > monthly_bytes {
-                    return Err(
-                        MeshError::QuotaExceeded(format!("月配额超限: {}GB", monthly_gb)).into(),
-                    );
+                    return Err(MeshError::QuotaExceeded(format!(
+                        "monthly quota exceeded: {}GB",
+                        monthly_gb
+                    ))
+                    .into());
                 }
             }
 
-            // 检查并发连接数
+            // Check concurrent connections
             if let Some(max_connections) = record.quota.max_concurrent_connections {
                 let current_connections = self
                     .sessions
@@ -956,7 +963,7 @@ impl MeshRegistry {
                     .count();
                 if current_connections >= max_connections as usize {
                     return Err(MeshError::QuotaExceeded(format!(
-                        "并发连接数超限: {}",
+                        "concurrent connections exceeded: {}",
                         max_connections
                     ))
                     .into());
@@ -969,21 +976,21 @@ impl MeshRegistry {
         }
     }
 
-    /// 检查 ACL 规则
+    /// Checks ACL rules
     pub fn check_acl(&self, client_node: &NodeId, target_addr: &SocketAddr) -> Result<()> {
         let nodes = self.nodes.read().expect("mesh registry poisoned");
         if let Some(record) = nodes.get(client_node) {
             let acl = &record.acl;
 
-            // 这里应该实现完整的 ACL 检查逻辑
-            // 为简化示例，暂时只检查基本规则
+            // The full ACL check logic belongs here
+            // Simplified for the example: only basic rules are checked for now
 
-            // 检查目标端口
+            // Check the target port
             let target_port = target_addr.port();
             for (start, end) in &acl.denied_target_ports {
                 if target_port >= *start && target_port <= *end {
                     return Err(
-                        MeshError::AccessDenied(format!("端口 {} 被禁止", target_port)).into(),
+                        MeshError::AccessDenied(format!("port {} is denied", target_port)).into(),
                     );
                 }
             }
@@ -994,9 +1001,11 @@ impl MeshRegistry {
                     .iter()
                     .any(|(start, end)| target_port >= *start && target_port <= *end);
                 if !allowed {
-                    return Err(
-                        MeshError::AccessDenied(format!("端口 {} 未被允许", target_port)).into(),
-                    );
+                    return Err(MeshError::AccessDenied(format!(
+                        "port {} is not allowed",
+                        target_port
+                    ))
+                    .into());
                 }
             }
 
@@ -1007,22 +1016,22 @@ impl MeshRegistry {
     }
 }
 
-/// 启动健康检查器
+/// Starts the health checker
 pub async fn spawn_health_checker(registry: Arc<MeshRegistry>, ttl: Duration) {
-    let mut ticker = interval(ttl / 4); // 更频繁的检查
+    let mut ticker = interval(ttl / 4); // check more frequently than the TTL
     loop {
         ticker.tick().await;
         registry.health_check_once(ttl);
     }
 }
 
-/// 启动拓扑更新器
+/// Starts the topology updater
 pub async fn spawn_topology_updater(registry: Arc<MeshRegistry>, interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
     loop {
         ticker.tick().await;
         registry.update_stats();
-        debug!(target: "rillane::mesh", "拓扑统计信息已更新");
+        debug!(target: "rillane::mesh", "topology stats updated");
     }
 }
 
@@ -1124,14 +1133,14 @@ mod tests {
         assert_eq!(s.errors_total, 1);
     }
 
-    /// P2-1 §7-1：分位数数学（奇偶 n、边界、cap 覆写）
+    /// P2-1 §7-1: quantile math (odd/even n, boundaries, cap overwrite)
     #[test]
     fn rtt_ring_quantile_math_and_cap() {
         let mut ring = RttRing::default();
-        assert!(ring.quantile(0.5).is_none(), "空环 E3：None");
+        assert!(ring.quantile(0.5).is_none(), "empty ring E3: None");
         assert!(ring.is_empty());
 
-        // 奇数 n=5：p50 = 中位
+        // Odd n=5: p50 = median
         for ms in [30, 10, 20, 50, 40] {
             ring.record(ms);
         }
@@ -1139,36 +1148,40 @@ mod tests {
         assert_eq!(ring.quantile(0.95), Some(50));
         assert_eq!(ring.quantile(1.0), Some(50));
 
-        // 偶数 n=6：最近秩（ceil(0.5*6)-1 = 2 → 第三小）
+        // Even n=6: nearest rank (ceil(0.5*6)-1 = 2 -> third smallest)
         let mut ring = RttRing::default();
         for ms in [10, 20, 30, 40, 50, 60] {
             ring.record(ms);
         }
         assert_eq!(ring.quantile(0.5), Some(30));
-        // ceil(0.95*6)-1 = ceil(5.7)-1 = 5 → 最大
+        // ceil(0.95*6)-1 = ceil(5.7)-1 = 5 -> maximum
         assert_eq!(ring.quantile(0.95), Some(60));
 
-        // p 边界钳制：p→0 取最小
+        // p boundary clamp: p->0 takes the minimum
         assert_eq!(ring.quantile(0.01), Some(10));
 
-        // cap 覆写：cap+1 个样本后最旧被逐出
+        // Cap overwrite: after cap+1 samples the oldest is evicted
         let mut ring = RttRing::default();
         for i in 0..(RTT_RING_CAP + 1) as u32 {
             ring.record(i);
         }
         assert_eq!(ring.len(), RTT_RING_CAP);
-        // p=0.001 → ceil(0.256)=1 → idx 0 = 最小值 1（样本 0 已被覆写逐出）
-        assert_eq!(ring.quantile(0.001), Some(1), "样本 0 已被覆写逐出");
+        // p=0.001 -> ceil(0.256)=1 -> idx 0 = minimum 1 (sample 0 was evicted by overwrite)
+        assert_eq!(
+            ring.quantile(0.001),
+            Some(1),
+            "sample 0 was evicted by overwrite"
+        );
         assert_eq!(ring.quantile(1.0), Some(RTT_RING_CAP as u32));
     }
 
-    /// P2-1 §7-2：采样源两路——update_link_state 上报入环（0 值不入）+
-    /// record_link_rtt 直写；环空链路快照不产出
+    /// P2-1 §7-2: two sampling sources - update_link_state reports into the ring (0 values
+    /// excluded) + record_link_rtt direct writes; links with empty rings produce no snapshot
     #[test]
     fn registry_rtt_sampling_sources() {
         let registry = MeshRegistry::new();
 
-        // 上报源：latency>0 入环；0 值不入环
+        // Reported source: latency>0 enters the ring; 0 values do not
         let mut ls = LinkState::new("a".into(), "b".into());
         ls.latency_ms = 42;
         registry.update_link_state(ls.clone()).unwrap();
@@ -1177,20 +1190,27 @@ mod tests {
         ls.latency_ms = 0;
         registry.update_link_state(ls.clone()).unwrap();
 
-        // 直写源
+        // Direct-write source
         registry.record_link_rtt(&"a".to_string(), &"b".to_string(), 100);
-        registry.record_link_rtt(&"a".to_string(), &"b".to_string(), 0); // E：0 拒收
+        registry.record_link_rtt(&"a".to_string(), &"b".to_string(), 0); // E: 0 rejected
 
         let snaps = registry.get_all_link_rtt();
-        assert_eq!(snaps.len(), 1, "环空链路（0 值单上报）不产出");
+        assert_eq!(
+            snaps.len(),
+            1,
+            "a link with an empty ring (single 0 report) produces nothing"
+        );
         let s = &snaps[0];
         assert_eq!(s.from, "a");
         assert_eq!(s.to, "b");
-        assert_eq!(s.samples, 3, "42/58/100 三样本，0 值两处均不入环");
+        assert_eq!(
+            s.samples, 3,
+            "three samples 42/58/100; 0 values excluded at both sites"
+        );
         assert_eq!(s.p50_ms, 58);
         assert_eq!(s.p95_ms, 100);
 
-        // 无样本链路整体无序列
+        // Sampleless links have no series at all
         assert!(registry.get_all_link_rtt().iter().all(|x| x.samples > 0));
     }
 
@@ -1277,9 +1297,10 @@ mod tests {
         handle.abort();
     }
 
-    /// 写锁复检回归：快照收集后、写锁获取前心跳刷新 last_seen，
-    /// 无条件标记会误杀刚续期的节点（致拓扑/路由抖动）。health_check_once
-    /// 在写锁下复检 `last_seen`，刷新后的节点必须保持在线。
+    /// Write-lock recheck regression: after snapshot collection but before the write lock is
+    /// acquired, a heartbeat refreshes last_seen; marking unconditionally would wrongly kill
+    /// freshly renewed nodes (causing topology/routing churn). health_check_once rechecks
+    /// `last_seen` under the write lock; a refreshed node must stay online.
     #[test]
     fn health_check_reread_under_write_lock_keeps_refreshed_node_online() {
         let registry = MeshRegistry::new();
@@ -1288,23 +1309,30 @@ mod tests {
             .unwrap();
         let ttl = Duration::from_millis(200);
 
-        // 快照收集时已超时（last_seen 早于 ttl）。
+        // Already stale at snapshot time (last_seen older than ttl).
         {
             let mut nodes = registry.nodes.write().unwrap();
             let record = nodes.get_mut("n1").unwrap();
             record.last_seen = Instant::now() - Duration::from_millis(300);
         }
 
-        // 快照收集（候选含 n1，last_seen 已超时）。
+        // Snapshot collection (n1 is a candidate; last_seen is stale).
         let stale = registry.stale_candidates(ttl);
-        assert_eq!(stale, vec!["n1".to_string()], "快照应收集超时节点");
+        assert_eq!(
+            stale,
+            vec!["n1".to_string()],
+            "the snapshot should collect the stale node"
+        );
 
-        // 模拟快照后、写锁前的真实心跳刷新。
+        // Simulate a real heartbeat refresh after the snapshot, before the write lock.
         registry.update_node_health("n1", 0.5).unwrap();
 
-        // 写锁复检必须看到新 last_seen → 不标记。
+        // The write-lock recheck must see the new last_seen -> do not mark.
         let marked = registry.mark_stale_offline(&stale, ttl);
-        assert_eq!(marked, 0, "刚续期节点不得被标记离线");
+        assert_eq!(
+            marked, 0,
+            "a freshly renewed node must not be marked offline"
+        );
         assert!(registry.get_node(&"n1".to_string()).unwrap().online);
     }
 }

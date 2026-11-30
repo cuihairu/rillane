@@ -1,4 +1,4 @@
-//! 订阅内容获取器
+//! Subscription content fetcher
 
 use std::{collections::HashMap, time::Duration};
 
@@ -8,46 +8,51 @@ use reqwest::{header, Client, Proxy, Response};
 use std::error::Error as _;
 use tracing::{debug, warn};
 
-/// 订阅获取终态错误：重试不会改变结果（内容超限 / 非 UTF-8 / HTTP 状态错）。
-/// 与瞬时错误（网络中断、超时、5xx）区分——`fetch()` 对终态错误立即返回，
-/// 避免对持续超大/分块超限端点重复下载 `max_retries` 次。
+/// Terminal fetch errors: retrying cannot change the outcome (content over limit /
+/// non-UTF-8 / bad HTTP status). Distinguished from transient errors (network drops,
+/// timeouts, 5xx) — `fetch()` returns terminal errors immediately, avoiding repeated
+/// downloads from a persistently oversized / chunk-over-limit endpoint `max_retries`
+/// times.
 #[derive(Debug, thiserror::Error)]
 pub enum FetcherError {
-    #[error("订阅内容过大: {0} 字节（上限 {1}）")]
+    #[error("subscription content too large: {0} bytes (limit {1})")]
     Oversized(u64, u64),
-    #[error("订阅内容超过 {0} 字节上限")]
+    #[error("subscription content exceeds the {0} byte limit")]
     ChunkOverLimit(u64),
-    #[error("订阅内容非 UTF-8")]
+    #[error("subscription content is not UTF-8")]
     NotUtf8,
-    /// HTTP 客户端错误（4xx，408/429 除外）：端点/资源不存在、鉴权失败等——
-    /// 重试不会改变结果，属终态。408（Request Timeout）与 429（Too Many
-    /// Requests）语义可重试（429 带 Retry-After 背压、408 瞬时超时），不在此列；
-    /// 5xx 亦不在此列（服务端瞬时错误，可重试）。
-    #[error("HTTP 状态错: {0}")]
+    /// HTTP client error (4xx, except 408/429): missing endpoint/resource, failed
+    /// auth, etc. — retrying cannot change the outcome; terminal. 408 (Request
+    /// Timeout) and 429 (Too Many Requests) are retryable in semantics (429 carries
+    /// Retry-After backpressure, 408 is a transient timeout) and are excluded;
+    /// 5xx is excluded too (server-side transient errors, retryable).
+    #[error("bad HTTP status: {0}")]
     HttpStatus(u16),
 }
 
-/// 订阅获取器配置
+/// Subscription fetcher configuration
 #[derive(Debug, Clone)]
 pub struct FetcherConfig {
-    /// 超时时间
+    /// Timeout
     pub timeout: Duration,
-    /// 最大重试次数
+    /// Max retry count
     pub max_retries: u32,
-    /// 重试间隔（首次；此后按 2^n 指数退避，封顶 [`Self::max_backoff`]）
+    /// Retry interval (first attempt; afterwards 2^n exponential backoff, capped at
+    /// [`Self::max_backoff`])
     pub retry_interval: Duration,
-    /// 退避封顶（RIL-010）：指数退避不得无限增长
+    /// Backoff cap (RIL-010): exponential backoff must not grow unboundedly
     pub max_backoff: Duration,
-    /// 用户代理
+    /// User agent
     pub user_agent: Option<String>,
-    /// 是否跟随重定向
+    /// Whether to follow redirects
     pub follow_redirects: bool,
-    /// 自定义请求头
+    /// Custom request headers
     pub headers: HashMap<String, String>,
-    /// 代理设置
+    /// Proxy settings
     pub proxy: Option<String>,
-    /// 内容字节上限（RIL-010 可配）：订阅默认 50MiB；provider 载荷按策略
-    /// 收紧（Content-Length 快速拒绝 + 流式分块双闸，见 `fetch_attempt`）
+    /// Content byte limit (RIL-010 configurable): subscriptions default to 50MiB;
+    /// provider payloads tighten it per policy (Content-Length fast reject +
+    /// streaming chunk double gate, see `fetch_attempt`)
     pub max_bytes: u64,
 }
 
@@ -70,27 +75,29 @@ impl Default for FetcherConfig {
     }
 }
 
-/// 条件请求参数（RIL-010 条件缓存）：携带上次成功响应的验证器，
-/// 服务端命中则回 304（`FetchResult::not_modified`），调用方复用缓存
-/// 内容，不重发解析。
+/// Conditional-request parameters (RIL-010 conditional caching): carries the
+/// validators from the last successful response; a server hit replies 304
+/// (`FetchResult::not_modified`) and the caller reuses cached content without
+/// re-fetching and re-parsing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConditionalGet {
-    /// 上次响应的 ETag（请求时作 `If-None-Match`）
+    /// ETag from the last response (sent as `If-None-Match`)
     pub etag: Option<String>,
-    /// 上次响应的 Last-Modified（请求时作 `If-Modified-Since`）
+    /// Last-Modified from the last response (sent as `If-Modified-Since`)
     pub last_modified: Option<String>,
 }
 
-/// 日志/错误面的 URL 脱敏（RIL-010 凭证边界）：userinfo 口令与凭证类
-/// 查询串值一律打码。凭证只允许随 URL/显式 header 走传输面，**任何**
-/// 日志、tracing、错误文案都不得携带原文——边界明确：传输用原文、
-/// 展示用脱敏。
+/// URL redaction for the log/error face (RIL-010 credential boundary): userinfo
+/// passwords and credential-like query values are always masked. Credentials are
+/// only allowed to travel with the URL / explicit headers on the transport face;
+/// **no** log, tracing, or error text may ever carry the raw value — the boundary is
+/// explicit: raw for transport, redacted for display.
 pub fn redact_url(url: &str) -> String {
     let parsed = match url::Url::parse(url) {
         Ok(u) => u,
-        Err(_) => return "<url 解析失败>".to_string(),
+        Err(_) => return "<url parse failed>".to_string(),
     };
-    // 重建为 scheme://host[:port]/path——userinfo 天然剥离
+    // rebuild as scheme://host[:port]/path — userinfo is stripped naturally
     let mut base = format!(
         "{}://{}",
         parsed.scheme(),
@@ -100,7 +107,7 @@ pub fn redact_url(url: &str) -> String {
         base.push_str(&format!(":{port}"));
     }
     base.push_str(parsed.path());
-    // 查询串逐键保留；凭证类键值打码
+    // keep query pairs per key; mask credential-like values
     const CREDENTIAL_KEYS: [&str; 12] = [
         "token",
         "key",
@@ -137,43 +144,46 @@ pub fn redact_url(url: &str) -> String {
     }
 }
 
-/// 订阅获取结果
+/// Subscription fetch result
 #[derive(Debug, Clone)]
 pub struct FetchResult {
-    /// 获取到的内容（304 时为空——以 [`Self::not_modified`] 区分「真的空体」）
+    /// Fetched content (empty on 304 — use [`Self::not_modified`] to tell it apart
+    /// from "a genuinely empty body")
     pub content: String,
-    /// ETag 响应头
+    /// ETag response header
     pub etag: Option<String>,
-    /// Last-Modified 响应头
+    /// Last-Modified response header
     pub last_modified: Option<String>,
-    /// 响应状态码
+    /// Response status code
     pub status_code: u16,
-    /// 响应头
+    /// Response headers
     pub headers: HashMap<String, String>,
-    /// 内容类型
+    /// Content type
     pub content_type: Option<String>,
-    /// 304 Not Modified（RIL-010 条件缓存命中）：内容未变，`content` 为空，
-    /// 调用方应复用缓存而非把空体当新版本
+    /// 304 Not Modified (RIL-010 conditional cache hit): content unchanged, `content`
+    /// is empty, the caller should reuse the cache rather than treat the empty body as
+    /// a new version
     pub not_modified: bool,
-    /// 内容 SHA-256 摘要（hex，与 `SourceSnapshot::hash_content` 同源）。
-    /// 摘要只证明内容一致（获取/缓存/重试间的身份），**不证明来源可信**
-    /// ——来源可信由传输（HTTPS）或预置摘要比对另行约束（RIL-010 口径）。
+    /// Content SHA-256 digest (hex, same origin as `SourceSnapshot::hash_content`).
+    /// The digest only proves content identity (across fetch/cache/retry), **it does
+    /// not prove the source is trusted** — source trust is constrained separately by
+    /// the transport (HTTPS) or preset-digest comparison (the RIL-010 policy).
     pub content_digest: String,
 }
 
-/// 订阅获取器
+/// Subscription fetcher
 pub struct SubscriptionFetcher {
     client: Client,
     config: FetcherConfig,
 }
 
 impl SubscriptionFetcher {
-    /// 创建新的获取器
+    /// Create a new fetcher
     pub fn new() -> Self {
         Self::with_config(FetcherConfig::default())
     }
 
-    /// 使用自定义配置创建获取器
+    /// Create a fetcher with custom configuration
     pub fn with_config(config: FetcherConfig) -> Self {
         let follow_redirects = config.follow_redirects;
         let mut builder =
@@ -187,7 +197,7 @@ impl SubscriptionFetcher {
                     }
                 }));
 
-        // 设置代理
+        // set the proxy
         if let Some(proxy_url) = &config.proxy {
             if let Ok(proxy) = Proxy::all(proxy_url) {
                 builder = builder.proxy(proxy);
@@ -195,7 +205,7 @@ impl SubscriptionFetcher {
                 warn!(
                     target: "rillane::subscription::fetcher",
                     proxy = %proxy_url,
-                    "无效的代理配置"
+                    "invalid proxy configuration"
                 );
             }
         }
@@ -209,48 +219,50 @@ impl SubscriptionFetcher {
         Self { client, config }
     }
 
-    /// 设置超时时间
+    /// Set the timeout
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.config.timeout = timeout;
         self
     }
 
-    /// 设置用户代理
+    /// Set the user agent
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         self.config.user_agent = user_agent;
         self
     }
 
-    /// 设置代理
+    /// Set the proxy
     pub fn with_proxy(mut self, proxy: String) -> Self {
         self.config.proxy = Some(proxy);
         self
     }
 
-    /// 添加请求头
+    /// Add a request header
     pub fn add_header(&mut self, key: String, value: String) {
         self.config.headers.insert(key, value);
     }
 
-    /// 获取订阅内容
+    /// Fetch subscription content
     pub async fn fetch(&self, url: &str) -> Result<FetchResult> {
         self.fetch_conditional(url, None).await
     }
 
-    /// 条件获取（RIL-010 条件缓存）：携带上次成功响应的验证器，
-    /// 服务端命中 304 时返回 `not_modified = true`（空体），调用方复用
-    /// 缓存。`fetch` 即本方法的无条件形态。
+    /// Conditional fetch (RIL-010 conditional caching): carries the validators from
+    /// the last successful response; when the server hits with 304 it returns
+    /// `not_modified = true` (empty body) and the caller reuses the cache. `fetch` is
+    /// the unconditional form of this method.
     pub async fn fetch_conditional(
         &self,
         url: &str,
         conditions: Option<&ConditionalGet>,
     ) -> Result<FetchResult> {
-        // 日志/错误面一律脱敏（RIL-010 凭证边界：原文只走传输面）
+        // the log/error face is always redacted (RIL-010 credential boundary: the raw
+        // value only travels on the transport face)
         let redacted = redact_url(url);
         debug!(
             target: "rillane::subscription::fetcher",
             url = %redacted,
-            "开始获取订阅内容"
+            "starting subscription fetch"
         );
 
         let mut last_error = None;
@@ -264,18 +276,19 @@ impl SubscriptionFetcher {
                         attempt = attempt,
                         status = result.status_code,
                         size = result.content.len(),
-                        "订阅内容获取成功"
+                        "subscription content fetched successfully"
                     );
                     return Ok(result);
                 }
                 Err(err) => {
-                    // 终态错误：重试不会改变结果，立即返回（不空耗重试/间隔）。
+                    // terminal error: retrying cannot change the outcome, return
+                    // immediately (no wasted retries/intervals)
                     if let Some(ferr) = err.downcast_ref::<FetcherError>() {
                         warn!(
                             target: "rillane::subscription::fetcher",
                             url = %redacted,
                             error = %ferr,
-                            "订阅内容终态错误，不重试"
+                            "terminal subscription error, not retrying"
                         );
                         return Err(err);
                     }
@@ -284,13 +297,13 @@ impl SubscriptionFetcher {
                         url = %redacted,
                         attempt = attempt,
                         error = %err,
-                        "获取失败，将重试"
+                        "fetch failed, will retry"
                     );
 
                     last_error = Some(err);
 
-                    // 不是最后一次尝试：按 2^n 指数退避等待（RIL-010），
-                    // 封顶 max_backoff
+                    // not the last attempt: wait with 2^n exponential backoff
+                    // (RIL-010), capped at max_backoff
                     if attempt < self.config.max_retries {
                         let shift = (attempt - 1).min(16);
                         let backoff = self
@@ -304,10 +317,10 @@ impl SubscriptionFetcher {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| anyhow!("所有重试均失败")))
+        Err(last_error.unwrap_or_else(|| anyhow!("all retries failed")))
     }
 
-    /// 单次获取尝试
+    /// Single fetch attempt
     async fn fetch_attempt(
         &self,
         url: &str,
@@ -315,17 +328,17 @@ impl SubscriptionFetcher {
     ) -> Result<FetchResult> {
         let mut request = self.client.get(url);
 
-        // 设置请求头
+        // set request headers
         for (key, value) in &self.config.headers {
             request = request.header(key, value);
         }
 
-        // 设置用户代理
+        // set the user agent
         if let Some(user_agent) = &self.config.user_agent {
             request = request.header(header::USER_AGENT, user_agent);
         }
 
-        // 条件缓存验证器（RIL-010）：命中时服务端回 304
+        // conditional cache validators (RIL-010): a hit makes the server reply 304
         if let Some(cond) = conditions {
             if let Some(etag) = &cond.etag {
                 request = request.header(header::IF_NONE_MATCH, etag);
@@ -335,9 +348,11 @@ impl SubscriptionFetcher {
             }
         }
 
-        // 发送请求（错误文案脱敏——凭证只走传输面）。reqwest 自身的错误
-        // 链里嵌原始 URL（含凭证），不得整链透传：取最深一层原因（仅
-        // "connection refused" 之类传输诊断，无 URL）重写文案。
+        // send the request (error text redacted — credentials only travel on the
+        // transport face). reqwest's own error chain embeds the raw URL (with
+        // credentials) and must not be passed through whole: take the deepest cause
+        // (only transport diagnostics like "connection refused", no URL) and rewrite
+        // the message.
         let mut response = match request.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -347,20 +362,23 @@ impl SubscriptionFetcher {
                         cur = Some(next);
                     }
                     cur.map(|c| c.to_string())
-                        .unwrap_or_else(|| "请求发送失败".to_string())
+                        .unwrap_or_else(|| "failed to send request".to_string())
                 };
-                return Err(anyhow!("发送请求到 {} 失败: {cause}", redact_url(url)));
+                return Err(anyhow!(
+                    "failed to send request to {}: {cause}",
+                    redact_url(url)
+                ));
             }
         };
 
         let status_code = response.status().as_u16();
 
-        // 处理 304 Not Modified
+        // handle 304 Not Modified
         if status_code == 304 {
             debug!(
                 target: "rillane::subscription::fetcher",
                 url = %redact_url(url),
-                "内容未修改"
+                "content not modified"
             );
             return Ok(FetchResult {
                 content: String::new(),
@@ -386,22 +404,24 @@ impl SubscriptionFetcher {
             });
         }
 
-        // 检查响应状态。4xx（客户端错误）中 404/403 等属终态——重试不改变
-        // 结果，包装成 FetcherError 让 fetch() 短路；408（Request Timeout）
-        // 与 429（Too Many Requests）语义可重试（429 带 Retry-After 背压、
-        // 408 瞬时超时），与 5xx 一样保持瞬时 anyhow（可重试）。
+        // check the response status. Among 4xx (client errors), 404/403 etc. are
+        // terminal — retrying does not change the outcome, so wrap them in
+        // FetcherError to let fetch() short-circuit; 408 (Request Timeout) and
+        // 429 (Too Many Requests) are retryable in semantics (429 carries Retry-After
+        // backpressure, 408 is a transient timeout) and stay transient anyhow
+        // (retryable) like 5xx.
         if !response.status().is_success() {
             if (400..500).contains(&status_code) && !matches!(status_code, 408 | 429) {
                 return Err(FetcherError::HttpStatus(status_code).into());
             }
             return Err(anyhow!(
-                "HTTP请求失败: {} {}",
+                "HTTP request failed: {} {}",
                 status_code,
                 response.status().canonical_reason().unwrap_or("Unknown")
             ));
         }
 
-        // 在消费 response 前提取响应头
+        // extract response headers before consuming the response
         let etag = response
             .headers()
             .get(header::ETAG)
@@ -422,10 +442,12 @@ impl SubscriptionFetcher {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
-        // 读取内容（有界）：订阅端点为第三方不可信面，无界 text() 读取是内存
-        // DoS 面。先查 Content-Length 快速拒绝，再流式累积并设硬上限，防
-        // 分块/谎报长度。上限可配（RIL-010）：订阅默认 50MiB，provider 载荷
-        // 按策略收紧。
+        // bounded read: subscription endpoints are an untrusted third-party face, and
+        // an unbounded text() read is a memory DoS surface. Check Content-Length for a
+        // fast reject first, then accumulate in streaming with a hard cap, guarding
+        // against chunked bodies / lied-about lengths. The cap is configurable
+        // (RIL-010): subscriptions default to 50MiB, provider payloads tighten it per
+        // policy.
         let max_bytes: u64 = self.config.max_bytes;
         if let Some(len) = response.content_length() {
             if len > max_bytes {
@@ -435,7 +457,10 @@ impl SubscriptionFetcher {
         let mut body =
             Vec::with_capacity(response.content_length().unwrap_or(0).min(max_bytes) as usize);
         loop {
-            let chunk = response.chunk().await.context("读取响应内容失败")?;
+            let chunk = response
+                .chunk()
+                .await
+                .context("failed to read response body")?;
             let Some(chunk) = chunk else { break };
             if body.len() + chunk.len() > max_bytes as usize {
                 return Err(FetcherError::ChunkOverLimit(max_bytes).into());
@@ -447,7 +472,8 @@ impl SubscriptionFetcher {
             Err(_) => return Err(FetcherError::NotUtf8.into()),
         };
 
-        // 摘要只证明内容一致（重试/缓存间身份），不证明来源可信（RIL-010）
+        // the digest only proves content identity (across retries/cache), not that the
+        // source is trusted (RIL-010)
         let content_digest = rillane_config::SourceSnapshot::hash_content(content.as_bytes());
 
         Ok(FetchResult {
@@ -462,7 +488,7 @@ impl SubscriptionFetcher {
         })
     }
 
-    /// 提取响应头
+    /// Extract response headers
     fn extract_headers(&self, response: &Response) -> HashMap<String, String> {
         let mut headers = HashMap::new();
 
@@ -475,49 +501,52 @@ impl SubscriptionFetcher {
         headers
     }
 
-    /// 验证响应内容
+    /// Validate the response content
     pub fn validate_content(&self, content: &str, url: &str) -> Result<()> {
         if content.is_empty() {
-            return Err(anyhow!("订阅内容为空"));
+            return Err(anyhow!("subscription content is empty"));
         }
 
-        // 检查内容长度
+        // check content length
         if content.len() > 50 * 1024 * 1024 {
             // 50MB
-            return Err(anyhow!("订阅内容过大: {} 字节", content.len()));
+            return Err(anyhow!(
+                "subscription content too large: {} bytes",
+                content.len()
+            ));
         }
 
-        // 基本的格式验证
+        // basic format validation
         let trimmed = content.trim();
         if trimmed.is_empty() {
-            return Err(anyhow!("订阅内容只包含空白字符"));
+            return Err(anyhow!("subscription content contains only whitespace"));
         }
 
-        // 检查是否是预期的格式
+        // check whether it looks like an expected format
         let first_char = trimmed.chars().next().unwrap_or('\0');
         if !self.is_valid_content_start(first_char) {
             warn!(
                 target: "rillane::subscription::fetcher",
                 url = %url,
                 first_char = %first_char,
-                "订阅内容格式可能异常"
+                "subscription content format may be abnormal"
             );
         }
 
         Ok(())
     }
 
-    /// 检查内容开始字符是否有效
+    /// Check whether the content's starting character is valid
     fn is_valid_content_start(&self, c: char) -> bool {
         matches!(c,
             '{' | '[' | '<' | // JSON, YAML, XML
-            'A'..='Z' | 'a'..='z' // 字母开头（可能是纯文本）
+            'A'..='Z' | 'a'..='z' // letter start (possibly plain text)
         )
     }
 
-    /// 尝试解码 Base64 内容
+    /// Try to decode Base64 content
     pub fn try_decode_base64(&self, content: &str) -> Result<String> {
-        // 检查是否是 Base64 格式
+        // check whether it is Base64-shaped
         if !self.looks_like_base64(content) {
             return Ok(content.to_string());
         }
@@ -529,14 +558,14 @@ impl SubscriptionFetcher {
                         target: "rillane::subscription::fetcher",
                         original_len = content.len(),
                         decoded_len = decoded_string.len(),
-                        "成功解码 Base64 内容"
+                        "decoded Base64 content successfully"
                     );
                     Ok(decoded_string)
                 }
                 Err(_) => {
                     warn!(
                         target: "rillane::subscription::fetcher",
-                        "Base64 解码成功但不是有效的 UTF-8"
+                        "Base64 decoded successfully but is not valid UTF-8"
                     );
                     Ok(content.to_string())
                 }
@@ -544,21 +573,21 @@ impl SubscriptionFetcher {
             Err(_) => {
                 debug!(
                     target: "rillane::subscription::fetcher",
-                    "内容不是有效的 Base64"
+                    "content is not valid Base64"
                 );
                 Ok(content.to_string())
             }
         }
     }
 
-    /// 检查内容是否看起来像 Base64
+    /// Check whether the content looks like Base64
     fn looks_like_base64(&self, content: &str) -> bool {
         let trimmed = content.trim();
 
-        // 空行分割检查
+        // blank-line split check
         let lines: Vec<&str> = trimmed.lines().collect();
 
-        // 单行且较长，可能是 Base64
+        // single line and long — possibly Base64
         if lines.len() == 1 {
             let t = trimmed;
             return t.len() >= 8
@@ -568,7 +597,7 @@ impl SubscriptionFetcher {
                 });
         }
 
-        // 多行，每行都是 Base64（V2Ray 订阅格式）
+        // multiple lines, every line Base64 (V2Ray subscription format)
         if lines.len() > 1 {
             let base64_lines = lines
                 .iter()
@@ -594,20 +623,20 @@ impl SubscriptionFetcher {
                 })
                 .count();
 
-            return base64_lines > lines.len() / 2; // 超过一半的行看起来像 Base64
+            return base64_lines > lines.len() / 2; // more than half the lines look like Base64
         }
 
         false
     }
 
-    /// 清理和标准化内容
+    /// Clean up and normalize content
     pub fn normalize_content(&self, content: &str) -> String {
         let mut lines = Vec::new();
 
         for line in content.lines() {
             let line = line.trim();
 
-            // 跳过空行和注释行
+            // skip empty and comment lines
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -618,7 +647,7 @@ impl SubscriptionFetcher {
         lines.join("\n")
     }
 
-    /// 获取配置
+    /// Fetcher configuration
     pub fn config(&self) -> &FetcherConfig {
         &self.config
     }
@@ -634,16 +663,17 @@ impl Default for SubscriptionFetcher {
 mod tests {
     use super::*;
 
-    /// RIL-010 凭证边界回归：日志/错误面的 URL 脱敏——userinfo 剥离、
-    /// 凭证类查询值打码、非凭证查询保留、主机路径不变。
+    /// RIL-010 credential boundary regression: URL redaction on the log/error face —
+    /// userinfo stripped, credential-like query values masked, non-credential queries
+    /// preserved, host and path unchanged.
     #[test]
     fn redact_url_masks_credentials() {
-        // userinfo 口令剥离
+        // userinfo password stripped
         assert_eq!(
             redact_url("https://user:hunter2@example.com/sub"),
             "https://example.com/sub"
         );
-        // 凭证类查询值打码（大小写不敏感），非凭证键保留
+        // credential-like query values masked (case-insensitive), non-credential keys kept
         assert_eq!(
             redact_url("http://example.com/sub?token=abc123&flag=1"),
             "http://example.com/sub?token=***&flag=1"
@@ -652,12 +682,12 @@ mod tests {
             redact_url("http://example.com/sub?API_KEY=zzz&x=y"),
             "http://example.com/sub?API_KEY=***&x=y"
         );
-        // 端口与路径保留
+        // port and path preserved
         assert_eq!(
             redact_url("http://example.com:8443/a/b?secret=top"),
             "http://example.com:8443/a/b?secret=***"
         );
-        // 无查询：原样（host 面）
+        // no query: unchanged (host face)
         assert_eq!(
             redact_url("https://example.com/sub"),
             "https://example.com/sub"
@@ -668,18 +698,18 @@ mod tests {
     fn test_base64_detection() {
         let fetcher = SubscriptionFetcher::new();
 
-        // 普通 Base64
+        // plain Base64
         let base64_content = "SGVsbG8gV29ybGQ="; // "Hello World"
         assert!(fetcher.looks_like_base64(base64_content));
 
-        // V2Ray 订阅格式
+        // V2Ray subscription format
         let v2ray_content = r#"
 vmess://eyJ2IjogIjIiLCAicHMiOiAi6L+Z5Liq6L295Lu95py66L2m77yM5riF5r2t5L2c5Li677yB6Zif5Lqy5paH5pys5paH5Lu2"
 trojan://password@server.com:443#test
         "#;
         assert!(fetcher.looks_like_base64(v2ray_content));
 
-        // JSON 格式
+        // JSON format
         let json_content = r#"
 {
     "proxies": [
@@ -697,21 +727,21 @@ trojan://password@server.com:443#test
     fn test_content_validation() {
         let fetcher = SubscriptionFetcher::new();
 
-        // 有效内容
+        // valid content
         let valid_content = "{\"proxies\": []}";
         assert!(fetcher
             .validate_content(valid_content, "http://example.com")
             .is_ok());
 
-        // 空内容
+        // empty content
         assert!(fetcher.validate_content("", "http://example.com").is_err());
 
-        // 空白内容
+        // whitespace-only content
         assert!(fetcher
             .validate_content("   \n\t   ", "http://example.com")
             .is_err());
 
-        // 过大内容（模拟）
+        // oversized content (simulated)
         let large_content = "x".repeat(50 * 1024 * 1024 + 1);
         assert!(fetcher
             .validate_content(&large_content, "http://example.com")
@@ -754,7 +784,8 @@ trojan://password@server.com:443#test
         assert!(!fetcher.is_valid_content_start('@'));
     }
 
-    /// 有界读取回归：Content-Length 超过 50MiB 上限即快速拒绝（不读体）。
+    /// Bounded-read regression: a Content-Length over the 50MiB cap is fast-rejected
+    /// (body never read).
     #[tokio::test]
     async fn fetch_rejects_oversized_content_length() {
         use tokio::io::AsyncWriteExt as _;
@@ -764,8 +795,9 @@ trojan://password@server.com:443#test
         tokio::spawn(async move {
             if let Ok((mut s, _)) = listener.accept().await {
                 use tokio::io::AsyncReadExt as _;
-                // 先读请求头（读到空行），再回响应：hyper 在发送请求头期间
-                // 收到响应字节会报 "unexpected message"，须按真实服务器顺序。
+                // read the request headers first (up to the blank line), then reply:
+                // hyper reports "unexpected message" if response bytes arrive while it
+                // is still sending request headers; follow real server ordering.
                 let mut buf = [0u8; 1024];
                 let mut seen = Vec::new();
                 loop {
@@ -780,13 +812,15 @@ trojan://password@server.com:443#test
                 }
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {big}\r\n\r\n");
                 let _ = s.write_all(resp.as_bytes()).await;
-                // 保持连接短暂存活，让客户端读完头并命中 content-length 检查
+                // keep the connection alive briefly so the client finishes reading the
+                // headers and hits the content-length check
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         });
 
-        // max_retries=3：终态错误应即时返回，不因 fetch() 重试把单发假服务
-        // 耗尽而掩盖成 Connection refused（曾对终态错误也重试 max_retries 次）。
+        // max_retries=3: a terminal error must return immediately, not get masked as
+        // Connection refused after the one-shot fake server is exhausted by fetch()
+        // retries (terminal errors used to be retried max_retries times too).
         let fetcher = SubscriptionFetcher::with_config(FetcherConfig {
             max_retries: 3,
             ..Default::default()
@@ -797,21 +831,23 @@ trojan://password@server.com:443#test
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("订阅内容过大"),
-            "应命中 Content-Length 上限快速拒绝，得到: {msg}"
+            msg.contains("subscription content too large"),
+            "should hit the Content-Length cap fast reject, got: {msg}"
         );
 
-        // 终态错误应带 FetcherError 标记（fetch 靠它判不重试）。
+        // the terminal error must carry the FetcherError marker (fetch uses it to
+        // decide not to retry).
         assert!(
             err.downcast_ref::<FetcherError>().is_some(),
-            "内容过大应为 FetcherError 终态错误"
+            "oversized content should be a terminal FetcherError"
         );
     }
 
-    /// P3 深审回归（2026-11-03）：非 2xx 状态分类。
-    /// 4xx（404）应包装成 FetcherError::HttpStatus（终态，fetch 不重试）；
-    /// 408/429 语义可重试（背压/瞬时超时）应保持瞬时 anyhow（可重试）；
-    /// 5xx（500）保持瞬时 anyhow（可重试）。
+    /// P3 deep-review regression (2026-11-03): non-2xx status classification.
+    /// 4xx (404) must be wrapped as FetcherError::HttpStatus (terminal, fetch does
+    /// not retry); 408/429 are retryable in semantics (backpressure / transient
+    /// timeout) and must stay transient anyhow (retryable); 5xx (500) stays transient
+    /// anyhow (retryable).
     #[tokio::test]
     async fn fetch_classifies_4xx_terminal_5xx_transient() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -821,7 +857,8 @@ trojan://password@server.com:443#test
             let addr = listener.local_addr().unwrap();
             let status = status.to_string();
             tokio::spawn(async move {
-                // 服务持续接受 max_retries 次（4xx 终态只到一次；可重试态到上限）。
+                // keep serving up to max_retries times (4xx terminal serves once;
+                // retryable statuses serve to the cap).
                 for _ in 0..4 {
                     if let Ok((mut s, _)) = listener.accept().await {
                         requests.fetch_add(1, Ordering::SeqCst);
@@ -847,7 +884,7 @@ trojan://password@server.com:443#test
 
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // 4xx → 终态 FetcherError::HttpStatus
+        // 4xx → terminal FetcherError::HttpStatus
         let reqs = Box::leak(Box::new(AtomicUsize::new(0)));
         let fetcher = SubscriptionFetcher::with_config(FetcherConfig {
             max_retries: 3,
@@ -858,11 +895,15 @@ trojan://password@server.com:443#test
         let err = fetcher.fetch(&url).await.unwrap_err();
         match err.downcast_ref::<FetcherError>() {
             Some(FetcherError::HttpStatus(code)) => assert_eq!(*code, 404),
-            other => panic!("404 应为 HttpStatus 终态，得到: {other:?}"),
+            other => panic!("404 should be terminal HttpStatus, got: {other:?}"),
         }
-        assert_eq!(reqs.load(Ordering::SeqCst), 1, "404 终态不应重试");
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            1,
+            "terminal 404 must not retry"
+        );
 
-        // 408/429 → 瞬时 anyhow（非 FetcherError），重试至上限。
+        // 408/429 → transient anyhow (not FetcherError), retried to the cap.
         for (status, label) in [
             ("408 Request Timeout", "408"),
             ("429 Too Many Requests", "429"),
@@ -877,16 +918,16 @@ trojan://password@server.com:443#test
             let err = fetcher.fetch(&url).await.unwrap_err();
             assert!(
                 err.downcast_ref::<FetcherError>().is_none(),
-                "{label} 应为瞬时错误（可重试），不应是 FetcherError"
+                "{label} should be transient (retryable), not a FetcherError"
             );
             assert_eq!(
                 reqs.load(Ordering::SeqCst),
                 3,
-                "{label} 应重试 max_retries 次"
+                "{label} should retry max_retries times"
             );
         }
 
-        // 5xx → 瞬时 anyhow（非 FetcherError）
+        // 5xx → transient anyhow (not FetcherError)
         let reqs = Box::leak(Box::new(AtomicUsize::new(0)));
         let fetcher = SubscriptionFetcher::with_config(FetcherConfig {
             max_retries: 3,
@@ -897,19 +938,24 @@ trojan://password@server.com:443#test
         let err = fetcher.fetch(&url).await.unwrap_err();
         assert!(
             err.downcast_ref::<FetcherError>().is_none(),
-            "5xx 应为瞬时错误（可重试），不应是 FetcherError"
+            "5xx should be transient (retryable), not a FetcherError"
         );
-        assert_eq!(reqs.load(Ordering::SeqCst), 3, "5xx 应重试 max_retries 次");
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            3,
+            "5xx should retry max_retries times"
+        );
     }
 
-    /// P3 深审回归（2026-11-03）：chunked 分块超限与非 UTF-8 两终态分支
-    /// 亦应带 FetcherError 标记（此前仅 Content-Length 超限被回归）。
+    /// P3 deep-review regression (2026-11-03): the two terminal branches of chunked
+    /// over-limit and non-UTF-8 must also carry the FetcherError marker (previously
+    /// only the Content-Length over-limit branch was regression-covered).
     #[tokio::test]
     async fn fetch_terminal_chunk_overlimit_and_not_utf8() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        // chunked=true → Transfer-Encoding: chunked（触发 ChunkOverLimit 分支）；
-        // chunked=false → Content-Length（非 UTF-8 分支）。
+        // chunked=true → Transfer-Encoding: chunked (triggers the ChunkOverLimit
+        // branch); chunked=false → Content-Length (the non-UTF-8 branch).
         async fn serve_body(body: &[u8], chunked: bool) -> String {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -929,7 +975,8 @@ trojan://password@server.com:443#test
                         }
                     }
                     if chunked {
-                        // 单大块（超过 50MiB）→ 流式读体触发 ChunkOverLimit。
+                        // one huge chunk (over 50MiB) → streaming body read triggers
+                        // ChunkOverLimit.
                         let resp =
                             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string();
                         let _ = s.write_all(resp.as_bytes()).await;
@@ -955,22 +1002,22 @@ trojan://password@server.com:443#test
             ..Default::default()
         });
 
-        // 分块超限：体超 50MiB → ChunkOverLimit（终态）。
+        // chunk over-limit: body over 50MiB → ChunkOverLimit (terminal).
         let big = vec![0u8; 50 * 1024 * 1024 + 1];
         let url = serve_body(&big, true).await;
         let err = fetcher.fetch(&url).await.unwrap_err();
         match err.downcast_ref::<FetcherError>() {
             Some(FetcherError::ChunkOverLimit(_)) => {}
-            other => panic!("超限体应为 ChunkOverLimit 终态，得到: {other:?}"),
+            other => panic!("an over-limit body should be terminal ChunkOverLimit, got: {other:?}"),
         }
 
-        // 非 UTF-8：合法小体含非法字节 → NotUtf8（终态）。
+        // non-UTF-8: a legal small body with illegal bytes → NotUtf8 (terminal).
         let bad = vec![0xFF, 0xFE, 0x00];
         let url = serve_body(&bad, false).await;
         let err = fetcher.fetch(&url).await.unwrap_err();
         match err.downcast_ref::<FetcherError>() {
             Some(FetcherError::NotUtf8) => {}
-            other => panic!("非 UTF-8 体应为 NotUtf8 终态，得到: {other:?}"),
+            other => panic!("a non-UTF-8 body should be terminal NotUtf8, got: {other:?}"),
         }
     }
 }

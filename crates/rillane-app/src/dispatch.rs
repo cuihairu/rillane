@@ -1,8 +1,10 @@
-//! MCP 工具分派适配（RIL-067）：**纯函数**——把已校验的 tools/call
-//! 参数构造成闭合操作集的一个操作（RIL-065），把边界答复投影成
-//! MCP 工具答复形（RIL-066）。分派适配器不做任何决策：工具目录是
-//! 唯一入口（未知名拒绝）、schema 校验先行（非法参数不上线）、授权
-//! 在服务端装配层（RIL-068 注入）。
+//! MCP tool dispatch adapter (RIL-067): **pure functions** — build a
+//! validated tools/call argument set into one operation of the closed
+//! operation set (RIL-065), and project boundary replies into the MCP tool
+//! reply shape (RIL-066). The dispatch adapter makes no decisions: the tool
+//! catalog is the only entry (unknown names rejected), schema validation
+//! comes first (invalid arguments never hit the wire), and authorization
+//! lives in the server assembly layer (injected per RIL-068).
 
 use crate::mcp::JsonRpcError;
 use crate::ops::{AppOperation, FlowEventsParams, FlowListFilter, OriginFilter, StateFilter};
@@ -10,11 +12,13 @@ use crate::reply::AppReply;
 use crate::tools::{self, ToolContract};
 use serde_json::{json, Value};
 
-/// tools/call 参数 → 闭合操作。返回工具契约（调用方需要 outputSchema
-/// 等元数据决定答复投影）。
-/// 校验顺序：未知名 → `mcp.tool.unknown`；schema 违例（未知字段/超限
-/// /类型错）→ `mcp.input.*`；构造失败（不应发生——schema 已挡）→
-/// `mcp.input.invalid`。全部 -32602。
+/// tools/call arguments → closed operation. Returns the tool contract (the
+/// caller needs outputSchema and other metadata to decide the reply
+/// projection).
+/// Validation order: unknown name → `mcp.tool.unknown`; schema violations
+/// (unknown fields / over-limit / type errors) → `mcp.input.*`; construction
+/// failure (should not happen — the schema already blocked it) →
+/// `mcp.input.invalid`. All -32602.
 pub fn build_operation(
     name: &str,
     arguments: Option<&Value>,
@@ -29,8 +33,9 @@ pub fn build_operation(
     Ok((op, tool))
 }
 
-/// schema 已通过的参数 → 操作（提取失败按内部一致性问题处理，仍以
-/// -32602 应答——构造函数永不 panic）
+/// Schema-validated arguments → operation (extraction failure is treated
+/// as an internal consistency issue and still answered -32602 — the
+/// constructor never panics)
 fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcError> {
     let get_str = |key: &str| args.get(key).and_then(Value::as_str).map(String::from);
     let get_u64 = |key: &str| args.get(key).and_then(Value::as_u64);
@@ -166,8 +171,11 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
         "apply_config_change" => {
             let proposal_id = get_str("proposal_id").ok_or_else(|| invalid("proposal_id"))?;
             let approval_id = get_str("approval_id").ok_or_else(|| invalid("approval_id"))?;
-            // 幂等键缺省确定性派生：同参重试领同一回执（重放语义），
-            // 换显式键重复执行同一提案会撞已核销凭证（服务端稳定码）
+            // Idempotency key defaults to deterministic derivation: retrying
+            // with the same arguments gets the same receipt (replay
+            // semantics); repeating the same proposal with a different
+            // explicit key hits the already-redeemed approval (server stable
+            // code)
             let idempotency_key = get_str("idempotency_key")
                 .unwrap_or_else(|| format!("mcp-{}-{}", proposal_id, approval_id));
             Ok(AppOperation::ConfigApply {
@@ -186,8 +194,10 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
                     approval_id,
                     drain_deadline_ms: get_u64("drain_deadline_ms"),
                 }),
-                // 只给一半凭证即拒——半凭证不是授权面（两阶段以
-                // 「都缺席 = 准备 / 都在场 = 执行」为界，无中间态）
+                // reject half credentials outright — half credentials are not
+                // an authorization surface (the two phases split as
+                // "both absent = prepare / both present = execute", with no
+                // intermediate state)
                 (Some(_), None) | (None, Some(_)) => Err(invalid("proposal_id/approval_id")),
                 (None, None) => Ok(AppOperation::ConfigRollbackPrepare { target_key }),
             }
@@ -200,7 +210,8 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
     }
 }
 
-/// scope 标签提取（schema 已挡非串/超长——此处只取形；缺省 None）。
+/// scope label extraction (the schema already blocks non-strings/over-length
+/// — only the shape is taken here; defaults to None).
 fn get_scope(args: &Value) -> Option<Vec<String>> {
     args.get("scope")?.as_array().map(|items| {
         items
@@ -211,9 +222,12 @@ fn get_scope(args: &Value) -> Option<Vec<String>> {
     })
 }
 
-/// scope 缺省派生：patch 顶层段即提案范围（排序去重——同输入同输出；
-/// 模型不必转述范围，转述错了反而误导操作员审阅）。空补丁 → 空范围
-/// → 提案店拒绝（proposal.scope.empty 稳定码——空补丁本就无可登记）。
+/// scope default derivation: the patch's top-level sections are the proposal
+/// scope (sorted and deduplicated — same input, same output; the model need
+/// not restate the scope, and a wrong restatement would mislead the operator
+/// reviewing it). Empty patch → empty scope → rejected by the proposal store
+/// (proposal.scope.empty stable code — an empty patch has nothing to
+/// register anyway).
 fn derive_scope_from_patch(patch: &Value) -> Vec<String> {
     let mut keys: Vec<String> = patch
         .as_object()
@@ -224,24 +238,28 @@ fn derive_scope_from_patch(patch: &Value) -> Vec<String> {
     keys
 }
 
-/// 构造期拒绝（AppError）→ -32602（schema 已挡住常规违例——此臂是
-/// 一致性兜底，码仍稳定）
+/// Construction-time rejection (AppError) → -32602 (the schema already
+/// blocks the routine violations — this arm is a consistency fallback; the
+/// code stays stable)
 fn invalid_params_from_app_error(e: &crate::reply::AppError) -> JsonRpcError {
     JsonRpcError::invalid_params(format!("{}: {}", e.code, e.context))
         .with_code_data("mcp.input.invalid", json!({"code": e.code}))
 }
 
-/// 边界答复 → MCP 工具答复形：JSON 信封走 structuredContent（含显式
-/// 缺席 found:false——缺席是正常答复），纯文本正文（SVG 导出面）走
-/// 纯 content；执行失败走 isError:true 带内稳定码。出口统一过
-/// [`crate::tools::cap_result`] 字节闸（RIL-069 响应限长）。
+/// Boundary reply → MCP tool reply shape: JSON envelopes go through
+/// structuredContent (including explicit absence found:false — absence is a
+/// normal reply), plain-text bodies (SVG export surface) go through plain
+/// content; execution failures go through isError:true with an in-band
+/// stable code. Exits uniformly pass the [`crate::tools::cap_result`] byte
+/// gate (RIL-069 response cap).
 pub fn call_result(reply: &AppReply) -> Value {
     let result = if let Some(text) = &reply.text {
         crate::tools::result_from_text(text)
     } else {
         match reply.json() {
             Some(envelope) => crate::tools::result_from_envelope(envelope),
-            // 2xx 且既非 JSON 又非文本不可能出现——防御臂按空信封处理
+            // 2xx that is neither JSON nor text cannot occur — the defensive
+            // arm treats it as an empty envelope
             None => crate::tools::result_from_envelope(&json!({"schema_version": 1})),
         }
     };
@@ -287,7 +305,8 @@ mod tests {
             other => panic!("expected flow_list, got {other:?}"),
         }
 
-        // 缺省参数补齐（offset 0 / limit 20——schema 允许缺省）
+        // default parameters filled in (offset 0 / limit 20 — the schema
+        // allows defaults)
         let (op, _) = build_operation("flow_list", Some(&json!({}))).expect("op");
         match op {
             AppOperation::FlowList(filter) => {
@@ -343,7 +362,8 @@ mod tests {
             other => panic!("expected explain, got {other:?}"),
         }
 
-        // generation 缺省 = unpinned（与 CLI 同口径——不冒充具体代际）
+        // generation default = unpinned (same rule as the CLI — does not
+        // impersonate a concrete generation)
         let (op, _) = build_operation(
             "explain",
             Some(&json!({"host": "h", "port": 1, "proto": "udp"})),
@@ -376,7 +396,8 @@ mod tests {
 
     #[test]
     fn reply_shapes_project_to_tool_results() {
-        // JSON 信封 → structuredContent（found:false 缺席是正常答复）
+        // JSON envelope → structuredContent (found:false absence is a normal
+        // reply)
         let reply = AppReply {
             status: 200,
             schema_version: Some(1),
@@ -391,7 +412,7 @@ mod tests {
             "query.flow.unknown"
         );
 
-        // 文本正文（SVG）→ 纯 content、无 structuredContent
+        // text body (SVG) → plain content, no structuredContent
         let reply = AppReply {
             status: 200,
             schema_version: None,
@@ -402,15 +423,17 @@ mod tests {
         assert_eq!(out["content"][0]["text"], "<svg/>");
         assert!(out.get("structuredContent").is_none());
 
-        // 执行失败 → isError:true（由 result_from_error 承担——此处
-        // 只钉 call_result 不把错误当答复）
+        // execution failure → isError:true (handled by result_from_error —
+        // here we only pin that call_result does not treat errors as replies)
         assert_eq!(call_result(&reply)["resultType"], "complete");
     }
 
     #[test]
     fn oversized_boundary_replies_come_back_capped() {
-        // RIL-069 响应限长：边界答复投影统一过字节闸——超限信封以
-        // mcp.result.oversize 带内作答，不把无界载荷写给模型
+        // RIL-069 response cap: boundary reply projections uniformly pass the
+        // byte gate — over-limit envelopes answer in-band with
+        // mcp.result.oversize instead of writing an unbounded payload to the
+        // model
         let big = "x".repeat(crate::mcp::MAX_RESULT_BYTES + 1024);
         let reply = AppReply {
             status: 200,
@@ -426,9 +449,11 @@ mod tests {
         );
     }
 
-    /// RIL-080：配置工具 → 边界操作映射——预检 scope 直取；提案
-    /// scope 缺省派生自 patch 顶层段（排序去重）、ttl 缺省、owner
-    /// 结构性固定（请求体 owner 恒适配器标签——模型面无此字段）。
+    /// RIL-080: config tool → boundary operation mapping — preview scope
+    /// taken directly; proposal scope defaults derived from the patch's
+    /// top-level sections (sorted, deduplicated), ttl defaulted, owner
+    /// structurally fixed (the request body's owner is always the adapter
+    /// label — the model surface has no such field).
     #[test]
     fn config_tools_map_to_preview_and_propose_operations() {
         let (op, tool) = build_operation(
@@ -459,9 +484,9 @@ mod tests {
                 assert_eq!(
                     scope,
                     vec!["routing".to_string(), "telemetry".to_string()],
-                    "scope 缺省 = patch 顶层段（排序）"
+                    "scope default = patch top-level sections (sorted)"
                 );
-                assert_eq!(ttl_ms, crate::ops::MCP_PROPOSE_TTL_MS, "ttl 缺省");
+                assert_eq!(ttl_ms, crate::ops::MCP_PROPOSE_TTL_MS, "ttl default");
                 let req = AppOperation::ConfigPropose {
                     patch,
                     scope,
@@ -477,8 +502,9 @@ mod tests {
             other => panic!("expected config propose, got {other:?}"),
         }
 
-        // 空补丁 → 空范围（提案店将以 proposal.scope.empty 稳定码拒——
-        // 派生不造范围）；显式 scope 覆盖派生
+        // empty patch → empty scope (the proposal store will reject with the
+        // proposal.scope.empty stable code — derivation invents no scope);
+        // explicit scope overrides the derivation
         let (op, _) =
             build_operation("preview_config_change", Some(&json!({"patch": {}}))).expect("op");
         match op {
@@ -498,12 +524,15 @@ mod tests {
         }
     }
 
-    /// RIL-081：应用/回滚/审计工具映射——幂等键缺省确定性派生（同参
-    /// 重试领同一回执）；回滚两阶段（都缺席=准备 / 都在场=执行 / 半
-    /// 凭证即拒）；审计是只读单端点。
+    /// RIL-081: apply/rollback/audit tool mapping — idempotency key defaults
+    /// to deterministic derivation (retrying with the same arguments gets
+    /// the same receipt); rollback is two-phase (both absent = prepare /
+    /// both present = execute / half credentials rejected); audit is a
+    /// read-only single endpoint.
     #[test]
     fn apply_rollback_audit_tools_map_and_derive_keys() {
-        // 应用：缺省键 = mcp-{proposal_id}-{approval_id}；显式键覆盖
+        // apply: default key = mcp-{proposal_id}-{approval_id}; explicit key
+        // overrides
         let (op, _) = build_operation(
             "apply_config_change",
             Some(&json!({"proposal_id": "p1", "approval_id": "a1"})),
@@ -545,15 +574,16 @@ mod tests {
             other => panic!("expected config apply, got {other:?}"),
         }
 
-        // 回滚准备（无凭证参数）
+        // rollback prepare (no approval arguments)
         let (op, _) =
             build_operation("rollback_config", Some(&json!({"target_key": "k-1"}))).expect("op");
         match op {
             AppOperation::ConfigRollbackPrepare { target_key } => assert_eq!(target_key, "k-1"),
             other => panic!("expected rollback prepare, got {other:?}"),
         }
-        // 回滚执行（双凭证在场）：回滚专用键前缀 mcp-rb-（不与正向
-        // apply 键空间相撞）；drain 缺省不入体
+        // rollback execute (both approvals present): rollback-specific key
+        // prefix mcp-rb- (does not collide with the forward apply key
+        // space); drain defaults to being omitted from the body
         let (op, _) = build_operation(
             "rollback_config",
             Some(&json!({"target_key": "k-1", "proposal_id": "rb1", "approval_id": "a2"})),
@@ -580,7 +610,7 @@ mod tests {
             }
             other => panic!("expected rollback execute, got {other:?}"),
         }
-        // 半凭证即拒
+        // half credentials rejected
         for half in [
             json!({"target_key": "k-1", "proposal_id": "rb1"}),
             json!({"target_key": "k-1", "approval_id": "a2"}),
@@ -593,7 +623,7 @@ mod tests {
             );
         }
 
-        // 审计：只读单端点
+        // audit: read-only single endpoint
         let (op, tool) = build_operation("config_audit", None).expect("op");
         assert_eq!(tool.name, "config_audit");
         assert!(matches!(op, AppOperation::ConfigAudit));

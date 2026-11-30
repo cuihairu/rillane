@@ -1,12 +1,15 @@
-//! 答复与错误语义（RIL-065）：控制面版本化信封的解码契约。缺席
-//! （found:false）与错误信封（error.code/context）在这里分立——表面
-//! （CLI/UI/MCP）据稳定码映射行为（如 CLI 缺席退出码 2），语义不随
-//! 执行器漂移。信封形状冻结：`{"schema_version":1, ...}`。
+//! Reply and error semantics (RIL-065): decoding contract for the control
+//! plane's versioned envelope. Absence (found:false) and error envelopes
+//! (error.code/context) are kept separate here — surfaces (CLI/UI/MCP) map
+//! stable codes to behavior (e.g. CLI exit code 2 on absence), so semantics
+//! do not drift with the executor. Envelope shape is frozen:
+//! `{"schema_version":1, ...}`.
 
 use serde_json::Value;
 
-/// 显式缺席答复（found:false 信封的 absence 对象投影——无记录 ≠
-/// 未发包，note 固定说明原样带出）
+/// Explicit absence answer (projection of the absence object in a
+/// found:false envelope — no record ≠ not provisioned; the note is carried
+/// through verbatim)
 #[derive(Debug, Clone, PartialEq)]
 pub struct AbsenceAnswer {
     pub code: String,
@@ -14,29 +17,29 @@ pub struct AbsenceAnswer {
     pub collector: Option<Value>,
 }
 
-/// 成功答复（2xx）：JSON 信封（schema_version 校验）或纯文本
-/// 正文（SVG 导出面）。
+/// Successful reply (2xx): JSON envelope (schema_version validated) or
+/// plain-text body (SVG export surface).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppReply {
     pub status: u16,
-    /// 信封版本（文本正文为 None——SVG 无信封）
+    /// Envelope version (None for text bodies — SVG has no envelope)
     pub schema_version: Option<u32>,
     pub json: Option<Value>,
     pub text: Option<String>,
 }
 
 impl AppReply {
-    /// 信封 JSON（文本正文面返回 None）
+    /// Envelope JSON (None on the text-body surface)
     pub fn json(&self) -> Option<&Value> {
         self.json.as_ref()
     }
 
-    /// found 位（found:false 才算缺席——其余形态不算）
+    /// found bit (only found:false counts as absence — other shapes do not)
     pub fn found(&self) -> Option<bool> {
         self.json.as_ref()?.get("found").and_then(|f| f.as_bool())
     }
 
-    /// 显式缺席投影（须 found:false 且带 absence 对象）
+    /// Explicit absence projection (requires found:false plus an absence object)
     pub fn absence(&self) -> Option<AbsenceAnswer> {
         if self.found() != Some(false) {
             return None;
@@ -58,9 +61,11 @@ impl AppReply {
     }
 }
 
-/// 错误（传输失败 / 非 2xx / 信封外形态）。`status: None` = 传输层
-/// 失败（连接不上等——未到达控制面，无状态码）；`code` 优先取信封
-/// 稳定码，正文非信封时给占位码不 panic（正文摘要进 context）。
+/// Error (transport failure / non-2xx / non-envelope shape). `status: None`
+/// = transport-layer failure (cannot connect etc. — never reached the
+/// control plane, no status code); `code` prefers the envelope's stable
+/// code, and a non-envelope body gets a placeholder code without panicking
+/// (body summary goes into context).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppError {
     pub status: Option<u16>,
@@ -69,7 +74,8 @@ pub struct AppError {
 }
 
 impl AppError {
-    /// 客户端侧参数拒绝（构造操作时即拒绝——非法值不发请求）
+    /// Client-side parameter rejection (rejected at operation construction —
+    /// invalid values never hit the wire)
     pub fn param(code: &str, context: &str) -> Self {
         Self {
             status: None,
@@ -78,7 +84,7 @@ impl AppError {
         }
     }
 
-    /// 传输层失败（未到达控制面）
+    /// Transport-layer failure (never reached the control plane)
     pub fn transport(context: String) -> Self {
         Self {
             status: None,
@@ -87,8 +93,9 @@ impl AppError {
         }
     }
 
-    /// 从非 2xx 响应解码：error 信封稳定码优先，absence 信封（404 +
-    /// found:false——缺席也是信封不是错误）次之，非信封正文给占位码
+    /// Decode from a non-2xx response: error envelope stable code first,
+    /// absence envelope (404 + found:false — absence is an envelope too, not
+    /// an error) next, non-envelope body gets a placeholder code
     pub fn from_response(status: u16, body: &str) -> Self {
         let parsed: Option<Value> = serde_json::from_str(body).ok();
         let error = parsed.as_ref().and_then(|v| v.get("error"));
@@ -118,7 +125,8 @@ impl AppError {
     }
 }
 
-/// 正文摘要（错误 context 兜底——有界，不整段携带）
+/// Body summary (fallback for error context — bounded, never carries the
+/// whole body)
 fn truncate_body(body: &str) -> String {
     let trimmed = body.trim();
     let mut out: String = trimmed.chars().take(200).collect();
@@ -151,7 +159,7 @@ mod tests {
         assert_eq!(a.note, "n");
         assert_eq!(a.collector, Some(json!({"x": 1})));
 
-        // found:true 不算缺席
+        // found:true does not count as absence
         let found = AppReply {
             status: 200,
             schema_version: Some(1),
@@ -159,7 +167,7 @@ mod tests {
             text: None,
         };
         assert!(found.absence().is_none());
-        // found 缺位不算缺席（其余形态不冒充）
+        // missing found does not count as absence (other shapes do not impersonate one)
         let no_found = AppReply {
             status: 200,
             schema_version: Some(1),
@@ -182,8 +190,9 @@ mod tests {
 
     #[test]
     fn error_message_field_feeds_context() {
-        // 配置事务信封（RIL-079/RIL-080）{"error":{"code","message"}}：
-        // 稳定码照取，message 进 context（daemon 侧消息已脱敏）
+        // Config transaction envelope (RIL-079/RIL-080)
+        // {"error":{"code","message"}}: stable code taken as-is, message
+        // goes into context (the daemon-side message is already sanitized)
         let err = AppError::from_response(
             409,
             r#"{"error":{"code":"apply.base.conflict","message":"live generation has moved"}}"#,
@@ -200,7 +209,7 @@ mod tests {
         assert_eq!(err.code, "control.http.500");
         assert!(err.context.contains("oops"));
 
-        // 超长正文有界
+        // overlong body stays bounded
         let long = "x".repeat(1_000);
         let err = AppError::from_response(503, &long);
         assert!(err.context.chars().count() <= 201);
@@ -208,8 +217,9 @@ mod tests {
 
     #[test]
     fn absence_shaped_404_decodes_code_and_note() {
-        // 探测结果未知：404 + found:false 信封（缺席也是信封——码与说明
-        // 不落到占位码）
+        // Unknown probe result: 404 + found:false envelope (absence is an
+        // envelope too — code and note do not fall back to the placeholder
+        // code)
         let err = AppError::from_response(
             404,
             r#"{"schema_version":1,"found":false,"job":null,"absence":{"code":"probe.job.unknown","note":"no such job"}}"#,

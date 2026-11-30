@@ -1,27 +1,38 @@
-//! 纯 Explain 服务（RIL-054，debug-and-mcp.md §3.1）：生产求值器 + 冻结
-//! 快照的规则推演——无 DNS、无拨号、无 OS 身份查询。
+//! Pure Explain service (RIL-054, debug-and-mcp.md §3.1): rule simulation
+//! using the production evaluator plus a frozen snapshot — no DNS, no
+//! dialing, no OS identity queries.
 //!
-//! 设计口径落点（debug-and-mcp.md §3.1）：
-//! - **生产求值器**：规则/场景匹配直接调用 `route()` 使用的同一组自由
-//!   函数（`matches_rule`/`matches_condition`）——推演结论与生产路径
-//!   同源，不存在"第二套匹配器"漂移；
-//! - **固定快照**：配置取调用时刻的 `snapshot()`（本推演期间固定），
-//!   组健康位/用户选择/链路质量/带宽经 [`ExplainSnapshot`] 显式冻结
-//!   ——同一 (config, snapshot, input) 三元组离线重放必得同一结论；
-//!   TTL 判定在冻结时刻完成，推演期不再读时钟（纯函数）；
-//! - **证据缺失 = 条件性结果**：进程/网络注解缺席、Geo 数据库未加载、
-//!   域名未解析（路由面不解析 DNS）、规则集载荷未装入、链路质量无
-//!   数据——这些都会让真实路由随证据到位而改变，推演结论按
-//!   [`EgressCertainty::Conditional`] 标注并列出缺口，不伪装成确定；
-//! - **随机/计数策略只给候选池**：`random`/`weighted`（RNG）与
-//!   `round_robin`（推进计数器）在推演中无确定答案——列出健康候选池
-//!   并按 [`EgressCertainty::NonDeterministic`] 标注，绝不假装选中了
-//!   某个成员；确定性策略（fixed/fallback/consistent_hash/latency/
-//!   bandwidth）按生产同口径在快照上重放；
-//! - **可重放锚**：输入快照的 SHA-256 摘要随结论输出（`input_digest`）
-//!   ——诊断面可以精确对照"哪份输入得出哪条结论"；
-//! - **只读推演**：陈旧选择/不可用目标只报告不修改（生产面会清除
-//!   陈旧选择并告警，Explain 无副作用——恢复动作留给真实路由）。
+//! Design points (debug-and-mcp.md §3.1):
+//! - **Production evaluator**: rule/scenario matching calls the same free
+//!   functions used by `route()` (`matches_rule`/`matches_condition`) —
+//!   conclusions share the production path, with no "second matcher" drift;
+//! - **Frozen snapshot**: config is taken from `snapshot()` at call time
+//!   (fixed for the duration of this simulation); group health bits, user
+//!   selections, link quality and bandwidth are explicitly frozen via
+//!   [`ExplainSnapshot`] — replaying the same (config, snapshot, input)
+//!   triple offline always yields the same conclusion; TTL checks are
+//!   performed at freeze time, and the simulation never reads the clock
+//!   (pure function);
+//! - **Missing evidence = conditional result**: absent process/network
+//!   annotations, unloaded Geo databases, unresolved domains (the routing
+//!   plane does no DNS), unloaded rule-set payloads, and missing link
+//!   quality data can all change real routing once evidence arrives; such
+//!   conclusions are marked [`EgressCertainty::Conditional`] and list the
+//!   gaps rather than pretending to be definitive;
+//! - **Random/counting strategies yield only a candidate pool**:
+//!   `random`/`weighted` (RNG) and `round_robin` (advancing counter) have no
+//!   deterministic answer in simulation — the healthy pool is listed and
+//!   the result marked [`EgressCertainty::NonDeterministic`], never
+//!   pretending a member was chosen; deterministic strategies
+//!   (fixed/fallback/consistent_hash/latency/bandwidth) replay on the
+//!   snapshot with production semantics;
+//! - **Replay anchor**: the SHA-256 digest of the input snapshot is emitted
+//!   with the conclusion (`input_digest`) — diagnostics can match exactly
+//!   "which input produced which conclusion";
+//! - **Read-only simulation**: stale selections and unavailable targets are
+//!   reported, not modified (the production plane clears stale selections
+//!   and warns; Explain has no side effects — recovery is left to real
+//!   routing).
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -38,25 +49,26 @@ use sha2::{Digest, Sha256};
 
 use super::{host_to_ip, matches_condition, matches_rule, strategy_name, GeoDatabases};
 
-/// 域名来源（§3.1 显式证据）：Explain 输入必须声明目标域名怎么来的
-/// ——推演与诊断据此判断身份可信级；`unknown` = 来源不明（如无嗅探
-/// 能力的 ingress 上伪装的 SNI）
+/// Domain source (§3.1 explicit evidence): Explain input must declare how
+/// the target domain was obtained — simulation and diagnostics use this to
+/// judge identity trust level; `unknown` = source unclear (e.g. a spoofed
+/// SNI on an ingress without sniffing capability)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainSource {
-    /// 来源不明
+    /// Source unknown
     #[default]
     Unknown,
-    /// 用户/配置显式给出
+    /// Explicitly provided by the user / config
     UserProvided,
-    /// DNS 观测回填
+    /// Backfilled from DNS observation
     DnsObserved,
-    /// TLS/QUIC 嗅探
+    /// TLS/QUIC sniffing
     Sniffed,
 }
 
 impl DomainSource {
-    /// 机器口径（恒定字符串）
+    /// Machine-readable name (constant string)
     pub fn as_str(self) -> &'static str {
         match self {
             DomainSource::Unknown => "unknown",
@@ -67,50 +79,58 @@ impl DomainSource {
     }
 }
 
-/// 进程证据（显式声明面）：内核不在推演期做 OS 查询——进程条件以此
-/// 为准按生产"注解"语义求值；None/缺字段 = 证据缺失（条件按注解缺席
-/// "恒不命中"评估，推演标注条件性）
+/// Process evidence (explicit declaration surface): the kernel performs no
+/// OS queries during simulation — process conditions are evaluated against
+/// this data using production "annotation" semantics; None / missing fields
+/// = missing evidence (the condition is assessed as "never matches" for an
+/// absent annotation, and the result is marked conditional)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessEvidence {
-    /// `/proc/<pid>/comm` 口径进程名（内核截断 15 字节）
+    /// Process name per `/proc/<pid>/comm` (kernel-truncated to 15 bytes)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// 可执行路径（`process.path` 注解口径）
+    /// Executable path (per the `process.path` annotation)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
-/// Explain 输入快照：可序列化、可比较、可离线重放——与
-/// [`ExplainSnapshot`]（组状态）一起构成一次推演的全部输入
+/// Explain input snapshot: serializable, comparable, replayable offline —
+/// together with [`ExplainSnapshot`] (group state) it forms the complete
+/// input to one simulation
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExplainInput {
-    /// 计划代际（决策钉住的配置代际——重放校验用）
+    /// Plan generation (the config generation the decision is pinned to —
+    /// used for replay verification)
     pub generation_id: String,
-    /// 入口标识（诊断可读；不参与匹配）
+    /// Ingress identifier (human-readable for diagnostics; not used in
+    /// matching)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress: Option<String>,
-    /// 目标主机（域名或 IP 字面量——与生产流同一语义）
+    /// Target host (domain or IP literal — same semantics as a production
+    /// flow)
     pub host: String,
     pub port: u16,
-    /// 传输协议字面归类：`tcp`/`udp`/`quic`（与 `Proto` 条件同一口径，
-    /// 不折叠——`quic` ≠ `udp`）
+    /// Transport protocol literal classification: `tcp`/`udp`/`quic` (same
+    /// semantics as the `Proto` condition, no folding — `quic` != `udp`)
     pub proto: String,
-    /// 域名来源（显式证据）
+    /// Domain source (explicit evidence)
     #[serde(default)]
     pub domain_source: DomainSource,
-    /// 进程证据；None = 证据缺失
+    /// Process evidence; None = evidence missing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessEvidence>,
-    /// 显式注解面：生产注解的逐键重放（`client.cidr`/`net.src_port`/
-    /// `process.name` 等）——与生产求值面同一注入先例，注解键优先于
-    /// `process` 字段（注解即最终权威）
+    /// Explicit annotation surface: key-by-key replay of production
+    /// annotations (`client.cidr`/`net.src_port`/`process.name` etc.) —
+    /// same injection precedent as the production evaluator; annotation keys
+    /// take priority over `process` fields (the annotation is authoritative)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub annotations: BTreeMap<String, String>,
 }
 
 impl ExplainInput {
-    /// 输入快照 SHA-256（可重放锚）：序列化字节的摘要——诊断面精确
-    /// 对照"哪份输入得出哪条结论"
+    /// SHA-256 of the input snapshot (replay anchor): digest of the
+    /// serialized bytes — diagnostics can match exactly "which input
+    /// produced which conclusion"
     pub fn digest(&self) -> String {
         let bytes = serde_json::to_vec(self).expect("explain input serialize");
         let hash = Sha256::digest(&bytes);
@@ -121,8 +141,9 @@ impl ExplainInput {
         out
     }
 
-    /// 转生产求值上下文：注解面按生产注入先例构造（进程证据 → 注解，
-    /// 显式注解逐键覆盖）
+    /// Convert to a production evaluation context: build the annotation
+    /// surface following production injection precedent (process evidence
+    /// -> annotations, then explicit annotations override key by key)
     fn to_flow_context(&self) -> Result<FlowContext> {
         let proto = match self.proto.to_ascii_lowercase().as_str() {
             "tcp" => TargetProto::Tcp,
@@ -130,7 +151,7 @@ impl ExplainInput {
             "quic" => TargetProto::Quic,
             other => {
                 return Err(anyhow!(
-                    "explain.input.proto 非法（{other}）: 须为 tcp/udp/quic"
+                    "invalid explain.input.proto ({other}): must be tcp/udp/quic"
                 ))
             }
         };
@@ -162,15 +183,16 @@ impl ExplainInput {
     }
 }
 
-/// 冻结的真链路质量样本（TTL 内 `link_quality` 在冻结时刻的取值）
+/// Frozen real link quality sample (`link_quality` value at freeze time,
+/// within TTL)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenQuality {
     pub p95_ms: u64,
     pub loss_ratio: f64,
 }
 
-/// 冻结的组级 SLO 门（`PolicyGroup.slo` 的显式拷贝——语义与生产
-/// D-1/D-2 同口径）
+/// Frozen group-level SLO gate (explicit copy of `PolicyGroup.slo` —
+/// semantics match production D-1/D-2)
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FrozenSlo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,13 +204,14 @@ pub struct FrozenSlo {
 }
 
 impl FrozenSlo {
-    /// 罚分权重（None → 1000.0，与生产同缺省）
+    /// Penalty weight (None -> 1000.0, same default as production)
     fn penalty_or_default(&self) -> f64 {
         self.loss_penalty_ms.unwrap_or(1000.0)
     }
 }
 
-/// 冻结的组成员（健康位在冻结时刻烙定——推演期不再变化）
+/// Frozen group member (health bit baked in at freeze time — unchanged for
+/// the duration of the simulation)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FrozenMember {
@@ -206,12 +229,13 @@ pub enum FrozenMember {
     },
 }
 
-/// 冻结的组：策略 + 成员树 + SLO 门——组状态快照的形状
+/// Frozen group: strategy + member tree + SLO gate — the shape of a group
+/// state snapshot
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenGroup {
     pub name: String,
-    /// 策略机器口径（`strategy_name`：fixed/latency/fallback/random/
-    /// bandwidth/weighted/consistent_hash/round_robin）
+    /// Machine-readable strategy name (`strategy_name`: fixed/latency/
+    /// fallback/random/bandwidth/weighted/consistent_hash/round_robin)
     pub strategy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slo: Option<FrozenSlo>,
@@ -219,21 +243,22 @@ pub struct FrozenGroup {
 }
 
 impl FrozenGroup {
-    /// 任一成员健康（嵌套组按其成员树递归判定——与生产
-    /// `GroupDescriptorMember::is_healthy` 同口径）
+    /// Any healthy member (nested groups judged recursively over their
+    /// member tree — same semantics as production
+    /// `GroupDescriptorMember::is_healthy`)
     fn has_healthy(&self) -> bool {
         self.members.iter().any(frozen_member_healthy)
     }
 }
 
-/// 冻结成员名
+/// Frozen member name
 fn frozen_member_name(member: &FrozenMember) -> &str {
     match member {
         FrozenMember::Node { name, .. } | FrozenMember::Group { name, .. } => name,
     }
 }
 
-/// 冻结成员健康位（嵌套组 = 成员树有健康者）
+/// Frozen member health bit (nested group = healthy member in its tree)
 fn frozen_member_healthy(member: &FrozenMember) -> bool {
     match member {
         FrozenMember::Node { healthy, .. } => *healthy,
@@ -241,49 +266,56 @@ fn frozen_member_healthy(member: &FrozenMember) -> bool {
     }
 }
 
-/// 组状态快照（RIL-054 冻结面）：健康/选择/质量/带宽在冻结时刻的
-/// 全体取值——离线重放的组状态锚
+/// Group state snapshot (RIL-054 frozen surface): every value of health /
+/// selection / quality / bandwidth at freeze time — the group state anchor
+/// for offline replay
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExplainSnapshot {
-    /// 冻结组树（组名 → 组）
+    /// Frozen group tree (group name -> group)
     pub groups: BTreeMap<String, FrozenGroup>,
-    /// 真链路质量（real 源，TTL 内）：node → (p95, loss)
+    /// Real link quality (real source, within TTL): node -> (p95, loss)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quality: BTreeMap<String, FrozenQuality>,
-    /// legacy 测速：node → RTT ms（loss 记 0——与生产 `quality_candidates`
-    /// 同口径：legacy 源无丢包观测）
+    /// Legacy speed tests: node -> RTT ms (loss recorded as 0 — same
+    /// semantics as production `quality_candidates`: the legacy source has
+    /// no loss observation)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub legacy_latency: BTreeMap<String, u64>,
-    /// 带宽统计（kbps，TTL 内）：node → 带宽
+    /// Bandwidth stats (kbps, within TTL): node -> bandwidth
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bandwidth: BTreeMap<String, u64>,
-    /// 用户选择（RIL-011）：组名 → 成员名
+    /// User selections (RIL-011): group name -> member name
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub selections: BTreeMap<String, String>,
 }
 
-/// 推演确定性级别
+/// Simulation certainty level
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EgressCertainty {
-    /// 同输入必得同结论（确定性策略 + 证据齐全）
+    /// Same input always yields the same conclusion (deterministic strategy
+    /// + complete evidence)
     Definitive,
-    /// 结论受缺失证据影响——证据到位后可能改变（`unknowns` 列出缺口）
+    /// The conclusion depends on missing evidence — may change once evidence
+    /// arrives (`unknowns` lists the gaps)
     Conditional,
-    /// 策略本身非确定（RNG/计数器）——只给候选池
+    /// The strategy itself is non-deterministic (RNG/counter) — only a
+    /// candidate pool is given
     NonDeterministic,
 }
 
-/// 证据缺口：推演中按"恒不命中/回落"评估的证据依赖——逐条说明字段
-/// 与原因（§3.1「证据缺失返回条件性结果」）
+/// Evidence gap: an evidence dependency evaluated as "never matches / falls
+/// back" during simulation — each entry explains the field and reason
+/// (§3.1 "missing evidence returns a conditional result")
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownEvidence {
     pub field: String,
     pub reason: String,
 }
 
-/// 评估步骤（推演过程面）：按生产求值顺序逐项记录，含未命中项——
-/// "为什么不是那条规则"可从序号与命中位直接读出（来源位置）
+/// Evaluated step (simulation trace): recorded one by one in production
+/// evaluation order, including non-matching entries — "why not that rule"
+/// is directly readable from the index and matched bit (source position)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvaluatedStep {
@@ -291,7 +323,7 @@ pub enum EvaluatedStep {
         name: String,
         priority: i64,
         matched: bool,
-        /// 失败动作（fallback/reject）
+        /// Failure action (fallback/reject)
         on_failure: String,
     },
     Rule {
@@ -302,72 +334,80 @@ pub enum EvaluatedStep {
     Default,
 }
 
-/// 预测出口
+/// Predicted egress
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PredictedEgress {
-    /// 命中的组（直接节点 = None）
+    /// Matched group (direct node = None)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// 预测节点（非确定策略 = None——只给候选池）
+    /// Predicted node (non-deterministic strategy = None — only a candidate
+    /// pool is given)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// 健康候选池（声明序）
+    /// Healthy candidate pool (declaration order)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_pool: Vec<String>,
-    /// 恢复/回落说明（陈旧选择回落、无质量数据回落等——显式不静默）
+    /// Recovery/fallback note (stale-selection fallback, missing quality
+    /// data fallback etc. — explicit, never silent)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// 穿过的嵌套组链（外→内，含最外层）
+    /// Nested group chain traversed (outer -> inner, including outermost)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_chain: Vec<String>,
-    /// 不可用原因（组无健康成员等；存在时 `node` = None）
+    /// Reason the target is unavailable (group with no healthy members etc.;
+    /// when present, `node` = None)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
 }
 
-/// 路由推演结论（RIL-054）：生产求值器在固定配置 + 冻结组状态上对
-/// 一条流的完整推演——评估序、决策来源、预测出口、证据缺口与确定性
-/// 级别一体输出
+/// Route explanation result (RIL-054): the production evaluator's complete
+/// simulation of one flow over a fixed config + frozen group state —
+/// evaluation order, decision source, predicted egress, evidence gaps and
+/// certainty level emitted together
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteExplanation {
-    /// 输入快照 SHA-256（重放锚——`ExplainInput::digest`）
+    /// SHA-256 of the input snapshot (replay anchor — `ExplainInput::digest`)
     pub input_digest: String,
     pub generation_id: String,
-    /// 推演目标回显
+    /// Echo of the simulation target
     pub target: ExplainedTarget,
     pub domain_source: DomainSource,
-    /// 求值序（场景优先级序 → 规则声明序 → default），含未命中项
+    /// Evaluation order (scenario priority order -> rule declaration order
+    /// -> default), including non-matching entries
     pub evaluated: Vec<EvaluatedStep>,
-    /// 决策来源："scenario:<名>" / 规则名 / "default"
+    /// Decision source: "scenario:<name>" / rule name / "default"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_by: Option<String>,
-    /// 场景显式拒绝（on_failure: reject 且目标不可用）
+    /// Scenario explicit rejection (on_failure: reject and target
+    /// unavailable)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject: Option<String>,
-    /// 目标不可用错误（规则/默认面无 fallback 语义——生产面同路径上抛）
+    /// Target-unavailable error (rule/default planes have no fallback
+    /// semantics — production raises on the same path)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// 场景 fallback 落回说明（生产面 WARN 的推演对应物——不静默）
+    /// Scenario fallback note (the simulation counterpart of the production
+    /// WARN — never silent)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted: Option<PredictedEgress>,
-    /// 证据缺口（条件性结果的具体原因）
+    /// Evidence gaps (concrete reasons behind a conditional result)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknowns: Vec<UnknownEvidence>,
     pub certainty: EgressCertainty,
 }
 
-/// 推演目标回显
+/// Simulation target echo
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainedTarget {
     pub host: String,
     pub port: u16,
-    /// 协议字面归类（小写：tcp/udp/quic）
+    /// Protocol literal classification (lowercase: tcp/udp/quic)
     pub proto: String,
 }
 
-/// 场景失败动作机器口径
+/// Machine-readable scenario failure action
 fn failure_action_name(action: ScenarioFailureAction) -> &'static str {
     match action {
         ScenarioFailureAction::Fallback => "fallback",
@@ -375,9 +415,11 @@ fn failure_action_name(action: ScenarioFailureAction) -> &'static str {
     }
 }
 
-/// 纯 Explain（离线形态）：给配置与（可选）Geo 数据库即可重放——
-/// 输入快照与组快照都经序列化传递，不要求活引擎。Geo 数据库缺席时
-/// 相关条件按"未加载恒不命中"评估并标注证据缺口（不伪装确定）。
+/// Pure Explain (offline form): replay with just a config and an optional
+/// Geo database — input snapshot and group snapshot are passed serialized,
+/// no live engine required. When Geo databases are absent, the relevant
+/// conditions are assessed as "unloaded never matches" and the evidence gap
+/// is recorded (never pretending to be definitive).
 pub fn explain_offline(
     config: &RoutingConfig,
     geo: Option<&GeoDatabases>,
@@ -393,9 +435,10 @@ pub fn explain_offline(
     }
 }
 
-/// 推演主体：生产求值器（`matches_rule`/`matches_condition` 自由函数
-/// ——`route()` 的同一匹配面）+ 冻结组状态重放。无 await、无时钟读、
-/// 无 DNS/拨号/OS 查询。
+/// Simulation body: the production evaluator (`matches_rule`/
+/// `matches_condition` free functions — the same matching surface as
+/// `route()`) plus frozen group state replay. No await, no clock reads, no
+/// DNS/dialing/OS queries.
 fn explain_over(
     config: &RoutingConfig,
     geo: &GeoDatabases,
@@ -403,17 +446,21 @@ fn explain_over(
     input: &ExplainInput,
 ) -> Result<RouteExplanation> {
     let ctx = input.to_flow_context()?;
-    // 推演期私有正则缓存：编译语义与生产同口径（同一 builder 参数），
-    // 只编译一次不跨推演复用——离线重放不需要引擎级缓存生命周期
+    // Simulation-private regex cache: compile semantics match production
+    // (same builder options); compiles once and is not reused across
+    // simulations — offline replay does not need an engine-level cache
+    // lifetime
     let regex_cache: DashMap<String, std::sync::Arc<regex::Regex>> = DashMap::new();
     let mut unknowns: Vec<UnknownEvidence> = Vec::new();
     let mut evaluated: Vec<EvaluatedStep> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    // RIL-140 选路模式入口（镜像 route()）：全局/直连 = 模式入口短路，
-    // 场景/规则面暂停——推演不得宣称普通场景/规则「正在生效」（全局
-    // 模式 UI 必须解释：普通选路面暂停）。模式出口缺席/不可用 = 显式
-    // 失败（确定性结论），不静默落直连；规则模式 = 原路径。
+    // RIL-140 selection mode entry (mirrors route()): global/direct =
+    // short-circuit at the mode entry, scenario/rule planes pause — the
+    // simulation must not claim normal scenarios/rules are "in effect" (the
+    // global-mode UI must explain: normal selection planes paused). Missing
+    // / unavailable mode egress = explicit failure (definitive conclusion),
+    // never silently falling to direct; rule mode = original path.
     if config.mode != SelectionMode::Rule {
         let label = match config.mode {
             SelectionMode::Global => "mode:global",
@@ -433,8 +480,7 @@ fn explain_over(
             None => (
                 Some(label.to_string()),
                 Some(format!(
-                    "选路模式为 {} 时缺少模式出口 routing.{field}",
-                    label
+                    "routing.{field} (mode egress) is missing while the selection mode is {label}"
                 )),
                 None,
             ),
@@ -443,7 +489,7 @@ fn explain_over(
                     Ok(predicted) => (Some(label.to_string()), None, Some(predicted)),
                     Err(reason) => (
                         Some(label.to_string()),
-                        Some(format!("模式出口 {target} 不可用: {reason}")),
+                        Some(format!("mode egress {target} unavailable: {reason}")),
                         None,
                     ),
                 }
@@ -454,8 +500,9 @@ fn explain_over(
         ));
     }
 
-    // RIL-021 场景面（镜像 route()）：优先级稳定排序 → 条件合取 →
-    // 目标解析（fallback 落回规则面 / reject 显式拒绝）
+    // RIL-021 scenario plane (mirrors route()): stable priority sort ->
+    // condition conjunction -> target resolution (fallback to the rule
+    // plane / reject explicitly)
     let mut ordered: Vec<&rillane_config::ScenarioRule> = config.scenarios.iter().collect();
     ordered.sort_by_key(|s| s.priority);
     for scenario in ordered {
@@ -463,8 +510,9 @@ fn explain_over(
             .conditions
             .iter()
             .all(|c| matches_condition(&regex_cache, geo, &config.rule_sets, c, &ctx));
-        // 证据缺口对未命中的场景同样收集——证据到位可能翻转命中面，
-        // 当前结论因此条件性
+        // Evidence gaps are collected for non-matching scenarios too —
+        // arriving evidence could flip the match, so the current conclusion
+        // is conditional
         collect_unknowns(
             geo,
             &config.rule_sets,
@@ -497,7 +545,7 @@ fn explain_over(
                 Err(reason) => match scenario.on_failure {
                     ScenarioFailureAction::Fallback => {
                         notes.push(format!(
-                            "场景 {} 目标 {} 不可用（{reason}），fallback 落回规则面",
+                            "scenario {} target {} unavailable ({reason}); fallback to the rule plane",
                             scenario.name, scenario.target
                         ));
                     }
@@ -510,7 +558,7 @@ fn explain_over(
                             Some(format!("scenario:{}", scenario.name)),
                             None,
                             Some(format!(
-                                "场景 {} 目标 {} 不可用（on_failure: reject）: {reason}",
+                                "scenario {} target {} unavailable (on_failure: reject): {reason}",
                                 scenario.name, scenario.target
                             )),
                             None,
@@ -521,11 +569,12 @@ fn explain_over(
         }
     }
 
-    // 规则面（镜像 route()）：声明序首匹配
+    // Rule plane (mirrors route()): first match in declaration order
     for (index, rule) in config.rules.iter().enumerate() {
         let matched = matches_rule(&regex_cache, geo, &config.rule_sets, rule, &ctx);
-        // 证据缺口对未命中的规则同样收集（未命中规则里的缺口可能翻转
-        // 命中面——结论因此条件性）
+        // Evidence gaps are collected for non-matching rules too (a gap in a
+        // non-matching rule could flip the match — the conclusion is
+        // therefore conditional)
         collect_unknowns(geo, &config.rule_sets, &rule.matches, &ctx, &mut unknowns);
         evaluated.push(EvaluatedStep::Rule {
             index,
@@ -556,7 +605,7 @@ fn explain_over(
                     unknowns,
                     Some(rule.name.clone()),
                     Some(format!(
-                        "规则 {} 目标 {} 不可用: {reason}",
+                        "rule {} target {} unavailable: {reason}",
                         rule.name, rule.target
                     )),
                     None,
@@ -566,7 +615,7 @@ fn explain_over(
         }
     }
 
-    // 默认出口（镜像 route()）
+    // Default egress (mirrors route())
     evaluated.push(EvaluatedStep::Default);
     let (matched_by, error, predicted) = match resolve_frozen_target(
         snapshot,
@@ -577,7 +626,10 @@ fn explain_over(
         Ok(predicted) => (Some("default".to_string()), None, Some(predicted)),
         Err(reason) => (
             Some("default".to_string()),
-            Some(format!("默认出口 {} 不可用: {reason}", config.default_node)),
+            Some(format!(
+                "default egress {} unavailable: {reason}",
+                config.default_node
+            )),
             None,
         ),
     };
@@ -586,7 +638,8 @@ fn explain_over(
     ))
 }
 
-/// 汇总结论：确定性级别按 显式失败 > 非确定策略 > 证据缺口 > 确定 判定
+/// Assemble the conclusion: certainty is decided as explicit failure >
+/// non-deterministic strategy > evidence gaps > definitive
 #[allow(clippy::too_many_arguments)]
 fn finish(
     input: &ExplainInput,
@@ -598,12 +651,14 @@ fn finish(
     reject: Option<String>,
     predicted: Option<PredictedEgress>,
 ) -> RouteExplanation {
-    // 去重保序：同一缺口在多条规则重复出现只报一次
+    // Deduplicate keeping order: a gap repeated across multiple rules is
+    // reported only once
     let mut seen = HashSet::new();
     unknowns.retain(|u| seen.insert((u.field.clone(), u.reason.clone())));
 
     let certainty = if error.is_some() || reject.is_some() {
-        // 显式失败/拒绝是确定结论（生产面同路径同结果）
+        // Explicit failure/rejection is a definitive conclusion (the
+        // production plane produces the same result on the same path)
         EgressCertainty::Definitive
     } else if predicted
         .as_ref()
@@ -636,8 +691,8 @@ fn finish(
     }
 }
 
-/// 冻结目标解析（镜像 `resolve_target`）：非组名 = 直接节点；组名 =
-/// 冻结组重放
+/// Resolve a frozen target (mirrors `resolve_target`): a non-group name =
+/// direct node; a group name = frozen group replay
 fn resolve_frozen_target(
     snapshot: &ExplainSnapshot,
     target: &str,
@@ -656,15 +711,17 @@ fn resolve_frozen_target(
     };
     let mut chain = vec![group.name.clone()];
     let mut resolved = resolve_frozen_group(snapshot, group, host, unknowns, &mut chain)?;
-    // group 语义与生产 `through_group` 同口径：最外层命中组（嵌套链在
-    // group_chain 逐级记录）
+    // group semantics match production `through_group`: the outermost hit
+    // group (the nested chain is recorded level by level in group_chain)
     resolved.group = Some(group.name.clone());
     Ok(resolved)
 }
 
-/// 冻结组重放（镜像 `select_from_group` 的确定性子集）：健康候选 =
-/// 健康位过滤（声明序不重排）；无健康成员同生产报错；策略按机器口径
-/// 分派——RNG/计数器策略只给候选池
+/// Frozen group replay (the deterministic subset mirrored from
+/// `select_from_group`): healthy candidates = health-bit filter (declaration
+/// order preserved); no healthy members errors like production; strategies
+/// dispatch on their machine-readable name — RNG/counter strategies only
+/// yield a candidate pool
 fn resolve_frozen_group(
     snapshot: &ExplainSnapshot,
     group: &FrozenGroup,
@@ -678,7 +735,7 @@ fn resolve_frozen_group(
         .filter(|m| frozen_member_healthy(m))
         .collect();
     if healthy.is_empty() {
-        return Err(format!("组 {} 无健康成员", group.name));
+        return Err(format!("group {} has no healthy members", group.name));
     }
     let pool: Vec<String> = healthy
         .iter()
@@ -691,9 +748,11 @@ fn resolve_frozen_group(
     }
 
     let pick = match group.strategy.as_str() {
-        // RIL-011 select 保真（镜像 `apply_fixed_selection`）：用户选择
-        // 命中全成员集（含不健康）即尊重；陈旧选择只报告不修改（生产
-        // 面清除引擎副本——Explain 只读，恢复动作留给真实路由）
+        // RIL-011 select fidelity (mirrors `apply_fixed_selection`): a user
+        // selection hitting the full member set (including unhealthy) is
+        // honored; a stale selection is reported, not modified (the
+        // production plane clears the engine copy — Explain is read-only,
+        // recovery is left to real routing)
         "fixed" => match snapshot.selections.get(&group.name) {
             Some(selected) => match group
                 .members
@@ -704,17 +763,20 @@ fn resolve_frozen_group(
                 None => FrozenPick::Member(
                     healthy[0],
                     Some(format!(
-                        "组 {} 所选成员 `{selected}` 已不存在（更新/删除），回落首健康成员",
+                        "group {} selected member `{selected}` no longer exists (updated/\
+                         deleted); falling back to the first healthy member",
                         group.name
                     )),
                 ),
             },
             None => FrozenPick::Member(healthy[0], None),
         },
-        // RIL-012 按序回退（镜像 `Strategy::Fallback`）：首健康成员
+        // RIL-012 ordered fallback (mirrors `Strategy::Fallback`): first
+        // healthy member
         "fallback" => FrozenPick::Member(healthy[0], None),
-        // 一致性哈希（镜像 `select_consistent_hash_member`）：sha256(host)
-        // 首 8 字节大端取模——纯函数，可重放
+        // Consistent hash (mirrors `select_consistent_hash_member`):
+        // sha256(host) first 8 bytes big-endian modulo — pure function,
+        // replayable
         "consistent_hash" => {
             let hash = Sha256::digest(host.as_bytes());
             let hash_num = u64::from_be_bytes([
@@ -722,9 +784,10 @@ fn resolve_frozen_group(
             ]);
             FrozenPick::Member(healthy[(hash_num as usize) % healthy.len()], None)
         }
-        // 延迟策略（镜像 `select_latency_member`）：real 源 → legacy 测速
-        // → 无数据回落首健康（显式说明 + 证据缺口）；门 + 评分与生产
-        // `gate_and_pick` 同口径
+        // Latency strategy (mirrors `select_latency_member`): real source ->
+        // legacy speed test -> no data falls back to first healthy (explicit
+        // note + evidence gap); gate + scoring match production
+        // `gate_and_pick`
         "latency" => {
             let mut candidates: Vec<(String, f64, f64, bool)> = Vec::new();
             for member in &healthy {
@@ -738,12 +801,17 @@ fn resolve_frozen_group(
             if candidates.is_empty() {
                 unknowns.push(UnknownEvidence {
                     field: format!("link_quality:{}", group.name),
-                    reason: "组内成员无链路质量数据——按首健康成员回落，质量数据到位后选点可能改变"
+                    reason: "members of this group have no link quality data — \
+                             falling back to the first healthy member; the pick may \
+                             change once quality data arrives"
                         .to_string(),
                 });
                 FrozenPick::Member(
                     healthy[0],
-                    Some(format!("组 {} 无链路质量数据，回落首健康成员", group.name)),
+                    Some(format!(
+                        "group {} has no link quality data; falling back to the first healthy member",
+                        group.name
+                    )),
                 )
             } else {
                 let picked = frozen_gate_and_pick(&candidates, group.slo.as_ref());
@@ -755,8 +823,9 @@ fn resolve_frozen_group(
                 FrozenPick::Member(member, None)
             }
         }
-        // 带宽策略（镜像 `select_bandwidth_member`）：有统计取最高
-        // （同序 max_by_key——并列取后者）；无统计回落首健康
+        // Bandwidth strategy (mirrors `select_bandwidth_member`): with stats
+        // take the highest (same max_by_key order — ties pick the later one);
+        // without stats fall back to the first healthy member
         "bandwidth" => {
             let with_bw: Vec<(&FrozenMember, u64)> = healthy
                 .iter()
@@ -770,7 +839,8 @@ fn resolve_frozen_group(
             if with_bw.is_empty() {
                 FrozenPick::Member(healthy[0], None)
             } else {
-                // max_by_key 并列取后者（与生产 select_bandwidth_member 同序同语义）
+                // max_by_key ties pick the later one (same order and semantics
+                // as production select_bandwidth_member)
                 FrozenPick::Member(
                     with_bw
                         .into_iter()
@@ -781,14 +851,24 @@ fn resolve_frozen_group(
                 )
             }
         }
-        // RNG/计数器策略：推演无确定答案——候选池 + 显式原因
-        "random" => FrozenPick::PoolOnly("random 策略由 RNG 决定——离线推演只给健康候选池"),
-        "weighted" => FrozenPick::PoolOnly("weighted 策略按权重随机——离线推演只给健康候选池"),
+        // RNG/counter strategies: no deterministic answer in simulation —
+        // candidate pool + explicit reason
+        "random" => FrozenPick::PoolOnly(
+            "random strategy is decided by RNG — offline simulation only yields the healthy candidate pool",
+        ),
+        "weighted" => FrozenPick::PoolOnly(
+            "weighted strategy picks randomly by weight — offline simulation only yields the healthy candidate pool",
+        ),
         "round_robin" => {
-            FrozenPick::PoolOnly("round_robin 策略依赖推进计数器——离线推演只给健康候选池")
+            FrozenPick::PoolOnly(
+                "round_robin strategy depends on an advancing counter — offline simulation only yields the healthy candidate pool",
+            )
         }
-        // 手工构造快照的防御面：未知策略不伪装确定
-        _other => FrozenPick::PoolOnly("策略缺少离线推演口径——只给健康候选池"),
+        // Defensive surface for hand-built snapshots: an unknown strategy
+        // never pretends to be deterministic
+        _other => FrozenPick::PoolOnly(
+            "strategy has no offline simulation semantics — only the healthy candidate pool is given",
+        ),
     };
 
     match pick {
@@ -809,7 +889,8 @@ fn resolve_frozen_group(
             unavailable_reason: None,
         }),
         FrozenPick::Member(FrozenMember::Group { group: nested, .. }, note) => {
-            // 嵌套组递归（镜像 `select_from_group` 的 Group 递归分支）
+            // Nested group recursion (mirrors the Group recursive branch of
+            // `select_from_group`)
             chain.push(nested.name.clone());
             let mut resolved = resolve_frozen_group(snapshot, nested, host, unknowns, chain)?;
             if resolved.note.is_none() {
@@ -820,9 +901,10 @@ fn resolve_frozen_group(
     }
 }
 
-/// 门 + 评分选点（镜像生产 `gate_and_pick`，D-1/D-2）：仅 real 成员受门
-/// 约束（legacy/unknown 自动合规）；门内空 → 全体候选；score =
-/// p95 + loss × penalty（并列取先声明者）
+/// Gate + score pick (mirrors production `gate_and_pick`, D-1/D-2): only
+/// real members are gate-constrained (legacy/unknown auto-compliant); empty
+/// gated set -> all candidates; score = p95 + loss × penalty (ties pick the
+/// earlier-declared candidate)
 fn frozen_gate_and_pick<'a>(
     candidates: &'a [(String, f64, f64, bool)],
     slo: Option<&FrozenSlo>,
@@ -852,9 +934,11 @@ fn frozen_gate_and_pick<'a>(
         .expect("compliant is never empty (gated-empty falls back to all candidates)")
 }
 
-/// 证据缺口收集（不影响匹配结果——匹配恒由生产求值器判定）：对评估过
-/// 的条件树逐项记录"按恒不命中/回落评估"的证据依赖。未命中规则里的
-/// 缺口同样记录——证据到位可能翻转命中面，结论因此条件性。
+/// Evidence gap collection (does not affect matching — matching is always
+/// decided by the production evaluator): for each evaluated condition tree,
+/// record evidence dependencies assessed as "never matches / falls back".
+/// Gaps inside non-matching rules are recorded too — arriving evidence could
+/// flip the match, so the conclusion is conditional.
 fn collect_unknowns(
     geo: &GeoDatabases,
     rule_sets: &RuleSetLibrary,
@@ -885,13 +969,17 @@ fn collect_condition_unknowns(
             if geo.geoip().is_none() {
                 out.push(UnknownEvidence {
                     field: "geoip.db".to_string(),
-                    reason: "GeoIP 数据库未加载——条件按恒不命中评估，数据库就绪后结论可能改变"
+                    reason: "GeoIP database not loaded — the condition is assessed as \
+                             never matching; the conclusion may change once the database \
+                             is ready"
                         .to_string(),
                 });
             } else if host_to_ip(&ctx.target.host).is_none() {
                 out.push(UnknownEvidence {
                     field: "dns".to_string(),
-                    reason: "目标为域名且推演面不解析 DNS——Geoip 按恒不命中评估".to_string(),
+                    reason: "target is a domain and the simulation plane does no DNS \
+                             resolution — Geoip is assessed as never matching"
+                        .to_string(),
                 });
             }
         }
@@ -899,7 +987,9 @@ fn collect_condition_unknowns(
             if geo.geosite().is_none() {
                 out.push(UnknownEvidence {
                     field: "geosite.db".to_string(),
-                    reason: "GeoSite 数据库未加载——条件按恒不命中评估，数据库就绪后结论可能改变"
+                    reason: "GeoSite database not loaded — the condition is assessed as \
+                             never matching; the conclusion may change once the database \
+                             is ready"
                         .to_string(),
                 });
             }
@@ -908,7 +998,9 @@ fn collect_condition_unknowns(
             if !ctx.metadata.annotations.contains_key("process.name") {
                 out.push(UnknownEvidence {
                     field: "process.name".to_string(),
-                    reason: "进程注解缺失（无 TUN 归因/未显式提供）——条件按恒不命中评估"
+                    reason: "process annotation missing (no TUN attribution / not \
+                             explicitly provided) — the condition is assessed as never \
+                             matching"
                         .to_string(),
                 });
             }
@@ -917,7 +1009,9 @@ fn collect_condition_unknowns(
             if !ctx.metadata.annotations.contains_key("process.path") {
                 out.push(UnknownEvidence {
                     field: "process.path".to_string(),
-                    reason: "进程路径注解缺失（无 TUN 归因/未显式提供）——条件按恒不命中评估"
+                    reason: "process path annotation missing (no TUN attribution / not \
+                             explicitly provided) — the condition is assessed as never \
+                             matching"
                         .to_string(),
                 });
             }
@@ -926,7 +1020,9 @@ fn collect_condition_unknowns(
             if !ctx.metadata.annotations.contains_key("client.cidr") {
                 out.push(UnknownEvidence {
                     field: "client.cidr".to_string(),
-                    reason: "来源网段注解缺失——条件按恒不命中评估".to_string(),
+                    reason: "source subnet annotation missing — the condition is \
+                             assessed as never matching"
+                        .to_string(),
                 });
             }
         }
@@ -934,21 +1030,26 @@ fn collect_condition_unknowns(
             if !ctx.metadata.annotations.contains_key("net.src_port") {
                 out.push(UnknownEvidence {
                     field: "net.src_port".to_string(),
-                    reason: "源端口注解缺失——条件按恒不命中评估".to_string(),
+                    reason: "source port annotation missing — the condition is assessed \
+                             as never matching"
+                        .to_string(),
                 });
             }
         }
         MatchCondition::RuleSetRef { name } if rule_sets.get(name).is_none() => {
             out.push(UnknownEvidence {
                 field: format!("rule_set:{name}"),
-                reason: "规则集载荷未装入——引用按恒不命中评估".to_string(),
+                reason: "rule set payload not loaded — the reference is assessed as \
+                         never matching"
+                    .to_string(),
             });
         }
         _ => {}
     }
 }
 
-/// 由生产组描述符构造冻结组（`freeze_explain_snapshot` 的递归面）
+/// Build a frozen group from a production group descriptor (the recursive
+/// surface of `freeze_explain_snapshot`)
 fn frozen_group_from_descriptor(descriptor: &GroupDescriptor) -> FrozenGroup {
     FrozenGroup {
         name: descriptor.name.clone(),
@@ -986,8 +1087,9 @@ fn frozen_group_from_descriptor(descriptor: &GroupDescriptor) -> FrozenGroup {
 }
 
 impl super::RoutingEngine {
-    /// 冻结组状态快照（RIL-054）：健康位/用户选择/链路质量/带宽在调用
-    /// 时刻定格（TTL 判定在冻结时刻完成）——离线重放的组状态锚
+    /// Frozen group state snapshot (RIL-054): health bits, user selections,
+    /// link quality and bandwidth captured at call time (TTL checks done at
+    /// freeze) — the group state anchor for offline replay
     pub fn freeze_explain_snapshot(&self) -> ExplainSnapshot {
         let config = self.snapshot();
         let now = std::time::Instant::now();
@@ -1038,10 +1140,13 @@ impl super::RoutingEngine {
         }
     }
 
-    /// 纯 Explain（RIL-054）：生产求值器 + 冻结组快照的路由推演。无
-    /// DNS/拨号/OS 查询——匹配复用 `route()` 的同一组自由函数，组解析
-    /// 在冻结快照上按确定性策略重放；证据缺失按条件性结果标注，随机/
-    /// 计数策略只给候选池。配置取调用时刻快照（本推演期间固定）。
+    /// Pure Explain (RIL-054): route simulation using the production
+    /// evaluator plus a frozen group snapshot. No DNS/dialing/OS queries —
+    /// matching reuses the same free functions as `route()`, group resolution
+    /// replays deterministic strategies on the frozen snapshot; missing
+    /// evidence is marked as a conditional result, and random/counter
+    /// strategies only yield a candidate pool. Config comes from the snapshot
+    /// at call time (fixed for the duration of this simulation).
     pub fn explain(
         &self,
         snapshot: &ExplainSnapshot,

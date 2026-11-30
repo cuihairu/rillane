@@ -1,30 +1,44 @@
-//! 应用服务边界（RIL-065，debug-and-mcp.md §5）：CLI/UI/MCP 共用的
-//! 窄化诊断与配置调用契约。操作集是**闭合枚举**——每一个调用都有名有
-//! 型有界，请求行/路径/参数由 [`ops::AppOperation::request`] 纯函数从
-//! 类型化载荷构造，不存在「转发任意方法+路径」的入口（结构性无通用
-//! HTTP、无 shell、无任意文件读、无原始管理员面透传——原始配置与订阅
-//! URL 是管理员-grade 面，刻意不入本边界；配置变更经 RIL-073+ 提案
-//! 面另行进入）。
+//! Application service boundary (RIL-065, debug-and-mcp.md §5): the
+//! narrowed diagnostic and config call contract shared by CLI/UI/MCP. The
+//! operation set is a **closed enumeration** — every call has a name, a
+//! type, and bounds; the request line/path/params are built by the
+//! [`ops::AppOperation::request`] pure function from typed payloads, and no
+//! entry point exists for "forwarding arbitrary method+path" (structurally
+//! no generic HTTP, no shell, no arbitrary file reads, no raw admin surface
+//! passthrough — raw config and subscription URLs are admin-grade surfaces
+//! deliberately kept outside this boundary; config changes enter via the
+//! RIL-073+ proposal surface instead).
 //!
-//! 分层：
-//! - [`ops`]：闭合操作集 → [`ops::OpRequest`]（method/path/query/body），
-//!   纯函数、零 IO、全量契约测试钉住每一操作的请求形状；
-//! - [`reply`]：状态码 + 正文 → [`reply::AppReply`] / [`reply::AppError`]
-//!   （版本化信封 + 稳定码解码——缺席/错误语义不随执行器漂移）；
-//! - `client`（`client-blocking` 特性）：参考执行器 [`client::BlockingApp`]
-//!   ——base URL 与 admin token 只进不出，公有面只有 `execute`；
-//! - [`mcp`] / [`tools`]（RIL-066）：MCP 协议契约（钉死版本 + JSON-RPC
-//!   2.0 信封 + 取消语义）与冻结工具目录（输入 schema / 注解 / 服务端
-//!   授权档分立——注解不充当授权）。
-//! - [`authz`]（RIL-068）：服务端范围鉴权纯引擎（授权档解析/判定 +
-//!   固定窗口限速）——授权态只来自启动配置，请求面没有能改变它的
-//!   字段（模型声称授权不能升级范围是结构性保证）。
-//! - [`pages`]（RIL-148）：桌面六页纯投影层——页面声明依赖的闭合操作
-//!   名 + 平台能力矩阵 + 接管状态（回执为准）+ 统计诚实投影，不发明
-//!   数据通道（读不到的面如实标不可用，不伪装可用）。
+//! Layers:
+//! - [`ops`]: closed operation set → [`ops::OpRequest`]
+//!   (method/path/query/body); pure functions, zero IO, and exhaustive
+//!   contract tests pin the request shape of every operation;
+//! - [`reply`]: status code + body → [`reply::AppReply`] /
+//!   [`reply::AppError`] (versioned envelope + stable-code decoding —
+//!   absence/error semantics do not drift with the executor);
+//! - `client` (`client-blocking` feature): reference executor
+//!   [`client::BlockingApp`] — the base URL and admin token go in and never
+//!   come out; the public surface is only `execute`;
+//! - [`mcp`] / [`tools`] (RIL-066): the MCP protocol contract (pinned
+//!   version + JSON-RPC 2.0 envelope + cancellation semantics) and the
+//!   frozen tool catalog (input schema / annotations / server-side
+//!   authorization scopes kept separate — annotations never act as
+//!   authorization).
+//! - [`authz`] (RIL-068): pure engine for server-side scope authorization
+//!   (scope parsing/decisions + fixed-window rate limiting) — authorization
+//!   state comes only from startup config, and the request surface has no
+//!   field that can change it (the model being unable to escalate scopes by
+//!   claiming so is a structural guarantee).
+//! - [`pages`] (RIL-148): pure projection layer for the desktop's six pages
+//!   — pages declare the closed operation names they depend on + platform
+//!   capability matrix + takeover state (receipts are authoritative) +
+//!   honest statistics projection; no data channels are invented (surfaces
+//!   that cannot be read are honestly marked unavailable, never faked as
+//!   available).
 //!
-//! 内核（rillane-core）不依赖本 crate、不依赖任何 MCP SDK——边界是
-//! 单向的：表面消费内核契约，内核对面无感知。
+//! The kernel (rillane-core) does not depend on this crate or on any MCP
+//! SDK — the boundary is one-way: surfaces consume kernel contracts, and the
+//! kernel is unaware of the surfaces.
 
 pub mod authz;
 pub mod dev_snippets;

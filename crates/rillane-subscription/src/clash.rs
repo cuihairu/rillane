@@ -1,4 +1,4 @@
-//! Clash 配置订阅处理
+//! Clash configuration subscription handling
 
 use std::collections::HashMap;
 
@@ -14,16 +14,17 @@ use rillane_config::{
     ShadowTlsEgressConfig, SourceId, SourceLocation, Strategy, UrlTestConfig,
 };
 
-/// reality-opts YAML 块 → `RealityConfig`（G1-6 配置保留面）：键 kebab/snake
-/// 兼容；块缺席 = None；缺 public-key 点名拒绝（无公钥的 REALITY 节点
-/// 不可用且非法，不静默造空）。
+/// reality-opts YAML block → `RealityConfig` (G1-6 config preservation):
+/// accepts kebab/snake keys; missing block = None; missing public-key is
+/// rejected by name (a REALITY node without a public key is unusable and
+/// invalid; never fabricate an empty one silently).
 fn reality_from_yaml(value: &Option<Value>, node: &str) -> Result<Option<RealityConfig>> {
     let Some(v) = value else {
         return Ok(None);
     };
     let m = v
         .as_mapping()
-        .ok_or_else(|| anyhow!("VLESS 节点 {node} 的 reality-opts 须为映射"))?;
+        .ok_or_else(|| anyhow!("reality-opts of VLESS node {node} must be a mapping"))?;
     let get = |k: &str| -> Option<String> {
         m.get(Value::String(k.to_string()))
             .and_then(|x| x.as_str())
@@ -31,16 +32,17 @@ fn reality_from_yaml(value: &Option<Value>, node: &str) -> Result<Option<Reality
     };
     let public_key = get("public-key")
         .or_else(|| get("public_key"))
-        .ok_or_else(|| anyhow!("VLESS 节点 {node} 的 reality-opts 缺少 public-key"))?;
+        .ok_or_else(|| anyhow!("reality-opts of VLESS node {node} is missing public-key"))?;
     Ok(Some(RealityConfig {
         public_key,
         short_id: get("short-id").or_else(|| get("short_id")),
     }))
 }
 
-/// Clash url-test 组测试 URL →（probe `host:port`, path）（G1-9）。仅认
-/// http/https URL；无端口按方案默认（80/443）补齐；空 authority 或端口
-/// 非法返回 None——调用方不注入 url_test（宁缺不造）。
+/// Clash url-test group probe URL → (probe `host:port`, path) (G1-9). Only
+/// http/https URLs are accepted; a missing port is filled from the scheme
+/// default (80/443); empty authority or an invalid port returns None — the
+/// caller then skips injecting url_test (prefer omission over fabrication).
 fn split_probe_url(url: &str) -> Option<(String, String)> {
     let (scheme, rest) = url.split_once("://")?;
     let default_port = match scheme {
@@ -68,10 +70,12 @@ fn split_probe_url(url: &str) -> Option<(String, String)> {
     Some((probe, path))
 }
 
-/// Clash/Mihomo 的 url-test `interval` 单位是**秒**（官方缺省 300），不是毫秒；
-/// 这里原样透传，不做任何换算。`0` 表示配置者未填（YAML 里写了键但留空），
-/// 按缺省 300 处理——若按字面值落成 0，运行期 `interval(0)` 会退化成每 tick 一次
-/// 的探测风暴，且与「缺省 300」语义冲突（RIL-092）。
+/// The url-test `interval` unit in Clash/Mihomo is **seconds** (official
+/// default 300), not milliseconds; passed through as-is with no conversion.
+/// `0` means the author left the key empty (key present in YAML but blank) and
+/// is treated as the default 300 — falling through literally as 0 would degrade
+/// `interval(0)` at runtime into a probe storm once per tick, conflicting with
+/// the "default 300" semantics (RIL-092).
 fn clash_interval_secs(interval: Option<u64>) -> u64 {
     match interval {
         Some(0) | None => 300,
@@ -79,7 +83,7 @@ fn clash_interval_secs(interval: Option<u64>) -> u64 {
     }
 }
 
-/// Clash 代理类型枚举
+/// Clash proxy type enum
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
@@ -107,26 +111,26 @@ pub enum ClashProxyType {
     Wireguard,
 }
 
-/// Clash 代理服务器配置
+/// Clash proxy server config
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashProxy {
-    /// 代理名称
+    /// Proxy name
     pub name: String,
-    /// 代理类型
+    /// Proxy type
     #[serde(rename = "type")]
     pub proxy_type: ClashProxyType,
-    /// 服务器地址
+    /// Server address
     pub server: String,
-    /// 服务器端口
+    /// Server port
     pub port: u16,
-    /// 用户名（用于 HTTP/HTTPS）
+    /// Username (for HTTP/HTTPS)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    /// 密码
+    /// Password
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Hysteria2: 端口跳跃范围（常见字段名为 ports，也可能叫 mport）
+    /// Hysteria2: port hopping range (commonly `ports`, sometimes `mport`)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -135,10 +139,10 @@ pub struct ClashProxy {
         alias = "port-range"
     )]
     pub mport: Option<String>,
-    /// Hysteria2: obfs 类型（例如 salamander）
+    /// Hysteria2: obfs type (e.g. salamander)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub obfs: Option<String>,
-    /// Hysteria2: obfs 参数（例如密码）
+    /// Hysteria2: obfs parameter (e.g. password)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -148,17 +152,21 @@ pub struct ClashProxy {
         alias = "obfs_password"
     )]
     pub obfs_param: Option<String>,
-    /// Snell: 预共享密钥（Clash 规范键 `psk`——snell 用 psk 而非 password，
-    /// mihomo 侧只读 psk；缺字段则密钥被 serde 静默丢弃）
+    /// Snell: pre-shared key (canonical Clash key `psk` — snell uses psk
+    /// rather than password, and mihomo only reads psk; without the field the
+    /// key is silently dropped by serde)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psk: Option<String>,
-    /// Snell: 协议版本（Clash 规范键 `version`，mihomo 缺省 4；v3 为不同
-    /// 帧格式——本仓仅交付 v4，显式非 4 点名拒绝。代理级 `version` 键仅
-    /// snell 一族使用，rename 无越界捕获面）
+    /// Snell: protocol version (canonical Clash key `version`, mihomo default
+    /// 4; v3 uses a different frame format — this repo only ships v4 and
+    /// rejects explicit non-4 by name. The proxy-level `version` key is only
+    /// used by the snell family, so the rename has no out-of-scope capture)
     #[serde(default, rename = "version", skip_serializing_if = "Option::is_none")]
     pub snell_version: Option<u8>,
-    /// Snell: 混淆选项（Clash 规范键 `obfs-opts`，mode http/tls——本仓仅
-    /// 交付 obfs=none，携带即点名拒绝，防静默按明记录误连致隧道必败）
+    /// Snell: obfuscation options (canonical Clash key `obfs-opts`, mode
+    /// http/tls — this repo only ships obfs=none; any explicit value is
+    /// rejected by name, preventing a silent plaintext-connection fallback
+    /// that would doom the tunnel)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -166,24 +174,29 @@ pub struct ClashProxy {
         alias = "obfs_opts"
     )]
     pub obfs_opts: Option<Value>,
-    /// SSH: 私钥解密口令（Clash 规范键 `private-key-passphrase`，mihomo
-    /// ssh schema——加密私钥（OpenSSH KDF）解码面；明文键忽略该字段）
+    /// SSH: private key passphrase (canonical Clash key `private-key-passphrase`,
+    /// mihomo ssh schema — decoding surface for encrypted private keys
+    /// (OpenSSH KDF); plaintext keys ignore this field)
     #[serde(
         default,
         rename = "private-key-passphrase",
         skip_serializing_if = "Option::is_none"
     )]
     pub ssh_private_key_passphrase: Option<String>,
-    /// SSH: 主机钥 SHA256 指纹钉扎（Clash 规范键 `host-key`，mihomo 缺省
-    /// 首用即信——本仓钉扎必填：缺字段/裸空即无效节点按有效性过滤丢弃）
+    /// SSH: SHA256 host key fingerprint pin (canonical Clash key `host-key`;
+    /// mihomo defaults to trust-on-first-use — this repo requires a pin:
+    /// missing or empty means an invalid node, dropped by validity filtering)
     #[serde(default, rename = "host-key", skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
-    /// Hysteria: 载具协议（udp/wechat/faketcp；缺省 udp——仓内面仅交付原生
-    /// UDP 上的 QUIC，其余载具拨号期具名拒绝，转换面不判负节点）
+    /// Hysteria: carrier protocol (udp/wechat/faketcp; default udp — the
+    /// in-repo surface only ships QUIC over native UDP; other carriers are
+    /// rejected by name at dial time, and the conversion surface does not
+    /// invalidate the node)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
-    /// SSR: 协议参数（Clash 规范键 `protocol-param`，mihomo ssr schema
-    /// e.g. `"3411:abcd"`——uid:key 形；缺省空串同形透传（uid 0 + 空键））
+    /// SSR: protocol parameter (canonical Clash key `protocol-param`, mihomo
+    /// ssr schema, e.g. `"3411:abcd"` — uid:key form; default empty string
+    /// passes through unchanged (uid 0 + empty key))
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -191,14 +204,16 @@ pub struct ClashProxy {
         alias = "protocol_param"
     )]
     pub protocol_param: Option<String>,
-    /// Hysteria: 上行带宽申报 Mbps（官方 mbpsToBps 口径）
+    /// Hysteria: declared upstream bandwidth in Mbps (official mbpsToBps
+    /// convention)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up: Option<u32>,
-    /// Hysteria: 下行带宽申报 Mbps
+    /// Hysteria: declared downstream bandwidth in Mbps
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down: Option<u32>,
-    /// Hysteria: 字符串认证（常见键 auth-str，别名 auth_str——premium 侧
-    /// 下划线形；导入缺 password 时回退本字段作认证面）
+    /// Hysteria: string auth (common key auth-str, alias auth_str — the
+    /// premium side uses the underscore form; used as the auth surface when
+    /// importing without a password)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -206,14 +221,17 @@ pub struct ClashProxy {
         alias = "auth_str"
     )]
     pub auth_str: Option<String>,
-    /// 加密方法（用于 Shadowsocks）
+    /// Cipher (for Shadowsocks)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cipher: Option<String>,
-    /// Shadowsocks: SIP003 插件名（捕获以防静默丢；导入时按换算表转 SIP003——
-    /// 仅 obfs/v2ray-plugin 两族键名有把握，其余拒导）
+    /// Shadowsocks: SIP003 plugin name (captured to avoid silent loss; at
+    /// import time converted to SIP003 via the mapping table — only the
+    /// obfs/v2ray-plugin key families are confidently supported, the rest are
+    /// refused on import)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
-    /// Shadowsocks: SIP003 插件参数（clash 侧为 map，导入时换算为分号 kv 串）
+    /// Shadowsocks: SIP003 plugin options (a map on the clash side; converted
+    /// to a semicolon-separated kv string at import)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -221,11 +239,12 @@ pub struct ClashProxy {
         alias = "plugin_opts"
     )]
     pub plugin_opts: Option<Value>,
-    /// UUID（用于 VMess/VLESS/TUIC）
+    /// UUID (for VMess/VLESS/TUIC)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    /// TUIC: QUIC 拥塞控制（Clash 规范键 `congestion-controller`——无别名
-    /// 则该键被 serde 静默丢弃，往返丢配置）
+    /// TUIC: QUIC congestion control (canonical Clash key `congestion-controller`;
+    /// without the alias serde silently drops the key, losing config on
+    /// round-trip)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -233,8 +252,9 @@ pub struct ClashProxy {
         alias = "congestion_controller"
     )]
     pub congestion_controller: Option<String>,
-    /// ShadowQUIC: 0-RTT 开关（Clash 规范键 `zero-rtt`，mihomo shadowquic
-    /// schema——缺省 false，官方服务器 ≤v0.3.11 有 zero-rtt 断连 bug）
+    /// ShadowQUIC: 0-RTT switch (canonical Clash key `zero-rtt`, mihomo
+    /// shadowquic schema — default false; official servers ≤v0.3.11 have a
+    /// zero-rtt disconnect bug)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -242,9 +262,10 @@ pub struct ClashProxy {
         alias = "zero_rtt"
     )]
     pub zero_rtt: Option<bool>,
-    /// ShadowQUIC: UDP-over-stream 开关（Clash 规范键 `udp-over-stream`，
-    /// mihomo shadowquic schema 缺省 false——本仓 UDP 面未交付，容忍读取
-    /// 不落行为）
+    /// ShadowQUIC: UDP-over-stream switch (canonical Clash key
+    /// `udp-over-stream`, mihomo shadowquic schema default false — the UDP
+    /// surface is not shipped in this repo; tolerated on read without
+    /// affecting behavior)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -252,9 +273,10 @@ pub struct ClashProxy {
         alias = "udp_over_stream"
     )]
     pub udp_over_stream: Option<bool>,
-    /// ShadowQUIC: QUIC 版本族（Clash 规范键 `quic-versions`，mihomo 缺省
-    /// [v1]——v2 与 v1 线格式不同族，显式非 v1 导入点名拒绝；本仓承载库
-    /// 仅 v1 面）
+    /// ShadowQUIC: QUIC version family (canonical Clash key `quic-versions`,
+    /// mihomo default [v1] — v2 and v1 are different wire-format families;
+    /// explicit non-v1 is rejected by name on import; this repo's carrier
+    /// library only ships the v1 surface)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -262,25 +284,30 @@ pub struct ClashProxy {
         alias = "quic_versions"
     )]
     pub quic_versions: Option<Vec<String>>,
-    /// Mieru: 载具传输（Clash 规范键 `transport`，mihomo mieru schema
-    /// tcp/udp——本仓仅交付 TCP 载具，显式 udp 导入点名拒绝；缺省 tcp
-    /// 同形透传）
+    /// Mieru: carrier transport (canonical Clash key `transport`, mihomo
+    /// mieru schema tcp/udp — this repo only ships the TCP carrier; explicit
+    /// udp is rejected by name on import; default tcp passes through
+    /// unchanged)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    /// Mieru: 多路复用级别（Clash 规范键 `multiplexing`，mihomo mieru
-    /// schema MULTIPLEXING_OFF/HIGH/LOW——本仓按官方默认 OFF 同形每流一
-    /// wire 连接交付，复用面未交付，容忍读取不落行为）
+    /// Mieru: multiplexing level (canonical Clash key `multiplexing`, mihomo
+    /// mieru schema MULTIPLEXING_OFF/HIGH/LOW — following the official OFF
+    /// default, this repo ships one wire connection per stream unchanged; the
+    /// multiplexing surface is not shipped, tolerated on read without
+    /// affecting behavior)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiplexing: Option<String>,
-    /// TrustTunnel: H3/QUIC 载具开关（Clash 规范键 `quic`，mihomo
-    /// trusttunnel schema 缺省 false——本仓仅交付 TCP 载具，显式 true
-    /// 导入点名拒绝，防静默按 TCP 误连致隧道必败；缺省/显式 false 同形
-    /// 透传）
+    /// TrustTunnel: H3/QUIC carrier switch (canonical Clash key `quic`,
+    /// mihomo trusttunnel schema default false — this repo only ships the TCP
+    /// carrier; explicit true is rejected by name on import, preventing a
+    /// silent TCP misconnect that would doom the tunnel; absent or explicit
+    /// false passes through unchanged)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic: Option<bool>,
-    /// TrustTunnel: 证书名校验开关（Clash 规范键 `name-cert-verify`，
-    /// mihomo trusttunnel schema——false = 降级不校验语义；spec 要求证书
-    /// 校验必开，显式 false 导入点名拒绝）
+    /// TrustTunnel: certificate name verification switch (canonical Clash key
+    /// `name-cert-verify`, mihomo trusttunnel schema — false = downgraded
+    /// no-verify semantics; the spec requires certificate verification on, so
+    /// explicit false is rejected by name on import)
     #[serde(
         default,
         rename = "name-cert-verify",
@@ -288,50 +315,54 @@ pub struct ClashProxy {
         skip_serializing_if = "Option::is_none"
     )]
     pub name_cert_verify: Option<bool>,
-    /// 加密（用于 VMess）
+    /// Encryption (for VMess)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypt: Option<String>,
-    /// 传输协议
+    /// Transport protocol
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
-    /// 伪装类型
+    /// Camouflage type
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_type: Option<String>,
-    /// 路径
+    /// Path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// 主机
+    /// Host
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// TLS
     #[serde(default)]
     pub tls: bool,
-    /// Skip-cert-verify（Clash 规范键为 kebab-case `skip-cert-verify`，
-    /// 缺别名时该键被 serde 静默丢弃 → 转换结果恒为 false，自签/私有 CA
-    /// 证书握手必败；保留 snake 键名兼容存量配置）
+    /// Skip-cert-verify (canonical Clash key is kebab-case `skip-cert-verify`;
+    /// without the alias serde silently drops the key → conversion result
+    /// always false, and self-signed/private-CA handshakes would fail; the
+    /// snake key name is kept for legacy config compatibility)
     #[serde(default, alias = "skip-cert-verify")]
     pub skip_cert_verify: bool,
     /// Alpn
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alpn: Vec<String>,
-    /// Servername（Clash 规范键为 `sni`，servername 为旧写法——clash_export
-    /// 反向导出写 `sni:`，无别名则往返丢 SNI，自签/私有 CA 场景直连失败）
+    /// Servername (canonical Clash key is `sni`; servername is the legacy
+    /// spelling — clash_export writes `sni:` on reverse export, and without
+    /// the alias the SNI is lost on round-trip, breaking direct connections
+    /// behind self-signed/private CAs)
     #[serde(default, alias = "sni", skip_serializing_if = "Option::is_none")]
     pub servername: Option<String>,
     /// Fingerprint
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// Client fingerprint（Clash 规范键 `client-fingerprint`，uTLS 指纹——
-    /// 与证书指纹 `fingerprint` 是两个不同字段，不得合并）
+    /// Client fingerprint (canonical Clash key `client-fingerprint`, uTLS
+    /// fingerprint — a distinct field from the certificate `fingerprint`,
+    /// never to be merged)
     #[serde(
         default,
         rename = "client-fingerprint",
         skip_serializing_if = "Option::is_none"
     )]
     pub client_fingerprint: Option<String>,
-    /// Private key（WireGuard: 键材料；SSH: OpenSSH 私钥文件路径——
-    /// mihomo ssh schema 规范键为 kebab `private-key`，别名补齐两族读面，
-    /// snake 旧写法保留）
+    /// Private key (WireGuard: key material; SSH: OpenSSH private key file
+    /// path — the mihomo ssh schema canonical key is kebab `private-key`; the
+    /// alias covers both read surfaces, snake legacy spelling kept)
     #[serde(
         default,
         alias = "private-key",
@@ -389,8 +420,10 @@ pub struct ClashProxy {
     /// MTU (WireGuard)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
-    /// WebSocket 传输选项（Clash 规范块键；path/Host 头在真实发行版里
-    /// 恒在块内，平铺 `path`/`host` 仅少数变体使用——块缺失时回落实铺键）
+    /// WebSocket transport options (canonical Clash block key; path/Host
+    /// headers always live inside the block in real distributions, while
+    /// flat `path`/`host` are used only by a few variants — fall back to the
+    /// flat keys when the block is missing)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -399,8 +432,9 @@ pub struct ClashProxy {
         alias = "wsOptions"
     )]
     pub ws_opts: Option<ClashWsOpts>,
-    /// gRPC 传输选项（Clash 规范块键 `grpc-opts.grpc-service-name`；
-    /// network=grpc 时承载线上路径 /{name}/Tun 的服务名）
+    /// gRPC transport options (canonical Clash block key
+    /// `grpc-opts.grpc-service-name`; the service name carrying the on-wire
+    /// path /{name}/Tun when network=grpc)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -408,7 +442,8 @@ pub struct ClashProxy {
         alias = "grpc_opts"
     )]
     pub grpc_opts: Option<ClashGrpcOpts>,
-    /// HTTP/2 传输选项（Clash 规范块键 `h2-opts`；network=h2 时的 path/host）
+    /// HTTP/2 transport options (canonical Clash block key `h2-opts`;
+    /// path/host when network=h2)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -417,8 +452,9 @@ pub struct ClashProxy {
         alias = "h2Options"
     )]
     pub h2_opts: Option<ClashH2Opts>,
-    /// HTTPUpgrade 传输选项（Clash 规范块键 `httpupgrade-opts`；mihomo 口径，
-    /// network=httpupgrade 时的 path/Host——headers 与 ws-opts 同形）
+    /// HTTPUpgrade transport options (canonical Clash block key
+    /// `httpupgrade-opts`; mihomo convention, path/Host when
+    /// network=httpupgrade — headers mirror ws-opts)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -427,8 +463,8 @@ pub struct ClashProxy {
         alias = "httpupgradeOptions"
     )]
     pub httpupgrade_opts: Option<ClashHttpUpgradeOpts>,
-    /// XHTTP 传输选项（mihomo 块键 `xhttp-opts`；network=xhttp 时的
-    /// mode/path/host，RIL-129）
+    /// XHTTP transport options (mihomo block key `xhttp-opts`; mode/path/host
+    /// when network=xhttp, RIL-129)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -437,23 +473,27 @@ pub struct ClashProxy {
         alias = "xhttpOptions"
     )]
     pub xhttp_opts: Option<ClashXhttpOpts>,
-    /// VLESS flow（如 xtls-rprx-vision；G1-6）。捕获随节点保留（拨号期对
-    /// 不支持面点名拒绝）——静默降级为普通 VLESS 会连不上真节点（xtls 服务
-    /// 端期望 Vision 分帧）。
+    /// VLESS flow (e.g. xtls-rprx-vision; G1-6). Captured and kept with the
+    /// node (rejected by name at dial time on unsupported surfaces) — a
+    /// silent downgrade to plain VLESS would fail to reach the real node
+    /// (the xtls server expects Vision framing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
-    /// vless UDP 包编码（RIL-130，mihomo 键位 `packet-encoding`）：raw（缺省，
-    /// Xray 原生）/ xudp / packetaddr；白名单外构建期具名拒绝。Clash 规范键
-    /// 为 kebab-case，别名面同 skip_cert_verify 口径
+    /// vless UDP packet encoding (RIL-130, mihomo key `packet-encoding`):
+    /// raw (default, Xray native) / xudp / packetaddr; values outside the
+    /// whitelist are rejected by name at build time. The canonical Clash key
+    /// is kebab-case, with an alias surface matching skip_cert_verify
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         alias = "packet-encoding"
     )]
     pub packet_encoding: Option<String>,
-    /// REALITY 选项块（`reality-opts.public-key`/`short-id`；G1-6）。捕获随
-    /// 节点保留（拨号期点名拒绝）——静默降级为普通 TLS VLESS 后，服务端按
-    /// 非 REALITY 握手回落伪装站点，流量不走向代理且无任何报错。
+    /// REALITY options block (`reality-opts.public-key`/`short-id`; G1-6).
+    /// Captured and kept with the node (rejected by name at dial time) — after
+    /// a silent downgrade to plain TLS VLESS, the server falls back to the
+    /// camouflage site with a non-REALITY handshake, and traffic bypasses the
+    /// proxy with no error at all.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -463,18 +503,19 @@ pub struct ClashProxy {
     pub reality_opts: Option<Value>,
 }
 
-/// Clash `ws-opts` 子块（vmess/vless 的 ws 传输）
+/// Clash `ws-opts` sub-block (ws transport for vmess/vless)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashWsOpts {
-    /// 请求路径
+    /// Request path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// 请求头（Host 伪装位）
+    /// Request headers (Host camouflage slot)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<ClashWsHeaders>,
 }
 
-/// Clash `ws-opts.headers`（Host 头键大小写各发行版不一，三形兼容）
+/// Clash `ws-opts.headers` (the Host header key casing differs per
+/// distribution; all three forms accepted)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashWsHeaders {
     #[serde(
@@ -486,11 +527,12 @@ pub struct ClashWsHeaders {
     pub host: Option<String>,
 }
 
-/// Clash `grpc-opts` 子块（vmess/vless/trojan 的 gRPC 传输）
+/// Clash `grpc-opts` sub-block (gRPC transport for vmess/vless/trojan)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashGrpcOpts {
-    /// gRPC 服务名（线上路径 = /{name}/Tun；Clash 规范内键为
-    /// `grpc-service-name`，其余为常见变体兜底）
+    /// gRPC service name (on-wire path = /{name}/Tun; the canonical Clash
+    /// inner key is `grpc-service-name`, the rest are common variant
+    /// fallbacks)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -500,8 +542,8 @@ pub struct ClashGrpcOpts {
         alias = "service-name"
     )]
     pub grpc_service_name: Option<String>,
-    /// gun 流复用旋钮（RIL-130；Clash/mihomo 口径键位）。缺省（三键全缺）
-    /// = 单连接全复用
+    /// gun stream reuse knobs (RIL-130; Clash/mihomo convention keys). Default
+    /// (all three keys absent) = full multiplexing on one connection
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -525,49 +567,52 @@ pub struct ClashGrpcOpts {
     pub max_streams: Option<u32>,
 }
 
-/// Clash `h2-opts` 子块（vmess/vless 的 HTTP/2 传输）
+/// Clash `h2-opts` sub-block (HTTP/2 transport for vmess/vless)
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashH2Opts {
-    /// 请求路径
+    /// Request path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Host/authority 列表（Clash 规范为数组；单值变体 OneOrMany 兜底）
+    /// Host/authority list (canonical Clash form is an array; single-value
+    /// variants covered by OneOrMany)
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<Vec<String>>,
 }
 
-/// Clash `httpupgrade-opts` 子块（vmess/vless 的 httpupgrade 传输；mihomo
-/// 口径 headers 与 ws-opts 同形）
+/// Clash `httpupgrade-opts` sub-block (httpupgrade transport for vmess/vless;
+/// mihomo convention headers mirror ws-opts)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashHttpUpgradeOpts {
-    /// 请求路径
+    /// Request path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// 请求头（Host 伪装位；键大小写各发行版不一，三形兼容）
+    /// Request headers (Host camouflage slot; key casing differs per
+    /// distribution, all three forms accepted)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<ClashWsHeaders>,
 }
 
-/// Clash `xhttp-opts` 子块（vless 的 XHTTP 传输，RIL-129；mihomo 口径
-/// mode/path/host）
+/// Clash `xhttp-opts` sub-block (XHTTP transport for vless, RIL-129; mihomo
+/// convention mode/path/host)
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClashXhttpOpts {
-    /// XHTTP 模式（auto/packet-up/stream-one；auto = 缺省判 packet-up）
+    /// XHTTP mode (auto/packet-up/stream-one; auto = defaults to packet-up)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    /// 请求路径
+    /// Request path
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// Host/authority 列表（与 h2-opts 同形；单值变体 OneOrMany 兜底）
+    /// Host/authority list (mirrors h2-opts; single-value variants covered by
+    /// OneOrMany)
     #[serde_as(as = "Option<serde_with::OneOrMany<_>>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<Vec<String>>,
 }
 
-/// Clash 代理组类型
+/// Clash proxy group type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClashProxyGroupType {
@@ -582,37 +627,41 @@ pub enum ClashProxyGroupType {
     Relay,
 }
 
-/// Clash 代理组配置
+/// Clash proxy group config
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashProxyGroup {
-    /// 代理组名称
+    /// Group name
     pub name: String,
-    /// 代理组类型
+    /// Group type
     #[serde(rename = "type")]
     pub group_type: ClashProxyGroupType,
-    /// 代理列表（RIL-009 起可缺省：`use:` 型组成员来自 provider）
+    /// Proxy list (optional since RIL-009: members of `use:` groups come from
+    /// providers)
     #[serde(default)]
     pub proxies: Vec<String>,
-    /// provider 引用（Clash `use:` 口径，RIL-009）：成员集 = 所列 provider
-    /// 当前提供的节点。引用须指向已声明 proxy-provider，未声明引用显式
-    /// 进损失清单（与 RULE-SET 同口径）
+    /// Provider references (Clash `use:` convention, RIL-009): the member set
+    /// = nodes currently offered by the listed providers. A reference must
+    /// point at a declared proxy-provider; undeclared references are recorded
+    /// explicitly in the loss list (same convention as RULE-SET)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(rename = "use")]
     pub use_providers: Vec<String>,
-    /// URL 测试地址（用于 url-test）
+    /// Probe URL (for url-test)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// 测试间隔（秒；Clash/Mihomo 口径，0 视为缺省 300）
+    /// Probe interval (seconds; Clash/Mihomo convention, 0 treated as default
+    /// 300)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval: Option<u64>,
-    /// 负载均衡策略
+    /// Load-balance strategy
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
 }
 
 impl ClashProxy {
-    /// ws 请求路径：平铺 `path` 优先（少数变体口径），否则 `ws-opts.path`
-    /// （真实发行版口径）。空串按缺省处理（ws 节点 path 缺失即 `/`）。
+    /// ws request path: flat `path` first (a few variants' convention),
+    /// otherwise `ws-opts.path` (real distributions' convention). Empty string
+    /// treated as default (a ws node without path means `/`).
     pub fn ws_path(&self) -> Option<String> {
         self.path
             .clone()
@@ -621,8 +670,9 @@ impl ClashProxy {
             .filter(|p| !p.is_empty())
     }
 
-    /// ws Host 伪装头：平铺 `host` 优先，否则 `ws-opts.headers.host`
-    /// （大小写三形由 serde 别名覆盖）。sni 回落由连接器侧负责。
+    /// ws Host camouflage header: flat `host` first, otherwise
+    /// `ws-opts.headers.host` (all three casings covered by serde aliases).
+    /// sni fallback is the connector side's responsibility.
     pub fn ws_host(&self) -> Option<String> {
         self.host
             .clone()
@@ -636,9 +686,11 @@ impl ClashProxy {
             .filter(|h| !h.is_empty())
     }
 
-    /// gRPC 服务名：`grpc-opts.grpc-service-name`（Clash 规范块键；
-    /// 平铺变体由 serde 别名不覆盖——grpc 服务名无平铺口径）。空串按缺省处理
-    /// （缺服务名的 grpc 节点由 RuntimeBuilder 构建期拦截）。
+    /// gRPC service name: `grpc-opts.grpc-service-name` (canonical Clash
+    /// block key; flat variants are NOT covered by serde aliases — grpc
+    /// service names have no flat convention). Empty string treated as
+    /// default (a grpc node without a service name is intercepted at
+    /// RuntimeBuilder build time).
     pub fn grpc_service(&self) -> Option<String> {
         self.grpc_opts
             .as_ref()
@@ -646,9 +698,10 @@ impl ClashProxy {
             .filter(|s| !s.is_empty())
     }
 
-    /// gun 流复用旋钮（RIL-130）：`grpc-opts` 内 max-connections/
-    /// min-streams/max-streams → `GrpcReuseConfig`；三键全缺 = None（构建
-    /// 侧缺省单连接全复用，mihomo NewClient 同口径）。
+    /// gun stream reuse knobs (RIL-130): max-connections/min-streams/
+    /// max-streams inside `grpc-opts` → `GrpcReuseConfig`; all three absent =
+    /// None (the build side defaults to full multiplexing on one connection,
+    /// same as mihomo NewClient).
     pub fn grpc_reuse(&self) -> Option<GrpcReuseConfig> {
         let g = self.grpc_opts.as_ref()?;
         let reuse = GrpcReuseConfig {
@@ -663,8 +716,9 @@ impl ClashProxy {
         }
     }
 
-    /// h2 请求路径：平铺 `path` 优先（少数变体口径），否则 `h2-opts.path`。
-    /// 空串按缺省处理（h2 节点 path 缺失即 `/`）。
+    /// h2 request path: flat `path` first (a few variants' convention),
+    /// otherwise `h2-opts.path`. Empty string treated as default (an h2 node
+    /// without path means `/`).
     pub fn h2_path(&self) -> Option<String> {
         self.path
             .clone()
@@ -673,9 +727,11 @@ impl ClashProxy {
             .filter(|p| !p.is_empty())
     }
 
-    /// h2 Host/authority 列表：`h2-opts.host`（数组规范；单值变体已由
-    /// OneOrMany 收敛），平铺 `host` 单值兜底。空列表/空串按缺省处理
-    /// （authority 回落链 sni → server 由连接器侧负责）。
+    /// h2 Host/authority list: `h2-opts.host` (canonical array form;
+    /// single-value variants already normalized by OneOrMany) with flat
+    /// single-value `host` as fallback. Empty list/string treated as default
+    /// (the authority fallback chain sni → server is the connector side's
+    /// responsibility).
     pub fn h2_hosts(&self) -> Option<Vec<String>> {
         self.h2_opts
             .as_ref()
@@ -684,9 +740,9 @@ impl ClashProxy {
             .or_else(|| self.host.clone().filter(|h| !h.is_empty()).map(|h| vec![h]))
     }
 
-    /// httpupgrade 请求路径：平铺 `path` 优先（少数变体口径），否则
-    /// `httpupgrade-opts.path`（mihomo 规范块键）。空串按缺省处理（path
-    /// 缺失即 `/`）。
+    /// httpupgrade request path: flat `path` first (a few variants'
+    /// convention), otherwise `httpupgrade-opts.path` (canonical mihomo block
+    /// key). Empty string treated as default (missing path means `/`).
     pub fn httpupgrade_path(&self) -> Option<String> {
         self.path
             .clone()
@@ -695,9 +751,9 @@ impl ClashProxy {
             .filter(|p| !p.is_empty())
     }
 
-    /// httpupgrade Host 伪装头：平铺 `host` 优先，否则
-    /// `httpupgrade-opts.headers.host`（大小写三形由 serde 别名覆盖）。
-    /// sni 回落由连接器侧负责。
+    /// httpupgrade Host camouflage header: flat `host` first, otherwise
+    /// `httpupgrade-opts.headers.host` (all three casings covered by serde
+    /// aliases). sni fallback is the connector side's responsibility.
     pub fn httpupgrade_host(&self) -> Option<String> {
         self.host
             .clone()
@@ -711,9 +767,9 @@ impl ClashProxy {
             .filter(|h| !h.is_empty())
     }
 
-    /// XHTTP 请求路径：平铺 `path` 优先（少数变体口径），否则
-    /// `xhttp-opts.path`（mihomo 规范块键）。空串按缺省处理（path 缺失
-    /// 即 `/`）。
+    /// XHTTP request path: flat `path` first (a few variants' convention),
+    /// otherwise `xhttp-opts.path` (canonical mihomo block key). Empty
+    /// string treated as default (missing path means `/`).
     pub fn xhttp_path(&self) -> Option<String> {
         self.path
             .clone()
@@ -722,9 +778,10 @@ impl ClashProxy {
             .filter(|p| !p.is_empty())
     }
 
-    /// XHTTP Host/authority 列表：`xhttp-opts.host`（与 h2-opts 同形，单值
-    /// 变体已由 OneOrMany 收敛），平铺 `host` 单值兜底。authority 回落链
-    /// sni → server 由连接器侧负责。
+    /// XHTTP Host/authority list: `xhttp-opts.host` (mirrors h2-opts;
+    /// single-value variants already normalized by OneOrMany) with flat
+    /// single-value `host` as fallback. The authority fallback chain sni →
+    /// server is the connector side's responsibility.
     pub fn xhttp_hosts(&self) -> Option<Vec<String>> {
         self.xhttp_opts
             .as_ref()
@@ -733,9 +790,10 @@ impl ClashProxy {
             .or_else(|| self.host.clone().filter(|h| !h.is_empty()).map(|h| vec![h]))
     }
 
-    /// XHTTP 模式：`xhttp-opts.mode`（auto/packet-up/stream-one；None =
-    /// auto 口径由连接器判 packet-up）。越界值保留原样（RuntimeBuilder
-    /// 构建期具名拒绝，不静默降级）。
+    /// XHTTP mode: `xhttp-opts.mode` (auto/packet-up/stream-one; None means
+    /// the auto convention decides packet-up on the connector side). Out-of-
+    /// range values are kept as-is (rejected by name at RuntimeBuilder build
+    /// time, no silent downgrade).
     pub fn xhttp_mode(&self) -> Option<String> {
         self.xhttp_opts
             .as_ref()
@@ -743,34 +801,34 @@ impl ClashProxy {
             .filter(|m| !m.is_empty())
     }
 
-    /// vless UDP 包编码（RIL-130）：平铺 `packet-encoding` 键位；空串按
-    /// 缺省处理（raw——Xray 原生 UDP 面）
+    /// vless UDP packet encoding (RIL-130): flat `packet-encoding` key;
+    /// empty string treated as default (raw — Xray native UDP surface)
     pub fn packet_encoding(&self) -> Option<String> {
         self.packet_encoding.clone().filter(|e| !e.is_empty())
     }
 }
 
-/// Clash 规则
+/// Clash rule
 #[derive(Debug, Clone, Serialize)]
 pub enum ClashRule {
-    /// 域名后缀
+    /// Domain suffix
     DomainSuffix {
         #[serde(rename = "domain-suffix")]
         domains: Vec<String>,
         target: String,
     },
-    /// 域名关键字
+    /// Domain keyword
     DomainKeyword {
         #[serde(rename = "domain-keyword")]
         keywords: Vec<String>,
         target: String,
     },
-    /// 域名完全匹配
+    /// Exact domain match
     Domain {
         domains: Vec<String>,
         target: String,
     },
-    /// 域名正则匹配
+    /// Domain regex match
     DomainRegex {
         #[serde(rename = "domain-regex")]
         patterns: Vec<String>,
@@ -792,65 +850,71 @@ pub enum ClashRule {
         country_code: String,
         target: String,
     },
-    /// 端口范围
+    /// Port range
     SrcPort {
         #[serde(rename = "src-port")]
         ports: Vec<u16>,
         target: String,
     },
-    /// 目标端口
+    /// Destination port
     DstPort {
         #[serde(rename = "dst-port")]
         ports: Vec<u16>,
         target: String,
     },
-    /// 进程名
+    /// Process name
     ProcessName {
         #[serde(rename = "process-name")]
         processes: Vec<String>,
         target: String,
     },
-    /// 进程可执行路径（RIL-015）：与进程名语义独立（路径全串精确比较、
-    /// 不做 comm 截断）
+    /// Process executable path (RIL-015): semantically independent from
+    /// process name (full-string exact comparison, no comm truncation)
     ProcessPath {
         #[serde(rename = "process-path")]
         paths: Vec<String>,
         target: String,
     },
-    /// 规则集
+    /// Rule set
     RuleSet {
         #[serde(rename = "rule-set")]
         rulesets: Vec<String>,
         target: String,
     },
-    /// 逻辑 AND（RIL-014）：全部子条件命中即命中。顶层展开为 `matches`
-    /// 列表（列表内即 AND 语义）；OR/NOT 嵌套内的 AND 需要单条件表达，
-    /// 导入链显式拒绝（不能伪装成其它语义）
+    /// Logical AND (RIL-014): hit when all sub-conditions hit. Flattened at
+    /// the top level into a `matches` list (AND semantics inside a list); AND
+    /// inside OR/NOT nesting must be expressed as a single condition, and the
+    /// import chain rejects it explicitly (it cannot be disguised as other
+    /// semantics)
     LogicAnd {
         rules: Vec<ClashRule>,
         target: String,
     },
-    /// 逻辑 OR（RIL-014）：任一子条件命中即命中 → `MatchCondition::Any`
+    /// Logical OR (RIL-014): hit when any sub-condition hits →
+    /// `MatchCondition::Any`
     LogicOr {
         rules: Vec<ClashRule>,
         target: String,
     },
-    /// 逻辑 NOT（RIL-014）：唯一子条件不命中即命中 → `MatchCondition::Not`
+    /// Logical NOT (RIL-014): hit when the single sub-condition does not
+    /// hit → `MatchCondition::Not`
     LogicNot {
         rules: Vec<ClashRule>,
         target: String,
     },
-    /// 传输协议子条件（RIL-014）：`NETWORK,<proto>` 只在逻辑规则子条件
-    /// 内出现 → `MatchCondition::Proto`
+    /// Transport protocol sub-condition (RIL-014): `NETWORK,<proto>` only
+    /// appears inside logical rule sub-conditions → `MatchCondition::Proto`
     Network {
         protocols: Vec<String>,
         target: String,
     },
-    /// 未知规则类型（RIL-014）：解析期不炸整份配置（宽松导入的损失清单
-    /// 语义）——保留原文，转换期显式进损失清单（宽松随行/严格整体拒绝），
-    /// 未知关键条件不跳过也不伪装
+    /// Unknown rule type (RIL-014): never blows up the whole config at parse
+    /// time (loose-import loss-list semantics) — keeps the raw text and is
+    /// explicitly put in the loss list at conversion time (tolerated on the
+    /// way through / strictly rejected as a whole); unknown key conditions
+    /// are neither skipped nor disguised
     Unknown { raw: String },
-    /// MATCH（默认规则）
+    /// MATCH (default rule)
     Match { target: String },
 }
 
@@ -976,9 +1040,11 @@ impl ClashRule {
         if raw.is_empty() {
             return Err("empty rule".into());
         }
-        // 逻辑规则（RIL-014）：AND/OR/NOT 载荷内含嵌套逗号，不能走朴素
-        // split——按头一个逗号前的 kind 提前分流到括号感知解析器。未知
-        // 关键子条件在子解析里报错，整条规则显式拒绝（不得部分跳过）
+        // Logical rules (RIL-014): AND/OR/NOT payloads contain nested commas,
+        // so a naive split won't do — route early by the kind before the first
+        // comma to a parenthesis-aware parser. An unknown key sub-condition
+        // errors inside the sub-parse and the whole rule is explicitly
+        // rejected (never partially skipped)
         let head = raw
             .split(',')
             .next()
@@ -1046,7 +1112,8 @@ impl ClashRule {
                 processes: vec![get(1)?.to_string()],
                 target: get(2)?.to_string(),
             }),
-            // RIL-015：进程路径——与进程名语义独立
+            // RIL-015: process path — semantically independent from process
+            // name
             "PROCESS-PATH" => Ok(ClashRule::ProcessPath {
                 paths: vec![get(1)?.to_string()],
                 target: get(2)?.to_string(),
@@ -1055,7 +1122,8 @@ impl ClashRule {
                 rulesets: vec![get(1)?.to_string()],
                 target: get(2)?.to_string(),
             }),
-            // RIL-014：传输协议——只在逻辑规则子条件内合法出现
+            // RIL-014: transport protocol — only legal inside logical rule
+            // sub-conditions
             "NETWORK" => Ok(ClashRule::Network {
                 protocols: vec![get(1)?.to_string()],
                 target: get(2)?.to_string(),
@@ -1064,8 +1132,10 @@ impl ClashRule {
                 target: get(1)?.to_string(),
             }),
             _ => {
-                // RIL-014：未知规则类型保留原文进 Unknown（解析期不炸整份
-                // 配置）；转换期显式进损失清单，未知关键条件不跳过
+                // RIL-014: unknown rule types keep their raw text into
+                // Unknown (never blow up the whole config at parse time);
+                // at conversion time they are explicitly put in the loss
+                // list, unknown key conditions are not skipped
                 Ok(ClashRule::Unknown {
                     raw: raw.to_string(),
                 })
@@ -1073,12 +1143,14 @@ impl ClashRule {
         }
     }
 
-    /// 逻辑规则解析（RIL-014）：`AND,((SUB1),(SUB2)),TARGET` /
-    /// `OR,((SUB1),(SUB2)),TARGET` / `NOT,((SUB)),TARGET`。子条件递归
-    /// 走 [`ClashRule::parse_rule_string`]（占位 target 保留在子规则上，
-    /// 转换期忽略）；未知/不支持子条件整条报错，不做部分吸收。
+    /// Logical rule parsing (RIL-014): `AND,((SUB1),(SUB2)),TARGET` /
+    /// `OR,((SUB1),(SUB2)),TARGET` / `NOT,((SUB)),TARGET`. Sub-conditions
+    /// recurse through [`ClashRule::parse_rule_string`] (the placeholder
+    /// target stays on the sub-rule and is ignored at conversion time);
+    /// unknown/unsupported sub-conditions fail the whole rule, no partial
+    /// absorption.
     fn parse_logic_rule(kind: &str, raw: &str) -> Result<Self, String> {
-        // 载荷 = 第一个逗号之后的全部内容
+        // Payload = everything after the first comma
         let payload = raw
             .split_once(',')
             .map(|(_, rest)| rest.trim())
@@ -1087,9 +1159,12 @@ impl ClashRule {
         let rules = subs
             .iter()
             .map(|sub| {
-                // 逻辑子条件不带 target（出口由外层逻辑规则给出）——嵌套
-                // 逻辑规则与双段普通子条件都缺尾段，解析失败按形态补占位
-                // target 重试，转换期忽略占位值
+                // Logical sub-conditions carry no target (the exit comes from
+                // the outer logical rule) — nested logical rules and
+                // two-segment plain sub-conditions both lack the trailing
+                // segment, so on parse failure retry with a placeholder
+                // target matching the shape; the placeholder value is ignored
+                // at conversion time
                 ClashRule::parse_rule_string(sub).or_else(|err| {
                     let head = sub
                         .split(',')
@@ -1115,8 +1190,9 @@ impl ClashRule {
     }
 }
 
-/// 端口/端口区间解析（RIL-014 从规则解析提取共享）：`80` 单端口 /
-/// `1000-2000` 区间（上限 4096 防膨胀）。规则行与规则集载荷行共用。
+/// Port/port-range parsing (shared with RIL-014 rule parsing): `80` single
+/// port / `1000-2000` range (cap 4096 to prevent expansion). Shared by rule
+/// lines and rule-set payload lines.
 fn parse_ports(s: &str) -> Result<Vec<u16>, String> {
     let s = s.trim();
     if s.is_empty() {
@@ -1144,9 +1220,11 @@ fn parse_ports(s: &str) -> Result<Vec<u16>, String> {
     Ok(vec![p])
 }
 
-/// 拆逻辑规则载荷（RIL-014）：`((SUB1),(SUB2)),TARGET` → (子条件串列表,
-/// 目标)。括号感知扫描——子条件内的逗号属于子条件自身，顶层逗号才是
-/// 分隔符；子条件必须逐个用 `( ... )` 包裹（Clash 逻辑规则语法）。
+/// Splitting a logical rule payload (RIL-014): `((SUB1),(SUB2)),TARGET` →
+/// (list of sub-condition strings, target). Parenthesis-aware scan — commas
+/// inside a sub-condition belong to that sub-condition, only top-level commas
+/// are separators; each sub-condition must be wrapped in `( ... )`
+/// individually (Clash logical rule syntax).
 fn split_logic_payload(payload: &str) -> Result<(Vec<String>, String), String> {
     let rest = payload.trim();
     let Some(inner) = rest.strip_prefix('(') else {
@@ -1155,7 +1233,8 @@ fn split_logic_payload(payload: &str) -> Result<(Vec<String>, String), String> {
         ));
     };
 
-    // 找与首个 ( 配对的 )——子条件块整体边界
+    // Find the ) matching the first ( — the overall boundary of the
+    // sub-condition block
     let mut depth = 1usize;
     let mut block_end = None;
     for (i, c) in inner.char_indices() {
@@ -1180,8 +1259,9 @@ fn split_logic_payload(payload: &str) -> Result<(Vec<String>, String), String> {
         return Err("logic rule missing target".to_string());
     };
 
-    // 块内按顶层逗号拆子条件：depth 0 处的 `,` 是分隔符，其余逗号属于
-    // 子条件自身（如 DOMAIN,a.com）
+    // Split sub-conditions on top-level commas inside the block: a `,` at
+    // depth 0 is a separator, other commas belong to the sub-condition
+    // itself (e.g. DOMAIN,a.com)
     let mut subs = Vec::new();
     let mut cur = String::new();
     let mut inner_depth = 0usize;
@@ -1202,7 +1282,7 @@ fn split_logic_payload(payload: &str) -> Result<(Vec<String>, String), String> {
                     cur.clear();
                 }
             }
-            ',' if inner_depth == 0 => {} // 子条件之间的分隔逗号
+            ',' if inner_depth == 0 => {} // separator comma between sub-conditions
             _ => cur.push(c),
         }
     }
@@ -1215,13 +1295,16 @@ fn split_logic_payload(payload: &str) -> Result<(Vec<String>, String), String> {
     Ok((subs, target.trim().to_string()))
 }
 
-/// 解析 rule-provider 载荷为条件列表（RIL-014 展开策略的载荷侧）：声明
-/// `format` 决定文本形态——`yaml`（`payload:` 字符串列表）/ `text`（每行
-/// 一条规则，`#` 注释与空行跳过）。载荷行不带 target（RULE-SET 的出口
-/// 由引用行给出），行内多余参数（如 `no-resolve` 标志、行内 target）
-/// 忽略；behavior 划定条件类型域（domain/ipcidr/classical），越域条件
-/// 显式报错——载荷与声明不符不得静默混用。任何一行解析失败整体 Err
-/// 并点名该行（未知关键条件不跳过）。
+/// Parsing a rule-provider payload into a condition list (payload side of the
+/// RIL-014 expansion strategy): the declared `format` decides the text shape —
+/// `yaml` (`payload:` string list) / `text` (one rule per line, `#` comments
+/// and blank lines skipped). Payload lines carry no target (the RULE-SET exit
+/// comes from the referencing line); extra inline parameters (like
+/// `no-resolve` flags or an inline target) are ignored. `behavior` bounds the
+/// condition type domain (domain/ipcidr/classical); out-of-domain conditions
+/// error explicitly — a payload that does not match its declaration must never
+/// be silently mixed. Any line failing to parse fails the whole call with Err
+/// naming that line (unknown key conditions are not skipped).
 pub fn parse_rule_provider_payload(
     behavior: &str,
     format: &str,
@@ -1229,19 +1312,19 @@ pub fn parse_rule_provider_payload(
 ) -> Result<Vec<MatchCondition>> {
     let entries: Vec<String> = match format.to_ascii_lowercase().as_str() {
         "yaml" | "" => {
-            let value: serde_yaml::Value =
-                serde_yaml::from_str(text).map_err(|e| anyhow!("载荷 yaml 解析失败: {e}"))?;
+            let value: serde_yaml::Value = serde_yaml::from_str(text)
+                .map_err(|e| anyhow!("failed to parse payload yaml: {e}"))?;
             let payload = value
                 .get("payload")
-                .ok_or_else(|| anyhow!("载荷缺 payload 键（yaml 格式）"))?;
+                .ok_or_else(|| anyhow!("payload missing payload key (yaml format)"))?;
             let seq = payload
                 .as_sequence()
-                .ok_or_else(|| anyhow!("载荷 payload 必须是列表"))?;
+                .ok_or_else(|| anyhow!("payload payload must be a list"))?;
             seq.iter()
                 .map(|item| {
                     item.as_str()
                         .map(|s| s.to_string())
-                        .ok_or_else(|| anyhow!("载荷 payload 项必须是字符串: {item:?}"))
+                        .ok_or_else(|| anyhow!("payload payload items must be strings: {item:?}"))
                 })
                 .collect::<Result<Vec<_>>>()?
         }
@@ -1251,16 +1334,25 @@ pub fn parse_rule_provider_payload(
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| line.to_string())
             .collect(),
-        other => return Err(anyhow!("未知载荷格式: {other}（支持 yaml/text）")),
+        other => {
+            return Err(anyhow!(
+                "unknown payload format: {other} (supported: yaml/text)"
+            ))
+        }
     };
 
     let mut conditions = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        let condition = parse_payload_rule(entry)
-            .map_err(|e| anyhow!("载荷第 {} 条解析失败（{}）: {e}", index + 1, entry))?;
+        let condition = parse_payload_rule(entry).map_err(|e| {
+            anyhow!(
+                "payload line {} failed to parse ({}): {e}",
+                index + 1,
+                entry
+            )
+        })?;
         if !behavior_allows(behavior, &condition) {
             return Err(anyhow!(
-                "载荷第 {} 条（{}）与声明 behavior `{}` 不符",
+                "payload line {} ({}) does not match declared behavior `{}`",
                 index + 1,
                 entry,
                 behavior
@@ -1271,22 +1363,25 @@ pub fn parse_rule_provider_payload(
     Ok(conditions)
 }
 
-/// 单条载荷规则 → 条件（RIL-014）：kind + 值；载荷行 target/flag 参数
-/// 忽略（出口由 RULE-SET 引用行给出）。逻辑规则与 MATCH 在载荷域无意义
-/// /暂不支持——显式报错不静默跳过。
+/// Single payload rule → condition (RIL-014): kind + value; target/flag
+/// parameters on payload lines are ignored (the exit comes from the RULE-SET
+/// referencing line). Logic rules and MATCH are meaningless/not yet supported
+/// in the payload domain — they error explicitly instead of being silently
+/// skipped.
 fn parse_payload_rule(entry: &str) -> Result<MatchCondition> {
     let raw = entry.trim();
     let parts: Vec<&str> = raw.split(',').map(|p| p.trim()).collect();
     let Some(kind_raw) = parts.first() else {
-        return Err(anyhow!("空载荷行"));
+        return Err(anyhow!("empty payload line"));
     };
     let kind = kind_raw.to_ascii_uppercase();
-    // 条件值：kind 后第一个参数；`no-resolve` 等标志参数在值之后
+    // Condition value: first argument after the kind; flag parameters like
+    // `no-resolve` come after the value
     let value = parts
         .get(1)
         .copied()
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("载荷行缺值: {raw}"))?;
+        .ok_or_else(|| anyhow!("payload line is missing a value: {raw}"))?;
 
     let condition = match kind.as_str() {
         "DOMAIN" => MatchCondition::DomainFull {
@@ -1323,16 +1418,20 @@ fn parse_payload_rule(entry: &str) -> Result<MatchCondition> {
             values: vec![value.to_string()],
         },
         "AND" | "OR" | "NOT" => {
-            return Err(anyhow!("载荷内嵌套逻辑规则暂不支持: {kind}"));
+            return Err(anyhow!(
+                "nested logic rules not yet supported in payloads: {kind}"
+            ));
         }
-        "MATCH" => return Err(anyhow!("MATCH 在载荷域无意义")),
-        other => return Err(anyhow!("未知载荷规则类型: {other}")),
+        "MATCH" => return Err(anyhow!("MATCH is meaningless in the payload domain")),
+        other => return Err(anyhow!("unknown payload rule type: {other}")),
     };
     Ok(condition)
 }
 
-/// behavior 域校验（RIL-014）：domain 只收域名族，ipcidr 只收 IP 段，
-/// classical 全收。未知 behavior 一律拒收（声明面拼错不得静默当 classical）。
+/// behavior domain validation (RIL-014): domain accepts only the domain
+/// family, ipcidr only IP ranges, classical everything. An unknown behavior is
+/// always refused (a misspelled declaration must never be silently treated as
+/// classical).
 fn behavior_allows(behavior: &str, condition: &MatchCondition) -> bool {
     match behavior {
         "domain" => matches!(
@@ -1362,55 +1461,59 @@ impl<'de> Deserialize<'de> for ClashRule {
     }
 }
 
-/// Clash 配置根结构
+/// Clash config root struct
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashConfig {
-    /// 代理列表
+    /// Proxy list
     pub proxies: Vec<ClashProxy>,
-    /// 代理组列表
+    /// Proxy group list
     #[serde(rename = "proxy-groups")]
     pub proxy_groups: Vec<ClashProxyGroup>,
-    /// 规则列表
+    /// Rule list
     pub rules: Vec<ClashRule>,
-    /// DNS 配置
+    /// DNS config
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<Value>,
-    /// 混合端口
+    /// Mixed port
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "mixed-port")]
     pub mixed_port: Option<u16>,
-    /// 允许局域网
+    /// Allow LAN
     #[serde(default)]
     #[serde(rename = "allow-lan")]
     pub allow_lan: bool,
-    /// 绑定地址
+    /// Bind address
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_address: Option<String>,
-    /// 日志级别
+    /// Log level
     #[serde(default = "default_log_level")]
     pub log_level: String,
-    /// 外部控制器
+    /// External controller
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(rename = "external-controller")]
     pub external_controller: Option<String>,
-    /// proxy-provider 声明捕获（RIL-009）：节点目录来源元数据——转换期
-    /// 按名落 `routing.proxy_providers` 声明并做 `use:` 引用追踪（未声明
-    /// 引用显式进损失清单）；载荷下载/更新归 RIL-010
+    /// proxy-provider declaration capture (RIL-009): node catalog source
+    /// metadata — at conversion time a `routing.proxy_providers` declaration
+    /// is emitted by name and `use:` references are tracked (undeclared
+    /// references go explicitly into the loss list); payload download/update
+    /// belongs to RIL-010
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[serde(rename = "proxy-providers")]
     pub proxy_providers: HashMap<String, ClashProxyProvider>,
-    /// rule-providers 声明捕获（RIL-014）：RULE-SET 引用的规则集来源
-    /// 元数据——转换期按名落 `routing.rule_providers` 声明并做引用追踪
-    /// （未声明的 RULE-SET 引用显式进损失清单）；载荷下载/更新归 RIL-010
+    /// rule-providers declaration capture (RIL-014): source metadata for
+    /// rule sets referenced by RULE-SET — at conversion time a
+    /// `routing.rule_providers` declaration is emitted by name and references
+    /// are tracked (undeclared RULE-SET references go explicitly into the
+    /// loss list); payload download/update belongs to RIL-010
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[serde(rename = "rule-providers")]
     pub rule_providers: HashMap<String, ClashRuleProvider>,
 }
 
-/// Clash rule-provider 声明（RIL-014）：`type`(http/file) + `behavior`
-/// (domain/ipcidr/classical) + `format`(yaml/text，缺省 yaml) + 来源
-/// （url 或 path）+ `interval` 更新周期（秒——Clash 口径即秒，导入时
-/// 不换算单位）。
+/// Clash rule-provider declaration (RIL-014): `type`(http/file) + `behavior`
+/// (domain/ipcidr/classical) + `format`(yaml/text, default yaml) + source
+/// (url or path) + `interval` update period (seconds — the Clash unit is
+/// seconds; no unit conversion at import).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashRuleProvider {
     #[serde(rename = "type")]
@@ -1426,9 +1529,10 @@ pub struct ClashRuleProvider {
     pub interval: Option<u64>,
 }
 
-/// Clash proxy-provider 声明（RIL-009）：`type`(http/file) + 来源（url 或
-/// path）+ `interval` 更新周期（秒——Clash 口径即秒，导入不换算单位）+
-/// 目录级 `health-check`。`interval_secs` 与 rule-provider 同判（RIL-092）。
+/// Clash proxy-provider declaration (RIL-009): `type`(http/file) + source
+/// (url or path) + `interval` update period (seconds — the Clash unit is
+/// seconds; no unit conversion at import) + catalog-level `health-check`.
+/// `interval_secs` shares the same treatment as rule-provider (RIL-092).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashProxyProvider {
     #[serde(rename = "type")]
@@ -1437,23 +1541,23 @@ pub struct ClashProxyProvider {
     pub url: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
-    /// 更新周期（秒）；0 = 不自动更新（Clash 口径）
+    /// Update period (seconds); 0 = no auto update (Clash convention)
     #[serde(default)]
     pub interval: Option<u64>,
-    /// 目录级健康检查块
+    /// Catalog-level health check block
     #[serde(default)]
     #[serde(rename = "health-check")]
     pub health_check: Option<ClashProviderHealthCheck>,
 }
 
-/// Clash provider `health-check` 块（RIL-009）。
+/// Clash provider `health-check` block (RIL-009).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClashProviderHealthCheck {
     #[serde(default)]
     pub enable: bool,
     #[serde(default)]
     pub url: Option<String>,
-    /// 探测周期（秒）
+    /// Probe interval (seconds)
     #[serde(default)]
     pub interval: Option<u64>,
 }
@@ -1462,37 +1566,47 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
-/// 转换损失清单：宽松模式导入继续，但被丢弃/降级的内容必须在这里可见，
-/// 不能伪装成无损成功；严格模式清单非空即整体拒绝（RIL-093）。
+/// Conversion loss list: loose mode keeps importing, but dropped/downgraded
+/// content must be visible here, never disguised as a lossless success; in
+/// strict mode a non-empty list rejects the whole import (RIL-093).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConversionReport {
-    /// 被丢弃的节点（节点名, 原因）：未通过有效性校验或类型暂不支持
+    /// Dropped nodes (node name, reason): failed validity checks or a
+    /// not-yet-supported type
     pub dropped_nodes: Vec<(String, String)>,
-    /// 语义被降级的节点（节点名, 降级说明）（RIL-106）：节点保留可导，
-    /// 但字段损失显式可见（AnyTLS 的 alpn/fingerprint/client-fingerprint
-    /// 不入 IR），与 degraded_rules/providers 同口径——不伪装无损
+    /// Nodes with degraded semantics (node name, degradation note)
+    /// (RIL-106): the node is kept and usable, but field losses are visible
+    /// explicitly (AnyTLS alpn/fingerprint/client-fingerprint not carried
+    /// into the IR), same convention as degraded_rules/providers — never
+    /// disguised as lossless
     pub degraded_nodes: Vec<(String, String)>,
-    /// 语义被降级的组（组名, 降级说明）：relay 组直接拒绝不落此清单；
-    /// load-balance 的 sticky-sessions/未知子键降级进此清单（RIL-013）
+    /// Groups with degraded semantics (group name, degradation note): relay
+    /// groups are rejected outright and never land here; load-balance
+    /// sticky-sessions/unknown sub-keys degrade into this list (RIL-013)
     pub degraded_groups: Vec<(String, String)>,
-    /// 被跳过的规则（规则名, 原因）：暂不支持的规则类型
+    /// Skipped rules (rule name, reason): rule types not yet supported
     pub dropped_rules: Vec<(String, String)>,
-    /// 语义被降级的规则（规则名, 降级说明）（RIL-015）：如进程名/路径
-    /// 规则——转换保留但依赖平台归因能力（TUN 面/路径可得性），降级
-    /// 必须显式可见，不得伪装成无损
+    /// Rules with degraded semantics (rule name, degradation note)
+    /// (RIL-015): e.g. process name/path rules — kept through conversion but
+    /// dependent on platform attribution capability (TUN surface / path
+    /// availability); the degradation must be visible explicitly, never
+    /// disguised as lossless
     pub degraded_rules: Vec<(String, String)>,
-    /// 未吸收的整块输入（块名, 原因）（RIL-007）：如 proxy-providers——
-    /// 关键语义整块缺失必须显式可见，不得伪装成完整配置转换成功
+    /// Whole input blocks not absorbed (block name, reason) (RIL-007): e.g.
+    /// proxy-providers — a missing key-semantics block must be visible
+    /// explicitly, never disguised as a successful full-config conversion
     pub unsupported_blocks: Vec<(String, String)>,
-    /// 语义被降级的 provider（provider 名, 降级说明）（RIL-009）：声明已
-    /// 吸收（落 `routing.proxy_providers`）但节点目录载荷尚未装入——
-    /// 组成员集为空集，失效成员退出新流候选，载荷装入归 RIL-010。降级
-    /// 必须显式可见，不得伪装成「组已带成员」
+    /// Providers with degraded semantics (provider name, degradation note)
+    /// (RIL-009): the declaration was absorbed (landed in
+    /// `routing.proxy_providers`) but the node catalog payload is not loaded
+    /// yet — the group member set is empty, dead members drop out of new-flow
+    /// candidates, and payload loading belongs to RIL-010. The degradation
+    /// must be visible explicitly, never disguised as "group has members"
     pub degraded_providers: Vec<(String, String)>,
 }
 
 impl ConversionReport {
-    /// 是否没有任何丢弃或降级
+    /// Whether there is no drop or degradation at all
     pub fn is_empty(&self) -> bool {
         self.dropped_nodes.is_empty()
             && self.degraded_nodes.is_empty()
@@ -1503,56 +1617,57 @@ impl ConversionReport {
             && self.unsupported_blocks.is_empty()
     }
 
-    /// 人可读的损失清单（逐行）；空报告返回「无损失」
+    /// Human-readable loss list (line by line); an empty report returns
+    /// "no loss"
     pub fn summary(&self) -> String {
         if self.is_empty() {
-            return "无损失".to_string();
+            return "no loss".to_string();
         }
 
         let mut lines = Vec::new();
         if !self.dropped_nodes.is_empty() {
-            lines.push(format!("丢弃节点 {} 个:", self.dropped_nodes.len()));
+            lines.push(format!("dropped nodes: {}", self.dropped_nodes.len()));
             lines.extend(
                 self.dropped_nodes
                     .iter()
-                    .map(|(name, reason)| format!("  节点 {name}: {reason}")),
+                    .map(|(name, reason)| format!("  node {name}: {reason}")),
             );
         }
         if !self.degraded_nodes.is_empty() {
-            lines.push(format!("降级节点 {} 个:", self.degraded_nodes.len()));
+            lines.push(format!("degraded nodes: {}", self.degraded_nodes.len()));
             lines.extend(
                 self.degraded_nodes
                     .iter()
-                    .map(|(name, reason)| format!("  节点 {name}: {reason}")),
+                    .map(|(name, reason)| format!("  node {name}: {reason}")),
             );
         }
         if !self.degraded_groups.is_empty() {
-            lines.push(format!("降级组 {} 个:", self.degraded_groups.len()));
+            lines.push(format!("degraded groups: {}", self.degraded_groups.len()));
             lines.extend(
                 self.degraded_groups
                     .iter()
-                    .map(|(name, reason)| format!("  组 {name}: {reason}")),
+                    .map(|(name, reason)| format!("  group {name}: {reason}")),
             );
         }
         if !self.dropped_rules.is_empty() {
-            lines.push(format!("跳过规则 {} 条:", self.dropped_rules.len()));
+            lines.push(format!("skipped rules: {}", self.dropped_rules.len()));
             lines.extend(
                 self.dropped_rules
                     .iter()
-                    .map(|(name, reason)| format!("  规则 {name}: {reason}")),
+                    .map(|(name, reason)| format!("  rule {name}: {reason}")),
             );
         }
         if !self.degraded_rules.is_empty() {
-            lines.push(format!("降级规则 {} 条:", self.degraded_rules.len()));
+            lines.push(format!("degraded rules: {}", self.degraded_rules.len()));
             lines.extend(
                 self.degraded_rules
                     .iter()
-                    .map(|(name, reason)| format!("  规则 {name}: {reason}")),
+                    .map(|(name, reason)| format!("  rule {name}: {reason}")),
             );
         }
         if !self.degraded_providers.is_empty() {
             lines.push(format!(
-                "降级 provider {} 个:",
+                "degraded providers: {}",
                 self.degraded_providers.len()
             ));
             lines.extend(
@@ -1562,21 +1677,26 @@ impl ConversionReport {
             );
         }
         if !self.unsupported_blocks.is_empty() {
-            lines.push(format!("未支持块 {} 个:", self.unsupported_blocks.len()));
+            lines.push(format!(
+                "unsupported blocks: {}",
+                self.unsupported_blocks.len()
+            ));
             lines.extend(
                 self.unsupported_blocks
                     .iter()
-                    .map(|(name, reason)| format!("  块 {name}: {reason}")),
+                    .map(|(name, reason)| format!("  block {name}: {reason}")),
             );
         }
         lines.join("\n")
     }
 
-    /// 收敛为规范兼容诊断（RIL-002 契约，RIL-007 样本验收口径）：每条
-    /// 损失携带稳定码（`compat.unsupported`/`compat.lossy`）并定位到来源
-    /// 对象——节点 `proxies/<显示名>`、组 `proxy-groups/<名>`、规则
-    /// `rules/<rule-N>`、整块 `blocks/<块名>`。转换期 local_id 以显示名
-    /// 暂代；稳定 ID 派生随 RIL-008 来源快照接入切换。
+    /// Converged into canonical compatibility diagnostics (RIL-002 contract,
+    /// RIL-007 sample acceptance convention): each loss carries a stable code
+    /// (`compat.unsupported`/`compat.lossy`) and locates the source object —
+    /// node `proxies/<display name>`, group `proxy-groups/<name>`, rule
+    /// `rules/<rule-N>`, whole block `blocks/<block name>`. The conversion
+    /// uses the display name as a stand-in for local_id; stable ID derivation
+    /// switches over when RIL-008 source snapshots land.
     pub fn diagnostics(&self, source: &SourceId) -> Vec<CompatibilityDiagnostic> {
         let mut diagnostics = Vec::new();
 
@@ -1645,37 +1765,43 @@ impl ConversionReport {
     }
 }
 
-/// 该代理类型是否已有到 Rillane 的换算表（RIL-093：类型级不支持的节点按
-/// 丢弃+报告处理，不再让单个节点炸掉整个导入；已支持类型的配置级错误——
-/// 如 reality 缺 public-key——仍点名硬错误，不降级成静默丢节点，G1-6 保持）。
+/// Whether this proxy type already has a conversion mapping to Rillane
+/// (RIL-093: type-level unsupported nodes are handled as drop + report, so a
+/// single node no longer blows up the whole import; config-level errors on
+/// supported types — such as reality missing public-key — remain hard errors
+/// named at the site, never downgraded into silent node drops, G1-6 keeps).
 ///
-/// RIL-111 后枚举类型均有换算臂（snell 是最后一个补齐的）；RIL-120 起
-/// masque 回归类型级不支持——mihomo `type: masque` 是密钥型客户端隧道
-/// （CONNECT-IP/L4 proxy），与本仓 RFC 9298 CONNECT-UDP 代理客户端面不同
-/// 协议族，映射即静默误连（防降级面）。类型级不支持的节点按丢弃+报告处理
-/// （RIL-093：不炸掉整个导入，原因点名进损失清单）。
+/// After RIL-111 every enum type has a conversion arm (snell was the last one
+/// filled in); since RIL-120 masque is type-level unsupported again — mihomo
+/// `type: masque` is a key-based client tunnel (CONNECT-IP/L4 proxy), a
+/// different protocol family from this repo's RFC 9298 CONNECT-UDP proxy
+/// client surface, and a mapping would silently misconnect (anti-degradation
+/// surface). Type-level unsupported nodes are handled as drop + report
+/// (RIL-093: the whole import is not blown up, the reason is named into the
+/// loss list).
 fn is_supported_proxy_type(proxy_type: ClashProxyType) -> bool {
     !matches!(proxy_type, ClashProxyType::Masque)
 }
 
-/// Clash 配置转换器
+/// Clash config converter
 pub struct ClashConverter {
-    /// 节点名称前缀
+    /// Node name prefix
     node_prefix: String,
-    /// 组名称前缀
+    /// Group name prefix
     group_prefix: String,
-    /// 规则名称前缀
+    /// Rule name prefix
     rule_prefix: String,
-    /// 是否过滤无效节点
+    /// Whether to filter invalid nodes
     filter_invalid_nodes: bool,
-    /// 严格导入：任何语义损失（不支持类型/组/规则、无效节点）整体拒绝，
-    /// 不产出半份伪装成功的配置；宽松模式继续导入但损失进 ConversionReport
-    /// （RIL-093）
+    /// Strict import: any semantic loss (unsupported type/group/rule, invalid
+    /// node) rejects the whole import and never produces a half config
+    /// disguised as success; loose mode keeps importing with losses recorded
+    /// into ConversionReport (RIL-093)
     strict: bool,
 }
 
 impl ClashConverter {
-    /// 创建新的转换器
+    /// Create a new converter
     pub fn new() -> Self {
         Self {
             node_prefix: String::new(),
@@ -1686,62 +1812,63 @@ impl ClashConverter {
         }
     }
 
-    /// 设置节点名称前缀
+    /// Set the node name prefix
     pub fn with_node_prefix(mut self, prefix: String) -> Self {
         self.node_prefix = prefix;
         self
     }
 
-    /// 设置组名称前缀
+    /// Set the group name prefix
     pub fn with_group_prefix(mut self, prefix: String) -> Self {
         self.group_prefix = prefix;
         self
     }
 
-    /// 设置规则名称前缀
+    /// Set the rule name prefix
     pub fn with_rule_prefix(mut self, prefix: String) -> Self {
         self.rule_prefix = prefix;
         self
     }
 
-    /// 设置是否过滤无效节点
+    /// Set whether to filter invalid nodes
     pub fn with_filtering(mut self, filter: bool) -> Self {
         self.filter_invalid_nodes = filter;
         self
     }
 
-    /// 设置严格导入模式。严格 = true：任何语义损失整体拒绝；宽松 = false
-    /// （缺省）：导入继续但损失清单随 `convert_to_rillane_with_report` 返回
-    /// （RIL-093）
+    /// Set strict import mode. strict = true: any semantic loss rejects the
+    /// whole import; loose = false (default): the import continues but the
+    /// loss list is returned alongside `convert_to_rillane_with_report`
+    /// (RIL-093)
     pub fn with_strict(mut self, strict: bool) -> Self {
         self.strict = strict;
         self
     }
 
-    /// 解析 Clash 配置
+    /// Parse a Clash config
     pub fn parse(&self, content: &str) -> Result<ClashConfig> {
         debug!(
             target: "rillane::subscription::clash",
-            "开始解析 Clash 配置"
+            "start parsing Clash config"
         );
 
         let config: ClashConfig =
-            serde_yaml::from_str(content).context("解析 Clash YAML 配置失败")?;
+            serde_yaml::from_str(content).context("failed to parse Clash YAML config")?;
 
         debug!(
             target: "rillane::subscription::clash",
             proxies = config.proxies.len(),
             groups = config.proxy_groups.len(),
             rules = config.rules.len(),
-            "Clash 配置解析完成"
+            "Clash config parsing finished"
         );
 
         Ok(config)
     }
 
-    /// 转换为 Rillane 配置。丢弃/降级内容只记日志不返回——需要损失清单
-    /// （宽松模式报告 / 严格模式拒绝）用 `convert_to_rillane_with_report`
-    /// （RIL-093）
+    /// Convert into a Rillane config. Dropped/downgraded content is only
+    /// logged, not returned — when a loss list is needed (loose-mode report /
+    /// strict-mode rejection) use `convert_to_rillane_with_report` (RIL-093)
     pub fn convert_to_rillane(
         &self,
         clash_config: &ClashConfig,
@@ -1750,42 +1877,47 @@ impl ClashConverter {
             .map(|(config, _)| config)
     }
 
-    /// 转换为 Rillane 配置并返回损失清单。宽松模式：配置照常产出，被丢弃/
-    /// 降级的内容进 `ConversionReport`；严格模式：清单非空即整体拒绝，
-    /// Err 信息即完整损失清单，绝不产出半份伪装成功的配置（RIL-093）。
+    /// Convert into a Rillane config and return the loss list. Loose mode:
+    /// the config is produced as usual and dropped/downgraded content goes
+    /// into `ConversionReport`; strict mode: a non-empty list rejects the
+    /// whole import, the Err message is the complete loss list, and a half
+    /// config disguised as success is never produced (RIL-093).
     pub fn convert_to_rillane_with_report(
         &self,
         clash_config: &ClashConfig,
     ) -> Result<(rillane_config::RillaneConfig, ConversionReport)> {
         debug!(
             target: "rillane::subscription::clash",
-            "开始转换为 Rillane 配置"
+            "start converting to a Rillane config"
         );
 
         let mut report = ConversionReport::default();
 
-        // 转换代理为出口节点
+        // Convert proxies into egress nodes
         let egress = self.convert_proxies_to_egress(&clash_config.proxies, &mut report)?;
 
-        // 转换代理组为策略组
+        // Convert proxy groups into policy groups
         let groups = self.convert_proxy_groups_to_groups(
             &clash_config.proxy_groups,
             &clash_config.proxy_providers,
             &mut report,
         )?;
 
-        // 转换规则为路由规则（RIL-014：RULE-SET 引用按 rule-providers
-        // 声明追踪，未声明引用显式进损失清单）
+        // Convert rules into routing rules (RIL-014: RULE-SET references are
+        // tracked against rule-providers declarations; undeclared references
+        // explicitly enter the loss list)
         let rules = self.convert_rules_to_routing_rules(
             &clash_config.rules,
             &clash_config.rule_providers,
             &mut report,
         )?;
 
-        // RIL-009：proxy-provider 声明按名落 routing.proxy_providers
-        // （interval 秒口径原样、health-check 原样）。载荷下载与生命周期
-        // 归 RIL-010：节点集此时为空——provider 组成员展开为空集，
-        // 失效成员退出新流候选，不伪装成员已吸收
+        // RIL-009: proxy-provider declarations land in
+        // routing.proxy_providers by name (interval in seconds passes through
+        // as-is, as does health-check). Payload download/lifecycle belongs to
+        // RIL-010: the node set is empty at this point — provider group members
+        // expand to an empty set, dead members drop out of new-flow candidates,
+        // never disguised as members having been absorbed
         let mut proxy_provider_decls = std::collections::BTreeMap::new();
         for (name, provider) in &clash_config.proxy_providers {
             proxy_provider_decls.insert(
@@ -1794,7 +1926,8 @@ impl ClashConverter {
                     provider_type: provider.provider_type.clone(),
                     url: provider.url.clone(),
                     path: provider.path.clone(),
-                    // RIL-092 同判：Clash interval 口径即秒，0/缺省 = 不自动更新
+                    // Same treatment as RIL-092: the Clash interval unit is
+                    // seconds; 0/absent = no auto update
                     interval_secs: provider.interval.filter(|v| *v > 0),
                     health_check: provider.health_check.as_ref().map(|hc| {
                         rillane_config::ProviderHealthCheck {
@@ -1805,29 +1938,35 @@ impl ClashConverter {
                     }),
                 },
             );
-            // 声明已吸收 ≠ 节点已吸收：导入链不下载载荷（归 RIL-010），
-            // 故每个声明的 provider 都按降级显式报告——组成员集为空集，
-            // 失效成员退出新流候选；不得伪装成「组已带成员」
+            // Declaration absorbed ≠ nodes absorbed: the import chain does
+            // not download payloads (that belongs to RIL-010), so every
+            // declared provider is reported explicitly as degraded — the
+            // group member set is empty and dead members drop out of
+            // new-flow candidates; never disguised as "group has members"
             report.degraded_providers.push((
                 name.clone(),
                 format!(
-                    "声明已吸收（type={}，更新周期 {}）但节点目录载荷未装入（下载生命周期归 RIL-010）：该 provider 当前提供 0 个节点，引用它的组成员集为空集",
+                    "declaration absorbed (type={}, update period {}) but the node catalog payload is not loaded (download lifecycle belongs to RIL-010): this provider currently offers 0 nodes, so referencing groups have an empty member set",
                     provider.provider_type,
                     provider
                         .interval
                         .filter(|v| *v > 0)
-                        .map(|v| format!("{v} 秒"))
-                        .unwrap_or_else(|| "未设定".to_string())
+                        .map(|v| format!("{v} seconds"))
+                        .unwrap_or_else(|| "not set".to_string())
                 ),
             ));
         }
 
-        // 严格导入：任何语义损失都拒绝，错误携带完整损失清单
+        // Strict import: reject any semantic loss, with the error carrying
+        // the complete loss list
         if self.strict && !report.is_empty() {
-            return Err(anyhow!("严格导入拒绝有损转换:\n{}", report.summary()));
+            return Err(anyhow!(
+                "strict import rejected a lossy conversion:\n{}",
+                report.summary()
+            ));
         }
 
-        // 创建默认节点
+        // Create a default node
         let default_node = egress
             .first()
             .map(|e| e.name.clone())
@@ -1840,10 +1979,12 @@ impl ClashConverter {
             ..RoutingConfig::default()
         };
 
-        // rule-providers 声明落配置（RIL-014）：url/path/interval（Clash
-        // interval 口径即秒）原样带入——载荷下载与更新生命周期归 RIL-010，
-        // 此处只保声明面供引用追踪与下载器配置。HashMap 迭代无序，落
-        // BTreeMap 后序列化确定
+        // rule-providers declarations land in the config (RIL-014):
+        // url/path/interval (the Clash interval unit is seconds) are carried
+        // in unchanged — payload download/update lifecycle belongs to RIL-010;
+        // only the declaration surface is kept here for reference tracking and
+        // downloader configuration. HashMap iterates unordered, so landing in
+        // a BTreeMap makes serialization deterministic
         for (name, provider) in &clash_config.rule_providers {
             routing.rule_providers.insert(
                 name.clone(),
@@ -1858,8 +1999,10 @@ impl ClashConverter {
             );
         }
 
-        // RIL-009：proxy-provider 声明挂配置（与 rule-provider 同形；
-        // HashMap 迭代无序，声明面已是 BTreeMap 故序列化确定）
+        // RIL-009: proxy-provider declarations attach to the config (same
+        // shape as rule-provider; HashMap iterates unordered, but the
+        // declaration surface is already a BTreeMap, so serialization is
+        // deterministic)
         routing.proxy_providers = proxy_provider_decls;
 
         let config = rillane_config::RillaneConfig {
@@ -1875,13 +2018,15 @@ impl ClashConverter {
                 enable_metrics: true,
                 enable_tracing: false,
             },
-            ingress: vec![], // Clash 配置不包含入口配置
+            ingress: vec![], // Clash configs contain no ingress config
             egress,
             routing,
             udp: rillane_config::UdpConfig::default(),
-            // 订阅转换不产网络虚拟化块（P1-3 归用户主配置）
+            // Subscription conversion does not emit a network virtualization
+            // block (P1-3 belongs to the user's main config)
             network: None,
-            // 订阅转换不产混淆块（P1-4 归用户主配置）
+            // Subscription conversion does not emit an obfuscation block
+            // (P1-4 belongs to the user's main config)
             obfuscation: None,
             profile: None,
             scenarios: Default::default(),
@@ -1895,13 +2040,13 @@ impl ClashConverter {
             egress = config.egress.len(),
             groups = config.routing.groups.len(),
             rules = config.routing.rules.len(),
-            "Rillane 配置转换完成"
+            "Rillane config conversion finished"
         );
 
         Ok((config, report))
     }
 
-    /// 转换代理为出口节点
+    /// Convert proxies into egress nodes
     fn convert_proxies_to_egress(
         &self,
         proxies: &[ClashProxy],
@@ -1915,12 +2060,15 @@ impl ClashConverter {
                     target: "rillane::subscription::clash",
                     name = %proxy.name,
                     proxy_type = ?proxy.proxy_type,
-                    "跳过无效代理节点"
+                    "skipping invalid proxy node"
                 );
-                // 丢节点必须可见：宽松模式进损失清单，严格模式据此整体拒绝
+                // Dropped nodes must be visible: loose mode puts them in the
+                // loss list, strict mode rejects the whole import on that
+                // basis
                 report.dropped_nodes.push((
                     proxy.name.clone(),
-                    "未通过有效性校验（缺 server/port 或类型必填字段）".to_string(),
+                    "failed validity checks (missing server/port or a required field for the type)"
+                        .to_string(),
                 ));
                 continue;
             }
@@ -1929,10 +2077,13 @@ impl ClashConverter {
             let egress_config = match self.convert_proxy_to_egress_config(proxy, report) {
                 Ok(spec) => spec,
                 Err(err) => {
-                    // 类型级不支持：宽松丢弃并报告、严格记入清单
-                    // 统一拒绝——单节点不再炸掉整个导入；已支持类型的配置级
-                    // 错误（如 reality 缺 public-key）保持点名硬错误，不降级
-                    // 成静默丢节点（G1-6 拒绝策略，RIL-093 保持）
+                    // Type-level unsupported: loose mode drops and reports,
+                    // strict mode records it in the list — uniformly rejected
+                    // so a single node no longer blows up the whole import;
+                    // config-level errors on supported types (such as reality
+                    // missing public-key) remain hard errors named at the
+                    // site, never downgraded into silent node drops (G1-6
+                    // rejection policy, kept under RIL-093)
                     if is_supported_proxy_type(proxy.proxy_type) {
                         return Err(err);
                     }
@@ -1950,7 +2101,7 @@ impl ClashConverter {
         Ok(egress)
     }
 
-    /// 转换单个代理为出口配置
+    /// Convert a single proxy into an egress config
     fn convert_proxy_to_egress_config(
         &self,
         proxy: &ClashProxy,
@@ -1984,11 +2135,15 @@ impl ClashConverter {
                 password: proxy.password.clone(),
             }),
             ClashProxyType::Ss => {
-                // shadow-tls 载具插件（RIL-110）独立换算为组合出站（mihomo
-                // 同形——SS 节点挂 shadow-tls 插件）；其余 plugin 模式：SIP003
-                // 混淆由插件进程承载，直连 SS 协议对开启插件的服务端必握手
-                // 失败——按换算表转 SIP003（仅 obfs/v2ray-plugin 两族键名有
-                // 把握），其余插件拒导（宁缺毋滥）
+                // The shadow-tls carrier plugin (RIL-110) converts separately
+                // into a combined egress (same shape as mihomo — an SS node
+                // with a shadow-tls plugin); other plugin modes: SIP003
+                // obfuscation is carried by the plugin process, so connecting
+                // directly with the SS protocol to a plugin-enabled server
+                // necessarily fails the handshake — convert via the mapping
+                // table to SIP003 (only the obfs/v2ray-plugin key families are
+                // confidently supported), and refuse other plugins on import
+                // (better to omit than to accept blindly)
                 if proxy.plugin.as_deref() == Some("shadow-tls") {
                     return clash_ss_shadow_tls_to_combo(proxy);
                 }
@@ -2013,21 +2168,24 @@ impl ClashConverter {
                 let uuid = proxy
                     .uuid
                     .clone()
-                    .ok_or_else(|| anyhow!("VMess 缺少 UUID"))?;
-                let alter_id = 0; // Clash 默认 alterId 为 0
+                    .ok_or_else(|| anyhow!("VMess is missing UUID"))?;
+                let alter_id = 0; // Clash default alterId is 0
                 let network = proxy.network.clone().unwrap_or_else(|| "tcp".to_string());
-                // path/host 取值随传输面分派：ws 走 ws-opts 口径，h2 走
-                // h2-opts 口径（host 为数组），httpupgrade 走
-                // httpupgrade-opts 口径（mihomo 规范）；其余 network 不消费两字段
+                // path/host are dispatched per transport surface: ws uses
+                // ws-opts, h2 uses h2-opts (host is an array), httpupgrade
+                // uses httpupgrade-opts (mihomo canonical); other network
+                // values do not consume the two fields
                 let is_h2 = network == "h2";
                 let is_httpupgrade = network == "httpupgrade";
-                // RIL-130：vmess UDP 包编码不交付（sing-vmess mux/chunk 流与
-                // 仓内 raw 单目标 UDP 面不同构）——非 raw 具名拒绝（G1-6：已
-                // 支持类型的配置级错误保持硬错误，不静默降级成 raw）
+                // RIL-130: vmess UDP packet encoding is not shipped (sing-vmess
+                // mux/chunk streams are not isomorphic to the in-repo raw
+                // single-target UDP surface) — non-raw is rejected by name
+                // (G1-6: config-level errors on supported types stay hard
+                // errors, no silent downgrade to raw)
                 if let Some(enc) = proxy.packet_encoding() {
                     if enc != "raw" {
                         return Err(anyhow!(
-                            "VMess packet-encoding 仅 raw 可交付（xudp/packetaddr 载具未交付），当前: {enc}"
+                            "VMess packet-encoding only raw is deliverable (xudp/packetaddr carriers not shipped), current: {enc}"
                         ));
                     }
                 }
@@ -2068,12 +2226,17 @@ impl ClashConverter {
                 let uuid = proxy
                     .uuid
                     .clone()
-                    .ok_or_else(|| anyhow!("VLESS 缺少 UUID"))?;
-                // REALITY/flow 配置保留（G1-6，2026-11-10 拍板改 M1 拒绝策略）：
-                // 字段进 EgressConfig::Vless（serde 不再静默丢键，节点模型零
-                // 信息损失）；不支持面在拨号期点名拒绝（防静默降级——普通 TLS
-                // 会被 REALITY 服务端回落伪装站点，普通 VLESS 连不上期望
-                // Vision 分帧的服务端且无报错），节点级失败不阻塞同订阅其余节点。
+                    .ok_or_else(|| anyhow!("VLESS is missing UUID"))?;
+                // REALITY/flow config preserved (G1-6, 2026-11-10 decision
+                // changed to the M1 rejection policy): fields go into
+                // EgressConfig::Vless (serde no longer silently drops keys,
+                // zero information loss in the node model); unsupported
+                // surfaces are rejected by name at dial time (guarding against
+                // silent downgrade — plain TLS is fallen back to the
+                // camouflage site by a REALITY server, and plain VLESS cannot
+                // connect to a server expecting Vision framing, with no
+                // error), and a node-level failure does not block other nodes
+                // in the same subscription.
                 let reality = reality_from_yaml(&proxy.reality_opts, &proxy.name)?;
                 let network = proxy.network.clone().unwrap_or_else(|| "tcp".to_string());
                 let is_h2 = network == "h2";
@@ -2120,7 +2283,7 @@ impl ClashConverter {
                 let password = proxy
                     .password
                     .clone()
-                    .ok_or_else(|| anyhow!("Trojan 缺少密码"))?;
+                    .ok_or_else(|| anyhow!("Trojan is missing password"))?;
 
                 Ok(EgressConfig::Trojan {
                     server: proxy.server.clone(),
@@ -2146,10 +2309,13 @@ impl ClashConverter {
                 let password = proxy
                     .password
                     .clone()
-                    .ok_or_else(|| anyhow!("AnyTLS 缺少密码"))?;
-                // alpn/client-fingerprint 不入 IR（RIL-106 目录边界）：节点
-                // 保留可用（anytls 无 alpn 协商约束），但损失显式可见——降级
-                // 进损失清单（与 RIL-015「降级必须显式可见」同口径），不伪装无损
+                    .ok_or_else(|| anyhow!("AnyTLS is missing password"))?;
+                // alpn/client-fingerprint do not enter the IR (RIL-106 catalog
+                // boundary): the node is kept and usable (anytls has no alpn
+                // negotiation constraint), but the loss is visible explicitly
+                // — recorded as degraded in the loss list (same convention as
+                // RIL-015 "degradation must be visible explicitly"), never
+                // disguised as lossless
                 let mut lost = Vec::new();
                 if !proxy.alpn.is_empty() {
                     lost.push("alpn");
@@ -2163,7 +2329,10 @@ impl ClashConverter {
                 if !lost.is_empty() {
                     report.degraded_nodes.push((
                         proxy.name.clone(),
-                        format!("AnyTLS {} 不入 IR，转换期丢弃", lost.join("/")),
+                        format!(
+                            "AnyTLS {} do not enter the IR, dropped during conversion",
+                            lost.join("/")
+                        ),
                     ));
                 }
                 Ok(EgressConfig::Anytls {
@@ -2175,22 +2344,27 @@ impl ClashConverter {
                 })
             }
             ClashProxyType::Hysteria => {
-                // 认证面：password 键缺席时回退 auth-str（premium/mihomo 两侧
-                // 键位并存；IR resolve 顺序 auth_str 优先，同一字节面）
+                // Auth surface: when the password key is absent, fall back to
+                // auth-str (both premium/mihomo key spellings coexist; in the
+                // IR resolve order auth_str wins, same byte surface)
                 let password = proxy
                     .password
                     .clone()
                     .or_else(|| proxy.auth_str.clone())
-                    .ok_or_else(|| anyhow!("Hysteria 缺少密码"))?;
-                // protocol/up/down 键位直入 IR（RIL-109 字段面随自写客户端
-                // 交付：非 "udp" 载具拨号期具名拒绝，转换面不判负节点；
-                // up/down 缺省 None = 连接器按官方缺省 50/100 申报，不在此
-                // 伪造数值）。obfs 包层传输换整个 QUIC 载荷、仓内面不交付
-                // ——损失显式可见（降级清单），不伪装无损
+                    .ok_or_else(|| anyhow!("Hysteria is missing password"))?;
+                // protocol/up/down keys go straight into the IR (RIL-109 field
+                // surface ships with the in-house client: non-"udp" carriers
+                // are rejected by name at dial time, and the conversion
+                // surface does not invalidate the node; up/down absent = None
+                // means the connector declares the official defaults 50/100,
+                // no fabricated values here). The obfs packet-layer transport
+                // rewrites the entire QUIC payload and is not shipped in-repo
+                // — the loss is visible explicitly (degradation list), never
+                // disguised as lossless
                 if proxy.obfs.is_some() || proxy.obfs_param.is_some() {
                     report.degraded_nodes.push((
                         proxy.name.clone(),
-                        "Hysteria obfs 包层传输不入 IR，转换期丢弃".to_string(),
+                        "Hysteria obfs packet-layer transport does not enter the IR, dropped during conversion".to_string(),
                     ));
                 }
                 Ok(EgressConfig::Hysteria {
@@ -2217,7 +2391,7 @@ impl ClashConverter {
                 let password = proxy
                     .password
                     .clone()
-                    .ok_or_else(|| anyhow!("Hysteria2 缺少密码"))?;
+                    .ok_or_else(|| anyhow!("Hysteria2 is missing password"))?;
 
                 Ok(EgressConfig::Hysteria2 {
                     server: proxy.server.clone(),
@@ -2239,11 +2413,11 @@ impl ClashConverter {
                 let password = proxy
                     .password
                     .clone()
-                    .ok_or_else(|| anyhow!("TUIC 缺少密码"))?;
+                    .ok_or_else(|| anyhow!("TUIC is missing password"))?;
                 let uuid = proxy
                     .uuid
                     .clone()
-                    .ok_or_else(|| anyhow!("TUIC 缺少 uuid"))?;
+                    .ok_or_else(|| anyhow!("TUIC is missing uuid"))?;
 
                 Ok(EgressConfig::Tuic {
                     server: proxy.server.clone(),
@@ -2264,14 +2438,14 @@ impl ClashConverter {
                 let private_key = proxy
                     .private_key
                     .clone()
-                    .ok_or_else(|| anyhow!("WireGuard 缺少私钥"))?;
+                    .ok_or_else(|| anyhow!("WireGuard is missing private key"))?;
                 let public_key = proxy
                     .public_key
                     .clone()
-                    .ok_or_else(|| anyhow!("WireGuard 缺少公钥"))?;
+                    .ok_or_else(|| anyhow!("WireGuard is missing public key"))?;
 
                 let address = build_wireguard_address(proxy)
-                    .ok_or_else(|| anyhow!("WireGuard 缺少 ip/ipv6/address"))?;
+                    .ok_or_else(|| anyhow!("WireGuard is missing ip/ipv6/address"))?;
 
                 Ok(EgressConfig::Wireguard {
                     endpoint: format!("{}:{}", proxy.server, proxy.port),
@@ -2287,20 +2461,28 @@ impl ClashConverter {
                 })
             }
             ClashProxyType::Snell => {
-                let psk = proxy.psk.clone().ok_or_else(|| anyhow!("Snell 缺少 psk"))?;
-                // 版本边界（RIL-111 评估留证 protocol-backends.md#snell）：
-                // 仅 v4 帧格式交付——v3 为不同帧格式，显式非 4 点名拒绝；
-                // 缺省按 mihomo 口径视为 4（本仓导出恒写 version: 4）
+                let psk = proxy
+                    .psk
+                    .clone()
+                    .ok_or_else(|| anyhow!("Snell is missing psk"))?;
+                // Version boundary (RIL-111 evaluation evidence protocol-backends.md#snell):
+                // only the v4 frame format is shipped — v3 is a different frame
+                // format, and explicit non-4 is rejected by name; absent is
+                // treated as 4 per mihomo convention (this repo always exports version: 4)
                 if proxy.snell_version.is_some_and(|v| v != 4) {
                     return Err(anyhow!(
-                        "Snell 版本 {} 未交付（仅 v4 帧格式）",
+                        "Snell version {} not delivered (only v4 frame format)",
                         proxy.snell_version.unwrap()
                     ));
                 }
-                // obfs http/tls 混淆层未交付（评估判负：指纹启发式非线结构）
-                // ——携带即点名拒绝，防静默按 obfs=none 误连致隧道必败
+                // The obfs http/tls obfuscation layer is not shipped (evaluation
+                // verdict negative: fingerprint heuristics are non-linear in
+                // structure) — carrying it is rejected by name, preventing a
+                // silent obfs=none misconnect that would doom the tunnel
                 if proxy.obfs.is_some() || proxy.obfs_opts.is_some() {
-                    return Err(anyhow!("Snell obfs 混淆未交付（仅 obfs=none）"));
+                    return Err(anyhow!(
+                        "Snell obfs obfuscation not delivered (only obfs=none)"
+                    ));
                 }
                 Ok(EgressConfig::Snell {
                     server: proxy.server.clone(),
@@ -2313,19 +2495,21 @@ impl ClashConverter {
                     .username
                     .clone()
                     .filter(|u| !u.is_empty())
-                    .ok_or_else(|| anyhow!("ShadowQUIC 缺少 username"))?;
+                    .ok_or_else(|| anyhow!("ShadowQUIC is missing username"))?;
                 let password = proxy
                     .password
                     .clone()
                     .filter(|p| !p.is_empty())
-                    .ok_or_else(|| anyhow!("ShadowQUIC 缺少 password"))?;
-                // QUIC 版本族边界（RIL-118 评估留证 protocol-backends.md
-                // #shadowquic）：mihomo 缺省 [v1]；v2 与 v1 线格式不同族，
-                // 显式非 v1 点名拒绝（承载库仅 v1 面）；缺省/显式 v1 透传
+                    .ok_or_else(|| anyhow!("ShadowQUIC is missing password"))?;
+                // QUIC version family boundary (RIL-118 evaluation evidence
+                // protocol-backends.md #shadowquic): mihomo default [v1]; v2 and
+                // v1 are different wire-format families, so explicit non-v1 is
+                // rejected by name (the carrier library only ships the v1
+                // surface); absent/explicit v1 passes through unchanged
                 if let Some(versions) = &proxy.quic_versions {
                     if versions.iter().any(|v| !v.eq_ignore_ascii_case("v1")) {
                         return Err(anyhow!(
-                            "ShadowQUIC quic-versions {versions:?} 未交付（仅 v1 线格式）"
+                            "ShadowQUIC quic-versions {versions:?} not delivered (only v1 wire format)"
                         ));
                     }
                 }
@@ -2350,27 +2534,34 @@ impl ClashConverter {
                     .username
                     .clone()
                     .filter(|u| !u.is_empty())
-                    .ok_or_else(|| anyhow!("Mieru 缺少 username"))?;
+                    .ok_or_else(|| anyhow!("Mieru is missing username"))?;
                 let password = proxy
                     .password
                     .clone()
                     .filter(|p| !p.is_empty())
-                    .ok_or_else(|| anyhow!("Mieru 缺少 password"))?;
-                // 载具边界（RIL-116 评估留证 protocol-backends.md#mieru）：
-                // 仅交付 TCP 载具；显式 udp 点名拒绝（防静默按 TCP 误连致
-                // 隧道必败）。缺省/显式 tcp 同形透传
+                    .ok_or_else(|| anyhow!("Mieru is missing password"))?;
+                // Carrier boundary (RIL-116 evaluation evidence protocol-backends.md#mieru):
+                // only the TCP carrier is shipped; explicit udp is rejected by
+                // name (preventing a silent TCP misconnect that would doom the
+                // tunnel). Absent/explicit tcp passes through unchanged
                 if let Some(t) = &proxy.transport {
                     if !t.eq_ignore_ascii_case("tcp") {
-                        return Err(anyhow!("Mieru transport {t} 未交付（仅 TCP 载具）"));
+                        return Err(anyhow!(
+                            "Mieru transport {t} not delivered (only TCP carrier)"
+                        ));
                     }
                 }
-                // 端口区间键形（mihomo `port-range`，alias 入 mport）：
-                // 单端口交付面，携带即点名拒绝
+                // Port-range key shape (mihomo `port-range`, aliased into mport):
+                // only the single-port surface is shipped; carrying it is
+                // rejected by name
                 if proxy.mport.is_some() {
-                    return Err(anyhow!("Mieru port-range 端口区间未交付（仅单端口）"));
+                    return Err(anyhow!(
+                        "Mieru port-range port range not delivered (only single port)"
+                    ));
                 }
-                // multiplexing 键容忍读取不落行为（官方默认 MULTIPLEXING_OFF
-                // 同形——每流一条 wire 连接；复用面未交付）
+                // The multiplexing key is tolerated on read without behavior
+                // change (official default MULTIPLEXING_OFF shape — one wire
+                // connection per stream; the multiplexing surface is not shipped)
                 Ok(EgressConfig::Mieru {
                     server: proxy.server.clone(),
                     port: proxy.port,
@@ -2379,27 +2570,31 @@ impl ClashConverter {
                 })
             }
             ClashProxyType::Ssr => {
-                // 密码与加密方法为硬必填（缺密码即无效节点按有效性丢弃，绝不
-                // 静默按空密码误连）；protocol/obfs 面边界同连接器构建期校验
+                // Password and cipher are hard-required (a missing password
+                // means an invalid node dropped by validity, never a silent
+                // empty-password misconnect); protocol/obfs surface boundaries
+                // match the connector build-time validation
                 let password = proxy
                     .password
                     .clone()
                     .filter(|p| !p.is_empty())
-                    .ok_or_else(|| anyhow!("SSR 缺少 password"))?;
+                    .ok_or_else(|| anyhow!("SSR is missing password"))?;
                 let method = proxy
                     .cipher
                     .clone()
                     .filter(|c| !c.is_empty())
-                    .ok_or_else(|| anyhow!("SSR 缺少 cipher（加密方法）"))?;
-                // protocol/obfs 缺省同形（mihomo ssr schema 缺省 origin/plain）
-                // ——本仓仅交付 auth_aes128_md5/sha1 与 plain/http_simple 两族，
-                // 缺省 origin 是具名拒绝面：连连接器都不进，点名报缺 protocol
+                    .ok_or_else(|| anyhow!("SSR is missing cipher (encryption method)"))?;
+                // protocol/obfs defaults keep their shape (mihomo ssr schema
+                // defaults origin/plain) — this repo only ships
+                // auth_aes128_md5/sha1 and plain/http_simple families; the
+                // default origin is a named rejection surface: it never even
+                // reaches the connector, and the missing protocol is named
                 let protocol = proxy
                     .protocol
                     .clone()
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| {
-                        anyhow!("SSR 缺少 protocol（缺省 origin 未交付，仅 auth_aes128_md5/sha1）")
+                        anyhow!("SSR is missing protocol (default origin not delivered, only auth_aes128_md5/sha1)")
                     })?;
                 let obfs = proxy
                     .obfs
@@ -2422,39 +2617,47 @@ impl ClashConverter {
                     .username
                     .clone()
                     .filter(|u| !u.is_empty())
-                    .ok_or_else(|| anyhow!("TrustTunnel 缺少 username"))?;
+                    .ok_or_else(|| anyhow!("TrustTunnel is missing username"))?;
                 let password = proxy
                     .password
                     .clone()
                     .filter(|p| !p.is_empty())
-                    .ok_or_else(|| anyhow!("TrustTunnel 缺少 password"))?;
-                // 载具边界（RIL-119 评估留证 protocol-backends.md#trusttunnel）：
-                // 仅交付 TCP 载具；显式 quic: true 点名拒绝（防静默按 TCP
-                // 误连致隧道必败）。缺省/显式 false 同形透传
+                    .ok_or_else(|| anyhow!("TrustTunnel is missing password"))?;
+                // Carrier boundary (RIL-119 evaluation evidence protocol-backends.md#trusttunnel):
+                // only the TCP carrier is shipped; explicit quic: true is
+                // rejected by name (preventing a silent TCP misconnect that
+                // would doom the tunnel). Absent/explicit false passes through
+                // unchanged
                 if proxy.quic == Some(true) {
                     return Err(anyhow!(
-                        "TrustTunnel quic: true 未交付（H3/QUIC 载具仅 TCP）"
+                        "TrustTunnel quic: true not delivered (H3/QUIC carrier only ships TCP)"
                     ));
                 }
-                // 证书名校验：spec 要求校验必开，name-cert-verify: false =
-                // 降级不校验语义——点名拒绝（与 host-key 钉扎同防降级面）
+                // Certificate name verification: the spec requires verification
+                // on, so name-cert-verify: false = downgraded no-verify
+                // semantics — rejected by name (same anti-degradation surface
+                // as host-key pinning)
                 if proxy.name_cert_verify == Some(false) {
                     return Err(anyhow!(
-                        "TrustTunnel name-cert-verify: false 未交付（spec 要求证书校验必开）"
+                        "TrustTunnel name-cert-verify: false not delivered (the spec requires certificate verification always on)"
                     ));
                 }
-                // ALPN：spec 钉死 h2（TLS 必协商 h2）——带表但不含 h2 的
-                // 配置必败，点名拒绝；缺省或含 h2 同形（端点按 spec 择 h2）
+                // ALPN: the spec pins h2 (TLS must negotiate h2) — a config
+                // with a table but no h2 is doomed, and is rejected by name;
+                // absent or containing h2 keeps its shape (the endpoint picks
+                // h2 per the spec)
                 if !proxy.alpn.is_empty() && !proxy.alpn.iter().any(|a| a == "h2") {
                     return Err(anyhow!(
-                        "TrustTunnel alpn {:?} 未交付（spec 钉死 h2）",
+                        "TrustTunnel alpn {:?} not delivered (spec pins h2)",
                         proxy.alpn
                     ));
                 }
-                // 复用三键（max-connections/min-streams/max-streams）与
-                // health-check / congestion-controller / bbr-profile 容忍
-                // 读取不落行为：TCP 载具每流单连接（与 mihomo 复用关闭
-                // 缺省同形），QUIC 载具键随 quic=false 不生效
+                // The three reuse keys (max-connections/min-streams/max-streams)
+                // and health-check / congestion-controller / bbr-profile are
+                // tolerated on read without behavior change: the TCP carrier
+                // uses one connection per stream (same shape as mihomo with
+                // multiplexing off by default), and the QUIC carrier keys have
+                // no effect with quic=false
                 Ok(EgressConfig::TrustTunnel {
                     server: proxy.server.clone(),
                     port: proxy.port,
@@ -2466,48 +2669,54 @@ impl ClashConverter {
                 })
             }
             ClashProxyType::Masque => {
-                // 具名拒绝（RIL-120 订阅边界）：mihomo `type: masque` 是
-                // 密钥型客户端隧道（CONNECT-IP/L4 proxy——private-key/
-                // public-key/ip/ipv6/network h3|h2|h3-l4proxy），与本仓
-                // RFC 9298 CONNECT-UDP 代理客户端面不同协议族；密钥隧道
-                // 未交付，绝不映射成同名协议静默误连
+                // Named rejection (RIL-120 subscription boundary): mihomo
+                // `type: masque` is a key-based client tunnel (CONNECT-IP/L4
+                // proxy — private-key/public-key/ip/ipv6/network
+                // h3|h2|h3-l4proxy), a different protocol family from this
+                // repo's RFC 9298 CONNECT-UDP proxy client surface; the key
+                // tunnel is not shipped and is never mapped into a
+                // same-named protocol and silently misconnected
                 Err(anyhow!(
-                    "MASQUE 密钥型客户端隧道（CONNECT-IP/L4，private-key/public-key）未交付\
-                     ——与本仓 RFC 9298 CONNECT-UDP 代理客户端面不同协议族，类型级不支持"
+                    "MASQUE key-based client tunnel (CONNECT-IP/L4, private-key/public-key) not delivered\
+                     — different protocol family from this repo's RFC 9298 CONNECT-UDP proxy client surface, type-level unsupported"
                 ))
             }
             ClashProxyType::Ssh => {
-                // 主机钥钉扎必填（RIL-113 评估留证 protocol-backends.md#ssh）：
-                // mihomo 缺省首用即信，本仓按 TOFU 判负口径拒绝无钉扎节点
-                // （防中间人降级伪装成「能连」）
+                // Host key pinning is required (RIL-113 evaluation evidence
+                // protocol-backends.md#ssh): mihomo defaults to
+                // trust-on-first-use; this repo rejects unpinned nodes under
+                // the TOFU verdict (preventing a man-in-the-middle downgrade
+                // disguised as "can connect")
                 let host_key = proxy
                     .host_key
                     .clone()
                     .filter(|h| !h.trim_start_matches("SHA256:").trim().is_empty())
                     .ok_or_else(|| {
-                        anyhow!("SSH 缺少 host-key 钉扎（不钉扎首用即信是具名拒绝的降级面）")
+                        anyhow!("SSH is missing host-key pinning (trust-on-first-use unpinned is a named-rejection degradation surface)")
                     })?;
-                // 认证恰一选一：password 与 private-key 双带/双缺均点名拒绝
-                // （防静默取一边）；private-key 为 OpenSSH 格式文件路径
-                // （mihomo ssh schema 口径；与 WireGuard 同 YAML 键但语义为
-                // 路径而非键材料），加密键携 private-key-passphrase 解码
+                // Auth requires exactly one of password/private-key; carrying
+                // both or neither is rejected by name (no silent pick of one);
+                // private-key is an OpenSSH-format file path (mihomo ssh schema
+                // convention; same YAML key as WireGuard but semantically a path
+                // rather than key material), and encrypted keys are decoded with
+                // private-key-passphrase
                 let has_password = proxy.password.as_deref().is_some_and(|p| !p.is_empty());
                 let has_key = proxy.private_key.as_deref().is_some_and(|k| !k.is_empty());
                 if has_password && has_key {
                     return Err(anyhow!(
-                        "SSH 认证须 password 与 private-key 恰一选一，不得双带"
+                        "SSH auth must choose exactly one of password and private-key, not both"
                     ));
                 }
                 if !has_password && !has_key {
                     return Err(anyhow!(
-                        "SSH 认证须 password 与 private-key 恰一选一，二者皆缺"
+                        "SSH auth must choose exactly one of password and private-key, neither present"
                     ));
                 }
                 let username = proxy
                     .username
                     .clone()
                     .filter(|u| !u.is_empty())
-                    .ok_or_else(|| anyhow!("SSH 缺少 username"))?;
+                    .ok_or_else(|| anyhow!("SSH is missing username"))?;
                 Ok(EgressConfig::Ssh {
                     server: proxy.server.clone(),
                     port: proxy.port,
@@ -2532,7 +2741,7 @@ impl ClashConverter {
         }
     }
 
-    /// 转换代理组为策略组
+    /// Convert proxy groups into policy groups
     fn convert_proxy_groups_to_groups(
         &self,
         proxy_groups: &[ClashProxyGroup],
@@ -2543,20 +2752,28 @@ impl ClashConverter {
 
         for group in proxy_groups {
             let name = format!("{}{}", self.group_prefix, group.name);
-            // RIL-013 分配算法审计：load-balance 按声明子键分派——缺省按
-            // Clash 口径 consistent-hashing（目标键一致哈希，会话选择可
-            // 重现）；round-robin 直映轮询（序列可重现）。旧实现一律映射
-            // Weighted（加权随机，不可重现）属伪装成功。sticky-sessions
-            // 粘滞键是「源会话」而非「目标」，v1 以目标一致性哈希近似但
-            // 必须点名登记（降级可见，不静默）；未知子键按缺省处理并登记。
-            // relay 明确拒绝（两种模式都拒绝，RIL-013 验收）：链式转发
-            // 流量依次经成员链转发，Rillane v1 无同语义配置面——映射成
-            // ConsistentHash 只会伪装成功（成员被当出口链终点，流量根本
-            // 不过链），拒绝比伪装诚实。
+            // RIL-013 assignment-algorithm audit: load-balance dispatches on
+            // the declared sub-key — default per the Clash convention is
+            // consistent-hashing (consistent hashing of the target key;
+            // reproducible session choice); round-robin maps directly to
+            // round-robin (reproducible sequence). The old implementation
+            // mapping everything to Weighted (weighted random,
+            // non-reproducible) was disguised success. sticky-sessions keys
+            // on the "source session" rather than the "target"; v1
+            // approximates it with target consistent-hashing but it must be
+            // registered by name (degradation visible, not silent); unknown
+            // sub-keys are handled as default and registered.
+            // relay is explicitly rejected (both modes reject it, RIL-013
+            // acceptance): chain forwarding relays traffic through the member
+            // chain in sequence, and Rillane v1 has no same-semantics config
+            // surface — mapping it to ConsistentHash would only disguise
+            // success (members would be treated as the egress chain endpoint
+            // and traffic would never traverse the chain); rejecting is
+            // more honest than disguising.
             let strategy = match group.group_type {
                 ClashProxyGroupType::Relay => {
                     return Err(anyhow!(
-                        "组 {}: relay 组语义是链式转发（流量依次经成员链转发），Rillane v1 无同语义配置面，明确拒绝导入（不能映射成一致性哈希伪装）",
+                        "group {}: relay group semantics are chain forwarding (traffic relayed through the member chain in sequence); Rillane v1 has no same-semantics config surface and import is explicitly rejected (it cannot be mapped into a consistent-hashing disguise)",
                         group.name
                     ));
                 }
@@ -2568,30 +2785,33 @@ impl ClashConverter {
                             Some("sticky-sessions") => (
                                 Strategy::ConsistentHash,
                                 Some(
-                                    "sticky-sessions 粘滞键是源会话，v1 以目标一致性哈希近似（会话可重现但粘滞键不同）"
+                                    "sticky-sessions keys on the source session; v1 approximates it with target consistent-hashing (sessions are reproducible but the sticky key differs)"
                                         .to_string(),
                                 ),
                             ),
                             Some(other) => (
                                 Strategy::ConsistentHash,
                                 Some(format!(
-                                    "未知 load-balance strategy {other:?}，按缺省 consistent-hashing 处理"
+                                    "unknown load-balance strategy {other:?}, handled as the default consistent-hashing"
                                 )),
                             ),
                         };
                     if let Some(note) = note {
                         report
                             .degraded_groups
-                            .push((name.clone(), format!("组 {}: {note}", group.name)));
+                            .push((name.clone(), format!("group {}: {note}", group.name)));
                     }
                     strategy
                 }
                 other_type => self.convert_group_type_to_strategy(other_type)?,
             };
-            // RIL-009：`use:` 引用按已声明 proxy-provider 追踪——未声明
-            // 引用是导入链 bug（悬空引用会让组静默少成员），显式进损失
-            // 清单；已声明引用落 GroupMember::Provider，求值期按
-            // provider 节点库展开（载荷未装入 = 空集 = 失效成员退出候选）
+            // RIL-009: `use:` references are tracked against declared
+            // proxy-providers — an undeclared reference is an import-chain
+            // bug (a dangling reference would silently shrink group
+            // membership), so it explicitly enters the loss list; declared
+            // references land as GroupMember::Provider and are expanded from
+            // the provider node catalog at evaluation time (payload not
+            // loaded = empty set = dead members drop out of candidates)
             let mut members = self.convert_proxies_to_group_members(&group.proxies);
             for provider in &group.use_providers {
                 if providers.contains_key(provider) {
@@ -2602,20 +2822,25 @@ impl ClashConverter {
                     report.dropped_rules.push((
                         format!("proxy-groups/{}/use/{provider}", group.name),
                         format!(
-                            "组 {} 引用了未声明的 provider `{provider}`（须在 proxy-providers 中声明）",
+                            "group {} references undeclared provider `{provider}` (must be declared in proxy-providers)",
                             group.name
                         ),
                     ));
                 }
             }
 
-            // G1-9：url-test 组的测试 URL/间隔映射为 UrlTestConfig，订阅导入
-            // 后即按原节奏探活选路。url 缺席或解析失败 = 不注入（宁缺不造，
-            // 不发明探测目标）；Clash interval 单位是秒，原样透传（RIL-092）。
-            // RIL-012：fallback 组的 url/interval 与 url-test 同语义——
-            // Clash 用同一套成员探活参数判定「首位是否还活着」，原样注入
-            // UrlTestConfig（interval 秒透传，RIL-092），导入后即按原节奏
-            // 探活驱动按序回退
+            // G1-9: the url-test group's probe URL/interval maps to
+            // UrlTestConfig, so liveness probing and path selection run at the
+            // original cadence right after import. A missing or unparseable
+            // url = not injected (prefer omission over fabrication; never
+            // invent a probe target); the Clash interval unit is seconds and
+            // passes through unchanged (RIL-092).
+            // RIL-012: the fallback group's url/interval share url-test
+            // semantics — Clash uses the same member liveness parameters to
+            // decide "whether the first member is still alive", injected as-is
+            // into UrlTestConfig (interval seconds pass through, RIL-092), so
+            // liveness probing drives in-order fallback at the original
+            // cadence after import
             let url_test = match group.group_type {
                 ClashProxyGroupType::UrlTest | ClashProxyGroupType::Fallback => group
                     .url
@@ -2634,7 +2859,8 @@ impl ClashConverter {
                 name,
                 strategy,
                 members,
-                // 订阅不产 SLO 目标（归用户主配置，P1-3/P1-4 同判）
+                // Subscriptions do not emit SLO targets (owned by the user's
+                // main config, same verdict as P1-3/P1-4)
                 slo: None,
                 url_test,
             });
@@ -2643,22 +2869,24 @@ impl ClashConverter {
         Ok(groups)
     }
 
-    /// 转换代理组类型为策略。relay 与 load-balance 子键分派在调用方
-    /// 处理（RIL-013：relay 明确拒绝、LB 按子键分派）；此处只收四类
-    /// 同语义直映——fallback 自 RIL-012 起直映 Strategy::Fallback
-    /// （恒取声明序首健康成员），不再降级伪装
+    /// Convert a proxy group type into a strategy. relay and load-balance
+    /// sub-key dispatch are handled by the caller (RIL-013: relay explicitly
+    /// rejected, LB dispatched by sub-key); only the four same-semantics
+    /// direct mappings are accepted here — fallback maps directly to
+    /// Strategy::Fallback since RIL-012 (always picks the first healthy
+    /// member in declaration order), no more downgrade disguise
     fn convert_group_type_to_strategy(&self, group_type: ClashProxyGroupType) -> Result<Strategy> {
         match group_type {
             ClashProxyGroupType::Select => Ok(Strategy::Fixed),
             ClashProxyGroupType::UrlTest => Ok(Strategy::Latency),
             ClashProxyGroupType::Fallback => Ok(Strategy::Fallback),
             ClashProxyGroupType::LoadBalance | ClashProxyGroupType::Relay => Err(anyhow!(
-                "load-balance/relay 由调用方按声明子键分派处理（RIL-013）"
+                "load-balance/relay are dispatched by the caller per the declared sub-key (RIL-013)"
             )),
         }
     }
 
-    /// 转换代理列表为组成员
+    /// Convert a proxy list into group members
     fn convert_proxies_to_group_members(&self, proxies: &[String]) -> Vec<GroupMember> {
         proxies
             .iter()
@@ -2668,7 +2896,7 @@ impl ClashConverter {
             .collect()
     }
 
-    /// 转换规则为路由规则
+    /// Convert rules into routing rules
     fn convert_rules_to_routing_rules(
         &self,
         rules: &[ClashRule],
@@ -2681,8 +2909,9 @@ impl ClashConverter {
             let name = format!("{}rule-{}", self.rule_prefix, index + 1);
             match self.convert_clash_rule(rule, providers) {
                 Ok((matches, target)) => {
-                    // RIL-015：进程条件只对 TUN 归因流有效——非 TUN ingress
-                    // 与进程归因不可得的平台恒不命中，降级必须显式可见
+                    // RIL-015: process conditions only work for TUN-attributed
+                    // flows — non-TUN ingress and platforms without process
+                    // attribution never hit; the degradation must be explicit
                     if matches.iter().any(|m| {
                         matches!(
                             m,
@@ -2691,7 +2920,7 @@ impl ClashConverter {
                     }) {
                         report.degraded_rules.push((
                             name.clone(),
-                            "进程条件依赖 TUN 入口进程归因（process.name/process.path 注解）——非 TUN 流与归因不可得平台恒不命中；comm 可能被内核截断，路径不可得时不以短名冒充".to_string(),
+                            "process conditions depend on TUN ingress process attribution (process.name/process.path annotations); non-TUN flows and platforms without attribution never hit; comm may be truncated by the kernel, and a short name is never substituted when the path is unavailable".to_string(),
                         ));
                     }
                     routing_rules.push(RouteRule {
@@ -2701,14 +2930,16 @@ impl ClashConverter {
                     });
                 }
                 Err(err) => {
-                    // 跳过规则必须可见：此前只记日志，规则悄悄消失等于伪装
-                    // 成功；宽松模式进损失清单，严格模式据此整体拒绝（RIL-093）
+                    // Skipped rules must be visible: logging alone let rules
+                    // vanish silently, which is disguised success; loose mode
+                    // puts them in the loss list, strict mode rejects the whole
+                    // import on that basis (RIL-093)
                     report.dropped_rules.push((name, err.to_string()));
                     warn!(
                         target: "rillane::subscription::clash",
                         rule = ?rule,
                         error = %err,
-                        "跳过不支持的 Clash 规则"
+                        "skipping unsupported Clash rule"
                     );
                 }
             }
@@ -2717,7 +2948,7 @@ impl ClashConverter {
         Ok(routing_rules)
     }
 
-    /// 转换单个 Clash 规则
+    /// Convert a single Clash rule
     fn convert_clash_rule(
         &self,
         rule: &ClashRule,
@@ -2772,9 +3003,10 @@ impl ClashConverter {
                 }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：源端口与目标端口语义严格分离——SRC-PORT 走
-            // `MatchCondition::SrcPort`（net.src_port 注解面），不再折进
-            // 目标端口 Port（混淆会让两条规则互串）
+            // RIL-014: source and destination port semantics are strictly
+            // separate — SRC-PORT uses `MatchCondition::SrcPort` (the
+            // net.src_port annotation surface) and is no longer folded into
+            // the destination Port (confusion would cross-wire two rules)
             ClashRule::SrcPort { ports, target } => {
                 let matches = vec![MatchCondition::SrcPort {
                     values: ports.clone(),
@@ -2787,43 +3019,52 @@ impl ClashConverter {
                 }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-015：进程名 → Process（comm 口径，区分大小写不折叠）。
-            // 保留而非丢弃：路由面按 `process.name` 注解求值，注解由
-            // TUN 入口归因注入——非 TUN 面恒不命中、comm 可能被内核截断，
-            // 这些能力缺口由调用方按 degraded_rules 显式可见（不伪装无损）
+            // RIL-015: process name → Process (comm convention,
+            // case-sensitive, no folding). Kept rather than dropped: the
+            // routing surface evaluates the `process.name` annotation injected
+            // by TUN ingress attribution — non-TUN surfaces never hit and comm
+            // may be truncated by the kernel; the caller makes these
+            // capability gaps explicit via degraded_rules (no lossless
+            // disguise)
             ClashRule::ProcessName { processes, target } => {
                 let matches = vec![MatchCondition::Process {
                     values: processes.clone(),
                 }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-015：进程路径 → ProcessPath（全串精确比较，不做 comm
-            // 截断）；路径不可得时注解缺席恒不命中，不以短名冒充
+            // RIL-015: process path → ProcessPath (exact full-string
+            // comparison, no comm truncation); when the path is unavailable
+            // the annotation is absent and never hits, and no short name is
+            // substituted
             ClashRule::ProcessPath { paths, target } => {
                 let matches = vec![MatchCondition::ProcessPath {
                     values: paths.clone(),
                 }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：RULE-SET → 命名引用（展开/引用策略取引用侧——载荷
-            // 生命周期归 RIL-010，导入期不内联展开）。引用可追踪：指向
-            // 未声明 provider 的 RULE-SET 显式报错（宽松进损失清单、严格
-            // 整体拒绝），不得静默产生永不命中的悬空引用
+            // RIL-014: RULE-SET → named reference (the expansion/reference
+            // strategy takes the reference side — payload lifecycle belongs
+            // to RIL-010, no inline expansion at import). References are
+            // trackable: a RULE-SET pointing at an undeclared provider errors
+            // explicitly (loose: loss list, strict: whole-import rejection),
+            // and a dangling reference that could never hit is never silently
+            // produced
             ClashRule::RuleSet { rulesets, target } => {
                 let name = rulesets
                     .first()
-                    .ok_or_else(|| anyhow!("规则集引用名为空"))?;
+                    .ok_or_else(|| anyhow!("rule set reference name is empty"))?;
                 if !providers.contains_key(name) {
                     return Err(anyhow!(
-                        "规则集 {} 未在 rule-providers 中声明（引用不可追踪）",
+                        "rule set {} is not declared in rule-providers (reference is not trackable)",
                         name
                     ));
                 }
                 let matches = vec![MatchCondition::RuleSetRef { name: name.clone() }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：逻辑 AND——子条件全部命中即命中，展开为 `matches`
-            // 列表（列表内即 AND 语义；嵌套 AND 平铺展平）
+            // RIL-014: logical AND — hit when all sub-conditions hit,
+            // expanded into a `matches` list (AND semantics inside a list;
+            // nested ANDs are flattened)
             ClashRule::LogicAnd { rules, target } => {
                 let mut matches = Vec::new();
                 for sub in rules {
@@ -2832,45 +3073,53 @@ impl ClashConverter {
                 }
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：逻辑 OR——任一子条件命中即命中 → Any
+            // RIL-014: logical OR — hit when any sub-condition hits → Any
             ClashRule::LogicOr { rules, target } => {
                 let conditions = self.convert_logic_subrules(rules, providers)?;
                 let matches = vec![MatchCondition::Any { conditions }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：逻辑 NOT——唯一子条件不命中即命中 → Not
+            // RIL-014: logical NOT — hit when the single sub-condition does
+            // not hit → Not
             ClashRule::LogicNot { rules, target } => {
                 if rules.len() != 1 {
                     return Err(anyhow!(
-                        "NOT 逻辑规则只允许一个子条件，当前 {}",
+                        "NOT logic rule allows only one sub-condition, current: {}",
                         rules.len()
                     ));
                 }
                 let conditions = self.convert_logic_subrules(rules, providers)?;
                 let matches = vec![MatchCondition::Not {
-                    condition: Box::new(conditions.into_iter().next().expect("NOT 必有一个子条件")),
+                    condition: Box::new(
+                        conditions
+                            .into_iter()
+                            .next()
+                            .expect("NOT must have one sub-condition"),
+                    ),
                 }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：NETWORK 子条件 → Proto（目标协议面）
+            // RIL-014: NETWORK sub-condition → Proto (target protocol surface)
             ClashRule::Network { protocols, target } => {
                 let matches = vec![MatchCondition::Proto {
                     protocols: protocols.clone(),
                 }];
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
-            // RIL-014：未知类型显式拒绝进损失清单（宽松随行/严格整体拒绝）
-            ClashRule::Unknown { raw } => Err(anyhow!("规则类型不支持: {}", raw)),
+            // RIL-014: unknown type explicitly rejected into the loss list
+            // (loose: tolerated along the way / strict: whole-import rejection)
+            ClashRule::Unknown { raw } => Err(anyhow!("unsupported rule type: {}", raw)),
             ClashRule::Match { target } => {
-                let matches = vec![]; // Match 规则不需要匹配条件
+                let matches = vec![]; // Match rules need no match conditions
                 Ok((matches, format!("{}{}", self.group_prefix, target)))
             }
         }
     }
 
-    /// OR/NOT 子条件转换（RIL-014）：每个子条件必须恰好产出一个条件
-    ///（嵌套 AND 展开为多条件，无法在 OR/NOT 内单条件表达——显式拒绝，
-    /// 不伪装成其它语义）。
+    /// OR/NOT sub-condition conversion (RIL-014): each sub-condition must
+    /// produce exactly one condition (a nested AND expands into multiple
+    /// conditions and cannot be expressed as a single condition inside
+    /// OR/NOT — explicitly rejected, never disguised as other semantics).
     fn convert_logic_subrules(
         &self,
         rules: &[ClashRule],
@@ -2880,70 +3129,86 @@ impl ClashConverter {
         for sub in rules {
             let (sub_matches, _) = self.convert_clash_rule(sub, providers)?;
             if sub_matches.len() != 1 {
-                return Err(anyhow!("OR/NOT 内嵌套 AND 暂不支持（需单条件表达）"));
+                return Err(anyhow!("nested AND inside OR/NOT is not yet supported (needs a single-condition expression)"));
             }
-            conditions.push(sub_matches.into_iter().next().expect("长度已校验为 1"));
+            conditions.push(
+                sub_matches
+                    .into_iter()
+                    .next()
+                    .expect("length already checked to be 1"),
+            );
         }
         Ok(conditions)
     }
 
-    /// 验证代理是否有效
+    /// Whether a proxy is valid
     pub fn is_valid_proxy(&self, proxy: &ClashProxy) -> bool {
-        // 检查必需字段
+        // Check required fields
         if proxy.server.is_empty() || proxy.port == 0 {
             return false;
         }
 
-        // 根据代理类型检查特定字段
+        // Type-specific field checks
         match proxy.proxy_type {
             ClashProxyType::Http | ClashProxyType::Https => true,
             ClashProxyType::Socks5 => true,
             ClashProxyType::Ss => proxy.cipher.is_some() && proxy.password.is_some(),
             ClashProxyType::Vmess | ClashProxyType::Vless => proxy.uuid.is_some(),
             ClashProxyType::Trojan | ClashProxyType::Anytls => proxy.password.is_some(),
-            // Hysteria v1 认证面：password 或 auth-str 任一即有效（转换面
-            // 同口径回退）；Hysteria2 仅 password
+            // Hysteria v1 auth surface: password or auth-str, either counts as
+            // valid (the conversion surface falls back the same way);
+            // Hysteria2 only password
             ClashProxyType::Hysteria => proxy.password.is_some() || proxy.auth_str.is_some(),
             ClashProxyType::Hysteria2 => proxy.password.is_some(),
             ClashProxyType::Tuic => proxy.password.is_some() && proxy.uuid.is_some(),
             ClashProxyType::Snell => proxy.psk.is_some(),
-            // ShadowQUIC：认证面恰 username/password（缺失即无效节点按
-            // 有效性过滤丢弃，与转换面具名拒绝同口径）
+            // ShadowQUIC: auth surface is exactly username/password (missing
+            // means an invalid node dropped by validity filtering, same
+            // convention as the conversion surface's named rejection)
             ClashProxyType::ShadowQuic => {
                 proxy.username.as_deref().is_some_and(|u| !u.is_empty())
                     && proxy.password.as_deref().is_some_and(|p| !p.is_empty())
             }
-            // Mieru：认证面恰 username/password（缺失即无效节点按有效性
-            // 过滤丢弃）。transport 显式 udp / 端口区间键形不在此判——
-            // 凭据齐全的边界节点须抵达转换面具名拒绝（防静默按有效性
-            // 丢弃掩埋真实原因），与 quic-versions 边界同姿态
+            // Mieru: auth surface is exactly username/password (missing means
+            // an invalid node dropped by validity filtering). Explicit udp
+            // transport / the port-range key shape are not judged here — a
+            // node with complete credentials must reach the conversion
+            // surface's named rejection (so validity drops do not bury the
+            // real reason), same posture as the quic-versions boundary
             ClashProxyType::Mieru => {
                 proxy.username.as_deref().is_some_and(|u| !u.is_empty())
                     && proxy.password.as_deref().is_some_and(|p| !p.is_empty())
             }
-            // SSR：密码 + 加密方法为硬必填（缺失即无效节点按有效性过滤丢弃）。
-            // protocol 缺省 origin / obfs 边界不在此判——凭据齐全的边界节点
-            // 须抵达转换面具名拒绝（防静默按有效性丢弃掩埋真实原因），与
-            // mieru 同姿态
+            // SSR: password + cipher are hard-required (missing means an
+            // invalid node dropped by validity filtering). The default-origin
+            // protocol / obfs boundaries are not judged here — a node with
+            // complete credentials must reach the conversion surface's named
+            // rejection (so validity drops do not bury the real reason), same
+            // posture as mieru
             ClashProxyType::Ssr => {
                 proxy.password.as_deref().is_some_and(|p| !p.is_empty())
                     && proxy.cipher.as_deref().is_some_and(|c| !c.is_empty())
             }
-            // TrustTunnel：认证面恰 username/password（缺失即无效节点按
-            // 有效性过滤丢弃）。quic: true / name-cert-verify: false /
-            // alpn 缺 h2 不在此判——凭据齐全的边界节点须抵达转换面具名
-            // 拒绝（防静默按有效性丢弃掩埋真实原因），与 mieru 同姿态
+            // TrustTunnel: auth surface is exactly username/password (missing
+            // means an invalid node dropped by validity filtering). quic:
+            // true / name-cert-verify: false / alpn without h2 are not judged
+            // here — a node with complete credentials must reach the
+            // conversion surface's named rejection (so validity drops do not
+            // bury the real reason), same posture as mieru
             ClashProxyType::TrustTunnel => {
                 proxy.username.as_deref().is_some_and(|u| !u.is_empty())
                     && proxy.password.as_deref().is_some_and(|p| !p.is_empty())
             }
-            // MASQUE：类型级不支持（RIL-120 具名拒绝——mihomo 密钥型客户端
-            // 隧道，非本仓 RFC 9298 代理客户端面）。有效性仍按 server/port
-            // 齐备判定，使节点抵达转换面具名拒绝而非被有效性丢弃掩埋真实
-            // 原因（与 mieru/trusttunnel 同姿态）
+            // MASQUE: type-level unsupported (RIL-120 named rejection — the
+            // mihomo key-based client tunnel, not this repo's RFC 9298 proxy
+            // client surface). Validity is still judged on complete
+            // server/port so the node reaches the conversion surface's named
+            // rejection instead of being buried by a validity drop (same
+            // posture as mieru/trusttunnel)
             ClashProxyType::Masque => !proxy.server.is_empty() && proxy.port != 0,
-            // SSH：钉扎必填 + username 必填 + 认证恰一选一（异或——双带/
-            // 双缺均判负，与转换面具名拒绝同口径）
+            // SSH: pinning required + username required + auth exactly one of
+            // password/private-key (xor — both or neither both fail, same
+            // convention as the conversion surface's named rejection)
             ClashProxyType::Ssh => {
                 !proxy
                     .host_key
@@ -2965,7 +3230,7 @@ impl ClashConverter {
         }
     }
 
-    /// 获取代理类型描述
+    /// Get the proxy type description
     pub fn get_proxy_type_description(proxy_type: ClashProxyType) -> &'static str {
         match proxy_type {
             ClashProxyType::Ss => "Shadowsocks",
@@ -2990,7 +3255,7 @@ impl ClashConverter {
         }
     }
 
-    /// 统计代理类型分布
+    /// Count the proxy type distribution
     pub fn count_proxy_types(proxies: &[ClashProxy]) -> HashMap<ClashProxyType, usize> {
         let mut counts = HashMap::new();
 
@@ -3008,12 +3273,16 @@ impl Default for ClashConverter {
     }
 }
 
-/// clash SS 插件 → SIP003 (plugin 可执行名, plugin_opts 分号 kv 串)：
-/// - `obfs`（simple-obfs 族）→ `obfs-local`，键名换算 mode→obfs、host→obfs-host
-///   （mode 必填）；其他键拒导（simple-obfs 键名面仅此两个有把握）
-/// - `v2ray-plugin` → 原名；键名原样透传（bool true → 裸 flag，false → 丢弃；
-///   str/数值 → `key=value`；嵌套结构拒导）
-/// - 其余插件名（kcptun 等）→ 拒导（无换算表，宁缺毋滥）
+/// clash SS plugin → SIP003 (plugin executable name, plugin_opts
+/// semicolon-separated kv string):
+/// - `obfs` (simple-obfs family) → `obfs-local`, key conversion mode→obfs,
+///   host→obfs-host (mode required); other keys are refused on import (only
+///   these two simple-obfs key names are confidently known)
+/// - `v2ray-plugin` → original name; keys pass through unchanged (bool true →
+///   bare flag, false → dropped; str/number → `key=value`; nested structures
+///   refused on import)
+/// - other plugin names (kcptun etc.) → refused on import (no conversion
+///   table; better to omit than to accept blindly)
 fn clash_ss_plugin_to_sip003(proxy: &ClashProxy) -> Result<(Option<String>, Option<String>)> {
     let Some(name) = proxy.plugin.as_deref() else {
         return Ok((None, None));
@@ -3023,18 +3292,18 @@ fn clash_ss_plugin_to_sip003(proxy: &ClashProxy) -> Result<(Option<String>, Opti
             .plugin_opts
             .as_ref()
             .and_then(|v| v.as_mapping().cloned())
-            .ok_or_else(|| anyhow!("Shadowsocks 节点 {} 的 plugin-opts {what}", proxy.name))
+            .ok_or_else(|| anyhow!("plugin-opts of Shadowsocks node {}: {what}", proxy.name))
     };
 
     match name {
         "obfs" | "obfs-local" | "simple-obfs" => {
-            let m = opts("缺失或非 map")?;
+            let m = opts("missing or not a map")?;
             let mode = m
                 .get(Value::String("mode".into()))
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
                     anyhow!(
-                        "Shadowsocks 节点 {} 的 obfs plugin-opts 缺 mode",
+                        "obfs plugin-opts of Shadowsocks node {} is missing mode",
                         proxy.name
                     )
                 })?;
@@ -3045,12 +3314,12 @@ fn clash_ss_plugin_to_sip003(proxy: &ClashProxy) -> Result<(Option<String>, Opti
             Ok((Some("obfs-local".into()), Some(parts.join(";"))))
         }
         "v2ray-plugin" => {
-            let m = opts("缺失或非 map")?;
+            let m = opts("missing or not a map")?;
             let mut parts = Vec::new();
             for (k, v) in m.iter() {
                 let key = k.as_str().ok_or_else(|| {
                     anyhow!(
-                        "Shadowsocks 节点 {} 的 v2ray-plugin plugin-opts 键非字符串",
+                        "v2ray-plugin plugin-opts keys of Shadowsocks node {} are not strings",
                         proxy.name
                     )
                 })?;
@@ -3060,7 +3329,7 @@ fn clash_ss_plugin_to_sip003(proxy: &ClashProxy) -> Result<(Option<String>, Opti
                     Value::String(s) => parts.push(format!("{key}={s}")),
                     Value::Number(n) => parts.push(format!("{key}={n}")),
                     _ => anyhow::bail!(
-                        "Shadowsocks 节点 {} 的 v2ray-plugin plugin-opts.{key} 为嵌套结构，无换算语义",
+                        "v2ray-plugin plugin-opts.{key} of Shadowsocks node {} is a nested structure with no conversion semantics",
                         proxy.name
                     ),
                 }
@@ -3073,18 +3342,20 @@ fn clash_ss_plugin_to_sip003(proxy: &ClashProxy) -> Result<(Option<String>, Opti
             Ok((Some("v2ray-plugin".into()), opts_str))
         }
         other => Err(anyhow!(
-            "Shadowsocks 节点 {} 的 plugin {other} 无换算表，暂不支持导入",
+            "plugin {other} of Shadowsocks node {} has no conversion table; import not yet supported",
             proxy.name
         )),
     }
 }
 
-/// clash SS + shadow-tls 插件 → shadowsocks-shadow-tls 组合出站（RIL-110）：
-/// mihomo 同形（`type: ss` + `plugin: shadow-tls` + plugin-opts {host,
-/// password, version?, skip-cert-verify?}）。version 缺席 = v2 语义（IR
-/// None）；version 1/3 点名拒绝——导入面即拒绝（比装配面 validated 门更
-/// 早，订阅展示即可见，口径同源）。SS 字段与载具字段两侧独立（SS 口令
-/// 来自节点 password，载具口令来自 plugin-opts.password）。
+/// clash SS + shadow-tls plugin → shadowsocks-shadow-tls combined egress
+/// (RIL-110): same shape as mihomo (`type: ss` + `plugin: shadow-tls` +
+/// plugin-opts {host, password, version?, skip-cert-verify?}). An absent
+/// version = v2 semantics (IR None); versions 1/3 are rejected by name — the
+/// import surface rejects outright (earlier than the assembly-surface
+/// validated gate, visible in the subscription view, same source of truth).
+/// SS fields and carrier fields are independent (the SS password comes from
+/// node password, the carrier password from plugin-opts.password).
 fn clash_ss_shadow_tls_to_combo(proxy: &ClashProxy) -> Result<EgressConfig> {
     let m = proxy
         .plugin_opts
@@ -3092,7 +3363,7 @@ fn clash_ss_shadow_tls_to_combo(proxy: &ClashProxy) -> Result<EgressConfig> {
         .and_then(|v| v.as_mapping().cloned())
         .ok_or_else(|| {
             anyhow!(
-                "Shadowsocks 节点 {} 的 shadow-tls plugin-opts 缺失或非 map",
+                "shadow-tls plugin-opts of Shadowsocks node {} is missing or not a map",
                 proxy.name
             )
         })?;
@@ -3102,7 +3373,7 @@ fn clash_ss_shadow_tls_to_combo(proxy: &ClashProxy) -> Result<EgressConfig> {
             .map(str::to_string)
             .ok_or_else(|| {
                 anyhow!(
-                    "Shadowsocks 节点 {} 的 shadow-tls plugin-opts 缺 {key}",
+                    "shadow-tls plugin-opts of Shadowsocks node {} is missing {key}",
                     proxy.name
                 )
             })
@@ -3114,30 +3385,32 @@ fn clash_ss_shadow_tls_to_combo(proxy: &ClashProxy) -> Result<EgressConfig> {
         Some(v) => {
             let n = v.as_u64().ok_or_else(|| {
                 anyhow!(
-                    "Shadowsocks 节点 {} 的 shadow-tls plugin-opts.version 非整数",
+                    "shadow-tls plugin-opts.version of Shadowsocks node {} is not an integer",
                     proxy.name
                 )
             })?;
             let n = u8::try_from(n).map_err(|_| {
                 anyhow!(
-                    "Shadowsocks 节点 {} 的 shadow-tls version {n} 越界",
+                    "shadow-tls version {n} of Shadowsocks node {} is out of range",
                     proxy.name
                 )
             })?;
             match n {
-                // 显式 2 归一为 None（IR 规范形：缺席 = v2 语义）——导出侧
-                // unwrap_or(2) 与回读形成闭环（双向往返逐字段一致）
+                // Explicit 2 is normalized to None (IR canonical form: absent =
+                // v2 semantics) — the export side's unwrap_or(2) closes the
+                // loop with the read-back (bidirectional round-trip identical
+                // field by field)
                 2 => None,
                 1 => anyhow::bail!(
-                    "Shadowsocks 节点 {} 的 shadow-tls version 1 不交付（官方已死、无主动探测防御）：仅 v2",
+                    "shadow-tls version 1 of Shadowsocks node {} is not delivered (officially dead, no active-probing defense): v2 only",
                     proxy.name
                 ),
                 3 => anyhow::bail!(
-                    "Shadowsocks 节点 {} 的 shadow-tls version 3 不交付（会话劫持面 machinery 未交付）：仅 v2",
+                    "shadow-tls version 3 of Shadowsocks node {} is not delivered (session-hijacking machinery not delivered): v2 only",
                     proxy.name
                 ),
                 other => anyhow::bail!(
-                    "Shadowsocks 节点 {} 的 shadow-tls version {other} 未知（仅 v2）",
+                    "shadow-tls version {other} of Shadowsocks node {} is unknown (v2 only)",
                     proxy.name
                 ),
             }
@@ -3208,9 +3481,10 @@ fn build_wireguard_address(proxy: &ClashProxy) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// G1-9：url-test 组的 url/interval 映射为 UrlTestConfig——导入后即按
-    /// 原节奏探活。url 缺席 = 不注入（宁缺不造）；非 url-test 组即便带
-    /// url 也不注入。
+    /// G1-9: the url-test group's url/interval maps to UrlTestConfig —
+    /// liveness probing runs at the original cadence right after import. A
+    /// missing url = not injected (prefer omission over fabrication); a
+    /// non-url-test group is not injected even if it carries a url.
     #[test]
     fn test_urltest_group_probe_config_mapped() {
         let yaml_content = r#"
@@ -3252,25 +3526,33 @@ rules:
             .unwrap();
         assert_eq!(groups.len(), 3);
 
-        // auto：url 拆出 probe/path，interval 单位是秒——60000 即 60000 秒
-        // （RIL-092：旧实现误当毫秒换算成 60 秒，探活被放大约 1000 倍）
+        // auto: the url is split into probe/path and the interval unit is
+        // seconds — 60000 means 60000 seconds (RIL-092: the old
+        // implementation misread it as milliseconds and converted to 60
+        // seconds, inflating the probe cadence roughly 1000x)
         let auto = groups.iter().find(|g| g.name.ends_with("auto")).unwrap();
-        let url_test = auto.url_test.as_ref().expect("url-test 组带 url 应注入");
+        let url_test = auto
+            .url_test
+            .as_ref()
+            .expect("a url-test group with a url should be injected");
         assert_eq!(url_test.probe, "cp.cloudflare.com:443");
         assert_eq!(url_test.path, "/generate_204");
         assert_eq!(url_test.interval_secs, 60000);
 
-        // manual：url-test 组缺 url → 不注入（宁缺不造）
+        // manual: a url-test group missing url → not injected (prefer omission
+        // over fabrication)
         let manual = groups.iter().find(|g| g.name.ends_with("manual")).unwrap();
         assert!(manual.url_test.is_none());
 
-        // pick：select 组即便带 url 也不注入（只认 url-test 组）
+        // pick: a select group is not injected even with a url (only url-test
+        // groups count)
         let pick = groups.iter().find(|g| g.name.ends_with("pick")).unwrap();
         assert!(pick.url_test.is_none());
     }
 
-    /// RIL-092 反例：interval 单位是秒，不是毫秒。显式 300 → 300 秒、
-    /// 显式 60000 → 60000 秒、缺省/写 0 → 300 秒。
+    /// RIL-092 counter-case: the interval unit is seconds, not milliseconds.
+    /// Explicit 300 → 300 seconds, explicit 60000 → 60000 seconds,
+    /// absent/written 0 → 300 seconds.
     #[test]
     fn test_urltest_interval_read_in_seconds() {
         let yaml_content = r#"
@@ -3326,17 +3608,18 @@ rules:
                 .unwrap()
                 .url_test
                 .as_ref()
-                .expect("url-test 组带 url 应注入探测配置")
+                .expect("a url-test group with a url should have probe config injected")
                 .interval_secs
         };
         assert_eq!(interval_of("sec-300"), 300);
         assert_eq!(interval_of("sec-60000"), 60000);
-        // 0 与缺省同一策略：缺省 300 秒，不落成 0
+        // 0 and absent share the same policy: default 300 seconds, never 0
         assert_eq!(interval_of("zero"), 300);
         assert_eq!(interval_of("defaulted"), 300);
     }
 
-    /// RIL-092 单位策略的直接单测（不经 YAML，隔离策略本身）。
+    /// Direct unit test of the RIL-092 unit policy (no YAML, isolating the
+    /// policy itself).
     #[test]
     fn clash_interval_secs_policy() {
         assert_eq!(clash_interval_secs(None), 300);
@@ -3387,7 +3670,7 @@ rules:
                     Some("obfs=http;obfs-host=www.example.com")
                 );
             }
-            other => panic!("应为 Shadowsocks 配置: {other:?}"),
+            other => panic!("expected a Shadowsocks config: {other:?}"),
         }
     }
 
@@ -3430,13 +3713,13 @@ rules:
                 ..
             } => {
                 assert_eq!(plugin.as_deref(), Some("v2ray-plugin"));
-                // tls: true → 裸 flag；mux: false → 丢弃
+                // tls: true → bare flag; mux: false → dropped
                 assert_eq!(
                     plugin_opts.as_deref(),
                     Some("mode=websocket;host=example.com;path=/ws;tls")
                 );
             }
-            other => panic!("应为 Shadowsocks 配置: {other:?}"),
+            other => panic!("expected a Shadowsocks config: {other:?}"),
         }
     }
 
@@ -3464,10 +3747,10 @@ rules:
         let config = converter.parse(yaml_content).unwrap();
         let err = converter
             .convert_proxies_to_egress(&config.proxies, &mut Default::default())
-            .expect_err("无换算表插件应拒导");
+            .expect_err("a plugin with no conversion table should be refused on import");
         assert!(
             err.to_string().contains("kcptun-client"),
-            "错误应含插件名: {err:#}"
+            "the error should name the plugin: {err:#}"
         );
     }
 
@@ -3550,7 +3833,7 @@ rules: []
         let rillane_config = converter.convert_to_rillane(&clash_config).unwrap();
         assert!(
             rillane_config.control.admin_token.is_none(),
-            "订阅转换不得生成硬编码 admin_token"
+            "subscription conversion must not generate a hardcoded admin_token"
         );
 
         let hy2 = rillane_config
@@ -3569,7 +3852,8 @@ rules: []
 
     #[test]
     fn test_snell_v4_converted_to_egress() {
-        // RIL-111：psk 键 + 缺省版本（mihomo 口径视 4）→ Snell IR
+        // RIL-111: the psk key + absent version (treated as 4 per mihomo
+        // convention) → Snell IR
         let yaml_content = r#"
 proxies:
   - name: "test-snell"
@@ -3601,7 +3885,8 @@ rules: []
 
     #[test]
     fn test_snell_boundary_configs_refused_by_name() {
-        // 类型已支持 → 配置级错误为硬错误（宽松模式亦整体拒绝，RIL-093/G1-6）
+        // Supported type → config-level errors are hard errors (loose mode
+        // also rejects the whole import, RIL-093/G1-6)
         let base = |extra: &str| {
             format!(
                 r#"
@@ -3619,13 +3904,14 @@ rules: []
             )
         };
         let converter = ClashConverter::new();
-        // 显式 v3（不同帧格式）点名拒绝
+        // Explicit v3 (different frame format) rejected by name
         let clash_config = converter.parse(&base("    version: 3\n")).unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("v3 须拒绝");
-        assert!(err.to_string().contains("仅 v4"), "实际: {err:#}");
-        // obfs 混淆（http/tls）点名拒绝——两键形（legacy obfs / obfs-opts）
+            .expect_err("v3 must be rejected");
+        assert!(err.to_string().contains("only v4"), "actual: {err:#}");
+        // obfs obfuscation (http/tls) rejected by name — both key shapes
+        // (legacy obfs / obfs-opts)
         let clash_config = converter
             .parse(&base(
                 "    obfs: tls
@@ -3634,8 +3920,8 @@ rules: []
             .unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("obfs 须拒绝");
-        assert!(err.to_string().contains("obfs"), "实际: {err:#}");
+            .expect_err("obfs must be rejected");
+        assert!(err.to_string().contains("obfs"), "actual: {err:#}");
         let clash_config = converter
             .parse(&base(
                 "    obfs-opts:
@@ -3646,10 +3932,11 @@ rules: []
             .unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("obfs-opts 须拒绝");
-        assert!(err.to_string().contains("obfs"), "实际: {err:#}");
-        // 缺 psk：先被有效性校验拦下（过滤默认开）——节点丢弃且损失可见，
-        // 不得静默产出半空配置
+            .expect_err("obfs-opts must be rejected");
+        assert!(err.to_string().contains("obfs"), "actual: {err:#}");
+        // Missing psk: intercepted first by validity checks (filtering on by
+        // default) — the node is dropped and the loss visible, never a silent
+        // half-empty config
         let clash_config = converter
             .parse(&base("").replace(r#"    psk: "hunter2""#, ""))
             .unwrap();
@@ -3657,21 +3944,21 @@ rules: []
         let out = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut report)
             .unwrap();
-        assert!(out.is_empty(), "缺 psk 节点不得产出");
+        assert!(out.is_empty(), "a node missing psk must not be produced");
         assert!(
             report
                 .dropped_nodes
                 .iter()
-                .any(|(n, r)| n == "snell-edge" && r.contains("有效性")),
-            "丢弃须可见: {:?}",
+                .any(|(n, r)| n == "snell-edge" && r.contains("validity")),
+            "drops must be visible: {:?}",
             report.dropped_nodes
         );
     }
 
     #[test]
     fn test_shadowquic_converted_to_egress() {
-        // RIL-118：kebab 规范键（zero-rtt / udp-over-stream /
-        // congestion-controller + mihomo 键形 new_reno）→ ShadowQuic IR
+        // RIL-118: kebab canonical keys (zero-rtt / udp-over-stream /
+        // congestion-controller + the mihomo key form new_reno) → ShadowQuic IR
         let yaml_content = r#"
 proxies:
   - name: "test-sq"
@@ -3726,7 +4013,8 @@ rules: []
 
     #[test]
     fn test_shadowquic_boundary_configs_refused_by_name() {
-        // 类型已支持 → 配置级错误为硬错误（宽松模式亦整体拒绝，RIL-093/G1-6）
+        // Supported type → config-level errors are hard errors (loose mode
+        // also rejects the whole import, RIL-093/G1-6)
         let base = |extra: &str| {
             format!(
                 r#"
@@ -3745,16 +4033,20 @@ rules: []
             )
         };
         let converter = ClashConverter::new();
-        // quic-versions 非 v1（v2 线格式不同族）具名拒绝
+        // quic-versions non-v1 (v2 is a different wire-format family) rejected
+        // by name
         let clash_config = converter
             .parse(&base("    quic-versions:\n      - v2\n"))
             .unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("quic-versions v2 须拒绝");
-        assert!(err.to_string().contains("v1"), "实际: {err:#}");
-        // 拥塞控制支持集外不在导入面拦（拨号前 new 内具名拒绝，tuic 同口径
-        // ——转换面透传原值不判形）；此处只验透传不吞键
+            .expect_err("quic-versions v2 must be rejected");
+        assert!(err.to_string().contains("v1"), "actual: {err:#}");
+        // Congestion control outside the supported set is not intercepted at
+        // the import surface (rejected by name inside new() before dialing,
+        // same convention as tuic — the conversion surface passes the raw
+        // value through without judging its shape); here we only verify
+        // pass-through without swallowing the key
         let clash_config = converter
             .parse(&base("    congestion-controller: brutal\n"))
             .unwrap();
@@ -3768,7 +4060,8 @@ rules: []
             } => assert_eq!(congestion_controller.as_deref(), Some("brutal")),
             other => panic!("unexpected egress config: {:?}", other),
         }
-        // 缺 password：先被有效性校验拦下（过滤默认开）——节点丢弃且损失可见
+        // Missing password: intercepted first by validity checks (filtering
+        // on by default) — the node is dropped and the loss visible
         let clash_config = converter
             .parse(&base("").replace(r#"    password: "hunter2""#, ""))
             .unwrap();
@@ -3776,21 +4069,24 @@ rules: []
         let out = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut report)
             .unwrap();
-        assert!(out.is_empty(), "缺 password 节点不得产出");
+        assert!(
+            out.is_empty(),
+            "a node missing password must not be produced"
+        );
         assert!(
             report
                 .dropped_nodes
                 .iter()
-                .any(|(n, r)| n == "sq-edge" && r.contains("有效性")),
-            "丢弃须可见: {:?}",
+                .any(|(n, r)| n == "sq-edge" && r.contains("validity")),
+            "drops must be visible: {:?}",
             report.dropped_nodes
         );
     }
 
     #[test]
     fn test_mieru_converted_to_egress() {
-        // RIL-116：mieru 键形（username/password/transport tcp +
-        // multiplexing 容忍读取）→ Mieru IR
+        // RIL-116: the mieru key shape (username/password/transport tcp +
+        // multiplexing tolerated on read) → Mieru IR
         let yaml_content = r#"
 proxies:
   - name: "test-mi"
@@ -3821,13 +4117,14 @@ rules: []
                 username: "u".into(),
                 password: "hunter2".into(),
             },
-            "mieru IR 等值（multiplexing 容忍读取不落 IR）"
+            "mieru IR equality (multiplexing is tolerated on read without entering the IR)"
         );
     }
 
     #[test]
     fn test_mieru_boundary_configs_refused_by_name() {
-        // 类型已支持 → 配置级错误为硬错误（宽松模式亦整体拒绝，RIL-093/G1-6）
+        // Supported type → config-level errors are hard errors (loose mode
+        // also rejects the whole import, RIL-093/G1-6)
         let base = |extra: &str| {
             format!(
                 r#"
@@ -3846,21 +4143,23 @@ rules: []
             )
         };
         let converter = ClashConverter::new();
-        // transport udp（UDP 载具未交付）具名拒绝
+        // transport udp (the UDP carrier is not shipped) rejected by name
         let clash_config = converter.parse(&base("    transport: udp\n")).unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("transport udp 须拒绝");
-        assert!(err.to_string().contains("TCP"), "实际: {err:#}");
-        // port-range 端口区间键形（alias 入 mport）具名拒绝
+            .expect_err("transport udp must be rejected");
+        assert!(err.to_string().contains("TCP"), "actual: {err:#}");
+        // The port-range port-range key shape (aliased into mport) rejected
+        // by name
         let clash_config = converter
             .parse(&base("    port-range: 23420-23430\n"))
             .unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("port-range 须拒绝");
-        assert!(err.to_string().contains("单端口"), "实际: {err:#}");
-        // 缺 password：先被有效性校验拦下（过滤默认开）——节点丢弃且损失可见
+            .expect_err("port-range must be rejected");
+        assert!(err.to_string().contains("single port"), "actual: {err:#}");
+        // Missing password: intercepted first by validity checks (filtering
+        // on by default) — the node is dropped and the loss visible
         let clash_config = converter
             .parse(&base("").replace(r#"    password: "hunter2""#, ""))
             .unwrap();
@@ -3868,21 +4167,24 @@ rules: []
         let out = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut report)
             .unwrap();
-        assert!(out.is_empty(), "缺 password 节点不得产出");
+        assert!(
+            out.is_empty(),
+            "a node missing password must not be produced"
+        );
         assert!(
             report
                 .dropped_nodes
                 .iter()
-                .any(|(n, r)| n == "mi-edge" && r.contains("有效性")),
-            "丢弃须可见: {:?}",
+                .any(|(n, r)| n == "mi-edge" && r.contains("validity")),
+            "drops must be visible: {:?}",
             report.dropped_nodes
         );
     }
 
     #[test]
     fn test_ssh_publickey_converted_to_egress() {
-        // RIL-113：host-key 钉扎 + private-key 认证 → Ssh IR（恰一面；
-        // passphrase 省略 = 明文键）
+        // RIL-113: host-key pinning + private-key auth → Ssh IR (exactly one
+        // surface; passphrase omitted = plaintext key)
         let yaml_content = r#"
 proxies:
   - name: "test-ssh"
@@ -3949,9 +4251,10 @@ rules: []
                 extra
             )
         };
-        // 认证双带：有效性判负（异或面）→ 默认过滤丢弃可见；过滤关闭时
-        // 转换面具名拒绝（防御面，类型已支持 → 配置级错误为硬错误，
-        // RIL-093/G1-6）
+        // Both auth surfaces carried: validity fails (the xor surface) → the
+        // default-filter drop is visible; with filtering off the conversion
+        // surface rejects by name (defense surface, supported type →
+        // config-level errors are hard errors, RIL-093/G1-6)
         let converter = ClashConverter::new();
         let clash_config = converter
             .parse(&base("    private-key: /tmp/id_ed25519\n"))
@@ -3960,23 +4263,27 @@ rules: []
         let out = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut report)
             .unwrap();
-        assert!(out.is_empty(), "双带节点不得产出");
+        assert!(
+            out.is_empty(),
+            "a node carrying both auth surfaces must not be produced"
+        );
         assert!(
             report
                 .dropped_nodes
                 .iter()
-                .any(|(n, r)| n == "ssh-edge" && r.contains("有效性")),
-            "丢弃须可见: {:?}",
+                .any(|(n, r)| n == "ssh-edge" && r.contains("validity")),
+            "drops must be visible: {:?}",
             report.dropped_nodes
         );
         let no_filter = ClashConverter::new().with_filtering(false);
         let err = no_filter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("过滤关闭时双带须点名拒绝");
-        assert!(err.to_string().contains("恰一"), "实际: {err:#}");
+            .expect_err("with filtering off, carrying both must be rejected by name");
+        assert!(err.to_string().contains("exactly one"), "actual: {err:#}");
 
-        // 缺 host-key 钉扎：先被有效性校验拦下（过滤默认开）——节点丢弃
-        // 且损失可见，不得静默产出首用即信配置
+        // Missing host-key pinning: intercepted first by validity checks
+        // (filtering on by default) — the node is dropped and the loss
+        // visible, never a silent trust-on-first-use config
         let clash_config = converter
             .parse(&base("").replace(
                 "    host-key: SHA256:RX6tz+xibncBQGQAVCfeUBJ+NgVjabphorAM/IGnFPU\n",
@@ -3987,17 +4294,21 @@ rules: []
         let out = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut report)
             .unwrap();
-        assert!(out.is_empty(), "缺钉扎节点不得产出");
+        assert!(
+            out.is_empty(),
+            "a node missing pinning must not be produced"
+        );
         assert!(
             report
                 .dropped_nodes
                 .iter()
-                .any(|(n, r)| n == "ssh-edge" && r.contains("有效性")),
-            "丢弃须可见: {:?}",
+                .any(|(n, r)| n == "ssh-edge" && r.contains("validity")),
+            "drops must be visible: {:?}",
             report.dropped_nodes
         );
 
-        // 认证双缺：有效性判负（异或面）→ 丢弃可见
+        // Both auth surfaces missing: validity fails (the xor surface) → the
+        // drop is visible
         let clash_config = converter
             .parse(&base("").replace("    password: \"hunter2\"\n", ""))
             .unwrap();
@@ -4005,21 +4316,25 @@ rules: []
         let out = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut report)
             .unwrap();
-        assert!(out.is_empty(), "双缺节点不得产出");
+        assert!(
+            out.is_empty(),
+            "a node with neither auth surface must not be produced"
+        );
         assert!(
             report
                 .dropped_nodes
                 .iter()
-                .any(|(n, r)| n == "ssh-edge" && r.contains("有效性")),
-            "丢弃须可见: {:?}",
+                .any(|(n, r)| n == "ssh-edge" && r.contains("validity")),
+            "drops must be visible: {:?}",
             report.dropped_nodes
         );
     }
 
     #[test]
     fn test_ssh_export_roundtrip_fields() {
-        // RIL-113 导出面：IR → clash yaml 认证面按现值落键，host-key 恒带
-        // SHA256: 前缀；None 认证面不落键
+        // RIL-113 export surface: IR → clash yaml writes auth keys from the
+        // current values, host-key always carries the SHA256: prefix; a None
+        // auth surface writes no key
         let config = rillane_config::RillaneConfig {
             routing: rillane_config::RoutingConfig {
                 default_node: "rt-ssh".into(),
@@ -4052,21 +4367,27 @@ rules: []
             "host-key: SHA256:RX6tz+xibncBQGQAVCfeUBJ+NgVjabphorAM/IGnFPU",
             "port: 2222",
         ] {
-            assert!(yaml.contains(needle), "导出须含 {needle}:\n{yaml}");
+            assert!(
+                yaml.contains(needle),
+                "export must contain {needle}:\n{yaml}"
+            );
         }
         assert!(
             !yaml.split("rt-ssh:").last().unwrap().contains("password:"),
-            "None 认证面不落键:\n{yaml}"
+            "a None auth surface writes no key:\n{yaml}"
         );
     }
 
     #[test]
     fn test_tor_type_refused_by_name_at_parse_and_skipped_at_export() {
-        // RIL-114 边界面：mihomo outbound schema 无 tor 类型（sing-box 同样
-        // 无 tor 出站——两系均以托管 tor 进程/外部客户端形态消费 Tor）。
-        // 导入面：ClashProxyType 枚举封闭无 catch-all，外来 tor 节点解析期
-        // 即具名失败（与所有目录外类型同姿态，不静默丢节点）；导出面：IR
-        // Tor 节点按 Reject 同口径具名跳过（skipped 清单可观测）。
+        // RIL-114 boundary: the mihomo outbound schema has no tor type
+        // (sing-box likewise has no tor egress — both systems consume Tor as
+        // a managed tor process/external client). Import surface: the
+        // ClashProxyType enum is closed with no catch-all, so a foreign tor
+        // node fails by name at parse time (same posture as all out-of-catalog
+        // types, never a silent node drop); export surface: IR Tor nodes are
+        // skipped by name under the Reject convention (observable in the
+        // skipped list).
         let yaml_content = r#"
 proxies:
   - name: "test-tor"
@@ -4078,9 +4399,9 @@ rules: []
         let converter = ClashConverter::new();
         let err = converter
             .parse(yaml_content)
-            .expect_err("tor 类型应解析期拒绝");
+            .expect_err("the tor type should be rejected at parse time");
         let msg = format!("{err:#}");
-        assert!(msg.contains("tor"), "应点名 tor: {msg}");
+        assert!(msg.contains("tor"), "should name tor: {msg}");
 
         let config = rillane_config::RillaneConfig {
             routing: rillane_config::RoutingConfig {
@@ -4101,27 +4422,29 @@ rules: []
         let (yaml, report) = crate::clash_export::ClashExporter.export(&config).unwrap();
         assert!(
             report.exported_proxies.is_empty(),
-            "tor 无 Clash 对应，不应产出节点: {report:?}"
+            "tor has no Clash counterpart and must not produce a node: {report:?}"
         );
         assert!(
             report
                 .skipped
                 .iter()
                 .any(|s| s.contains("rt-tor") && s.contains("tor")),
-            "skipped 清单应具名记载 tor 跳过: {report:?}"
+            "the skipped list should record the tor skip by name: {report:?}"
         );
         assert!(
             yaml.contains("proxies: []"),
-            "proxies 节点表不应含 tor 节点:\n{yaml}"
+            "the proxies node table must not contain a tor node:\n{yaml}"
         );
     }
 
     #[test]
     fn test_vmess_ws_opts_path_and_host_converted() {
-        // 回归：Clash vmess/vless 的 ws 传输参数在规范里位于 `ws-opts` 块
-        // （path / headers.Host），平铺 `path`/`host` 仅少数变体使用——结构体
-        // 无该块时 serde 静默丢弃 → 转换后 path/host 恒 None，ws 节点只能连
-        // `/` 且无 Host 伪装，ws+tls 节点与真实服务端握手即败。
+        // Regression: ws transport parameters for Clash vmess/vless live in
+        // the `ws-opts` block per the spec (path / headers.Host), while flat
+        // `path`/`host` are used by only a few variants — without the block
+        // serde silently drops them → path/host always None after conversion,
+        // so ws nodes could only connect to `/` with no Host camouflage and
+        // ws+tls nodes would fail the handshake with a real server.
         let yaml_content = r#"
 proxies:
   - name: "vm-wsopts"
@@ -4173,7 +4496,7 @@ rules: []
                 .egress
                 .iter()
                 .find(|e| e.name == name)
-                .unwrap_or_else(|| panic!("缺少出口 {name}"));
+                .unwrap_or_else(|| panic!("missing egress {name}"));
             match &egress.spec {
                 EgressConfig::Vmess { path, host, .. } => (path.clone(), host.clone()),
                 EgressConfig::Vless { path, host, .. } => (path.clone(), host.clone()),
@@ -4189,13 +4512,14 @@ rules: []
             grab("vl-wsopts"),
             (Some("/vl".into()), Some(vec!["lower.test".into()]))
         );
-        // 平铺键（存量变体）继续生效，且优先于块内同名键
+        // Flat keys (legacy variants) still work and take precedence over
+        // same-named keys inside the block
         assert_eq!(
             grab("vm-flat"),
             (Some("/flat".into()), Some(vec!["flat.test".into()]))
         );
 
-        // ws-opts 内无 path 时回落 None（连接器侧补 `/`）
+        // No path inside ws-opts falls back to None (the connector fills `/`)
         let only_headers = "proxies:\n  - name: n\n    type: vmess\n    server: h\n    port: 1\n    uuid: b831381d-6324-4d2a-b1e7-1bf75a1db7b3\n    network: ws\n    ws-opts:\n      headers:\n        Host: h.test\nproxy-groups: []\nrules: []\n";
         let c2 = converter.parse(only_headers).unwrap();
         assert_eq!(c2.proxies[0].ws_path(), None);
@@ -4204,9 +4528,10 @@ rules: []
 
     #[test]
     fn test_httpupgrade_opts_converted_for_vmess_and_vless() {
-        // httpupgrade 传输（mihomo 规范块键 httpupgrade-opts：path /
-        // headers.Host）：network 原样透传，path/host 从块内取值；平铺
-        // 键优先。块缺失时 path/host = None（连接器侧补 `/`）。
+        // httpupgrade transport (mihomo canonical block key httpupgrade-opts:
+        // path / headers.Host): network passes through unchanged, path/host
+        // are taken from the block; flat keys take precedence. When the block
+        // is missing path/host = None (the connector fills `/`).
         let yaml_content = r#"
 proxies:
   - name: "vm-hu"
@@ -4249,7 +4574,7 @@ rules: []
                 .egress
                 .iter()
                 .find(|e| e.name == name)
-                .unwrap_or_else(|| panic!("缺少出口 {name}"));
+                .unwrap_or_else(|| panic!("missing egress {name}"));
             match &egress.spec {
                 EgressConfig::Vmess {
                     network,
@@ -4277,7 +4602,8 @@ rules: []
         assert_eq!(path.as_deref(), Some("/vlhu"));
         assert_eq!(host, Some(vec!["lower.test".to_string()]));
 
-        // 块缺失：path/host 均 None（连接器侧补 `/`，Host 回落 sni/server）
+        // Block missing: path/host are both None (the connector fills `/`,
+        // and Host falls back to sni/server)
         let bare = "proxies:\n  - name: n\n    type: vmess\n    server: h\n    port: 1\n    uuid: b831381d-6324-4d2a-b1e7-1bf75a1db7b3\n    network: httpupgrade\nproxy-groups: []\nrules: []\n";
         let c2 = converter.parse(bare).unwrap();
         assert_eq!(c2.proxies[0].httpupgrade_path(), None);
@@ -4286,8 +4612,9 @@ rules: []
 
     #[test]
     fn test_grpc_opts_service_name_converted() {
-        // grpc 传输：Clash 规范块键 grpc-opts.grpc-service-name →
-        // grpc_service_name（network=grpc 缺服务名由 RuntimeBuilder 构建期拦截）
+        // grpc transport: the canonical Clash block key
+        // grpc-opts.grpc-service-name → grpc_service_name (network=grpc without
+        // a service name is intercepted by RuntimeBuilder at build time)
         let yaml_content = r#"
 proxies:
   - name: "vm-grpc"
@@ -4323,7 +4650,7 @@ rules: []
                 .egress
                 .iter()
                 .find(|e| e.name == name)
-                .unwrap_or_else(|| panic!("缺少出口 {name}"));
+                .unwrap_or_else(|| panic!("missing egress {name}"));
             match &egress.spec {
                 EgressConfig::Vmess {
                     network,
@@ -4350,9 +4677,11 @@ rules: []
 
     #[test]
     fn vmess_packet_encoding_non_raw_refused_by_name() {
-        // RIL-130：vmess 非 raw 包编码不交付（sing-vmess mux/chunk 载具未自
-        // 写）——G1-6 口径：已支持类型的配置级错误点名硬错误，不静默降级
-        // 成 raw、不静默丢节点；raw 取值放行（随 vless 面同键进模型）
+        // RIL-130: non-raw vmess packet encoding is not shipped (the sing-vmess
+        // mux/chunk carrier is not in-house) — G1-6 convention: config-level
+        // errors on supported types are named hard errors, no silent downgrade
+        // to raw and no silent node drop; the raw value is allowed (it enters
+        // the model via the same key as the vless surface)
         let yaml_content = r#"
 proxies:
   - name: "vm-xudp"
@@ -4369,14 +4698,15 @@ rules: []
         let clash = converter.parse(yaml_content).unwrap();
         let err = converter
             .convert_to_rillane(&clash)
-            .expect_err("vmess 非 raw 包编码必须点名拒绝");
+            .expect_err("non-raw vmess packet encoding must be rejected by name");
         let msg = format!("{err:#}");
         assert!(msg.contains("VMess packet-encoding"), "{msg}");
-        assert!(msg.contains("仅 raw 可交付"), "{msg}");
-        assert!(msg.contains("xudp"), "点名当前取值: {msg}");
+        assert!(msg.contains("only raw is deliverable"), "{msg}");
+        assert!(msg.contains("xudp"), "name the current value: {msg}");
 
-        // raw 取值放行且入 vless 面同形键位（vmess IR 无此字段——raw 即仓
-        // 内 UDP 面，不携带也不降级）
+        // The raw value is allowed and enters the same vless key (the vmess IR
+        // has no such field — raw is the in-repo UDP surface, carried neither
+        // as a field nor as a downgrade)
         let raw_yaml = yaml_content
             .replace("packet-encoding: xudp", "packet-encoding: raw")
             .replace("type: vmess", "type: vless");
@@ -4386,7 +4716,11 @@ rules: []
             EgressConfig::Vless {
                 packet_encoding, ..
             } => {
-                assert_eq!(packet_encoding.as_deref(), Some("raw"), "raw 应入 IR");
+                assert_eq!(
+                    packet_encoding.as_deref(),
+                    Some("raw"),
+                    "raw should enter the IR"
+                );
             }
             other => panic!("unexpected egress config: {other:?}"),
         }
@@ -4394,8 +4728,9 @@ rules: []
 
     #[test]
     fn test_h2_opts_converted_for_vmess_and_vless() {
-        // h2 传输：Clash 规范块键 h2-opts.host（标量或数组）/h2-opts.path →
-        // 平铺 path/host 字段（network=h2 缺 path 由协议连接器握手期报错）
+        // h2 transport: the canonical Clash block keys h2-opts.host (scalar or
+        // array) / h2-opts.path → flat path/host fields (network=h2 without
+        // path errors at the protocol connector's handshake)
         let yaml_content = r#"
 proxies:
   - name: "vm-h2"
@@ -4435,7 +4770,7 @@ rules: []
                 .egress
                 .iter()
                 .find(|e| e.name == name)
-                .unwrap_or_else(|| panic!("缺少出口 {name}"));
+                .unwrap_or_else(|| panic!("missing egress {name}"));
             match &egress.spec {
                 EgressConfig::Vmess {
                     network,
@@ -4473,10 +4808,11 @@ rules: []
 
     #[test]
     fn test_vmess_skip_cert_verify_kebab_key_not_dropped() {
-        // 回归：Clash 规范键为 kebab-case `skip-cert-verify`，struct 无
-        // rename_all 且字段缺别名时该键被 serde 静默丢弃 → 转换恒为
-        // false，自签证书握手必败。别名修复后 kebab 键必须生效，snake
-        // 键（存量）保持兼容。
+        // Regression: the canonical Clash key is kebab-case
+        // `skip-cert-verify`; without rename_all or a field alias serde
+        // silently dropped the key → conversion always false and self-signed
+        // handshakes failed. With the alias fix the kebab key must work, and
+        // the snake key (legacy) stays compatible.
         let yaml_content = r#"
 proxies:
   - name: "vm-kebab"
@@ -4517,11 +4853,14 @@ rules: []
                 .egress
                 .iter()
                 .find(|e| e.name == name)
-                .unwrap_or_else(|| panic!("缺少出口 {name}"));
+                .unwrap_or_else(|| panic!("missing egress {name}"));
             match &egress.spec {
                 EgressConfig::Vmess {
                     skip_cert_verify, ..
-                } => assert!(skip_cert_verify, "{name} 的 skip_cert_verify 未透传"),
+                } => assert!(
+                    skip_cert_verify,
+                    "skip_cert_verify of {name} was not passed through"
+                ),
                 other => panic!("unexpected egress config: {:?}", other),
             }
         }
@@ -4543,7 +4882,8 @@ rules: []
                 .unwrap(),
             Strategy::Latency
         );
-        // RIL-013：LB/relay 子键分派在调用方，这里直接报错不再给 Weighted
+        // RIL-013: LB/relay sub-key dispatch is in the caller; here they
+        // directly error and no longer produce Weighted
         assert!(converter
             .convert_group_type_to_strategy(ClashProxyGroupType::LoadBalance)
             .is_err());
@@ -4611,22 +4951,22 @@ rules: []
         assert_eq!(counts.get(&ClashProxyType::Http), None);
     }
 
-    /// G0-2 DOMAIN-REGEX 解析：字符串规则（`DOMAIN-REGEX,pat,target`）
-    /// 与 tagged 形式（`type: domain-regex`）均产出 `DomainRegex` 变体，
-    /// 且经 `convert_clash_rule` 映射为 `MatchCondition::DomainRegex`。
+    /// G0-2 DOMAIN-REGEX parsing: both the string form (`DOMAIN-REGEX,pat,target`)
+    /// and the tagged form (`type: domain-regex`) yield the `DomainRegex`
+    /// variant, and `convert_clash_rule` maps it to `MatchCondition::DomainRegex`.
     #[test]
     fn test_domain_regex_rule_parsing_and_conversion() {
-        // 字符串形式
+        // string form
         let rule = ClashRule::parse_rule_string(r"DOMAIN-REGEX,^ad\d+\.,auto").unwrap();
         match rule {
             ClashRule::DomainRegex { patterns, target } => {
                 assert_eq!(patterns, vec![r"^ad\d+\.".to_string()]);
                 assert_eq!(target, "auto");
             }
-            other => panic!("应为 DomainRegex: {other:?}"),
+            other => panic!("should be DomainRegex: {other:?}"),
         }
 
-        // tagged 形式
+        // tagged form
         let yaml_content = r#"
 proxies: []
 proxy-groups: []
@@ -4640,10 +4980,10 @@ rules:
         let config = converter.parse(yaml_content).unwrap();
         assert!(matches!(config.rules[0], ClashRule::DomainRegex { .. }));
 
-        // convert_clash_rule 映射
+        // convert_clash_rule mapping
         let (matches, target) = converter
             .convert_clash_rule(&config.rules[0], &std::collections::HashMap::new())
-            .expect("DomainRegex 应可转换");
+            .expect("DomainRegex should be convertible");
         assert_eq!(target, "auto");
         assert!(matches!(
             &matches[0],
@@ -4651,15 +4991,18 @@ rules:
         ));
     }
 
-    /// G1-6 REALITY/flow 配置保留（2026-11-10 拍板改 M1 拒绝策略）：含
-    /// reality-opts/flow 的 VLESS convert 成功且字段完整保留（serde 不静默
-    /// 丢键）；不支持面在拨号期点名拒绝（防静默降级为普通 TLS VLESS——服务
-    /// 端回落伪装站点/期望 Vision 分帧且无报错）。缺 public-key 仍点名报错。
+    /// G1-6 REALITY/flow preservation (decided 2026-11-10 to switch to the M1
+    /// reject policy): a VLESS node carrying reality-opts/flow converts
+    /// successfully with all fields intact (serde does not silently drop
+    /// keys); unsupported surfaces are rejected by name at dial time (to avoid
+    /// silently degrading to plain TLS VLESS — the server side falls back to a
+    /// masquerade site / expects Vision framing and would otherwise do so
+    /// without an error). A missing public-key is still rejected by name.
     #[test]
     fn test_vless_reality_and_flow_nodes_preserved_on_convert() {
         let converter = ClashConverter::new();
 
-        // reality-opts（REALITY 协议）
+        // reality-opts (REALITY protocol)
         let reality_yaml = r#"
 proxies:
   - name: "vl-reality"
@@ -4683,30 +5026,32 @@ rules: []
             .egress
             .iter()
             .find(|e| e.name == "vl-reality")
-            .expect("vl-reality egress 应存在");
-        // G1-6（拍板改 M1 拒绝策略）：serde 不静默丢键——reality-opts 解析成功
-        // 且字段完整保留（拨号期才点名拒绝）
+            .expect("vl-reality egress should exist");
+        // G1-6 (decided to switch to the M1 reject policy): serde does not
+        // silently drop keys — reality-opts parses successfully with all
+        // fields intact (rejection by name happens at dial time)
         match &vl.spec {
             EgressConfig::Vless { reality, flow, .. } => {
-                let r = reality.as_ref().expect("reality 应保留");
+                let r = reality.as_ref().expect("reality should be preserved");
                 assert_eq!(r.public_key, "PBQh7j2tWxQmZHVub3RUYXJnZXQ");
                 assert_eq!(r.short_id.as_deref(), Some("0123ac"));
-                assert!(flow.is_none(), "无 flow 节点 flow 应为 None");
+                assert!(flow.is_none(), "a node without flow should have flow None");
             }
-            other => panic!("应为 Vless: {other:?}"),
+            other => panic!("should be Vless: {other:?}"),
         }
 
-        // reality-opts 缺 public-key → 转换期点名报错（配置不完整不静默半配）
+        // reality-opts missing public-key -> error naming the field at conversion
+        // (an incomplete config is not silently half-applied)
         let bad_yaml = reality_yaml.replace("      public-key: PBQh7j2tWxQmZHVub3RUYXJnZXQ\n", "");
         let bad_clash = converter.parse(&bad_yaml).unwrap();
         let err = converter.convert_to_rillane(&bad_clash).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("public-key") && msg.contains("vl-reality"),
-            "应点名缺 public-key 与节点名: {msg}"
+            "should name the missing public-key and the node: {msg}"
         );
 
-        // flow（XTLS-Vision 等流控）
+        // flow (XTLS-Vision and other flow controls)
         let flow_yaml = r#"
 proxies:
   - name: "vl-vision"
@@ -4727,16 +5072,23 @@ rules: []
             .egress
             .iter()
             .find(|e| e.name == "vl-vision")
-            .expect("vl-vision egress 应存在");
+            .expect("vl-vision egress should exist");
         match &vl.spec {
             EgressConfig::Vless { reality, flow, .. } => {
-                assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"), "flow 应保留");
-                assert!(reality.is_none(), "无 reality 节点 reality 应为 None");
+                assert_eq!(
+                    flow.as_deref(),
+                    Some("xtls-rprx-vision"),
+                    "flow should be preserved"
+                );
+                assert!(
+                    reality.is_none(),
+                    "a node without reality should have reality None"
+                );
             }
-            other => panic!("应为 Vless: {other:?}"),
+            other => panic!("should be Vless: {other:?}"),
         }
 
-        // 无 reality/flow 的普通 VLESS 不受影响
+        // a plain VLESS node without reality/flow is unaffected
         let plain_yaml = r#"
 proxies:
   - name: "vl-plain"
@@ -4756,14 +5108,16 @@ rules: []
             .egress
             .iter()
             .find(|e| e.name == "vl-plain")
-            .expect("vl-plain egress 应存在");
+            .expect("vl-plain egress should exist");
         assert!(matches!(vl.spec, EgressConfig::Vless { .. }));
     }
 
-    // ---------- RIL-014：规则集与顺序 ----------
+    // ---------- RIL-014: rule sets and ordering ----------
 
-    /// 源/目标端口语义严格分离：SRC-PORT → SrcPort（net.src_port 注解面），
-    /// DST-PORT → Port（目标端口）——此前两者都折进 Port 互串。
+    /// Source and destination port semantics are strictly separated:
+    /// SRC-PORT -> SrcPort (net.src_port annotation surface),
+    /// DST-PORT -> Port (destination port) — previously both folded into Port
+    /// and were conflated with each other.
     #[test]
     fn src_port_and_dst_port_convert_distinct() {
         let yaml = r#"
@@ -4789,7 +5143,7 @@ rules:
         let (config, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
         assert!(
             report.is_empty(),
-            "端口规则必须零损失: {}",
+            "port rules must have zero loss: {}",
             report.summary()
         );
 
@@ -4800,19 +5154,21 @@ rules:
             MatchCondition::SrcPort {
                 values: (1000..=2000).collect()
             },
-            "SRC-PORT 必须落 SrcPort（区间展开），不得折进 Port"
+            "SRC-PORT must map to SrcPort (range expanded), not folded into Port"
         );
         let dst = &config.routing.rules[1];
         assert_eq!(
             dst.matches[0],
             MatchCondition::Port { values: vec![443] },
-            "DST-PORT 落目标端口 Port"
+            "DST-PORT maps to destination Port"
         );
     }
 
-    /// RULE-SET 引用策略：已声明 provider → RuleSetRef 可追踪 + 声明
-    /// （url/interval 秒口径）落 routing.rule_providers；未声明引用显式
-    /// 进损失清单（宽松）/整体拒绝（严格），不产生悬空引用。
+    /// RULE-SET reference policy: a declared provider -> a trackable RuleSetRef
+    /// plus the declaration (url/interval in seconds) lands in
+    /// routing.rule_providers; an undeclared reference goes explicitly into the
+    /// loss list (loose) / is rejected outright (strict), producing no dangling
+    /// reference.
     #[test]
     fn ruleset_reference_tracked_and_undeclared_reported() {
         let yaml = r#"
@@ -4849,7 +5205,7 @@ rules:
         let converter = ClashConverter::new();
         let clash = converter.parse(yaml).unwrap();
 
-        // 宽松：前两条转 RuleSetRef，ghost 未声明进损失清单
+        // loose: the first two become RuleSetRef; undeclared ghost goes into the loss list
         let (config, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
         assert_eq!(
             config.routing.rules[0].matches[0],
@@ -4863,19 +5219,23 @@ rules:
                 name: "local-list".to_string()
             }
         );
-        assert_eq!(report.dropped_rules.len(), 1, "ghost 必须显式进清单");
+        assert_eq!(
+            report.dropped_rules.len(),
+            1,
+            "ghost must appear in the list explicitly"
+        );
         assert!(
             report.dropped_rules[0].1.contains("ghost"),
-            "损失原因点名未声明来源: {:?}",
+            "the loss reason must name the undeclared source: {:?}",
             report.dropped_rules
         );
 
-        // 声明面：url/path/interval（Clash interval 即秒）原样带入
+        // declaration surface: url/path/interval (a Clash interval is seconds) carried over as-is
         let ads = config
             .routing
             .rule_providers
             .get("ads")
-            .expect("声明落配置");
+            .expect("declaration lands in the config");
         assert_eq!(ads.provider_type, "http");
         assert_eq!(ads.behavior, "domain");
         assert_eq!(ads.format.as_deref(), Some("yaml"));
@@ -4883,25 +5243,33 @@ rules:
             ads.url.as_deref(),
             Some("https://example.invalid/rules/ads.yaml")
         );
-        assert_eq!(ads.interval_secs, Some(86400), "Clash interval 口径即秒");
+        assert_eq!(
+            ads.interval_secs,
+            Some(86400),
+            "a Clash interval is denominated in seconds"
+        );
         let local = config
             .routing
             .rule_providers
             .get("local-list")
-            .expect("file 声明落配置");
+            .expect("file declaration lands in the config");
         assert_eq!(local.path.as_deref(), Some("./rules/local.list"));
         assert_eq!(local.interval_secs, None);
 
-        // 严格：任一损失即整体拒绝并点名
+        // strict: any single loss rejects the whole conversion and names the item
         let strict = ClashConverter::new().with_strict(true);
         let err = strict
             .convert_to_rillane_with_report(&strict.parse(yaml).unwrap())
-            .expect_err("严格导入必须拒绝未声明引用");
-        assert!(err.to_string().contains("ghost"), "拒绝须点名 ghost: {err}");
+            .expect_err("strict import must reject undeclared references");
+        assert!(
+            err.to_string().contains("ghost"),
+            "the rejection must name ghost: {err}"
+        );
     }
 
-    /// 逻辑规则 AND/OR/NOT 正确展开：AND 平铺进 matches（含 NETWORK→
-    /// Proto），OR → Any，NOT → Not；首匹配顺序与 rule-N 命名保持。
+    /// Logic rules AND/OR/NOT expand correctly: AND flattens into matches
+    /// (including NETWORK -> Proto), OR -> Any, NOT -> Not; first-match
+    /// ordering and rule-N naming are preserved.
     #[test]
     fn logic_rules_expand_and_or_not_in_order() {
         let yaml = r#"
@@ -4929,11 +5297,11 @@ rules:
         let (config, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
         assert!(
             report.is_empty(),
-            "逻辑规则必须零损失: {}",
+            "logic rules must have zero loss: {}",
             report.summary()
         );
 
-        // AND 平铺：matches 列表内即 AND，顺序保持
+        // AND flattening: the AND is expressed inside the matches list, order preserved
         let and = &config.routing.rules[0];
         assert_eq!(and.name, "rule-1");
         assert_eq!(and.matches.len(), 3);
@@ -4949,10 +5317,10 @@ rules:
             MatchCondition::Proto {
                 protocols: vec!["TCP".to_string()]
             },
-            "NETWORK 子条件落 Proto"
+            "NETWORK sub-condition maps to Proto"
         );
 
-        // OR → Any
+        // OR -> Any
         let or = &config.routing.rules[1];
         assert_eq!(
             or.matches[0],
@@ -4964,7 +5332,7 @@ rules:
             }
         );
 
-        // NOT → Not（唯一子条件）
+        // NOT -> Not (the only sub-condition)
         let not = &config.routing.rules[2];
         assert_eq!(
             not.matches[0],
@@ -4975,13 +5343,18 @@ rules:
             }
         );
 
-        // MATCH 兜底最后：首匹配顺序 = 声明顺序
+        // MATCH fallback goes last: first-match order = declaration order
         assert_eq!(config.routing.rules[3].name, "rule-4");
-        assert!(config.routing.rules[3].matches.is_empty(), "MATCH 无条件");
+        assert!(
+            config.routing.rules[3].matches.is_empty(),
+            "MATCH carries no condition"
+        );
     }
 
-    /// 未知关键条件不跳过：普通规则未知类型、逻辑规则内未知子条件，
-    /// 都必须整条显式进损失清单（宽松）/严格拒绝——不做部分吸收。
+    /// Unknown key conditions are not skipped: an unknown type in a plain rule
+    /// or an unknown sub-condition inside a logic rule must send the whole rule
+    /// explicitly into the loss list (loose) / be rejected outright (strict) —
+    /// no partial absorption.
     #[test]
     fn unknown_conditions_dropped_explicitly_never_skipped() {
         let yaml = r#"
@@ -5014,13 +5387,13 @@ rules:
             .collect();
         assert!(
             dropped.contains(&"rule-1"),
-            "未知规则类型必须进清单: {dropped:?}"
+            "an unknown rule type must enter the list: {dropped:?}"
         );
         assert!(
             dropped.contains(&"rule-2"),
-            "逻辑规则内未知子条件必须整条进清单（不做部分吸收）: {dropped:?}"
+            "an unknown sub-condition inside a logic rule must send the whole rule to the list (no partial absorption): {dropped:?}"
         );
-        // 保留面不受损，顺序保持
+        // the kept surface is unharmed and order is preserved
         assert_eq!(config.routing.rules.len(), 1);
         assert_eq!(config.routing.rules[0].name, "rule-3");
         assert_eq!(
@@ -5030,16 +5403,17 @@ rules:
             }
         );
 
-        // 严格整体拒绝并点名两条
+        // strict rejects the whole conversion and names both rules
         let strict = ClashConverter::new().with_strict(true);
         let err = strict
             .convert_to_rillane_with_report(&strict.parse(yaml).unwrap())
-            .expect_err("严格导入必须拒绝");
+            .expect_err("strict import must reject");
         let message = err.to_string();
         assert!(message.contains("rule-1") && message.contains("rule-2"));
     }
 
-    /// OR/NOT 内嵌套 AND 无法单条件表达——显式拒绝，不伪装成其它语义。
+    /// Nested AND inside OR/NOT cannot be expressed as a single condition —
+    /// explicitly rejected, not masqueraded as another semantics.
     #[test]
     fn nested_and_inside_or_rejected_explicitly() {
         let yaml = r#"
@@ -5064,21 +5438,22 @@ rules:
         let (_, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
         assert_eq!(report.dropped_rules.len(), 1);
         assert!(
-            report.dropped_rules[0].1.contains("嵌套 AND"),
-            "拒绝原因须点名嵌套 AND: {:?}",
+            report.dropped_rules[0].1.contains("nested AND"),
+            "the rejection reason must name nested AND: {:?}",
             report.dropped_rules
         );
     }
 
-    /// 规则集载荷解析：yaml payload 列表与 text 行格式，behavior 域
-    /// 校验（domain 收域名族、ipcidr 只收 IP 段），未知类型/越域显式报
-    /// 错点名行号。
+    /// Rule-set payload parsing: yaml payload list and text line format,
+    /// behavior-domain validation (domain accepts the domain family, ipcidr
+    /// accepts only IP ranges), and unknown types / out-of-domain entries
+    /// explicitly error with the line number named.
     #[test]
     fn rule_provider_payload_yaml_text_and_behavior_bounds() {
-        // yaml domain 载荷
+        // yaml domain payload
         let yaml_payload = "payload:\n  - DOMAIN,exact.example\n  - DOMAIN-SUFFIX,ads.example\n  - DOMAIN-KEYWORD,ads\n";
-        let conditions =
-            parse_rule_provider_payload("domain", "yaml", yaml_payload).expect("yaml 载荷解析");
+        let conditions = parse_rule_provider_payload("domain", "yaml", yaml_payload)
+            .expect("yaml payload parses");
         assert_eq!(conditions.len(), 3);
         assert_eq!(
             conditions[0],
@@ -5087,10 +5462,10 @@ rules:
             }
         );
 
-        // text classical 载荷：注释/空行跳过、IP-CIDR no-resolve 标志忽略
+        // text classical payload: comments/blank lines skipped, IP-CIDR no-resolve flag ignored
         let text_payload = "# comment\n\nIP-CIDR,10.0.0.0/8,no-resolve\nSRC-PORT,1000-2000\n";
-        let conditions =
-            parse_rule_provider_payload("classical", "text", text_payload).expect("text 载荷解析");
+        let conditions = parse_rule_provider_payload("classical", "text", text_payload)
+            .expect("text payload parses");
         assert_eq!(conditions.len(), 2);
         assert_eq!(
             conditions[0],
@@ -5105,26 +5480,28 @@ rules:
             }
         );
 
-        // behavior 越域显式拒绝：domain 行进 ipcidr 库必须报错
+        // behavior out-of-domain explicit rejection: domain must not enter an ipcidr library
         let err = parse_rule_provider_payload("ipcidr", "yaml", yaml_payload)
-            .expect_err("domain 行进 ipcidr 库必须报错");
+            .expect_err("domain rows in ipcidr library must error");
         assert!(
             err.to_string().contains("behavior"),
-            "越域点名 behavior: {err}"
+            "out-of-domain names behavior: {err}"
         );
 
-        // 未知类型点名
+        // unknown type named
         let err = parse_rule_provider_payload("classical", "text", "FUTURE-TYPE,foo\n")
-            .expect_err("未知类型必须报错");
+            .expect_err("unknown types must error");
         assert!(
             err.to_string().contains("FUTURE-TYPE"),
-            "点名未知类型: {err}"
+            "names the unknown type: {err}"
         );
     }
 
-    /// RIL-015：进程名/路径规则转换到规范条件，并作为引擎降级显式报告。
-    /// PROCESS-NAME → Process（comm 口径）、PROCESS-PATH → ProcessPath（全串
-    /// 精确）；两条转换保留，靠 degraded_rules 声明依赖平台归因能力。
+    /// RIL-015: process-name/path rules convert to canonical conditions and are
+    /// explicitly reported as an engine-side degradation. PROCESS-NAME ->
+    /// Process (comm semantics), PROCESS-PATH -> ProcessPath (exact full
+    /// string); both convert and are kept, with degraded_rules declaring the
+    /// dependence on platform attribution capability.
     #[test]
     fn process_rules_convert_and_report_degraded() {
         let yaml = r#"
@@ -5147,7 +5524,11 @@ rules:
         let converter = ClashConverter::new();
         let clash = converter.parse(yaml).unwrap();
         let (config, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
-        assert_eq!(config.routing.rules.len(), 2, "两条进程规则都应转换保留");
+        assert_eq!(
+            config.routing.rules.len(),
+            2,
+            "both process rules should convert and be kept"
+        );
         assert_eq!(
             config.routing.rules[0].matches,
             vec![MatchCondition::Process {
@@ -5162,31 +5543,39 @@ rules:
         );
         assert_eq!(report.dropped_rules.len(), 0);
 
-        // 降级必须显式可见：两条规则都点名，理由指向进程归因能力
+        // the degradation must be explicitly visible: both rules named, the
+        // reason pointing at process attribution capability
         let names: Vec<&str> = report
             .degraded_rules
             .iter()
             .map(|(n, _)| n.as_str())
             .collect();
-        assert_eq!(names, vec!["rule-1", "rule-2"], "进程规则须逐条报告");
+        assert_eq!(
+            names,
+            vec!["rule-1", "rule-2"],
+            "process rules must be reported one by one"
+        );
         assert!(
-            report.degraded_rules[0].1.contains("进程"),
-            "降级理由须点名进程归因: {:?}",
+            report.degraded_rules[0].1.contains("process"),
+            "the degradation reason must name process attribution: {:?}",
             report.degraded_rules
         );
-        // 汇总与诊断都带出降级（不得埋在无损报告里）
-        assert!(report.summary().contains("降级规则 2 条"));
+        // summary and diagnostics both carry the degradation (must not be buried
+        // in a loss-free report)
+        assert!(report.summary().contains("degraded rules: 2"));
         let source = SourceId::new("process-report").unwrap();
         assert!(report
             .diagnostics(&source)
             .iter()
             .any(|d| d.location.pointer == "rules/rule-1"));
     }
-    /// RIL-110：shadow-tls 插件 → shadowsocks-shadow-tls 组合出站双向转换
-    /// 的导入面。显式 v2 全字段 / 缺省 version = None（=v2 语义）；version
-    /// 1/3 点名拒绝（导入面即拒绝，口径与装配面 validated 同源）；缺
-    /// host/password 点名拒绝；SIP003 换算表不受影响（shadow-tls 分流后
-    /// 其余插件仍走原路径）。
+    /// RIL-110: shadow-tls plugin -> shadowsocks-shadow-tls combo egress
+    /// bidirectional conversion, import surface. Explicit v2 with all fields /
+    /// version omitted = None (= v2 semantics); versions 1/3 are rejected by
+    /// name (the import surface rejects immediately, same wording source as the
+    /// assembly-side validated gate); missing host/password rejected by name;
+    /// the SIP003 conversion table is unaffected (after shadow-tls is split
+    /// out, remaining plugins still take the original path).
     #[test]
     fn test_ss_shadow_tls_plugin_import_converts_to_combo() {
         let yaml_content = r#"
@@ -5221,10 +5610,10 @@ rules:
         let config = converter.parse(yaml_content).unwrap();
         let egress = converter
             .convert_proxies_to_egress(&config.proxies, &mut Default::default())
-            .expect("shadow-tls 插件节点可导入");
+            .expect("shadow-tls plugin nodes are importable");
         assert_eq!(egress.len(), 2);
 
-        // 显式形态：SS 字段与载具字段两侧独立
+        // explicit form: SS fields and carrier fields independent on each side
         match &egress[0].spec {
             EgressConfig::ShadowsocksShadowTls {
                 server,
@@ -5239,22 +5628,26 @@ rules:
                 assert_eq!(password, "inner-ss-pass");
                 assert_eq!(shadow_tls.host, "camo.example.test");
                 assert_eq!(shadow_tls.password, "carrier-pass");
-                assert_eq!(shadow_tls.version, None, "显式 2 归一为规范形 None");
+                assert_eq!(
+                    shadow_tls.version, None,
+                    "explicit 2 normalizes to the canonical None"
+                );
                 assert!(shadow_tls.skip_cert_verify);
             }
-            other => panic!("显式节点应为组合出站，实际 {other:?}"),
+            other => panic!("the explicit node should be a combo egress, got {other:?}"),
         }
-        // 缺省形态：version 缺席 = None（=v2 语义）、skip 缺省 false
+        // omitted form: version absent = None (= v2 semantics), skip defaults to false
         match &egress[1].spec {
             EgressConfig::ShadowsocksShadowTls { shadow_tls, .. } => {
-                assert_eq!(shadow_tls.version, None, "缺席 = v2 语义");
+                assert_eq!(shadow_tls.version, None, "absent = v2 semantics");
                 assert!(!shadow_tls.skip_cert_verify);
             }
-            other => panic!("最小节点应为组合出站，实际 {other:?}"),
+            other => panic!("the minimal node should be a combo egress, got {other:?}"),
         }
     }
 
-    /// RIL-110 导入面版本门：v1/v3/未知 version 点名拒绝（不静默降级）。
+    /// RIL-110 import-surface version gate: v1/v3/unknown versions rejected by
+    /// name (no silent downgrade).
     #[test]
     fn test_ss_shadow_tls_plugin_import_refuses_non_v2() {
         for (version, marker) in [("1", "version 1"), ("3", "version 3"), ("9", "9")] {
@@ -5281,14 +5674,14 @@ rules:
             let config = converter.parse(&yaml_content).unwrap();
             let err = converter
                 .convert_proxies_to_egress(&config.proxies, &mut Default::default())
-                .expect_err("非 v2 version 须拒绝");
+                .expect_err("non-v2 versions must be rejected");
             assert!(
                 err.to_string().contains(marker),
-                "version {version} 拒绝须点名: {err}"
+                "version {version} rejection must be named: {err}"
             );
         }
 
-        // 缺 host / 缺 password：点名拒绝
+        // missing host / missing password: rejected by name
         for omit in ["host", "password"] {
             let (a, b) = if omit == "host" {
                 ("      password: carrier-pass\n", "")
@@ -5315,15 +5708,18 @@ rules:
             let config = converter.parse(&yaml_content).unwrap();
             let err = converter
                 .convert_proxies_to_egress(&config.proxies, &mut Default::default())
-                .expect_err("缺载具必填字段须拒绝");
-            assert!(err.to_string().contains(omit), "缺 {omit} 须点名: {err}");
+                .expect_err("missing required carrier fields must be rejected");
+            assert!(
+                err.to_string().contains(omit),
+                "missing {omit} must be named: {err}"
+            );
         }
     }
 
     #[test]
     fn test_ssr_converted_to_egress() {
-        // RIL-115：mihomo ssr 键形（cipher/protocol/obfs/obfs-param/
-        // protocol-param）→ SSR IR
+        // RIL-115: mihomo ssr key shape (cipher/protocol/obfs/obfs-param/
+        // protocol-param) -> SSR IR
         let yaml_content = r#"
 proxies:
   - name: "test-ssr"
@@ -5374,9 +5770,11 @@ rules: []
 
     #[test]
     fn test_ssr_missing_protocol_refused_by_name() {
-        // 边界（RIL-115 评估留证 protocol-backends.md#shadowsocksr）：
-        // mihomo 缺省 protocol 为 origin（无认证面，未交付），故 protocol 键
-        // 必填——缺即点名拒绝（不静默按 origin 误连致隧道必败）
+        // edge case (RIL-115 evaluation record protocol-backends.md#shadowsocksr):
+        // mihomo defaults protocol to origin (no auth surface, undelivered), so
+        // the protocol key is mandatory — missing it is rejected by name (never
+        // silently use origin, which would misconnect and guarantee tunnel
+        // failure)
         let yaml_content = r#"
 proxies:
   - name: "ssr-edge"
@@ -5393,10 +5791,10 @@ rules: []
         let clash_config = converter.parse(yaml_content).unwrap();
         let err = converter
             .convert_proxies_to_egress(&clash_config.proxies, &mut Default::default())
-            .expect_err("缺 protocol 须拒绝");
+            .expect_err("missing protocol must be rejected");
         assert!(
             err.to_string().contains("protocol"),
-            "缺 protocol 须点名: {err}"
+            "missing protocol must be named: {err}"
         );
     }
 }

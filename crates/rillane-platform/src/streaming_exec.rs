@@ -1,25 +1,34 @@
-//! 流媒体探测执行器（RIL-145 出口拨号 HTTP 探测执行器）：经「选定出口」
-//! 发 HTTP GET 到服务检测端点、抽取证据、独立计量探测字节、并回报决策层
-//! （[`rillane_core::streaming::StreamingProbeService::complete`]）。
+//! Streaming probe executor (RIL-145 egress-dialed HTTP probe executor):
+//! sends an HTTP GET over the "selected egress" to a service's check
+//! endpoint, extracts evidence, accounts probe bytes separately, and reports
+//! to the decision layer ([`rillane_core::streaming::StreamingProbeService::complete`]).
 //!
-//! 与决策层（`rillane_core::streaming`）的分工：决策层是 OS-free 分类/缓存/
-//! 配额面；本模块是 I/O 执行面。**拨号面是注入的**（[`StreamingProbeDial`]），
-//! 使本执行器的 HTTP/1.1 机械与证据抽取在本席位确定性可测（注入假拨号，
-//! 不触网、不需要平台权限）。
+//! Division of labor with the decision layer (`rillane_core::streaming`):
+//! the decision layer is the OS-free classification/cache/quota surface;
+//! this module is the I/O execution surface. **The dial surface is injected**
+//! ([`StreamingProbeDial`]), making this executor's HTTP/1.1 mechanics and
+//! evidence extraction deterministically testable in this seat (injected
+//! fake dials, no network, no platform privileges).
 //!
-//! 边界（诚实注记，与决策层模块注释同链）：
-//! - **拨号语义归注入面**：`EgressConnector` 现状是纯流转发面（无「拨号
-//!   并测」形态，RIL-059 证据已具名），且连接器对 `flow.target` 的语义
-//!   各异（cloudflared 为固定 edge 忽略 target；tailcat 仅用 port；socks5/
-//!   direct 用 host+port）。真实拨号面（经 `FlowOutput` 合成 duplex 流走
-//!   既有 forward 路径）由运行时装配注入，本模块不假定连接器语义。
-//! - **地区/阻断证据规则归机批次**：真服务（Netflix/Disney 等）的
-//!   region 抽取与 block 文案规则按真响应钉；本模块提供
-//!   [`DefaultEvidenceRules`]（region=None、block=[]——不虚构阻断证据），
-//!   真实规则经 [`StreamingEvidenceRules`] 注入。
-//! - 检测流量单计：探测字节在 [`StreamingProbeExecutor::probe`] 内独立
-//!   累计，经决策层 `complete` 的 `probe_bytes_up/down` 入账，绝不并入
-//!   业务计量。
+//! Boundaries (honest notes, same lineage as the decision-layer module
+//! docs):
+//! - **Dial semantics belong to the injected surface**: `EgressConnector`
+//!   today is a pure flow-forwarding surface (no "dial and measure" shape,
+//!   per named RIL-059 evidence), and connectors interpret `flow.target`
+//!   differently (cloudflared is a fixed edge that ignores the target; tailcat
+//!   uses port only; socks5/direct use host+port). The real dial surface
+//!   (composing a duplex stream through `FlowOutput` and riding the existing
+//!   forward path) is injected at runtime assembly; this module assumes no
+//!   connector semantics.
+//! - **Region/block evidence rules land per machine batch**: region
+//!   extraction and block-text rules for real services (Netflix/Disney etc.)
+//!   are pinned against real responses; this module provides
+//!   [`DefaultEvidenceRules`] (region=None, block=[] — no invented block
+//!   evidence), and real rules are injected via
+//!   [`StreamingEvidenceRules`].
+//! - Check traffic is accounted separately: probe bytes accumulate inside
+//!   [`StreamingProbeExecutor::probe`] and land via the decision layer's
+//!   `probe_bytes_up/down`, never merged into business accounting.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,28 +44,34 @@ use rillane_core::{
     RouteType, TargetProto,
 };
 
-/// 拨号面：经「选定出口」拨到 HTTP 端点，返回可写 HTTP 的字节流。
+/// Dial surface: dial an HTTP endpoint over the "selected egress", returning
+/// a byte stream writable with HTTP.
 ///
-/// 语义由实现方决定（连接器经 `FlowOutput`/`EgressConnector` 合成流，
-/// 或本机直连）；本执行器只假定返回流已是「到检测端点的双向字节流」，
-/// 直接在其上写 HTTP/1.1。
+/// Semantics are up to the implementation (a connector composing a stream
+/// via `FlowOutput`/`EgressConnector`, or a local direct connection); this
+/// executor only assumes the returned stream is already the two-way byte
+/// stream to the check endpoint, and writes HTTP/1.1 directly on it.
 #[async_trait]
 pub trait StreamingProbeDial: Send + Sync {
-    /// 经 `exit`（已装配出口节点名）拨到 `host:port`。失败 = 传输层拨号
-    /// 失败（执行器据此转下一检测端点或判 Failed）。
+    /// Dial `host:port` via `exit` (the assembled egress node name).
+    /// Failure = transport-layer dial failure (the executor uses it to move
+    /// on to the next check endpoint or judge Failed).
     async fn dial(&self, exit: &str, host: &str, port: u16) -> Result<BoxedIo, String>;
 }
 
-/// 地区/阻断证据抽取规则（按服务规则；真服务规则归机批次）。
+/// Region/block evidence extraction rules (per service rules; real-service
+/// rules land per machine batch).
 pub trait StreamingEvidenceRules: Send + Sync {
-    /// 从响应头部/正文抽 (region_hint, block_indicators)。调用方负责
-    /// markers_hit 的结构性子串匹配（expect_markers 子集）。
+    /// Extract (region_hint, block_indicators) from response headers/body.
+    /// The caller is responsible for the structural substring matching of
+    /// markers_hit (expect_markers subset).
     fn region_and_blocks(&self, headers: &str, body: &str) -> (Option<String>, Vec<String>);
 }
 
-/// 缺省规则：不虚构地区线索与阻断证据（region=None、block=[]）。
-/// 真服务规则落地前，分类只能从 HTTP 状态与判据标记得出
-/// （Available/Unknown/Failed/403|451→Restricted）。
+/// Default rules: no invented region hints or block evidence (region=None,
+/// block=[]). Before real-service rules land, classification can only come
+/// from HTTP status and criterion markers (Available/Unknown/Failed/
+/// 403|451→Restricted).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultEvidenceRules;
 
@@ -66,21 +81,25 @@ impl StreamingEvidenceRules for DefaultEvidenceRules {
     }
 }
 
-/// 真实拨号面：经「已装配出口」的 [`FlowOutput`] 合成 duplex 流走既有
-/// forward 路径（与 [`rillane_core::probe_via_output`] 同一先例），拨号
-/// 返回 client 侧字节流——执行器直接在其上写 HTTP/1.1。
+/// Real dial surface: compose a duplex stream through the "assembled
+/// egress"'s [`FlowOutput`] and ride the existing forward path (same
+/// precedent as [`rillane_core::probe_via_output`]); the dial returns the
+/// client-side byte stream — the executor writes HTTP/1.1 directly on it.
 ///
-/// 出口表是**装配期快照**（`RuntimeBuilder::build` 在 `flow_outputs` 构建
-/// 后克隆；与 url-test 探测处理器同口径，不挂 Arc/RwLock 热同步）。拨号
-/// 成功 ≠ 出口连接成功：出口侧连接失败经 forward 任务丢 server 半显形为
-/// 对端 EOF，执行器按「无响应字节 → 下一检测端点」处理（不虚构结论）。
+/// The egress table is an **assembly-time snapshot** (cloned by
+/// `RuntimeBuilder::build` after `flow_outputs` is built; same policy as the
+/// url-test probe handler, no Arc/RwLock hot sync). Dial success does not
+/// mean the egress connection succeeded: an egress-side connection failure
+/// surfaces as a peer EOF via the forward task, and the executor treats it
+/// as "no response bytes -> next check endpoint" (no fabricated conclusions).
 pub struct OutputStreamingDial {
-    /// exit 名（已装配出口节点名）→ 出口转发面
+    /// exit name (assembled egress node name) -> egress forwarding surface
     outputs: HashMap<String, Arc<dyn FlowOutput>>,
 }
 
 impl OutputStreamingDial {
-    /// 出口表快照（`HashMap<String, Arc<dyn FlowOutput>>`，键 = 出口节点名）
+    /// Egress table snapshot (`HashMap<String, Arc<dyn FlowOutput>>`, keys =
+    /// egress node names)
     pub fn new(outputs: HashMap<String, Arc<dyn FlowOutput>>) -> Self {
         Self { outputs }
     }
@@ -93,7 +112,7 @@ impl StreamingProbeDial for OutputStreamingDial {
             .outputs
             .get(exit)
             .cloned()
-            .ok_or_else(|| format!("出口未装配：{exit}"))?;
+            .ok_or_else(|| format!("egress not assembled: {exit}"))?;
         let (client, server) = tokio::io::duplex(16 * 1024);
         let flow = Flow {
             id: FlowId::default(),
@@ -112,8 +131,10 @@ impl StreamingProbeDial for OutputStreamingDial {
             reason: Some("streaming probe".to_string()),
             route_type: RouteType::Standard,
         };
-        // 转发在独立任务：拨号即返，出口侧失败经 EOF 显形（执行器按
-        // 无响应字节转下一端点/判 Failed，不阻塞拨号面）
+        // Forwarding runs in a detached task: dial returns immediately, and
+        // an egress-side failure surfaces via EOF (the executor moves to the
+        // next endpoint / judges Failed on zero response bytes, without
+        // blocking the dial surface)
         tokio::spawn(async move {
             let _ = output.forward(decision, flow).await;
         });
@@ -121,15 +142,16 @@ impl StreamingProbeDial for OutputStreamingDial {
     }
 }
 
-/// 流媒体探测执行器：submit → 逐检测端点拨号发 GET → 抽取证据 →
-/// complete。检测流量独立计量。
+/// Streaming probe executor: submit -> dial GET to each check endpoint in
+/// turn -> extract evidence -> complete. Check traffic accounted separately.
 pub struct StreamingProbeExecutor {
     service: Arc<Mutex<StreamingProbeService>>,
     dial: Arc<dyn StreamingProbeDial>,
     rules: Arc<dyn StreamingEvidenceRules>,
-    /// 全程超时（拨号 + HTTP 往返）
+    /// End-to-end timeout (dial + HTTP round trip)
     timeout: Duration,
-    /// 响应体读取上限（超出即截断停止，按已读字节解析——防内存放大）
+    /// Response body read cap (truncation stops further reads, and the body
+    /// is parsed as already read — guards against memory amplification)
     max_body: usize,
 }
 
@@ -149,26 +171,33 @@ impl StreamingProbeExecutor {
         }
     }
 
-    /// 决策服务访问（控制面查询 status/running_jobs/probe_bytes 经此）。
+    /// Decision service access (control-plane status/running_jobs/probe_bytes
+    /// queries go through this).
     pub fn service(&self) -> &Mutex<StreamingProbeService> {
         &self.service
     }
 
-    /// 执行一次 (service, exit) 探测：submit → 拨号发 GET → 抽取证据 →
-    /// complete。返回分类结论。
+    /// Run one (service, exit) probe: submit -> dial GET -> extract
+    /// evidence -> complete. Returns the classification verdict.
     ///
-    /// - 服务未登记 / 同 (service, exit) 在跑 / 配额满 → submit 具名拒绝；
-    /// - 传输层全端点失败 → 以 `http_status=None` 证据 complete（→
-    ///   [`ProbeVerdict::Failed`]，非取消）；
-    /// - 超时 → 同样以 `http_status=None` complete（失败，不伪造结论）；
-    /// - 服务无检测端点 → 取消并返回具名错误（配置缺陷，非探测结论）。
+    /// - Service unregistered / same (service, exit) in flight / quota full
+    ///   -> submit returns a named refusal;
+    /// - All endpoints fail at the transport layer -> complete with
+    ///   `http_status=None` evidence (-> [`ProbeVerdict::Failed`], not a
+    ///   cancellation);
+    /// - Timeout -> likewise completes with `http_status=None` (failure, no
+    ///   fabricated conclusion);
+    /// - Service has no check endpoint -> cancel and return a named error
+    ///   (a config defect, not a probe conclusion).
     pub async fn probe(&self, service: &str, exit: &str) -> Result<ProbeVerdict, String> {
         let job_id = self.service.lock().await.submit(service, exit)?;
         let check_urls = self.service.lock().await.check_urls(service);
         let expect_markers = self.service.lock().await.expect_markers(service);
         if check_urls.is_empty() {
             self.service.lock().await.cancel(job_id);
-            return Err(format!("服务 {service} 无检测端点（check_urls 为空）"));
+            return Err(format!(
+                "service {service} has no check endpoint (check_urls is empty)"
+            ));
         }
 
         let outcome = tokio::time::timeout(
@@ -188,7 +217,8 @@ impl StreamingProbeExecutor {
             ),
             Ok(Ok(x)) => x,
             Ok(Err(e)) => {
-                // 配置/内部错误：取消（不产 Failed 结论），显式上抛
+                // Config/internal error: cancel (no Failed verdict is
+                // produced), surface explicitly
                 self.service.lock().await.cancel(job_id);
                 return Err(e);
             }
@@ -199,13 +229,16 @@ impl StreamingProbeExecutor {
             .complete(job_id, &evidence, up, down)
     }
 
-    /// 取消在跑作业（验收「取消」；经决策层，取消不是失败）
+    /// Cancel a running job (verifying "cancel"; via the decision layer,
+    /// cancellation is not failure)
     pub async fn cancel(&self, job_id: u64) -> bool {
         self.service.lock().await.cancel(job_id)
     }
 
-    /// 逐端点探测：首个取得 HTTP 响应（状态行可解析）者为准；全部端点
-    /// 传输层失败 → http_status=None（Failed）。探测字节全量累计。
+    /// Per-endpoint probing: the first endpoint that yields an HTTP response
+    /// (parseable status line) is authoritative; all endpoints failing at
+    /// the transport layer -> http_status=None (Failed). Probe bytes are
+    /// accumulated in full.
     async fn run_probe(
         &self,
         exit: &str,
@@ -219,7 +252,7 @@ impl StreamingProbeExecutor {
             let mut stream = match self.dial.dial(exit, &host, port).await {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::warn!("流媒体探测拨号失败 {exit} → {host}:{port}: {e}");
+                    tracing::warn!("streaming probe dial failed {exit} → {host}:{port}: {e}");
                     continue;
                 }
             };
@@ -227,7 +260,7 @@ impl StreamingProbeExecutor {
                 "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: rillane-streaming-probe/1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
             );
             if let Err(e) = stream.write_all(req.as_bytes()).await {
-                tracing::warn!("流媒体探测请求写入失败 {exit} → {url}: {e}");
+                tracing::warn!("streaming probe request write failed {exit} → {url}: {e}");
                 continue;
             }
             up_total += req.len() as u64;
@@ -244,13 +277,16 @@ impl StreamingProbeExecutor {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("流媒体探测响应读取中断 {exit} → {url}: {e}");
+                        tracing::warn!(
+                            "streaming probe response read interrupted {exit} → {url}: {e}"
+                        );
                         break;
                     }
                 }
             }
             if buf.is_empty() {
-                // 无任何响应字节：传输层失败，转下一端点
+                // No response bytes at all: transport-layer failure, move to
+                // the next endpoint
                 continue;
             }
             let (status, headers, body) = parse_http_response(&buf);
@@ -271,7 +307,8 @@ impl StreamingProbeExecutor {
                 down_total,
             ));
         }
-        // 全部端点传输层失败 → 连接/超时层失败证据（决策层判 Failed）
+        // All endpoints failed at the transport layer -> connection/timeout
+        // layer failure evidence (decision layer judges Failed)
         Ok((
             ProbeEvidence {
                 http_status: None,
@@ -283,15 +320,19 @@ impl StreamingProbeExecutor {
     }
 }
 
-/// 检测端点解析：`http(s)://host[:port]/path` → (host, port, path)。
-/// 缺省端口 https=443 / http=80；路径缺省 "/"。IPv6 主机须方括号
-/// `[::1]:443`。仅 http/https。
+/// Check endpoint parsing: `http(s)://host[:port]/path` -> (host, port,
+/// path). Default ports https=443 / http=80; path defaults to "/". IPv6
+/// hosts require brackets `[::1]:443`. http/https only.
 fn parse_check_url(url: &str) -> Result<(String, u16, String), String> {
     let (rest, default_port) = match url.strip_prefix("https://") {
         Some(r) => (r, 443u16),
         None => match url.strip_prefix("http://") {
             Some(r) => (r, 80u16),
-            None => return Err(format!("仅支持 http/https 检测端点：{url}")),
+            None => {
+                return Err(format!(
+                    "only http/https check endpoints are supported: {url}"
+                ))
+            }
         },
     };
     let (host_port, path) = match rest.find('/') {
@@ -299,40 +340,41 @@ fn parse_check_url(url: &str) -> Result<(String, u16, String), String> {
         None => (rest, "/"),
     };
     let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
-        // IPv6 方括号
+        // IPv6 brackets
         match rest.find(']') {
             Some(end) => {
                 let host = &rest[..end];
                 let tail = &rest[end + 1..];
                 let port = if let Some(p) = tail.strip_prefix(':') {
-                    p.parse::<u16>().map_err(|_| format!("端口非法：{p}"))?
+                    p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?
                 } else {
                     default_port
                 };
                 (host, port)
             }
-            None => return Err(format!("IPv6 主机方括号未闭合：{url}")),
+            None => return Err(format!("IPv6 host brackets not closed: {url}")),
         }
     } else {
         match host_port.rsplit_once(':') {
             Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-                let port = p.parse::<u16>().map_err(|_| format!("端口非法：{p}"))?;
+                let port = p.parse::<u16>().map_err(|_| format!("invalid port: {p}"))?;
                 (h, port)
             }
             _ => (host_port, default_port),
         }
     };
     if host.is_empty() {
-        return Err(format!("检测端点主机为空：{url}"));
+        return Err(format!("check endpoint host is empty: {url}"));
     }
     if path.is_empty() {
-        return Err(format!("检测端点路径为空：{url}"));
+        return Err(format!("check endpoint path is empty: {url}"));
     }
     Ok((host.to_string(), port, path.to_string()))
 }
 
-/// HTTP/1.1 响应解析：状态行 + 头部块 + 正文（按 `\r\n\r\n` 分界）。
-/// 状态码不可解析（响应残缺）→ None（调用方按传输层失败处理）。
+/// HTTP/1.1 response parsing: status line + header block + body (split at
+/// `\r\n\r\n`). An unparseable status code (truncated response) -> None
+/// (the caller treats it as a transport-layer failure).
 fn parse_http_response(buf: &[u8]) -> (Option<u16>, String, String) {
     let sep = buf.windows(4).position(|w| w == b"\r\n\r\n");
     let (head, body) = match sep {
@@ -350,8 +392,9 @@ fn parse_http_response(buf: &[u8]) -> (Option<u16>, String, String) {
     (status, head, body)
 }
 
-/// 判据标记命中：子串匹配（大小写不敏感）——决策层「expect_markers 的
-/// 子集」口径，正文与头部一并检查（播放判据可落任一）。
+/// Criterion marker hit: substring matching (case-insensitive) — the
+/// decision layer's "expect_markers subset" semantics; body and headers are
+/// checked together (a playback criterion may land in either).
 fn response_contains(buf: &[u8], marker: &str) -> bool {
     if marker.is_empty() {
         return false;
@@ -367,16 +410,18 @@ mod tests {
     use rillane_core::streaming::{StreamingService, StreamingStatus};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// 脚本化假拨号：按出口+主机分派预置响应 / 挂起 / 错误
+    /// Scripted fake dial: dispatches preset responses / hangs / errors per
+    /// exit + host
     struct FakeDial {
-        /// exit → host:port → 脚本
+        /// exit -> host:port -> script
         responses: std::collections::HashMap<(String, String), Scripted>,
         calls: std::sync::Mutex<Vec<(String, String, u16)>>,
     }
 
     enum Scripted {
         Respond(Vec<u8>),
-        /// 拨号返回一个永不产出数据、永不 EOF 的流（read 阻塞至超时）
+        /// The dial returns a stream that never produces data and never EOFs
+        /// (read blocks until timeout)
         Hang,
         Fail(String),
     }
@@ -422,7 +467,8 @@ mod tests {
                 }
                 Some(Scripted::Hang) => {
                     let (a, b) = tokio::io::duplex(16 * 1024);
-                    // 持有 b 不写不关：对端 read 阻塞至超时
+                    // Hold b without writing or closing: the peer's read
+                    // blocks until timeout
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(3600)).await;
                         drop(b);
@@ -430,12 +476,12 @@ mod tests {
                     Ok(Box::new(a))
                 }
                 Some(Scripted::Fail(e)) => Err(e.clone()),
-                None => Err(format!("无预置响应：{exit} → {host}:{port}")),
+                None => Err(format!("no preset response: {exit} → {host}:{port}")),
             }
         }
     }
 
-    /// 固定规则：region/block 按预置
+    /// Fixed rules: region/block come from the preset
     struct FixedRules {
         region: Option<String>,
         blocks: Vec<String>,
@@ -501,8 +547,14 @@ mod tests {
             parse_check_url("https://[2001:db8::1]:8443/x").unwrap(),
             ("2001:db8::1".to_string(), 8443, "/x".to_string())
         );
-        assert!(parse_check_url("ftp://x/y").is_err(), "非 http/https 拒绝");
-        assert!(parse_check_url("https:///path").is_err(), "空主机拒绝");
+        assert!(
+            parse_check_url("ftp://x/y").is_err(),
+            "non-http/https is rejected"
+        );
+        assert!(
+            parse_check_url("https:///path").is_err(),
+            "empty host is rejected"
+        );
     }
 
     #[test]
@@ -512,7 +564,7 @@ mod tests {
         assert_eq!(status, Some(200));
         assert!(head.contains("Content-Type"));
         assert_eq!(body, "hello playable");
-        // 残缺：无状态行 → None
+        // Truncated: no status line -> None
         let (status2, _, _) = parse_http_response(b"garbage");
         assert_eq!(status2, None);
     }
@@ -524,7 +576,7 @@ mod tests {
         assert!(!response_contains(b"anything", ""));
     }
 
-    /// 可用路径：200 + 判据标记命中 + 无阻断 → Available{region}
+    /// Available path: 200 + criterion marker hit + no block -> Available{region}
     #[tokio::test]
     async fn probe_available_with_marker_and_region() {
         let mut dial = FakeDial::new();
@@ -541,22 +593,26 @@ mod tests {
                 blocks: vec![],
             }),
         );
-        let verdict = exec.probe("svc-a", "edge-1").await.expect("探测应可用");
+        let verdict = exec
+            .probe("svc-a", "edge-1")
+            .await
+            .expect("probe should be available");
         assert_eq!(
             verdict,
             ProbeVerdict::Available {
                 region: Some("us".into())
             }
         );
-        // 字节独立入账
+        // Bytes are accounted separately
         let bytes = exec.service().lock().await.probe_bytes("svc-a", "edge-1");
-        assert!(bytes.is_some(), "探测字节应入账");
+        assert!(bytes.is_some(), "probe bytes should be accounted");
         let (up, down) = bytes.unwrap();
-        assert!(up > 0, "请求字节应计入 {up}");
-        assert!(down > 0, "响应字节应计入 {down}");
+        assert!(up > 0, "request bytes should be counted {up}");
+        assert!(down > 0, "response bytes should be counted {down}");
     }
 
-    /// HTTP 200 不等于播放：200 无判据无阻断 → Unknown
+    /// HTTP 200 does not equal playable: a bare 200 with no marker and no
+    /// block -> Unknown
     #[tokio::test]
     async fn probe_bare_200_is_unknown_not_available() {
         let mut dial = FakeDial::new();
@@ -567,11 +623,18 @@ mod tests {
             b"HTTP/1.1 200 OK\r\n\r\n<html>no marker</html>".to_vec(),
         );
         let (exec, _svc) = make_executor(Arc::new(dial), Arc::new(DefaultEvidenceRules));
-        let verdict = exec.probe("svc-a", "edge-1").await.expect("探测应完成");
-        assert_eq!(verdict, ProbeVerdict::Unknown, "裸 200 不得判可用");
+        let verdict = exec
+            .probe("svc-a", "edge-1")
+            .await
+            .expect("probe should complete");
+        assert_eq!(
+            verdict,
+            ProbeVerdict::Unknown,
+            "a bare 200 must not be judged available"
+        );
     }
 
-    /// 403 无判据 → Restricted（决策层状态面）
+    /// 403 with no marker -> Restricted (decision-layer status surface)
     #[tokio::test]
     async fn probe_403_is_restricted() {
         let mut dial = FakeDial::new();
@@ -582,7 +645,10 @@ mod tests {
             b"HTTP/1.1 403 Forbidden\r\n\r\naccess denied".to_vec(),
         );
         let (exec, _svc) = make_executor(Arc::new(dial), Arc::new(DefaultEvidenceRules));
-        let verdict = exec.probe("svc-a", "edge-1").await.expect("探测应完成");
+        let verdict = exec
+            .probe("svc-a", "edge-1")
+            .await
+            .expect("probe should complete");
         assert_eq!(
             verdict,
             ProbeVerdict::Restricted {
@@ -591,13 +657,17 @@ mod tests {
         );
     }
 
-    /// 全部端点传输层失败 → Failed（非取消、非受限）
+    /// All endpoints failing at the transport layer -> Failed (not a
+    /// cancellation, not restricted)
     #[tokio::test]
     async fn probe_transport_failure_is_failed_not_restricted() {
         let mut dial = FakeDial::new();
-        dial.set_err("edge-1", "example.com", 443, "拨号被拒");
+        dial.set_err("edge-1", "example.com", 443, "dial refused");
         let (exec, _svc) = make_executor(Arc::new(dial), Arc::new(DefaultEvidenceRules));
-        let verdict = exec.probe("svc-a", "edge-1").await.expect("应判 Failed");
+        let verdict = exec
+            .probe("svc-a", "edge-1")
+            .await
+            .expect("should be judged Failed");
         assert_eq!(
             verdict,
             ProbeVerdict::Failed {
@@ -606,8 +676,9 @@ mod tests {
         );
     }
 
-    /// 超时（拨号返回挂起流，read 阻塞）→ Failed（timeout 覆盖全程；
-    /// 失败结论，非取消）。用短超时避免拖慢套件。
+    /// Timeout (dial returns a hanging stream, read blocks) -> Failed (the
+    /// timeout covers the whole run; a failure verdict, not a cancellation).
+    /// Uses a short timeout to keep the suite fast.
     #[tokio::test]
     async fn probe_timeout_is_failed() {
         let svc = Arc::new(Mutex::new(
@@ -626,7 +697,10 @@ mod tests {
             Arc::new(DefaultEvidenceRules),
             Duration::from_millis(200),
         ));
-        let verdict = exec.probe("svc-a", "edge-1").await.expect("应判 Failed");
+        let verdict = exec
+            .probe("svc-a", "edge-1")
+            .await
+            .expect("should be judged Failed");
         assert_eq!(
             verdict,
             ProbeVerdict::Failed {
@@ -635,7 +709,8 @@ mod tests {
         );
     }
 
-    /// 取消：显式取消在跑作业（经决策层 cancel，不产 Failed 结论）
+    /// Cancel: explicitly cancel a running job (via the decision layer's
+    /// cancel; no Failed verdict is produced)
     #[tokio::test]
     async fn cancel_running_job_keeps_untested() {
         let (exec, _svc) = make_executor(Arc::new(FakeDial::new()), Arc::new(DefaultEvidenceRules));
@@ -645,29 +720,49 @@ mod tests {
             .await
             .submit("svc-a", "edge-1")
             .unwrap();
-        assert!(exec.cancel(job_id).await, "在跑作业应取消成功");
-        assert!(!exec.cancel(job_id).await, "重复取消显式 false");
+        assert!(
+            exec.cancel(job_id).await,
+            "running job should cancel successfully"
+        );
+        assert!(
+            !exec.cancel(job_id).await,
+            "repeat cancel is explicitly false"
+        );
         let st = exec.service().lock().await.status("svc-a", "edge-1");
-        assert_eq!(st, StreamingStatus::Untested, "取消不产结论");
+        assert_eq!(
+            st,
+            StreamingStatus::Untested,
+            "cancellation produces no verdict"
+        );
     }
 
-    /// submit 拒绝面：未知服务 / 重复在跑 / 配额
+    /// Submit refusal surface: unknown service / duplicate in-flight / quota
     #[tokio::test]
     async fn submit_refusals_named() {
         let (exec, _svc) = make_executor(Arc::new(FakeDial::new()), Arc::new(DefaultEvidenceRules));
         let mut svc = exec.service().lock().await;
-        assert!(svc.submit("nope", "edge-1").is_err(), "未知服务拒绝");
+        assert!(
+            svc.submit("nope", "edge-1").is_err(),
+            "unknown service is refused"
+        );
         svc.submit("svc-a", "edge-1").unwrap();
-        assert!(svc.submit("svc-a", "edge-1").is_err(), "同对在跑拒绝");
-        // 配额 = 2：第二对不同服务可跑，第三对超配额
+        assert!(
+            svc.submit("svc-a", "edge-1").is_err(),
+            "same pair in flight is refused"
+        );
+        // Quota = 2: a second distinct pair can run, a third exceeds quota
         svc.submit("svc-b", "edge-2").unwrap();
-        assert!(svc.submit("svc-a", "edge-2").is_err(), "配额满拒绝");
+        assert!(
+            svc.submit("svc-a", "edge-2").is_err(),
+            "full quota is refused"
+        );
     }
 
-    /// 多端点回退：首端点传输失败 → 第二端点有响应 → 以其判
+    /// Multi-endpoint fallback: first endpoint fails at transport -> second
+    /// endpoint responds -> judged from it
     #[tokio::test]
     async fn probe_falls_back_to_next_check_url() {
-        // svc-b 只有一个 URL；构造多 URL 服务
+        // svc-b has a single URL; build a multi-URL service
         let svc = Arc::new(Mutex::new(
             StreamingProbeService::new(
                 vec![service(
@@ -681,7 +776,7 @@ mod tests {
             .with_now(fixed_now(1_000_000).0),
         ));
         let mut dial = FakeDial::new();
-        dial.set_err("edge-1", "a.example", 443, "首端点拒");
+        dial.set_err("edge-1", "a.example", 443, "first endpoint refused");
         dial.set_ok(
             "edge-1",
             "b.example",
@@ -694,7 +789,10 @@ mod tests {
             Arc::new(DefaultEvidenceRules),
             Duration::from_secs(5),
         ));
-        let verdict = exec.probe("multi", "edge-1").await.expect("回退后应可用");
+        let verdict = exec
+            .probe("multi", "edge-1")
+            .await
+            .expect("available after fallback");
         assert_eq!(verdict, ProbeVerdict::Available { region: None });
     }
 }

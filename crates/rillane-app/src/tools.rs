@@ -1,43 +1,55 @@
-//! MCP 工具契约（RIL-066，debug-and-mcp.md §5）：工具目录冻结——
-//! 工具名与 [`crate::ops::AppOperation::name`] 同口径一一对应（闭合
-//! 操作集 = 闭合工具集，RIL-065），每个工具带输入 schema（对象形、
-//! `additionalProperties: false`——未知字段进不来）、答复形与错误
-//! 语义映射。
+//! MCP tool contracts (RIL-066, debug-and-mcp.md §5): the tool catalog is
+//! frozen — tool names map one-to-one with
+//! [`crate::ops::AppOperation::name`] (closed operation set = closed tool
+//! set, RIL-065); every tool carries an input schema (object shape,
+//! `additionalProperties: false` — unknown fields cannot enter), a reply
+//! shape, and an error-semantics mapping.
 //!
-//! **注解不充当授权**：[`ToolAnnotations`] 全部是 hint 字段（官方
-//! 规范口径——给客户端 UI 的展示建议），授权只读 [`ToolContract::
-//! scope`]（服务端 RIL-068 强制）。两者是并列字段，不存在从注解
-//! 推导权限的代码路径——这是结构性声明，不是文档约定。
+//! **Annotations are not authorization**: [`ToolAnnotations`] fields are all
+//! hints (per the official spec — display suggestions for client UIs);
+//! authorization reads only [`ToolContract::scope`] (enforced server-side
+//! per RIL-068). The two are sibling fields, and no code path derives
+//! permissions from annotations — this is a structural statement, not a
+//! documentation convention.
 //!
-//! 错误语义（协议面 vs 带内，官方规范 tools/call 契约）：
-//! - 未知工具名 / 参数畸形（未知字段、类型错、超限、超长）→
-//!   JSON-RPC `-32602`（分派前拒绝，工具执行不发生）；
-//! - 工具执行的业务答复——包括显式缺席（found:false）——都是**正常
-//!   答复**：structuredContent 携带版本化信封，不置 isError；
-//! - 执行失败（控制面不可达 / 非 2xx 错误信封）→ `isError: true` +
-//!   structuredContent 携带稳定码错误信封。
+//! Error semantics (protocol surface vs in-band, official tools/call
+//! contract):
+//! - unknown tool name / malformed arguments (unknown fields, type errors,
+//!   out of range, over-length) → JSON-RPC `-32602` (rejected before
+//!   dispatch, no tool execution happens);
+//! - a tool's business reply — including explicit absence (found:false) —
+//!   is a **normal reply**: structuredContent carries the versioned
+//!   envelope and isError is not set;
+//! - execution failure (control plane unreachable / non-2xx error envelope)
+//!   → `isError: true` + structuredContent carrying a stable-code error
+//!   envelope.
 
 use crate::mcp::{JsonRpcError, MAX_ARGUMENTS_BYTES};
 use crate::reply::AppError;
 use serde_json::{json, Value};
 
-/// 服务端授权面（RIL-068 强制的口径——与注解无关）。
-/// Write 档本版不存在工具（配置变更走 RIL-073+ 提案面），枚举臂
-/// 保留以钉住「注解≠授权」的四档语义。
+/// Server-side authorization surface (the RIL-068-enforced source of truth —
+/// independent of annotations).
+/// No Write-scope tool exists in this version (config changes go through the
+/// RIL-073+ proposal surface); the enum arm is kept to pin the four-tier
+/// "annotations ≠ authorization" semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
-    /// 聚合统计与纯推演（脱敏读）
+    /// Aggregate statistics and pure explanation (redacted reads)
     Read,
-    /// 逐连接轨迹/事件/图（含详细身份列——单独授权）
+    /// Per-connection traces/events/diagrams (includes detailed identity
+    /// columns — separately authorized)
     DetailedIdentity,
-    /// 主动探测（发起/取消——独立网络副作用授权）
+    /// Active probing (start/cancel — separate network side-effect
+    /// authorization)
     Probe,
-    /// 配置写入（RIL-073+ 提案生命周期进入，当前无工具）
+    /// Config writes (enter via the RIL-073+ proposal lifecycle; no tool
+    /// currently)
     Write,
 }
 
-/// 工具注解（官方规范 hint 字段——**只**是客户端 UI 建议，不是安全
-/// 保证，更不是授权）
+/// Tool annotations (official spec hint fields — **only** suggestions for
+/// client UIs, not security guarantees, and certainly not authorization)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolAnnotations {
     pub read_only_hint: bool,
@@ -46,7 +58,7 @@ pub struct ToolAnnotations {
     pub open_world_hint: bool,
 }
 
-/// 单个工具的冻结契约
+/// The frozen contract of a single tool
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolContract {
     pub name: &'static str,
@@ -54,14 +66,16 @@ pub struct ToolContract {
     pub description: &'static str,
     pub scope: Scope,
     pub annotations: ToolAnnotations,
-    /// JSON Schema（子集：object/properties/required/additionalProperties:
-    /// false/type/enum/minimum/maximum/maxLength/oneOf/items）
+    /// JSON Schema (subset: object/properties/required/additionalProperties:
+    /// false/type/enum/minimum/maximum/maxLength/oneOf/items)
     pub input_schema: Value,
-    /// JSON 答复形（text 工具如 flow_svg 无——答复是正文不是信封）
+    /// JSON reply shape (absent for text tools like flow_svg — the reply is
+    /// a body, not an envelope)
     pub output_schema: Option<Value>,
 }
 
-/// 注解构造（读工具惯用形：只读/非破坏/幂等/不开世界）
+/// Annotation constructor (idiomatic shape for read tools: read-only /
+/// non-destructive / idempotent / closed world)
 const fn read_hints() -> ToolAnnotations {
     ToolAnnotations {
         read_only_hint: true,
@@ -71,7 +85,8 @@ const fn read_hints() -> ToolAnnotations {
     }
 }
 
-/// 信封答复形（schema_version 常量 1——structuredContent 的最小契约）
+/// Envelope reply shape (schema_version constant 1 — the minimal
+/// structuredContent contract)
 fn envelope_output_schema() -> Value {
     json!({
         "type": "object",
@@ -108,8 +123,8 @@ fn explain_input_schema() -> Value {
 }
 
 fn probe_submit_input_schema() -> Value {
-    // kind 三分支各自闭合（additionalProperties:false——dns 不许带
-    // addr，connect/udp_echo 不许带 host）
+    // each of the three kind branches is closed (additionalProperties:false —
+    // dns must not carry addr; connect/udp_echo must not carry host)
     json!({
         "oneOf": [
             {
@@ -153,9 +168,11 @@ fn probe_id_input_schema() -> Value {
     })
 }
 
-/// 配置补丁面（RIL-080）：patch 必须是对象（形状裁决在 daemon 提案
-/// 期预检——客户端 schema 只挡类型）；scope 标签 ≤16 字符（提案店
-/// 契约）。**没有 owner 字段**——owner 由适配器固定，模型不可冒充。
+/// Config patch surface (RIL-080): patch must be an object (shape adjudication
+/// happens in the daemon's proposal-time pre-check — the client schema only
+/// blocks types); scope labels ≤16 chars (proposal store contract). **No
+/// owner field** — owner is fixed by the adapter and cannot be impersonated
+/// by the model.
 fn config_patch_input_schema() -> Value {
     json!({
         "type": "object",
@@ -168,8 +185,9 @@ fn config_patch_input_schema() -> Value {
     })
 }
 
-/// 提案登记面（RIL-080）：同 [`config_patch_input_schema`] + ttl_ms
-///（毫秒，上限 24h——提案店 TTL 契约）；owner 同样结构性缺席。
+/// Proposal registration surface (RIL-080): same as
+/// [`config_patch_input_schema`] plus ttl_ms (milliseconds, cap 24h —
+/// proposal store TTL contract); owner likewise structurally absent.
 fn config_propose_input_schema() -> Value {
     json!({
         "type": "object",
@@ -183,10 +201,12 @@ fn config_propose_input_schema() -> Value {
     })
 }
 
-/// 应用面（RIL-081）：提案 ID + **操作员签发的批准凭证**（两者都是
-/// 服务端 ID——模型只转述，不能自造授权；无 owner 字段——适配器固定）。
-/// 幂等键可选：缺省由 (proposal_id, approval_id) 确定性派生（同参重试
-/// 领同一回执）。
+/// Apply surface (RIL-081): proposal ID + **operator-issued approval
+/// credential** (both are server IDs — the model only relays them and cannot
+/// mint authorization; no owner field — fixed by the adapter). The
+/// idempotency key is optional: by default it is derived deterministically
+/// from (proposal_id, approval_id) (retrying with the same arguments gets
+/// the same receipt).
 fn config_apply_input_schema() -> Value {
     json!({
         "type": "object",
@@ -200,11 +220,13 @@ fn config_apply_input_schema() -> Value {
     })
 }
 
-/// 回滚面（RIL-081，两阶段）：target_key（目标回执幂等键）必填；
-/// proposal_id+approval_id 都缺席 = 准备阶段（登记回滚提案、返回待
-/// 批准 ID）；都在场 = 执行阶段（消费操作员对回滚提案的凭证）。只给
-/// 一半即拒（半凭证不是授权面）。drain_deadline_ms 上限 1h（排空窗口
-/// 契约）。
+/// Rollback surface (RIL-081, two-phase): target_key (the target receipt's
+/// idempotency key) is required; proposal_id+approval_id both absent =
+/// prepare phase (register a rollback proposal, return the pending approval
+/// ID); both present = execute phase (consume the operator's credential for
+/// the rollback proposal). Only one of the two is rejected (half credentials
+/// are not an authorization surface). drain_deadline_ms cap 1h (drain window
+/// contract).
 fn config_rollback_input_schema() -> Value {
     json!({
         "type": "object",
@@ -219,8 +241,9 @@ fn config_rollback_input_schema() -> Value {
     })
 }
 
-/// 工具目录（冻结——顺序即 tools/list 输出顺序；扩工具 = 显式加行
-/// + 契约测试同步。目录构造含运行时 schema 值——OnceLock 装载一次）
+/// Tool catalog (frozen — the order is the tools/list output order; adding
+/// a tool = an explicit new row + contract test updates. Catalog construction
+/// contains runtime schema values — loaded once via OnceLock)
 pub fn catalog() -> &'static [ToolContract] {
     static CATALOG: std::sync::OnceLock<Vec<ToolContract>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(build_catalog)
@@ -228,11 +251,11 @@ pub fn catalog() -> &'static [ToolContract] {
 
 fn build_catalog() -> Vec<ToolContract> {
     vec![
-        // ---- 读：聚合统计 ----
+        // ---- read: aggregate statistics ----
         ToolContract {
             name: "runtime_stats",
             title: "Runtime overview",
-            description: "运行时总览（采集器/出口池/追踪开关等计数快照，脱敏读）",
+            description: "Runtime overview (count snapshots of collectors/exit pools/trace switches etc., redacted read)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
@@ -241,17 +264,17 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "routing_quality",
             title: "Group quality",
-            description: "组实时质量（成员数据源/p95/SLO 门控/当前选中端点，脱敏读）",
+            description: "Per-group live quality (member data sources/p95/SLO gates/currently selected endpoint, redacted read)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
             output_schema: Some(envelope_output_schema()),
         },
-        // ---- 读：逐连接（详细身份档）----
+        // ---- read: per-connection (detailed identity scope) ----
         ToolContract {
             name: "flow_list",
             title: "List flows",
-            description: "活动/近期连接分页列表（匹配总数诚实、近期优先；摘要脱敏）",
+            description: "Paginated list of active/recent connections (honest match totals, recent first; summaries redacted)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: json!({
@@ -270,7 +293,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "flow_trace",
             title: "Flow trace",
-            description: "单流完整轨迹或显式缺席（found:false + 稳定码——缺席是正常答复不是错误）",
+            description: "Full trace of one flow or explicit absence (found:false + stable code — absence is a normal reply, not an error)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
             input_schema: json!({
@@ -284,7 +307,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "flow_events",
             title: "Flow events",
-            description: "流事件增量读取（from_seq 起的增量页；事件序号连续、证据类型保留）",
+            description: "Incremental flow event reads (pages from from_seq onward; event sequence numbers are contiguous, evidence types preserved)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
             input_schema: json!({
@@ -302,7 +325,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "flow_svg",
             title: "Flow path SVG",
-            description: "流路径图 SVG（与 JSON 答复同一查询快照；正文是 image/svg+xml 文本）",
+            description: "Flow path diagram SVG (same query snapshot as the JSON reply; the body is image/svg+xml text)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
             input_schema: json!({
@@ -313,21 +336,21 @@ fn build_catalog() -> Vec<ToolContract> {
             }),
             output_schema: None,
         },
-        // ---- 读：纯推演 ----
+        // ---- read: pure explanation ----
         ToolContract {
             name: "explain",
             title: "Explain route",
-            description: "纯路由推演（生产求值器 + 冻结快照——无 DNS/拨号/OS 查询，零副作用；证据缺口逐项列出，条件性结论不冒充确定）",
+            description: "Pure routing explanation (production evaluator + frozen snapshot — no DNS/dialing/OS queries, zero side effects; evidence gaps listed item by item, conditional conclusions never pose as certain)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: explain_input_schema(),
             output_schema: Some(envelope_output_schema()),
         },
-        // ---- 探测（独立授权）----
+        // ---- probing (separate authorization) ----
         ToolContract {
             name: "probe_list",
             title: "List probes",
-            description: "探测作业列表（限额 + 作业快照；纯读）",
+            description: "Probe job list (quotas + job snapshots; pure read)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
@@ -336,7 +359,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "probe_submit",
             title: "Run probe",
-            description: "发起探测作业（dns/connect/udp_echo；目标限服务端登记表——范围外以稳定码拒绝；唯一网络副作用入口，独立探测授权）",
+            description: "Start a probe job (dns/connect/udp_echo; targets restricted to the server registry — out-of-scope targets are rejected with a stable code; the only network side-effect entry, under separate probe authorization)",
             scope: Scope::Probe,
             annotations: ToolAnnotations {
                 read_only_hint: false,
@@ -350,7 +373,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "probe_cancel",
             title: "Cancel probe",
-            description: "取消探测作业（排队中立即终态、运行中协作取消；幂等）",
+            description: "Cancel a probe job (queued jobs terminate immediately, running jobs cancel cooperatively; idempotent)",
             scope: Scope::Probe,
             annotations: ToolAnnotations {
                 read_only_hint: false,
@@ -364,18 +387,20 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "probe_result",
             title: "Probe result",
-            description: "探测作业测量快照或显式缺席（测量只含执行器实际观测——无回应即 null，绝不造数）",
+            description: "Probe job measurement snapshot or explicit absence (measurements contain only what the executor actually observed — no response means null, data is never fabricated)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: probe_id_input_schema(),
             output_schema: Some(envelope_output_schema()),
         },
-        // ---- 配置事务（RIL-080：预检只读档；提案写档——激活仍须操作
-        // 员批准与应用，模型侧无任何直达激活口）----
+        // ---- config transactions (RIL-080: pre-check is the read scope;
+        // proposals are the write scope — activation still requires operator
+        // approval and apply; the model side has no direct activation entry)
+        // ----
         ToolContract {
             name: "validate_config",
             title: "Validate config change",
-            description: "配置补丁预检（只读投影：现役为基的规范化 diff/诊断/范围越界，秘密值脱敏；不落提案、不激活任何配置）",
+            description: "Config patch pre-check (read-only projection: normalized diff/diagnostics/scope violations against the active config, secret values redacted; creates no proposal and activates no config)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: config_patch_input_schema(),
@@ -384,7 +409,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "preview_config_change",
             title: "Propose config change",
-            description: "登记配置变更提案（返回服务端提案 ID/基础代际/有效期与提案期预检 diff 与限制；批准与应用须操作员另行完成——本工具不激活任何配置）",
+            description: "Register a config change proposal (returns the server proposal ID/base generation/TTL plus the proposal-time pre-check diff and limits; approval and apply must be done by the operator separately — this tool activates no config)",
             scope: Scope::Write,
             annotations: ToolAnnotations {
                 read_only_hint: false,
@@ -398,7 +423,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "apply_config_change",
             title: "Apply config change",
-            description: "应用配置变更提案（消费操作员已签发的批准凭证——本工具不签发凭证；幂等：同参数重试领同一回执；版本冲突/过期/已核销以服务端稳定码拒绝）",
+            description: "Apply a config change proposal (consumes an approval credential already issued by the operator — this tool issues no credentials; idempotent: retrying with the same arguments gets the same receipt; version conflicts/expiry/already-redeemed are rejected with server stable codes)",
             scope: Scope::Write,
             annotations: ToolAnnotations {
                 read_only_hint: false,
@@ -412,7 +437,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "rollback_config",
             title: "Roll back config",
-            description: "按回执回滚配置（两阶段：无凭证参数时登记回滚提案并返回待批准的提案 ID——须操作员经 CLI 批准；携凭证时执行回滚并给出排空计划与连接真相；盲覆盖防线在服务端——现役已被带外推进即拒）",
+            description: "Roll config back by receipt (two phases: without approval arguments it registers a rollback proposal and returns the pending proposal ID — the operator must approve via the CLI; with credentials it executes the rollback and gives a drain plan and connection ground truth; blind-overwrite defenses live server-side — rejected if the active config has advanced out of band)",
             scope: Scope::Write,
             annotations: ToolAnnotations {
                 read_only_hint: false,
@@ -426,7 +451,7 @@ fn build_catalog() -> Vec<ToolContract> {
         ToolContract {
             name: "config_audit",
             title: "Config audit",
-            description: "配置事务回执链与对账摘要（seq 降序；回执面与现役代际的 reconcile 对账——只读审计）",
+            description: "Config transaction receipt chain and reconcile summaries (seq descending; reconcile between the receipt surface and the active generation — read-only audit)",
             scope: Scope::Read,
             annotations: read_hints(),
             input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
@@ -435,14 +460,15 @@ fn build_catalog() -> Vec<ToolContract> {
     ]
 }
 
-/// 按名取工具契约（未知名 → None，调用方答 -32602）
+/// Get a tool contract by name (unknown name → None; caller answers -32602)
 pub fn tool(name: &str) -> Option<&'static ToolContract> {
     catalog().iter().find(|t| t.name == name)
 }
 
-/// tools/list 答复的工具条目形（name/title/description/inputSchema/
-/// annotations——scope 是服务端内部授权口径，**不**出现在给模型的
-/// 目录里；outputSchema 仅 JSON 答复工具携带）
+/// Tool entry shape in a tools/list reply (name/title/description/
+/// inputSchema/annotations — scope is a server-internal authorization
+/// source of truth and **never** appears in the model-facing catalog;
+/// outputSchema is carried only by JSON-reply tools)
 pub fn tool_entry(t: &ToolContract) -> Value {
     let mut entry = json!({
         "name": t.name,
@@ -462,8 +488,9 @@ pub fn tool_entry(t: &ToolContract) -> Value {
     entry
 }
 
-/// tools/list 答复（本版工具集一页全出——16 个工具不设游标分页；
-/// resultType 恒 complete，目录随二进制冻结故可缓存）
+/// tools/list reply (this version's tool set fits in one page — 16 tools,
+/// no cursor pagination; resultType is always complete, and the catalog is
+/// frozen with the binary so it is cacheable)
 pub fn tools_list_result() -> Value {
     json!({
         "resultType": "complete",
@@ -472,11 +499,12 @@ pub fn tools_list_result() -> Value {
     })
 }
 
-/// 分派前参数校验（tools/call 的 arguments）：序列化字节超
-/// [`MAX_ARGUMENTS_BYTES`] → `mcp.input.oversize`；非对象（probe 系
-/// 空参工具的 arguments 缺省按 `{}`）→ 类型错；schema 走查（未知
-/// 字段/类型错/枚举越界/超长/越界 → 稳定码入 `data.code`）。全部以
-/// -32602 应答——请求不进入任何工具执行。
+/// Pre-dispatch argument validation (tools/call arguments): serialized
+/// bytes over [`MAX_ARGUMENTS_BYTES`] → `mcp.input.oversize`; non-object
+/// (probe-family zero-argument tools default their arguments to `{}`) →
+/// type error; schema walk (unknown fields / type errors / out-of-enum /
+/// over-length / out-of-range → stable code into `data.code`). All answered
+/// with -32602 — the request never enters any tool execution.
 pub fn validate_arguments(t: &ToolContract, arguments: Option<&Value>) -> Result<(), JsonRpcError> {
     let empty = json!({});
     let args = arguments.unwrap_or(&empty);
@@ -498,15 +526,17 @@ pub fn validate_arguments(t: &ToolContract, arguments: Option<&Value>) -> Result
     })
 }
 
-/// schema 走查错误（字段路径、稳定码、人读消息）
+/// Schema walk error (field path, stable code, human-readable message)
 type SchemaError = (String, &'static str, String);
 
-/// 迷你 JSON Schema 走查器（只支持本目录用到的关键字子集——完整
-/// schema 引擎不在契约层引入）
+/// Mini JSON Schema walker (supports only the keyword subset used by this
+/// catalog — a full schema engine is deliberately not introduced at the
+/// contract layer)
 fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), SchemaError> {
-    // oneOf：kind 判别臂优先——arguments.kind 与臂 const 一致即按该臂
-    // 校验（具体错误直达字段，不被「恰一臂」掩码）；无判别命中再走
-    // 恰一臂全量匹配
+    // oneOf: the kind discriminator branch wins — when arguments.kind matches
+    // a branch's const, validate against that branch (concrete errors go
+    // straight to the field, not masked by "exactly one branch"); only when
+    // no discriminator hits do we run full exactly-one-branch matching
     if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
         let declared_kind = value.get("kind").and_then(Value::as_str);
         let discriminated = branches.iter().find(|branch| {
@@ -611,7 +641,8 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Schem
         }
     }
 
-    // 对象面：required + 未知字段拒绝 + properties 递归
+    // object surface: required + unknown field rejection + properties
+    // recursion
     if schema.get("type").and_then(Value::as_str) == Some("object")
         || schema.get("properties").is_some()
     {
@@ -644,9 +675,10 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Schem
             if let Some(prop_schema) = props.get(key) {
                 validate_value(prop_schema, val, key)?;
             } else {
-                // 未知字段：additionalProperties:false（或值 schema——
-                // 注解面 additionalProperties 是值 schema 时按键消毒
-                // 交给服务端，此处只校验值形）
+                // unknown field: with additionalProperties:false (or a value
+                // schema — when additionalProperties on the annotations
+                // surface is a value schema, per-key sanitization is left to
+                // the server; here we only validate the value shape)
                 match additional_allowed {
                     Some(Value::Bool(false)) => {
                         return Err((
@@ -664,11 +696,13 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Schem
     Ok(())
 }
 
-/// 成功答复形（业务答复——含显式缺席 found:false：缺席是正常答复，
-/// 不置 isError）。structuredContent 携带版本化信封原文，content 文本
-/// 是紧凑 JSON（模型可读、字节有界——MAX_RESULT_BYTES 截断由装配面
-/// 执行，本构造不截断以保持纯函数）。resultType 恒 complete（官方
-/// CallToolResult 契约：resultType 必带）。
+/// Successful reply shape (business replies — including explicit absence
+/// found:false: absence is a normal reply and isError is not set).
+/// structuredContent carries the versioned envelope verbatim; the content
+/// text is compact JSON (model-readable, byte-bounded — MAX_RESULT_BYTES
+/// truncation is performed by the assembly surface, this constructor does
+/// not truncate so it stays a pure function). resultType is always complete
+/// (official CallToolResult contract: resultType is required).
 pub fn result_from_envelope(envelope: &Value) -> Value {
     json!({
         "resultType": "complete",
@@ -678,8 +712,9 @@ pub fn result_from_envelope(envelope: &Value) -> Value {
     })
 }
 
-/// 纯文本答复形（flow_svg：正文是 SVG 文本，无 outputSchema——
-/// structuredContent 必须缺席以符合「无 schema 即无结构化载荷」）
+/// Plain-text reply shape (flow_svg: the body is SVG text, no outputSchema —
+/// structuredContent must be absent to honor "no schema, no structured
+/// payload")
 pub fn result_from_text(text: &str) -> Value {
     json!({
         "resultType": "complete",
@@ -688,13 +723,13 @@ pub fn result_from_text(text: &str) -> Value {
     })
 }
 
-/// 执行失败答复形（控制面不可达 / 非 2xx 错误信封 → isError:true +
-/// 稳定码信封进 structuredContent；协议面 -32602 不在此——分派前
-/// 已拒绝）
+/// Execution failure reply shape (control plane unreachable / non-2xx error
+/// envelope → isError:true + stable-code envelope in structuredContent;
+/// protocol-surface -32602 is not here — it was rejected before dispatch)
 pub fn result_from_error(err: &AppError) -> Value {
     let status_note = match err.status {
         Some(status) => format!("HTTP {status}"),
-        None => "控制面不可达".to_string(),
+        None => "control plane unreachable".to_string(),
     };
     let structured = json!({
         "schema_version": 1,
@@ -702,18 +737,21 @@ pub fn result_from_error(err: &AppError) -> Value {
     });
     json!({
         "resultType": "complete",
-        "content": [{"type": "text", "text": format!("{}（{}）: {}", err.code, status_note, err.context)}],
+        "content": [{"type": "text", "text": format!("{} ({}): {}", err.code, status_note, err.context)}],
         "structuredContent": structured,
         "isError": true,
     })
 }
 
-/// 结果字节上限执行（RIL-069「响应限长」）：任何工具答复序列化超
-/// [`crate::mcp::MAX_RESULT_BYTES`] → 有界超限答复（isError:true +
-/// `mcp.result.oversize`，上下文只带 limit/actual 字节数——不回显
-/// 载荷、不静默截断出残缺 JSON）。这是装配面最后的资源闸：守护进程
-/// 视图自身已有界，此闸防「边界聚合翻倍」（同一信封在 content 文本与
-/// structuredContent 各投影一次）与未来工具的面外膨胀。
+/// Result byte cap enforcement (RIL-069 "response size limit"): any tool
+/// reply whose serialization exceeds [`crate::mcp::MAX_RESULT_BYTES`] →
+/// a bounded over-limit reply (isError:true + `mcp.result.oversize`, with
+/// context carrying only the limit/actual byte counts — no payload echo, no
+/// silent truncation into malformed JSON). This is the assembly surface's
+/// last resource gate: daemon views are already bounded themselves, so this
+/// gate prevents "boundary aggregation doubling" (the same envelope
+/// projected once in the content text and once in structuredContent) and
+/// future tools' out-of-surface bloat.
 pub fn cap_result(result: Value) -> Value {
     let serialized = serde_json::to_string(&result).unwrap_or_default();
     if serialized.len() <= crate::mcp::MAX_RESULT_BYTES {
@@ -750,7 +788,11 @@ mod tests {
     #[test]
     fn catalog_is_closed_and_matches_operation_set() {
         let cat = catalog();
-        assert_eq!(cat.len(), 16, "工具数 = 闭合操作集大小（扩集两边同步）");
+        assert_eq!(
+            cat.len(),
+            16,
+            "tool count = closed operation set size (extend both sides together)"
+        );
         for op_name in [
             AppOperation::RuntimeStats,
             AppOperation::RoutingQuality,
@@ -759,9 +801,10 @@ mod tests {
         .iter()
         .map(|op| op.name())
         {
-            assert!(tool(op_name).is_some(), "工具 {op_name} 在目录");
+            assert!(tool(op_name).is_some(), "tool {op_name} in catalog");
         }
-        // 一一对应：目录名集合 == 操作集机器名集合
+        // one-to-one: the catalog name set == the operation set's machine
+        // name set
         let mut tool_names: Vec<&str> = cat.iter().map(|t| t.name).collect();
         tool_names.sort_unstable();
         let mut op_names: Vec<&str> = vec![
@@ -789,13 +832,15 @@ mod tests {
 
     #[test]
     fn annotations_are_hints_and_scope_is_authority() {
-        // 结构性分立：scope 与注解是并列字段——授权口径只看 scope。
-        // 一致性面：Read 档工具恒只读 hint；Probe 档 submit 非只读。
+        // structural separation: scope and annotations are sibling fields —
+        // authorization looks only at scope. Consistency surface: Read-scope
+        // tools always carry the read-only hint; the Probe-scope submit is
+        // not read-only.
         for t in catalog() {
             match t.scope {
                 Scope::Read => assert!(
                     t.annotations.read_only_hint,
-                    "{} 是脱敏读，readOnlyHint 必须真",
+                    "{} is a redacted read, readOnlyHint must be true",
                     t.name
                 ),
                 Scope::DetailedIdentity | Scope::Probe | Scope::Write => {}
@@ -804,12 +849,15 @@ mod tests {
         let submit = tool("probe_submit").expect("submit");
         assert_eq!(submit.scope, Scope::Probe);
         assert!(!submit.annotations.read_only_hint);
-        assert!(submit.annotations.open_world_hint, "探测开世界面如实标注");
-        // cancel 是探测授权但幂等 hint 如实
+        assert!(
+            submit.annotations.open_world_hint,
+            "probing's open-world surface is labeled honestly"
+        );
+        // cancel needs probe authorization but its idempotent hint is honest
         let cancel = tool("probe_cancel").expect("cancel");
         assert_eq!(cancel.scope, Scope::Probe);
         assert!(cancel.annotations.idempotent_hint);
-        // 详细身份档与读档分立
+        // detailed identity scope is separate from the read scope
         assert_eq!(
             tool("flow_trace").expect("trace").scope,
             Scope::DetailedIdentity
@@ -827,12 +875,12 @@ mod tests {
             "mcp.input.unknown_field"
         );
 
-        // 空参工具带未知字段同样拒绝
+        // zero-argument tools with unknown fields are likewise rejected
         let stats = tool("runtime_stats").expect("stats");
         let err = validate_arguments(stats, Some(&json!({"verbose": 1}))).unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.unknown_field");
 
-        // 缺 required
+        // missing required
         let err = validate_arguments(t, Some(&json!({}))).unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
     }
@@ -854,7 +902,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.enum");
 
-        // 合法输入通过
+        // valid input passes
         validate_arguments(
             explain,
             Some(&json!({
@@ -883,7 +931,8 @@ mod tests {
         )
         .expect("udp_echo ok");
 
-        // dns 分支不许带 addr；未知 kind 恰零臂匹配
+        // the dns branch must not carry addr; an unknown kind matches exactly
+        // zero branches
         let err = validate_arguments(
             t,
             Some(&json!({"kind": "dns", "host": "example.com", "addr": "192.0.2.1:53"})),
@@ -895,7 +944,7 @@ mod tests {
             validate_arguments(t, Some(&json!({"kind": "handshake", "addr": "x"}))).unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.one_of");
 
-        // udp_echo 载荷越界
+        // udp_echo payload out of range
         let err = validate_arguments(
             t,
             Some(&json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 9000})),
@@ -923,21 +972,26 @@ mod tests {
         for entry in tools {
             assert!(entry.get("inputSchema").is_some());
             assert!(entry.get("annotations").is_some());
-            // scope 是服务端内部授权口径——不出现在给模型的目录里
-            assert!(entry.get("scope").is_none(), "scope 不进 tools/list");
-            // 注解只含 hint 字段（无任何授权字段名）
+            // scope is a server-internal authorization source of truth — it
+            // never appears in the model-facing catalog
+            assert!(
+                entry.get("scope").is_none(),
+                "scope stays out of tools/list"
+            );
+            // annotations contain only hint fields (no authorization field
+            // names at all)
             let annotations = entry["annotations"].as_object().expect("annotations");
             for key in annotations.keys() {
-                assert!(key.ends_with("Hint"), "注解键 {key} 必须是 hint");
+                assert!(key.ends_with("Hint"), "annotation key {key} must be a hint");
             }
         }
-        // flow_svg 是文本答复工具——无 outputSchema
+        // flow_svg is a text-reply tool — no outputSchema
         let svg = tools
             .iter()
             .find(|e| e["name"] == "flow_svg")
             .expect("svg entry");
         assert!(svg.get("outputSchema").is_none());
-        // JSON 答复工具带信封 outputSchema
+        // JSON-reply tools carry the envelope outputSchema
         let trace = tools
             .iter()
             .find(|e| e["name"] == "flow_trace")
@@ -950,7 +1004,8 @@ mod tests {
 
     #[test]
     fn absence_is_a_normal_answer_errors_are_in_band() {
-        // found:false 缺席信封 → isError:false（缺席是答复不是错误）
+        // found:false absence envelope → isError:false (absence is a reply,
+        // not an error)
         let absent = json!({
             "schema_version": 1,
             "found": false,
@@ -965,7 +1020,7 @@ mod tests {
         );
         assert_eq!(out["content"][0]["type"], "text");
 
-        // 执行失败 → isError:true + 稳定码信封
+        // execution failure → isError:true + stable-code envelope
         let err = AppError::from_response(
             503,
             r#"{"error":{"code":"probe.disabled","context":"off"}}"#,
@@ -975,7 +1030,7 @@ mod tests {
         assert_eq!(out["isError"], true);
         assert_eq!(out["structuredContent"]["error"]["code"], "probe.disabled");
 
-        // 传输失败 → isError:true + control.unreachable
+        // transport failure → isError:true + control.unreachable
         let out = result_from_error(&AppError::transport("refused".into()));
         assert_eq!(out["isError"], true);
         assert_eq!(
@@ -986,8 +1041,9 @@ mod tests {
 
     #[test]
     fn oversized_results_are_capped_without_payload_echo() {
-        // 超限 → 有界超限答复：isError:true + 稳定码；上下文只带字节数
-        // ——载荷不回显、不静默截断出残缺 JSON
+        // over-limit → bounded over-limit reply: isError:true + stable code;
+        // context carries only byte counts — no payload echo, no silent
+        // truncation into malformed JSON
         let big = "x".repeat(MAX_RESULT_BYTES + 1024);
         let envelope = json!({"schema_version": 1, "blob": big});
         let out = cap_result(result_from_envelope(&envelope));
@@ -998,11 +1054,15 @@ mod tests {
             "mcp.result.oversize"
         );
         let text = out["content"][0]["text"].as_str().expect("text");
-        assert!(!text.contains(&big[..64]), "载荷不回显");
+        assert!(!text.contains(&big[..64]), "payload is not echoed");
         let serialized = serde_json::to_string(&out).expect("serialize");
-        assert!(serialized.len() <= MAX_RESULT_BYTES, "超限答复自身有界");
+        assert!(
+            serialized.len() <= MAX_RESULT_BYTES,
+            "over-limit reply is itself bounded"
+        );
 
-        // 界内答复原样通过（不重包、不改形）
+        // within-limit replies pass through unchanged (no re-wrapping, no
+        // reshaping)
         let ok = result_from_envelope(&json!({
             "schema_version": 1,
             "collector": {"traces": 3},
@@ -1010,35 +1070,42 @@ mod tests {
         assert_eq!(cap_result(ok.clone()), ok);
     }
 
-    /// RIL-080：配置工具契约——patch 必须是对象；**无 owner 字段**
-    ///（冒充他人在 schema 面即拒）；ttl 上限 24h；scope 标签 ≤16。
+    /// RIL-080: config tool contracts — patch must be an object; **no owner
+    /// field** (impersonation is rejected at the schema surface); ttl cap
+    /// 24h; scope labels ≤16.
     #[test]
     fn config_tools_contracts_hold() {
         let validate = tool("validate_config").expect("validate entry");
         assert_eq!(validate.scope, Scope::Read);
-        assert!(validate.annotations.read_only_hint, "预检是只读投影");
+        assert!(
+            validate.annotations.read_only_hint,
+            "pre-check is a read-only projection"
+        );
 
         let propose = tool("preview_config_change").expect("propose entry");
         assert_eq!(propose.scope, Scope::Write);
-        assert!(!propose.annotations.read_only_hint, "提案登记不是只读");
-        assert!(!propose.annotations.destructive_hint, "不激活任何配置");
+        assert!(
+            !propose.annotations.read_only_hint,
+            "proposal registration is not read-only"
+        );
+        assert!(!propose.annotations.destructive_hint, "activates no config");
 
-        // patch 缺席 / 非对象 → -32602
+        // patch missing / not an object → -32602
         let err = validate_arguments(validate, Some(&json!({}))).unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
         let err = validate_arguments(validate, Some(&json!({"patch": [1]}))).unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.type");
 
-        // owner 字段结构性缺席（additionalProperties:false）
+        // the owner field is structurally absent (additionalProperties:false)
         let err = validate_arguments(propose, Some(&json!({"patch": {}, "owner": "cli:local"})))
             .unwrap_err();
         assert_eq!(
             err.data.expect("data")["code"],
             "mcp.input.unknown_field",
-            "模型不能自选 owner"
+            "the model cannot choose its own owner"
         );
 
-        // ttl 越上限 / scope 标签超长 → 拒
+        // ttl over cap / scope label over-length → rejected
         let err = validate_arguments(propose, Some(&json!({"patch": {}, "ttl_ms": 86_400_001})))
             .unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.range");
@@ -1049,7 +1116,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.oversize");
 
-        // 合法最小形通过
+        // legal minimal shape passes
         validate_arguments(validate, Some(&json!({"patch": {}}))).expect("validate ok");
         validate_arguments(
             propose,
@@ -1057,8 +1124,9 @@ mod tests {
         )
         .expect("propose ok");
 
-        // RIL-081：应用面双 ID 必填、无 owner 字段；回滚面只 target_key
-        // 必填（两阶段由 dispatch 裁决）；audit 空参
+        // RIL-081: apply surface requires both IDs and has no owner field;
+        // the rollback surface requires only target_key (the two-phase
+        // decision belongs to dispatch); audit takes no arguments
         let apply = tool("apply_config_change").expect("apply entry");
         assert_eq!(apply.scope, Scope::Write);
         assert!(apply.annotations.idempotent_hint);
@@ -1078,10 +1146,14 @@ mod tests {
 
         let rollback = tool("rollback_config").expect("rollback entry");
         assert_eq!(rollback.scope, Scope::Write);
-        assert!(!rollback.annotations.destructive_hint, "回滚是恢复不是破坏");
+        assert!(
+            !rollback.annotations.destructive_hint,
+            "rollback is recovery, not destruction"
+        );
         let err = validate_arguments(rollback, Some(&json!({}))).unwrap_err();
         assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
-        // 半凭证在 schema 面合法（双可选）——由 dispatch 拒（mcp.input.invalid）
+        // half credentials are schema-legal (both optional) — dispatch
+        // rejects them (mcp.input.invalid)
         validate_arguments(
             rollback,
             Some(&json!({"target_key": "k", "proposal_id": "p"})),
