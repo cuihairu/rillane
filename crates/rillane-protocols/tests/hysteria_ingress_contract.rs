@@ -626,7 +626,10 @@ async fn wrong_password_forward_fails_with_no_echo() {
     // 连接器点名认证拒绝（!OK serverHello 文案）
     let err = forward.expect_err("错口令 forward 必须报错");
     let msg = format!("{err:#}");
-    assert!(msg.contains("rejected"), "error must name the auth rejection: {msg}");
+    assert!(
+        msg.contains("rejected"),
+        "error must name the auth rejection: {msg}"
+    );
 }
 
 // ---------- 失败面：速率申报为零 → 服务端协议错误收束（无 serverHello） ----------

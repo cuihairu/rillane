@@ -618,7 +618,10 @@ fn shadowsocks_ingress_refused_at_assembly_for_ss2022_key_length() {
         panic!("SS2022 错长度必须装配期拒绝");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("key length must be 16"), "应含密钥长点名：{msg}");
+    assert!(
+        msg.contains("key length must be 16"),
+        "应含密钥长点名：{msg}"
+    );
 }
 
 /// 正面控制：合法 method/password 装配成功——含 udp_enabled: Some(true)
