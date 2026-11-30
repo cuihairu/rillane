@@ -138,7 +138,7 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
         };
         let err = cfg.validate().expect_err("无实现面 mode 应被拒绝");
         assert!(
-            err.to_string().contains("未实现"),
+            err.to_string().contains("not implemented"),
             "错误应含「未实现」指引：{err}"
         );
     }
@@ -154,7 +154,8 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
     };
     let err = cfg.validate().expect_err("transparent 无块应被拒绝");
     assert!(
-        err.to_string().contains("transparent 须配"),
+        err.to_string()
+            .contains("requires a network.transparent block"),
         "错误应指须配块：{err}"
     );
     // transparent 有块：通过（RIL-139 交付面）
@@ -195,7 +196,7 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
     let err = cfg.validate().expect_err("tun 下带 transparent 块应被拒");
     assert!(
         err.to_string()
-            .contains("仅在 network.mode = transparent 下有效"),
+            .contains("only valid with network.mode = transparent"),
         "错误应指块归属：{err}"
     );
     // tun 通过（空块 = 最小合法形态）

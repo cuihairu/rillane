@@ -16,8 +16,9 @@ use tracing::info;
 mod config_tx;
 mod control_plane;
 
-/// 早期退出参数面（无 clap 依赖的最小实现）：`--version`/`-V` → 版本行。
-/// 容器 HEALTHCHECK 与 CI docker job 冒烟（`docker run rillane:test --version`）依赖此路径。
+/// Early-exit argument surface (minimal implementation without clap): `--version`/`-V` -> version line.
+/// The container HEALTHCHECK and the CI docker job smoke test (`docker run rillane:test --version`)
+/// depend on this path.
 fn version_flag_response(args: &[String]) -> Option<String> {
     match args.get(1).map(String::as_str) {
         Some("--version") | Some("-V") => Some(format!("rillaned {}", env!("CARGO_PKG_VERSION"))),
@@ -25,10 +26,11 @@ fn version_flag_response(args: &[String]) -> Option<String> {
     }
 }
 
-/// R1 派生（tun-dataplane.md §2.6 / network-route.md §1.2）：network 块在场
-/// 即启用网络虚拟化——Tun 模式由 runtime_builder 裁决装配 TunIngress（属主化
-/// 设备+系统路由，NetworkManager 让位）；None = 无 network 块，行为与既有
-/// 版本零差异。mesh/chain 沿既有默认（控制面相关能力全开）。
+/// R1 derivation (tun-dataplane.md §2.6 / network-route.md §1.2): presence of the `network` block
+/// enables network virtualization — in Tun mode runtime_builder decides to assemble TunIngress
+/// (takes ownership of the device and system routes; NetworkManager steps aside); None = no
+/// `network` block, behavior identical to existing releases. mesh/chain follow existing defaults
+/// (all control-plane-related capabilities enabled).
 fn derive_runtime_config(config: &RillaneConfig) -> Result<RuntimeConfig> {
     Ok(RuntimeConfig {
         enable_mesh: true,
@@ -43,16 +45,19 @@ fn derive_runtime_config(config: &RillaneConfig) -> Result<RuntimeConfig> {
     })
 }
 
-/// RIL-061：探测作业服务装配（probe 块缺席 = None = 探测面整体关闭，
-/// 端点 503——无授权无网络副作用）。目标登记表只来自操作员本地配置：
-/// 来源合并面是对象登记（SourceSnapshot.objects），顶层 probe 块结构上
-/// 进不了这里——不可信订阅文本无法扩探测范围（debug-and-mcp.md §3）。
-/// 代理握手目标不在配置面（本版执行器无握手测量，见 probe_exec.rs）。
+/// RIL-061: probe job service assembly (probe block absent = None = probe surface entirely
+/// disabled, endpoint 503 — no authorization and no network side effects). The target registry
+/// comes only from the operator's local configuration: the source merge surface is object
+/// registration (SourceSnapshot.objects); a top-level `probe` block cannot structurally reach
+/// here — untrusted subscription text cannot expand the probe scope (debug-and-mcp.md §3).
+/// Proxy handshake targets are not part of the configuration surface (this version of the
+/// executor performs no handshake measurement; see probe_exec.rs).
 fn build_probe_service(config: &RillaneConfig) -> Result<Option<Arc<ProbeService>>> {
     let Some(block) = config.probe.as_ref() else {
         return Ok(None);
     };
-    // 装配侧兜底校验（load 入口已校验——程序化构造路径同门把关）
+    // Assembly-side fallback validation (load entry already validates — the same gate covers
+    // programmatically constructed paths)
     block.validate()?;
     let mut scope = TargetScope::empty();
     for target in &block.targets {
@@ -63,7 +68,7 @@ fn build_probe_service(config: &RillaneConfig) -> Result<Option<Arc<ProbeService
             ProbeTargetSpec::Connect { addr } | ProbeTargetSpec::UdpEcho { addr } => {
                 let addr: SocketAddr = addr
                     .parse()
-                    .map_err(|e| anyhow::anyhow!("probe 目标 addr 非法（{addr}）: {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("invalid probe target addr ({addr}): {e}"))?;
                 scope.allow_addr(addr);
             }
         }
@@ -90,9 +95,9 @@ fn build_probe_service(config: &RillaneConfig) -> Result<Option<Arc<ProbeService
     Ok(Some(Arc::new(service)))
 }
 
-/// SIGTERM 监听（unix；其余平台永不就绪——退出语义仍由 Ctrl-C 承担）。
-/// systemd stop / kill 默认信号都走这里，触发与 Ctrl-C 相同的优雅
-/// 退出路径（runtime.stop 回滚路由/停 DNS）。
+/// SIGTERM listener (unix; never ready on other platforms — exit semantics are still handled by
+/// Ctrl-C). Both the default signal for systemd stop and for kill land here, triggering the same
+/// graceful exit path as Ctrl-C (runtime.stop rolls back routes / stops DNS).
 #[cfg(unix)]
 async fn wait_sigterm() {
     use tokio::signal::unix::{signal, SignalKind};
@@ -101,8 +106,9 @@ async fn wait_sigterm() {
             term.recv().await;
         }
         Err(e) => {
-            // 信号面装不上：记日志继续（不能因监听失败拒绝启动）
-            tracing::warn!(target: "rillane::boot", error = %e, "SIGTERM 监听不可用");
+            // Failed to install the signal handler: log and continue (do not refuse startup just
+            // because the listener could not be installed)
+            tracing::warn!(target: "rillane::boot", error = %e, "SIGTERM listener unavailable");
             std::future::pending::<()>().await;
         }
     }
@@ -115,7 +121,8 @@ async fn wait_sigterm() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // --version/-V 在配置加载前短路（daemon 不应因版本查询而读配置/起服务）
+    // --version/-V short-circuits before config load (the daemon should not read config/start
+    // services just to answer a version query)
     if let Some(line) = version_flag_response(&env::args().collect::<Vec<_>>()) {
         println!("{line}");
         return Ok(());
@@ -138,7 +145,7 @@ async fn main() -> Result<()> {
         })
         .await?;
     }
-    info!(target: "rillane::boot", path = %config_path, "配置加载完成");
+    info!(target: "rillane::boot", path = %config_path, "config loaded");
 
     // For rillaned, enable control-plane-relevant capabilities by default.
     // These can be made configurable later via a dedicated runtime section in RillaneConfig.
@@ -151,12 +158,13 @@ async fn main() -> Result<()> {
     );
 
     let bind: SocketAddr = config.control.api_bind.parse()?;
-    // P2 深审（2026-11-03）：非回环绑定 + 无 admin_token 时鉴权门整体跳过，
-    // mutating 端点与敏感读全开放（control_plane.rs:135-137）。fail-closed：
-    // 拒启（回环绑定保留无 token 能力，供本机开发/诊断）。
+    // P2 deep review (2026-11-03): a non-loopback bind with no admin_token skips the entire auth
+    // gate, leaving mutating endpoints and sensitive reads wide open
+    // (control_plane.rs:135-137). Fail-closed: refuse to start (loopback binds keep the
+    // no-token capability for local development/diagnostics).
     if !bind.ip().is_loopback() && config.control.admin_token.is_none() {
         anyhow::bail!(
-            "控制面绑定 {bind} 为非回环且未配置 admin_token——鉴权门被整体跳过，拒启；请设置 admin_token 或改用回环绑定"
+            "control plane bind {bind} is non-loopback and no admin_token is configured — the auth gate would be skipped entirely, refusing to start; set admin_token or use a loopback bind"
         );
     }
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -188,13 +196,13 @@ async fn main() -> Result<()> {
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            info!(target: "rillane::boot", "收到 Ctrl-C，开始退出");
+            info!(target: "rillane::boot", "received Ctrl-C, starting shutdown");
         }
-        // RIL-031：systemd stop 发 SIGTERM——不接的话默认处理器直接杀
-        // 进程，runtime.stop 的 TUN teardown（路由回滚/DNS 停服）根本
-        // 不跑，系统侧残留只能靠下次启动的崩溃恢复面收拾。
+        // RIL-031: systemd stop sends SIGTERM — if unhandled, the default handler kills the
+        // process outright, so runtime.stop's TUN teardown (route rollback / DNS shutdown) never
+        // runs and leftover system state can only be cleaned up by crash recovery on next start.
         _ = wait_sigterm() => {
-            info!(target: "rillane::boot", "收到 SIGTERM，开始优雅退出");
+            info!(target: "rillane::boot", "received SIGTERM, starting graceful shutdown");
         }
         res = cp_task => {
             // Control plane exited unexpectedly.
@@ -222,7 +230,8 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// --version/-V 输出版本行；无参/其他参数/第三位参数均走正常启动
+    /// --version/-V prints the version line; no args / other args / a third positional argument
+    /// all follow normal startup
     #[test]
     fn version_flag_short_circuits() {
         let line = version_flag_response(&args(&["rillaned", "--version"])).unwrap();
@@ -232,29 +241,39 @@ mod tests {
 
         assert!(version_flag_response(&args(&["rillaned"])).is_none());
         assert!(version_flag_response(&args(&["rillaned", "run"])).is_none());
-        // 仅识别首位参数：`rillaned start --version` 不短路（位置语义留给未来 CLI 扩展）
+        // Only the first argument is recognized: `rillaned start --version` does not short-circuit
+        // (positional semantics are reserved for future CLI extension)
         assert!(version_flag_response(&args(&["rillaned", "start", "--version"])).is_none());
     }
 
-    /// R1 派生（tun-dataplane.md §2.6）：network 块在场 → 虚拟化开 + platform
-    /// 配置转换（Tun 模式直通）；缺块 → 双 None/false（既有行为零差异）。
-    /// 转换正确性本体归 network_config.rs 测试（rillaned 侧只钉开关派生契约）。
+    /// R1 derivation (tun-dataplane.md §2.6): `network` block present -> virtualization on +
+    /// platform config conversion (Tun mode pass-through); block missing -> both None/false (no
+    /// difference from existing behavior). Conversion correctness itself belongs to the
+    /// network_config.rs tests (the rillaned side only pins the switch derivation contract).
     #[test]
     fn runtime_config_derives_network_block() {
         use rillane_config::{NetworkBlockConfig, NetworkBlockMode};
         use rillane_platform::network::NetworkMode;
 
-        // 基线 = 仓库示例配置（无 network 块）：与历史默认零差异
+        // Baseline = repository example config (no `network` block): zero difference from
+        // historical defaults
         let cfg_path =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/rillane.yaml");
         let mut cfg = RillaneConfig::load_from_path(&cfg_path).unwrap();
-        assert!(cfg.network.is_none(), "示例配置不应带 network 块");
+        assert!(
+            cfg.network.is_none(),
+            "example config should not carry a network block"
+        );
         let rc = derive_runtime_config(&cfg).unwrap();
         assert!(!rc.enable_network_virtualization);
         assert!(rc.network_config.is_none());
-        assert!(rc.enable_mesh && rc.enable_chain, "mesh/chain 默认不变");
+        assert!(
+            rc.enable_mesh && rc.enable_chain,
+            "mesh/chain defaults unchanged"
+        );
 
-        // network 块（Tun 模式最小形——无 Default，显式全字段）→ 虚拟化开 + mode 直通
+        // `network` block (minimal Tun mode form — no Default, every field explicit) ->
+        // virtualization on + mode pass-through
         cfg.network = Some(NetworkBlockConfig {
             sniff: None,
             mode: NetworkBlockMode::Tun,
@@ -266,25 +285,29 @@ mod tests {
         });
         let rc = derive_runtime_config(&cfg).unwrap();
         assert!(rc.enable_network_virtualization);
-        let nc = rc.network_config.expect("network 块应完成平台转换");
+        let nc = rc
+            .network_config
+            .expect("network block should complete platform conversion");
         assert!(matches!(nc.mode, NetworkMode::Tun));
     }
 
-    /// RIL-061 装配契约：probe 块缺席 = None（探测面关闭，行为零差异）；
-    /// 有块 = 服务装配成功且登记表逐条入范围（登记外目标提交必被拒）。
-    /// submit 触发服务面 worker——需要 tokio 上下文。
+    /// RIL-061 assembly contract: probe block absent = None (probe surface disabled, no behavior
+    /// difference); block present = service assembled and every registered target entered into
+    /// scope (submitting an unregistered target must be rejected).
+    /// submit triggers the service-side worker — requires a tokio context.
     #[tokio::test]
     async fn probe_service_assembles_from_config_block() {
         use rillane_config::{ProbeConfigBlock, ProbeLimitsConfig, ProbeTargetSpec};
 
-        // 基线 = 仓库示例配置（无 probe 块）→ 探测面整体关闭
+        // Baseline = repository example config (no `probe` block) -> probe surface entirely
+        // disabled
         let cfg_path =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/rillane.yaml");
         let mut cfg = RillaneConfig::load_from_path(&cfg_path).unwrap();
         assert!(cfg.probe.is_none());
         assert!(build_probe_service(&cfg).unwrap().is_none());
 
-        // 有块：三类目标入范围（闭合登记）；limits 覆盖生效
+        // Block present: three target types enter scope (closed registry); limits overrides apply
         cfg.probe = Some(ProbeConfigBlock {
             targets: vec![
                 ProbeTargetSpec::Dns {
@@ -304,17 +327,20 @@ mod tests {
                 byte_budget: None,
             },
         });
-        let service = build_probe_service(&cfg).unwrap().expect("有块应装配");
-        // 范围登记可见性：trim 过的 host / 解析过的 addr 逐条允许
-        // （TargetScope 无遍历口——经 allows_* 正向核对登记生效）
+        let service = build_probe_service(&cfg)
+            .unwrap()
+            .expect("block present should assemble");
+        // Scope registry visibility: trimmed host / parsed addr are individually allowed
+        // (TargetScope has no iteration API — verify registration positively via allows_* methods)
         let probe_cfg = cfg.probe.as_ref().unwrap();
         assert_eq!(probe_cfg.targets.len(), 3);
-        // 服务真实接受已登记目标（唯一入口 submit——范围外必拒）
+        // The real service accepts registered targets (submit is the sole entry point — targets
+        // outside the scope must be rejected)
         let id = service
             .submit(rillane_core::ProbeTarget::Dns {
                 host: "example.invalid".into(),
             })
-            .expect("登记过的 host 应可提交");
+            .expect("registered host should be submittable");
         let _ = service.cancel(id);
     }
 }

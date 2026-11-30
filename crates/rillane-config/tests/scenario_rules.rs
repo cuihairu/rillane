@@ -78,7 +78,7 @@ fn validate_rejects_empty_name_and_target() {
         ..Default::default()
     };
     let err = config.validate().expect_err("空场景名应被构建期拦截");
-    assert!(format!("{err}").contains("场景名不得为空"));
+    assert!(format!("{err}").contains("scenario name must not be empty"));
 
     let config = RoutingConfig {
         default_node: "direct".into(),
@@ -94,7 +94,7 @@ fn validate_rejects_empty_name_and_target() {
     let err = config.validate().expect_err("空 target 应被构建期拦截");
     let msg = format!("{err}");
     assert!(msg.contains("game"), "错误应点名场景: {msg}");
-    assert!(msg.contains("target 不得为空"), "{msg}");
+    assert!(msg.contains("target must not be empty"), "{msg}");
 }
 
 #[test]

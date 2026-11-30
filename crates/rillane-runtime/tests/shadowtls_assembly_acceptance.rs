@@ -143,7 +143,7 @@ fn combo_version_gate_admits_only_v2() {
         panic!("shadowtls v1 须装配期拒绝");
     };
     assert!(
-        err.to_string().contains("v1") && err.to_string().contains("仅 v2"),
+        err.to_string().contains("v1") && err.to_string().contains("v2 only"),
         "v1 拒绝须点名版本口径: {err}"
     );
 
@@ -157,7 +157,7 @@ fn combo_version_gate_admits_only_v2() {
         panic!("shadowtls v3 须装配期拒绝");
     };
     assert!(
-        err.to_string().contains("v3") && err.to_string().contains("仅 v2"),
+        err.to_string().contains("v3") && err.to_string().contains("v2 only"),
         "v3 拒绝须点名版本口径: {err}"
     );
 
@@ -237,7 +237,7 @@ fn shadowtls_ingress_assembles_and_refuses_bad_material() {
         panic!("非法握手站点地址须装配期拒绝");
     };
     assert!(
-        err.to_string().contains("握手站点地址非法"),
+        err.to_string().contains("handshake site address"),
         "地址拒绝须点名握手站点: {err}"
     );
 
@@ -248,7 +248,7 @@ fn shadowtls_ingress_assembles_and_refuses_bad_material() {
         panic!("非法数据服务器地址须装配期拒绝");
     };
     assert!(
-        err.to_string().contains("数据服务器地址非法"),
+        err.to_string().contains("data server address"),
         "地址拒绝须点名数据服务器: {err}"
     );
 }

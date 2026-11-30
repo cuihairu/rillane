@@ -1,40 +1,45 @@
-//! 来源与诊断契约（RIL-002）：SourceSnapshot、来源位置、对象稳定 ID 与
-//! CompatibilityDiagnostic。显示名可重复——跨来源同名对象靠 `(SourceId,
-//! local_id)` 区分，永不冲突；无上游稳定 ID 时用内容摘要派生稳定映射。
-//! 删除与改名经快照 diff 显式化（removed/renamed/added），不靠名字推断。
+//! Source and diagnostic contract (RIL-002): SourceSnapshot, source
+//! locations, stable object IDs and CompatibilityDiagnostic. Display names
+//! may repeat -- same-named objects across sources are distinguished by
+//! `(SourceId, local_id)` and never collide; without an upstream stable ID a
+//! content digest derives a stable mapping. Deletion and rename are made
+//! explicit through snapshot diffs (removed/renamed/added), never inferred
+//! from names.
 //!
-//! 诊断按稳定原因码（`compat.unsupported` / `compat.lossy`）携带对象 ID、
-//! 来源位置与可选字段路径——文案可演进，码与定位恒定。Clash/Mihomo 侧
-//! 的损失清单（RIL-093 ConversionReport）在此契约上收敛，订阅解析仍只
-//! 在 rillane-subscription 侧进行（内核不依赖 Clash 格式，RIL-001）。
+//! Diagnostics carry the object ID, source location and optional field path
+//! under stable reason codes (`compat.unsupported` / `compat.lossy`) -- the
+//! wording may evolve, the codes and locations stay fixed. The Clash/Mihomo
+//! loss inventory (RIL-093 ConversionReport) converges on this contract,
+//! while subscription parsing stays on the rillane-subscription side (the
+//! kernel does not depend on the Clash format, RIL-001).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// 稳定原因码：输入对象不被支持（该类语义无法保真）。
+/// Stable reason code: the input object is not supported (its semantics cannot be faithfully preserved).
 pub const CODE_COMPAT_UNSUPPORTED: &str = "compat.unsupported";
-/// 稳定原因码：显式有损转换（语义降级，可用但与输入不等价）。
+/// Stable reason code: explicitly lossy conversion (degraded semantics, usable but not equivalent to the input).
 pub const CODE_COMPAT_LOSSY: &str = "compat.lossy";
-/// 稳定原因码：来源标识非法。
+/// Stable reason code: invalid source identifier.
 pub const CODE_SOURCE_ID_INVALID: &str = "source.id.invalid";
-/// 稳定原因码：快照来源不匹配（diff 的两侧须来自同一来源）。
+/// Stable reason code: snapshot source mismatch (both diff sides must come from the same source).
 pub const CODE_SOURCE_MISMATCH: &str = "source.mismatch";
 
-/// 来源契约错误（RIL-002）：文案可演进，`code()` 恒定。
+/// Source contract error (RIL-002): wording may evolve, `code()` is fixed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SourceContractError {
-    /// 来源标识非法
-    #[error("{CODE_SOURCE_ID_INVALID}: 来源标识 {raw:?} 非法: {reason}")]
+    /// Invalid source identifier
+    #[error("{CODE_SOURCE_ID_INVALID}: invalid source id {raw:?}: {reason}")]
     InvalidSourceId { raw: String, reason: &'static str },
-    /// diff 两侧来源不同（一个来源的快照只与自身历史比较）
-    #[error("{CODE_SOURCE_MISMATCH}: diff 须在同一来源内进行: {:?} vs {:?}", .expected, .actual)]
+    /// The two diff sides come from different sources (a snapshot of one source is only compared against its own history)
+    #[error("{CODE_SOURCE_MISMATCH}: diff must stay within one source: {:?} vs {:?}", .expected, .actual)]
     SourceMismatch { expected: String, actual: String },
 }
 
 impl SourceContractError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine contract)
     pub fn code(&self) -> &'static str {
         match self {
             SourceContractError::InvalidSourceId { .. } => CODE_SOURCE_ID_INVALID,
@@ -43,41 +48,43 @@ impl SourceContractError {
     }
 }
 
-/// 来源命名空间标识（RIL-002）：一个订阅/provider 一个 SourceId。显示名
-/// 不是身份——同名节点跨来源共存靠来源命名空间隔离（验收「同名跨来源
-/// 对象无冲突」）。用户可读、稳定、不含控制字符且不为空；上限 128 字节。
+/// Source namespace identifier (RIL-002): one SourceId per subscription/provider.
+/// A display name is not an identity -- same-named nodes coexisting across
+/// sources are isolated by the source namespace (acceptance "same-named
+/// cross-source objects do not conflict"). User-readable, stable, free of
+/// control characters and non-empty; max 128 bytes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SourceId(String);
 
 impl SourceId {
-    /// 长度上限（字节）
+    /// Length cap (bytes)
     pub const MAX_LEN: usize = 128;
 
-    /// 校验并构造来源标识
+    /// Validate and construct a source identifier
     pub fn new(raw: &str) -> Result<Self, SourceContractError> {
         if raw.is_empty() {
             return Err(SourceContractError::InvalidSourceId {
                 raw: raw.to_string(),
-                reason: "为空",
+                reason: "empty",
             });
         }
         if raw.len() > Self::MAX_LEN {
             return Err(SourceContractError::InvalidSourceId {
                 raw: raw.to_string(),
-                reason: "超过 128 字节上限",
+                reason: "exceeds 128-byte cap",
             });
         }
         if raw.chars().any(char::is_control) {
             return Err(SourceContractError::InvalidSourceId {
                 raw: raw.to_string(),
-                reason: "含控制字符",
+                reason: "contains control characters",
             });
         }
         Ok(SourceId(raw.to_string()))
     }
 
-    /// 标识原文
+    /// The identifier text
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -103,20 +110,22 @@ impl std::fmt::Display for SourceId {
     }
 }
 
-/// 来源内稳定的对象身份（RIL-002）：`(来源, local_id)`。同一来源内
-/// local_id 唯一；跨来源永不冲突（即使显示名相同）。Clash proxies 无
-/// 上游稳定 ID，用 [`derive_local_id`] 从内容身份元组派生——改名（同
-/// server/port、新显示名）得到同 ID，从而 diff 出 rename 而非删+增。
+/// Stable object identity within a source (RIL-002): `(source, local_id)`.
+/// local_id is unique inside one source; across sources it never conflicts
+/// (even with identical display names). Clash proxies have no upstream
+/// stable ID, so [`derive_local_id`] derives one from a content-identity
+/// tuple -- a rename (same server/port, new display name) yields the same
+/// ID and diffs as a rename rather than remove+add.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ObjectId {
-    /// 所属来源命名空间
+    /// Owning source namespace
     pub source: SourceId,
-    /// 来源内稳定本地 ID（上游 ID 或内容派生）
+    /// Stable local ID within the source (upstream ID or content-derived)
     pub local_id: String,
 }
 
 impl ObjectId {
-    /// 构造对象 ID（local_id 直接采用上游稳定 ID 的场景）
+    /// Construct an object ID (for cases where local_id directly adopts an upstream stable ID)
     pub fn new(source: SourceId, local_id: impl Into<String>) -> Self {
         Self {
             source,
@@ -125,14 +134,17 @@ impl ObjectId {
     }
 }
 
-/// 从内容身份元组派生来源内稳定 local_id（RIL-002）：SHA-256 前 16 个
-/// 十六进制字符（64 位）。无上游 ID 时的稳定映射——同内容必同 ID；
-/// 不同内容撞出同 ID 的概率在目录规模（万级）下可忽略，万一发生由
-/// [`ObjectCatalog`] 的同来源重复诊断暴露，不静默合并。
+/// Derive a stable local_id within a source from a content-identity tuple
+/// (RIL-002): the first 16 hex characters of SHA-256 (64 bits). The stable
+/// mapping when no upstream ID exists -- same content always yields the same
+/// ID; the probability of distinct contents colliding is negligible at
+/// catalog scale (tens of thousands), and should it happen the same-source
+/// duplicate diagnostics of [`ObjectCatalog`] expose it rather than silently
+/// merging.
 pub fn derive_local_id(identity: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for part in identity {
-        // '\x1f' 分隔避免相邻字段拼接歧义
+        // '\x1f' separator avoids concatenation ambiguity between adjacent fields
         hasher.update(part.as_bytes());
         hasher.update([0x1f]);
     }
@@ -140,32 +152,34 @@ pub fn derive_local_id(identity: &[&str]) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 对象类别（RIL-002）：目录内对象的粗粒度类别。
+/// Object kind (RIL-002): the coarse-grained category of a catalog object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
-    /// 代理节点
+    /// Proxy node
     Node,
-    /// 策略组
+    /// Policy group
     Group,
-    /// 规则集（rule-provider/RULE-SET 载体）
+    /// Rule set (rule-provider/RULE-SET carrier)
     RuleSet,
 }
 
-/// 来源位置（RIL-002）：定位来源文档内的对象/字段——来源 + 文档内指针
-///（JSON Pointer 风格路径，如 `proxies/3`、`proxy-groups/0/proxies/1`）。
-/// 内容摘要属于快照（[`SourceSnapshot::content_hash`]），不重复挂在每个
-/// 位置上；诊断凭 `(location, 快照)` 即可对账到具体内容版本。
+/// Source location (RIL-002): locates an object/field inside the source
+/// document -- source + in-document pointer (JSON Pointer-style path, e.g.
+/// `proxies/3`, `proxy-groups/0/proxies/1`). The content digest belongs to
+/// the snapshot ([`SourceSnapshot::content_hash`]) and is not repeated on
+/// every location; a diagnostic can reconcile to a concrete content version
+/// via `(location, snapshot)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLocation {
-    /// 所属来源
+    /// Owning source
     pub source: SourceId,
-    /// 文档内指针（JSON Pointer 风格）
+    /// In-document pointer (JSON Pointer style)
     pub pointer: String,
 }
 
 impl SourceLocation {
-    /// 构造来源位置
+    /// Construct a source location
     pub fn new(source: SourceId, pointer: impl Into<String>) -> Self {
         Self {
             source,
@@ -173,7 +187,7 @@ impl SourceLocation {
         }
     }
 
-    /// 追加路径段，返回新位置（链式定位字段用）
+    /// Append a path segment, returning a new location (for chaining into fields)
     pub fn join(&self, segment: &str) -> Self {
         Self {
             source: self.source.clone(),
@@ -182,45 +196,48 @@ impl SourceLocation {
     }
 }
 
-/// 来源快照内的一个对象条目（RIL-002）：稳定 ID + 显示名 + 类别 + 位置。
-/// 显示名仅面向用户展示；引用与 diff 一律走 ObjectId。
+/// One object entry inside a source snapshot (RIL-002): stable ID + display
+/// name + kind + location. The display name is user-facing only; references
+/// and diffs always go through ObjectId.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceObject {
-    /// 稳定身份
+    /// Stable identity
     pub id: ObjectId,
-    /// 类别
+    /// Kind
     pub kind: ObjectKind,
-    /// 显示名（可重复，非身份）
+    /// Display name (may repeat, not an identity)
     pub display_name: String,
-    /// 来源文档内位置
+    /// Position within the source document
     pub location: SourceLocation,
 }
 
-/// 一个来源的一次完整版本（RIL-002 / C09）：节点/规则集合的原子替换单元。
-/// 记录解码后、解析前内容的 SHA-256（`content_hash`）与解析器版本——
-/// 同内容+同解析器不构成新版本（不触发无意义发布）；解析器/本地策略
-/// 变化仍可产生新代际。ETag/Last-Modified 只是缓存提示，不进入快照。
+/// One full version of a source (RIL-002 / C09): the atomic replacement
+/// unit for a node/rule-set collection. Records the SHA-256 of the decoded,
+/// pre-parse content (`content_hash`) together with the parser version --
+/// same content + same parser is not a new version (no meaningless publish);
+/// parser/local-policy changes can still produce a new generation.
+/// ETag/Last-Modified are cache hints only and do not enter the snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSnapshot {
-    /// 所属来源
+    /// Owning source
     pub source: SourceId,
-    /// 解码后、解析前内容的 SHA-256（十六进制）
+    /// SHA-256 of the decoded, pre-parse content (hex)
     pub content_hash: String,
-    /// 解析器版本（来源版本参与方之一）
+    /// Parser version (one participant in source versioning)
     pub parser_version: u32,
-    /// 获取时间（Unix 毫秒）
+    /// Fetch time (Unix milliseconds)
     pub fetched_at_unix_ms: u64,
-    /// 本版本全部对象（原子替换：不在此列即已删除）
+    /// All objects of this version (atomic replacement: anything absent here is deleted)
     pub objects: Vec<SourceObject>,
 }
 
 impl SourceSnapshot {
-    /// 按来源内 local_id 查找对象
+    /// Find an object by its within-source local_id
     pub fn find(&self, local_id: &str) -> Option<&SourceObject> {
         self.objects.iter().find(|obj| obj.id.local_id == local_id)
     }
 
-    /// 按显示名查找对象（可能多个——显示名非唯一身份）
+    /// Find objects by display name (possibly several -- display names are not unique identities)
     pub fn by_display_name(&self, name: &str) -> Vec<&SourceObject> {
         self.objects
             .iter()
@@ -228,7 +245,7 @@ impl SourceSnapshot {
             .collect()
     }
 
-    /// 内容摘要（SHA-256 十六进制，64 字符）
+    /// Content digest (SHA-256 hex, 64 characters)
     pub fn hash_content(content: &[u8]) -> String {
         let mut hasher = Sha256::new();
         hasher.update(content);
@@ -236,17 +253,22 @@ impl SourceSnapshot {
         digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// 是否为同一来源版本（同内容 + 同解析器）：true = 重获取无新意，
-    /// 不触发无意义发布（验收辅助口径；发布策略由 RIL-008 接入）
+    /// Whether this is the same source version (same content + same parser):
+    /// true = refetching brings nothing new and must not trigger a
+    /// meaningless publish (acceptance helper; publish policy is wired in by
+    /// RIL-008)
     pub fn is_same_version_as(&self, other: &Self) -> bool {
         self.source == other.source
             && self.content_hash == other.content_hash
             && self.parser_version == other.parser_version
     }
 
-    /// 与同来源下一版快照 diff，显式给出删除/改名/新增（RIL-002 验收：
-    /// 删除与改名语义明确）。改名 = 同 ObjectId、显示名变化；同显示名、
-    /// 不同 ObjectId 是两个对象（增+删），不算改名——不靠名字猜身份。
+    /// Diff against the next snapshot of the same source, giving
+    /// removed/renamed/added explicitly (RIL-002 acceptance: deletion and
+    /// rename semantics are unambiguous). Rename = same ObjectId, changed
+    /// display name; same display name with a different ObjectId is two
+    /// objects (add + remove), not a rename -- identity is never guessed
+    /// from names.
     pub fn diff(&self, next: &Self) -> Result<SnapshotDiff, SourceContractError> {
         if self.source != next.source {
             return Err(SourceContractError::SourceMismatch {
@@ -289,58 +311,61 @@ impl SourceSnapshot {
     }
 }
 
-/// 改名条目：同稳定 ID，显示名从旧到新。
+/// Rename entry: same stable ID, display name moved from old to new.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectRenamed {
-    /// 稳定身份（不变）
+    /// Stable identity (unchanged)
     pub id: ObjectId,
-    /// 旧显示名
+    /// Old display name
     pub old_name: String,
-    /// 新显示名
+    /// New display name
     pub new_name: String,
 }
 
-/// 快照 diff 结果（RIL-002）：删除/改名/新增全部显式列出。
+/// Snapshot diff result (RIL-002): removed/renamed/added all listed explicitly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotDiff {
-    /// 新增对象的稳定 ID
+    /// Stable IDs of added objects
     pub added: Vec<ObjectId>,
-    /// 删除对象的稳定 ID（含用户选择恢复策略的输入，RIL-011 接入）
+    /// Stable IDs of removed objects (also input to user-chosen recovery policy, wired by RIL-011)
     pub removed: Vec<ObjectId>,
-    /// 改名条目（同 ID、新显示名）
+    /// Rename entries (same ID, new display name)
     pub renamed: Vec<ObjectRenamed>,
-    /// 未变化对象数
+    /// Number of unchanged objects
     pub unchanged: usize,
 }
 
-/// 跨来源对象目录（RIL-002 / C10）：以 ObjectId 为主键聚合多来源快照。
-/// 同名跨来源对象共存（键不同）；同来源内 local_id 重复——同一来源里
-/// 两条内容相同身份的对象——按错误显式暴露，不静默合并。
+/// Cross-source object catalog (RIL-002 / C10): aggregates multi-source
+/// snapshots keyed by ObjectId. Same-named cross-source objects coexist
+/// (different keys); a duplicate local_id within one source -- two objects
+/// with identical content identity in the same source -- is surfaced as an
+/// explicit error, never silently merged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObjectCatalog {
     objects: BTreeMap<ObjectId, SourceObject>,
 }
 
 impl ObjectCatalog {
-    /// 空目录
+    /// Empty catalog
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 并入一个快照的全部对象
+    /// Merge in all objects of one snapshot
     pub fn merge_snapshot(&mut self, snapshot: &SourceSnapshot) -> Result<(), SourceContractError> {
         for object in &snapshot.objects {
             if let Some(existing) = self.objects.get(&object.id) {
-                // 键 = (source, local_id)：能走到这里必然同来源同 ID
+                // Key = (source, local_id): reaching here means the same
+                // source and the same ID
                 return Err(SourceContractError::InvalidSourceId {
                     raw: format!(
-                        "对象 {}({:?}) 与既有 {}({:?}) 同来源同 local_id",
+                        "object {}({:?}) and existing {}({:?}) share a source and local_id",
                         object.display_name,
                         object.id.local_id,
                         existing.display_name,
                         existing.id.local_id
                     ),
-                    reason: "来源内稳定 ID 重复，须先诊断去重",
+                    reason: "duplicate stable ID within a source; diagnose and deduplicate first",
                 });
             }
             self.objects.insert(object.id.clone(), object.clone());
@@ -348,12 +373,13 @@ impl ObjectCatalog {
         Ok(())
     }
 
-    /// 按稳定 ID 查找
+    /// Find by stable ID
     pub fn get(&self, id: &ObjectId) -> Option<&SourceObject> {
         self.objects.get(id)
     }
 
-    /// 按显示名查找（跨来源同名全部返回——证明同名不冲突、可区分）
+    /// Find by display name (all cross-source same names are returned --
+    /// proving same names do not conflict and are distinguishable)
     pub fn by_display_name(&self, name: &str) -> Vec<&SourceObject> {
         self.objects
             .values()
@@ -361,36 +387,39 @@ impl ObjectCatalog {
             .collect()
     }
 
-    /// 目录规模
+    /// Catalog size
     pub fn len(&self) -> usize {
         self.objects.len()
     }
 
-    /// 目录是否为空
+    /// Whether the catalog is empty
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
 }
 
-/// 兼容性诊断（RIL-002 / C13）：输入对象 → 精确的支持/不支持/有损报告。
-/// 码（`compat.unsupported` / `compat.lossy`）与定位（对象 ID + 来源位置
-/// + 可选字段）是机器口径，恒定；`detail` 文案可演进，不作匹配依据。
+/// Compatibility diagnostic (RIL-002 / C13): input object -> precise
+/// supported/unsupported/lossy report. The code
+/// (`compat.unsupported` / `compat.lossy`) and location (object ID +
+/// source location + optional field) are the machine contract and are
+/// fixed; the `detail` wording may evolve and is not a match basis.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatibilityDiagnostic {
-    /// 稳定原因码
+    /// Stable reason code
     pub code: &'static str,
-    /// 涉及对象的稳定 ID（可缺——来源级问题无具体对象）
+    /// Stable ID of the involved object (absent when there is no specific object, e.g. source-level issues)
     pub object: Option<ObjectId>,
-    /// 来源位置（定位对象在来源文档中的位置）
+    /// Source location (locates the object within the source document)
     pub location: SourceLocation,
-    /// 字段路径（定位对象内具体字段；可缺）
+    /// Field path (locates the specific field inside the object; optional)
     pub field: Option<String>,
-    /// 人读细节（不作匹配依据）
+    /// Human-readable detail (not a match basis)
     pub detail: String,
 }
 
 impl CompatibilityDiagnostic {
-    /// 不支持诊断：该输入对象的语义无法保真，整体不采纳
+    /// Unsupported diagnostic: the input object's semantics cannot be
+    /// faithfully preserved, so it is not adopted as a whole
     pub fn unsupported(
         object: Option<ObjectId>,
         location: SourceLocation,
@@ -405,7 +434,8 @@ impl CompatibilityDiagnostic {
         }
     }
 
-    /// 有损诊断：语义降级（可用但与输入不等价），可随宽松模式放行
+    /// Lossy diagnostic: degraded semantics (usable but not equivalent to
+    /// the input), may be admitted in lenient mode
     pub fn lossy(
         object: Option<ObjectId>,
         location: SourceLocation,
@@ -444,8 +474,11 @@ mod tests {
         let a = derive_local_id(&["vmess", "example.com", "443"]);
         let b = derive_local_id(&["vmess", "example.com", "443"]);
         let c = derive_local_id(&["vmess", "example.com", "8443"]);
-        assert_eq!(a, b, "同内容身份必同 ID");
-        assert_ne!(a, c, "不同内容身份不同 ID");
+        assert_eq!(a, b, "same content identity must yield the same ID");
+        assert_ne!(
+            a, c,
+            "different content identities must yield different IDs"
+        );
         assert_eq!(a.len(), 16);
     }
 
@@ -477,8 +510,14 @@ mod tests {
         };
         let mut s2 = s1.clone();
         s2.fetched_at_unix_ms = 999;
-        assert!(s1.is_same_version_as(&s2), "同内容同解析器=同版本");
+        assert!(
+            s1.is_same_version_as(&s2),
+            "same content and parser means same version"
+        );
         s2.parser_version = 4;
-        assert!(!s1.is_same_version_as(&s2), "解析器变化产生新版本");
+        assert!(
+            !s1.is_same_version_as(&s2),
+            "a parser change produces a new version"
+        );
     }
 }

@@ -1,12 +1,16 @@
-//! TUN 统计快照（平台无关面）。
+//! TUN statistics snapshot (platform-independent face).
 //!
-//! 从 tun_ingress.rs 独立出来：控制面指标族 `rillane_tun_*` 恒渲染口径
-//! （tun-dataplane.md §2.8——未装配 TUN 时全零，端点不因开关消失）要求
-//! 非 Linux 编译单元（windows-gnu 打包面，platform-packaging.md）也能
-//! 引用同形状类型渲染零值面。TunIngress 主体仍在 tun_ingress（Linux 门控）。
+//! Split out of tun_ingress.rs: the control-plane metric family
+//! `rillane_tun_*` is always-rendered (tun-dataplane.md §2.8 — all zeros when
+//! TUN is not assembled; endpoints never disappear due to the toggle), which
+//! requires non-Linux compilation units (windows-gnu packaging face,
+//! platform-packaging.md) to reference the same-shaped types to render a
+//! zero-value face. The TunIngress main body remains in tun_ingress
+//! (Linux-gated).
 
-/// TunIngress 统计（方向语义：received = tun 上行读入；sent = tun 下行写回——
-/// 与「代理出站发送」无关，后者归 UDP 序列自身的指标）
+/// TunIngress statistics (direction semantics: received = read up from tun;
+/// sent = written back down through tun — unrelated to "proxy outbound
+/// sending", which belongs to the UDP sequence's own metrics)
 #[derive(Debug, Clone, Default)]
 pub struct TunIngressStats {
     pub packets_received: u64,

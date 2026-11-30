@@ -1,4 +1,4 @@
-//! 热更新和订阅管理模块
+//! Hot reload and subscription management module
 
 use std::{
     path::PathBuf,
@@ -15,46 +15,47 @@ use rillane_config::RillaneConfig;
 use rillane_routing::RoutingEngine;
 use rillane_subscription::{Subscription, SubscriptionConverter, SubscriptionManager};
 
-/// 热更新管理器
+/// Hot reload manager
 pub struct HotReloadManager {
-    /// 配置文件路径
+    /// Config file path
     config_path: PathBuf,
-    /// 当前配置
+    /// Current config
     current_config: Arc<RwLock<RillaneConfig>>,
-    /// 配置变更串行化锁：`merge_subscription_config` 的 read-modify-write 与
-    /// `load_config_file`（apply_config）若并发交错会丢失更新（lost-update）。
-    /// 两路径均先取本锁再读写 current_config + 磁盘，保证原子性。
+    /// Config-change serialization lock: if `merge_subscription_config`'s
+    /// read-modify-write interleaves concurrently with `load_config_file`
+    /// (apply_config), updates are lost (lost-update). Both paths take this
+    /// lock before touching current_config + disk, ensuring atomicity.
     config_mutex: tokio::sync::Mutex<()>,
-    /// 路由引擎
+    /// Routing engine
     router: Arc<RoutingEngine>,
-    /// 订阅管理器
+    /// Subscription manager
     subscription_manager: Arc<SubscriptionManager>,
-    /// 订阅转换器
+    /// Subscription converter
     subscription_converter: SubscriptionConverter,
-    /// 热更新配置
+    /// Hot reload config
     config: HotReloadConfig,
-    /// 运行状态
+    /// Running state
     running: Arc<RwLock<bool>>,
-    /// 更新事件发送器
+    /// Reload event sender
     reload_tx: mpsc::UnboundedSender<ReloadEvent>,
-    /// 更新事件接收器
+    /// Reload event receiver
     reload_rx: Arc<RwLock<Option<mpsc::UnboundedReceiver<ReloadEvent>>>>,
 }
 
-/// 热更新配置
+/// Hot reload config
 #[derive(Debug, Clone)]
 pub struct HotReloadConfig {
-    /// 是否启用配置文件监控
+    /// Whether to watch the config file
     pub watch_config_file: bool,
-    /// 是否启用订阅自动刷新
+    /// Whether to enable automatic subscription refresh
     pub enable_auto_refresh: bool,
-    /// 订阅刷新间隔（分钟）
+    /// Subscription refresh interval (minutes)
     pub subscription_refresh_interval: Duration,
-    /// 配置重载间隔（秒）- 防止频繁重载
+    /// Minimum reload interval (seconds) — prevents frequent reloads
     pub min_reload_interval: Duration,
-    /// 最大重载错误次数
+    /// Maximum number of reload errors
     pub max_reload_errors: u32,
-    /// 重载错误计数重置间隔（分钟）
+    /// Reload error count reset interval (minutes)
     pub reload_error_reset_interval: Duration,
 }
 
@@ -63,24 +64,24 @@ impl Default for HotReloadConfig {
         Self {
             watch_config_file: true,
             enable_auto_refresh: true,
-            subscription_refresh_interval: Duration::from_secs(3600), // 1小时
+            subscription_refresh_interval: Duration::from_secs(3600), // 1 hour
             min_reload_interval: Duration::from_secs(5),
             max_reload_errors: 5,
-            reload_error_reset_interval: Duration::from_secs(300), // 5分钟
+            reload_error_reset_interval: Duration::from_secs(300), // 5 minutes
         }
     }
 }
 
-/// 重载事件
+/// Reload event
 #[derive(Debug, Clone)]
 pub enum ReloadEvent {
-    /// 配置文件重载
+    /// Config file reloaded
     ConfigReloaded {
         path: PathBuf,
         success: bool,
         error: Option<String>,
     },
-    /// 订阅更新
+    /// Subscription updated
     SubscriptionUpdated {
         name: String,
         success: bool,
@@ -88,40 +89,40 @@ pub enum ReloadEvent {
         nodes_added: usize,
         nodes_removed: usize,
     },
-    /// 路由重载
+    /// Routing reloaded
     RoutingReloaded {
         success: bool,
         error: Option<String>,
     },
-    /// 错误事件
+    /// Error event
     Error { error: String },
 }
 
-/// 重载统计信息
+/// Reload statistics
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ReloadStats {
-    /// 配置重载次数
+    /// Number of config reloads
     pub config_reloads: u64,
-    /// 配置重载成功次数
+    /// Number of successful config reloads
     pub config_reload_successes: u64,
-    /// 订阅更新次数
+    /// Number of subscription updates
     pub subscription_updates: u64,
-    /// 订阅更新成功次数
+    /// Number of successful subscription updates
     pub subscription_update_successes: u64,
-    /// 路由重载次数
+    /// Number of routing reloads
     pub routing_reloads: u64,
-    /// 路由重载成功次数
+    /// Number of successful routing reloads
     pub routing_reload_successes: u64,
-    /// 最后重载时间
+    /// Last reload time
     pub last_reload_time: Option<chrono::DateTime<chrono::Utc>>,
-    /// 错误次数
+    /// Error count
     pub error_count: u64,
-    /// 连续错误次数
+    /// Consecutive error count
     pub consecutive_errors: u32,
 }
 
 impl HotReloadManager {
-    /// 创建新的热更新管理器
+    /// Create a new hot reload manager
     pub fn new(
         config_path: PathBuf,
         initial_config: RillaneConfig,
@@ -129,10 +130,10 @@ impl HotReloadManager {
     ) -> Result<Self> {
         let (reload_tx, reload_rx) = mpsc::unbounded_channel();
 
-        // 创建订阅管理器
+        // Create the subscription manager
         let subscription_manager = Arc::new(SubscriptionManager::new());
 
-        // 创建订阅转换器
+        // Create the subscription converter
         let subscription_converter = SubscriptionConverter::new();
 
         Ok(Self {
@@ -149,20 +150,20 @@ impl HotReloadManager {
         })
     }
 
-    /// 设置热更新配置
+    /// Set the hot reload config
     pub fn with_config(mut self, config: HotReloadConfig) -> Self {
         self.config = config;
         self
     }
 
-    /// 启动热更新管理器
+    /// Start the hot reload manager
     pub async fn start(self: Arc<Self>) -> Vec<JoinHandle<()>> {
         let mut handles = Vec::new();
 
-        // 设置运行状态
+        // Set running state
         *self.running.write().expect("running lock poisoned") = true;
 
-        // 启动配置文件监控
+        // Start config file watching
         if self.config.watch_config_file {
             let manager = self.clone();
             handles.push(tokio::spawn(async move {
@@ -170,7 +171,7 @@ impl HotReloadManager {
             }));
         }
 
-        // 启动订阅自动刷新
+        // Start subscription auto-refresh
         if self.config.enable_auto_refresh {
             let manager = self.clone();
             handles.push(tokio::spawn(async move {
@@ -178,7 +179,7 @@ impl HotReloadManager {
             }));
         }
 
-        // 启动事件处理
+        // Start event handling
         let manager = self.clone();
         handles.push(tokio::spawn(async move {
             manager.handle_reload_events().await;
@@ -187,31 +188,31 @@ impl HotReloadManager {
         info!(
             target: "rillane::runtime::hot_reload",
             config = ?self.config,
-            "热更新管理器已启动"
+            "hot reload manager started"
         );
 
         handles
     }
 
-    /// 停止热更新管理器
+    /// Stop the hot reload manager
     pub async fn stop(&self) -> Result<()> {
         info!(
             target: "rillane::runtime::hot_reload",
-            "停止热更新管理器"
+            "stopping hot reload manager"
         );
 
         *self.running.write().expect("running lock poisoned") = false;
 
-        // 清理资源
+        // Clean up resources
         Ok(())
     }
 
-    /// 检查是否运行中
+    /// Check whether the manager is running
     pub fn is_running(&self) -> bool {
         *self.running.read().expect("running lock poisoned")
     }
 
-    /// 获取当前配置
+    /// Get the current config
     pub fn get_current_config(&self) -> RillaneConfig {
         self.current_config
             .read()
@@ -219,88 +220,88 @@ impl HotReloadManager {
             .clone()
     }
 
-    /// 手动重载配置
+    /// Manually reload the config
     pub async fn reload_config(&self) -> Result<()> {
         info!(
             target: "rillane::runtime::hot_reload",
             path = %self.config_path.display(),
-            "手动重载配置"
+            "manually reloading config"
         );
 
         self.load_config_file().await
     }
 
-    /// 添加订阅
+    /// Add a subscription
     pub async fn add_subscription(&self, subscription: Subscription) -> Result<()> {
         info!(
             target: "rillane::runtime::hot_reload",
             name = %subscription.name,
-            "添加订阅"
+            "adding subscription"
         );
 
         self.subscription_manager.add_subscription(subscription)?;
 
-        // 如果启用自动刷新，立即刷新新添加的订阅
+        // If auto-refresh is enabled, refresh the newly added subscription immediately
         if self.config.enable_auto_refresh {
-            // 这里应该触发单个订阅的刷新
+            // A single-subscription refresh should be triggered here
         }
 
         Ok(())
     }
 
-    /// 移除订阅
+    /// Remove a subscription
     pub async fn remove_subscription(&self, name: &str) -> Result<()> {
         info!(
             target: "rillane::runtime::hot_reload",
             name = %name,
-            "移除订阅"
+            "removing subscription"
         );
 
         self.subscription_manager.remove_subscription(name)?;
         Ok(())
     }
 
-    /// 刷新所有订阅
+    /// Refresh all subscriptions
     pub async fn refresh_all_subscriptions(&self) -> Vec<(String, Result<String>)> {
         info!(
             target: "rillane::runtime::hot_reload",
-            "刷新所有订阅"
+            "refreshing all subscriptions"
         );
 
         let results = self.subscription_manager.refresh_all_subscriptions().await;
 
-        // 处理结果并更新配置
+        // Process results and update the config
         self.process_subscription_results(&results).await;
 
         results
     }
 
-    /// 获取订阅列表
+    /// Get the subscription list
     pub fn list_subscriptions(&self) -> Vec<Subscription> {
         self.subscription_manager.list_subscriptions()
     }
 
-    /// 获取重载统计信息
+    /// Get reload statistics
     pub fn get_reload_stats(&self) -> ReloadStats {
-        // 这里应该维护一个统计状态，现在返回默认值
+        // A stats state should be maintained here; currently returns defaults
         ReloadStats::default()
     }
 
-    /// 监控配置文件
+    /// Watch the config file
     async fn watch_config_file(&self) {
         let config_path = self.config_path.clone();
         let running = self.running.clone();
         let min_interval = self.config.min_reload_interval;
         let reload_tx = self.reload_tx.clone();
 
-        // 简化的文件监控实现（实际应用中应该使用 notify crate）
+        // Simplified file-watching implementation (a real application should use the notify crate)
         let mut last_reload = Instant::now();
         let mut last_mtime = None;
 
         while *running.read().expect("running lock poisoned") {
             tokio::time::sleep(Duration::from_secs(5)).await;
 
-            // 检查文件修改时间
+            // Check file modification time
             if let Ok(metadata) = fs::metadata(&config_path).await {
                 if let Ok(modified) = metadata.modified() {
                     let modified_ts = modified
@@ -312,12 +313,12 @@ impl HotReloadManager {
                         info!(
                             target: "rillane::runtime::hot_reload",
                             path = %config_path.display(),
-                            "检测到配置文件变化，准备重载"
+                            "config file change detected, preparing to reload"
                         );
 
                         if let Err(e) = self.load_config_file().await {
                             let _ = reload_tx.send(ReloadEvent::Error {
-                                error: format!("配置重载失败: {}", e),
+                                error: format!("config reload failed: {}", e),
                             });
                         }
 
@@ -329,7 +330,7 @@ impl HotReloadManager {
         }
     }
 
-    /// 运行订阅刷新循环
+    /// Run the subscription refresh loop
     async fn run_subscription_refresh(&self) {
         let running = self.running.clone();
         let refresh_interval = self.config.subscription_refresh_interval;
@@ -343,7 +344,7 @@ impl HotReloadManager {
 
             info!(
                 target: "rillane::runtime::hot_reload",
-                "定时刷新订阅"
+                "periodically refreshing subscriptions"
             );
 
             let results = self.subscription_manager.refresh_all_subscriptions().await;
@@ -351,7 +352,7 @@ impl HotReloadManager {
         }
     }
 
-    /// 处理重载事件
+    /// Handle reload events
     async fn handle_reload_events(&self) {
         let taken = {
             let mut rx_guard = self.reload_rx.write().expect("reload_rx lock poisoned");
@@ -359,12 +360,13 @@ impl HotReloadManager {
         };
         let mut reload_rx = match taken {
             Some(rx) => rx,
-            // 二次 start() 或外部 take_reload_rx 已取走——该任务无事可做，
-            // 静默返回（原 expect 在双启动时 panic；事件处理单属首启动）。
+            // A second start() or an external take_reload_rx already took it —
+            // this task has nothing to do, so return silently (the old expect
+            // panicked on double start; event handling belongs to first start).
             None => {
                 warn!(
                     target: "rillane::runtime::hot_reload",
-                    "reload_rx 已被取走，跳过事件处理任务"
+                    "reload_rx already taken, skipping event handling task"
                 );
                 return;
             }
@@ -380,7 +382,7 @@ impl HotReloadManager {
                 None => {
                     info!(
                         target: "rillane::runtime::hot_reload",
-                        "重载事件通道已关闭"
+                        "reload event channel closed"
                     );
                     break;
                 }
@@ -388,7 +390,7 @@ impl HotReloadManager {
         }
     }
 
-    /// 处理单个重载事件
+    /// Handle a single reload event
     async fn handle_reload_event(&self, event: ReloadEvent) {
         match event {
             ReloadEvent::ConfigReloaded {
@@ -400,14 +402,14 @@ impl HotReloadManager {
                     info!(
                         target: "rillane::runtime::hot_reload",
                         path = %path.display(),
-                        "配置重载成功"
+                        "config reload succeeded"
                     );
                 } else {
                     error!(
                         target: "rillane::runtime::hot_reload",
                         path = %path.display(),
                         error = %error.as_deref().unwrap_or("unknown"),
-                        "配置重载失败"
+                        "config reload failed"
                     );
                 }
             }
@@ -424,14 +426,14 @@ impl HotReloadManager {
                         name = %name,
                         added = nodes_added,
                         removed = nodes_removed,
-                        "订阅更新成功"
+                        "subscription update succeeded"
                     );
                 } else {
                     error!(
                         target: "rillane::runtime::hot_reload",
                         name = %name,
                         error = %error.as_deref().unwrap_or("unknown"),
-                        "订阅更新失败"
+                        "subscription update failed"
                     );
                 }
             }
@@ -439,13 +441,13 @@ impl HotReloadManager {
                 if success {
                     info!(
                         target: "rillane::runtime::hot_reload",
-                        "路由重载成功"
+                        "routing reload succeeded"
                     );
                 } else {
                     error!(
                         target: "rillane::runtime::hot_reload",
                         error = %error.as_deref().unwrap_or("unknown"),
-                        "路由重载失败"
+                        "routing reload failed"
                     );
                 }
             }
@@ -453,30 +455,33 @@ impl HotReloadManager {
                 error!(
                     target: "rillane::runtime::hot_reload",
                     error = %error,
-                    "热更新错误"
+                    "hot reload error"
                 );
             }
         }
     }
 
-    /// 加载配置文件
+    /// Load the config file
     async fn load_config_file(&self) -> Result<()> {
-        // 与 merge_subscription_config 串行化，防 read-modify-write 交错丢失更新。
+        // Serialize with merge_subscription_config to prevent lost updates from
+        // interleaved read-modify-write.
         let _guard = self.config_mutex.lock().await;
         let config_content = fs::read_to_string(&self.config_path)
             .await
-            .with_context(|| format!("无法读取配置文件: {}", self.config_path.display()))?;
+            .with_context(|| {
+                format!("failed to read config file: {}", self.config_path.display())
+            })?;
 
         let new_config = RillaneConfig::from_str(&config_content, None)
-            .with_context(|| "解析配置文件失败".to_string())?;
+            .with_context(|| "failed to parse config file".to_string())?;
 
-        // 验证配置
+        // Validate the config
         self.validate_config(&new_config)?;
 
-        // 更新路由引擎
+        // Update the routing engine
         self.router.reload(new_config.routing.clone());
 
-        // 更新当前配置
+        // Update the current config
         *self.current_config.write().expect("config lock poisoned") = new_config;
 
         let _ = self.reload_tx.send(ReloadEvent::ConfigReloaded {
@@ -488,24 +493,24 @@ impl HotReloadManager {
         Ok(())
     }
 
-    /// 验证配置
+    /// Validate the config
     fn validate_config(&self, config: &RillaneConfig) -> Result<()> {
-        // 基本验证
+        // Basic validation
         if config.ingress.is_empty() {
             warn!(
                 target: "rillane::runtime::hot_reload",
-                "配置中未定义入口"
+                "no ingress defined in config"
             );
         }
 
         if config.egress.is_empty() {
             warn!(
                 target: "rillane::runtime::hot_reload",
-                "配置中未定义出口"
+                "no egress defined in config"
             );
         }
 
-        // 验证默认节点存在
+        // Verify the default node exists
         let default_node_exists = config
             .egress
             .iter()
@@ -515,19 +520,19 @@ impl HotReloadManager {
             warn!(
                 target: "rillane::runtime::hot_reload",
                 default_node = %config.routing.default_node,
-                "默认节点未在出口列表中找到"
+                "default node not found in egress list"
             );
         }
 
         Ok(())
     }
 
-    /// 处理订阅结果
+    /// Process subscription results
     async fn process_subscription_results(&self, results: &[(String, Result<String>)]) {
         for (name, result) in results {
             match result {
                 Ok(content) => {
-                    // 尝试解析订阅内容
+                    // Try to parse the subscription content
                     let subscription = self.subscription_manager.get_subscription(name);
                     if let Some(sub) = subscription {
                         let conversion_result = self
@@ -537,12 +542,15 @@ impl HotReloadManager {
 
                         match conversion_result {
                             Ok(converted) => {
-                                // 合并到当前配置
+                                // Merge into the current config
                                 if let Err(e) =
                                     self.merge_subscription_config(&converted.config).await
                                 {
                                     let _ = self.reload_tx.send(ReloadEvent::Error {
-                                        error: format!("合并订阅配置失败: {}", e),
+                                        error: format!(
+                                            "failed to merge subscription config: {}",
+                                            e
+                                        ),
                                     });
                                 } else {
                                     let _ = self.reload_tx.send(ReloadEvent::SubscriptionUpdated {
@@ -550,7 +558,7 @@ impl HotReloadManager {
                                         success: true,
                                         error: None,
                                         nodes_added: converted.config.egress.len(),
-                                        nodes_removed: 0, // 需要计算
+                                        nodes_removed: 0, // needs computing
                                     });
                                 }
                             }
@@ -558,7 +566,7 @@ impl HotReloadManager {
                                 let _ = self.reload_tx.send(ReloadEvent::SubscriptionUpdated {
                                     name: name.clone(),
                                     success: false,
-                                    error: Some(format!("转换订阅失败: {}", e)),
+                                    error: Some(format!("failed to convert subscription: {}", e)),
                                     nodes_added: 0,
                                     nodes_removed: 0,
                                 });
@@ -570,7 +578,7 @@ impl HotReloadManager {
                     let _ = self.reload_tx.send(ReloadEvent::SubscriptionUpdated {
                         name: name.clone(),
                         success: false,
-                        error: Some(format!("获取订阅失败: {}", e)),
+                        error: Some(format!("failed to fetch subscription: {}", e)),
                         nodes_added: 0,
                         nodes_removed: 0,
                     });
@@ -579,11 +587,14 @@ impl HotReloadManager {
         }
     }
 
-    /// 合并订阅配置到当前配置
+    /// Merge subscription config into the current config
     async fn merge_subscription_config(&self, subscription_config: &RillaneConfig) -> Result<()> {
-        // 串行化配置变更：读-改-写全程持锁，防与 load_config_file（apply_config）
-        // 并发交错丢更新。此前仅语句级持 current_config 写锁克隆、末段重取写锁
-        // 写回，中途 fs::write await 让锁，并发 apply_config 会丢失其更新。
+        // Serialize config changes: hold the lock for the entire read-modify-write
+        // to avoid lost updates from interleaving with load_config_file
+        // (apply_config). Previously the current_config write lock was only held
+        // per-statement for the clone and re-acquired at the end for writeback;
+        // the fs::write await in between yielded the lock, so a concurrent
+        // apply_config could lose its update.
         let _guard = self.config_mutex.lock().await;
         let mut current_config = self
             .current_config
@@ -591,14 +602,14 @@ impl HotReloadManager {
             .expect("config lock poisoned")
             .clone();
 
-        // 合并出口节点
+        // Merge egress nodes
         for egress in &subscription_config.egress {
             if !current_config.egress.iter().any(|e| e.name == egress.name) {
                 current_config.egress.push(egress.clone());
             }
         }
 
-        // 合并路由组
+        // Merge routing groups
         for group in &subscription_config.routing.groups {
             if !current_config
                 .routing
@@ -610,8 +621,10 @@ impl HotReloadManager {
             }
         }
 
-        // 合并路由规则（与 egress 同语义按名去重：订阅刷新重复合并同一
-        // 订阅时不得累积重复规则；未去重 + 未写回叠加会无界增长）
+        // Merge routing rules (same name-based dedup semantics as egress: when a
+        // subscription refresh re-merges the same subscription, duplicate rules
+        // must not accumulate; without dedup and writeback, the superposition
+        // grows unboundedly)
         for rule in &subscription_config.routing.rules {
             if !current_config
                 .routing
@@ -623,31 +636,41 @@ impl HotReloadManager {
             }
         }
 
-        // 更新路由引擎
+        // Update the routing engine
         self.router.reload(current_config.routing.clone());
 
-        // 保存更新后的配置
-        let config_content = serde_yaml::to_string(&current_config).context("序列化配置失败")?;
+        // Save the updated config
+        let config_content =
+            serde_yaml::to_string(&current_config).context("failed to serialize config")?;
 
         fs::write(&self.config_path, config_content)
             .await
-            .with_context(|| format!("无法写入配置文件: {}", self.config_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "failed to write config file: {}",
+                    self.config_path.display()
+                )
+            })?;
 
-        // 写回内存当前配置：此前遗漏，router/磁盘已用合并结果而 current_config
-        // 仍旧。后续 merge 基于陈旧副本——egress 去重判不中、routing.rules 又
-        // 无条件追加，每次订阅刷新都会重复累积节点与规则，配置无界增长。
+        // Write back into the in-memory current config: this was previously
+        // missing — router/disk already used the merged result while
+        // current_config stayed stale. Subsequent merges would base off the
+        // stale copy: egress dedup would fail to match and routing.rules would
+        // be appended unconditionally, so every subscription refresh
+        // repeatedly accumulated nodes and rules, growing the config without
+        // bound.
         *self.current_config.write().expect("config lock poisoned") = current_config;
 
         Ok(())
     }
 
-    /// 获取重载事件接收器
+    /// Take the reload event receiver
     pub fn take_reload_rx(&self) -> Option<mpsc::UnboundedReceiver<ReloadEvent>> {
         let mut rx_guard = self.reload_rx.write().expect("reload_rx lock poisoned");
         rx_guard.take()
     }
 
-    /// 克隆重载事件发送器
+    /// Clone the reload event sender
     pub fn clone_reload_tx(&self) -> mpsc::UnboundedSender<ReloadEvent> {
         self.reload_tx.clone()
     }
@@ -655,8 +678,9 @@ impl HotReloadManager {
 
 impl Default for HotReloadManager {
     fn default() -> Self {
-        // 这里提供一个简单的默认实现，实际使用中需要提供必需的参数
-        panic!("HotReloadManager::default() 不可用，请使用 new() 方法")
+        // A simple default implementation is provided here; in real use the
+        // required parameters must be supplied.
+        panic!("HotReloadManager::default() is unavailable; use the new() method")
     }
 }
 
@@ -728,10 +752,13 @@ routing:
         dir.join("rillane.yaml")
     }
 
-    /// merge_subscription_config 写回与规则去重回归：此前不写回 current_config
-    /// （router/磁盘已合并而内存仍旧），陈旧副本叠加 rules 无条件追加，每次
-    /// 订阅刷新重复累积节点与规则，配置无界增长。连续两次合并同一订阅后
-    /// 应各恰一份。
+    /// Regression for merge_subscription_config writeback and rule dedup:
+    /// previously current_config was not written back (router/disk were
+    /// merged but memory stayed stale), so the stale copy appended rules
+    /// unconditionally, accumulating duplicate nodes and rules on every
+    /// subscription refresh and growing the config without bound. Two
+    /// consecutive merges of the same subscription must leave exactly one
+    /// of each.
     #[tokio::test]
     async fn merge_subscription_config_is_idempotent() {
         let path = temp_config_path("writeback");
@@ -758,10 +785,16 @@ routing:
             .iter()
             .filter(|r| r.name == "sub-rule-1")
             .count();
-        assert_eq!(sub_egress, 1, "订阅出口节点不应重复累积");
-        assert_eq!(sub_rules, 1, "订阅路由规则不应重复累积");
+        assert_eq!(
+            sub_egress, 1,
+            "subscription egress nodes must not accumulate duplicates"
+        );
+        assert_eq!(
+            sub_rules, 1,
+            "subscription routing rules must not accumulate duplicates"
+        );
 
-        // 磁盘文件应与内存一致（同样不重复）
+        // The on-disk file should match memory (also without duplicates)
         let on_disk = RillaneConfig::load_from_path(&path).unwrap();
         assert_eq!(
             on_disk
@@ -770,7 +803,7 @@ routing:
                 .filter(|e| e.name == "sub-node-1")
                 .count(),
             1,
-            "磁盘出口节点不应重复累积"
+            "on-disk egress nodes must not accumulate duplicates"
         );
         assert_eq!(
             on_disk
@@ -780,23 +813,25 @@ routing:
                 .filter(|r| r.name == "sub-rule-1")
                 .count(),
             1,
-            "磁盘路由规则不应重复累积"
+            "on-disk routing rules must not accumulate duplicates"
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// 并发 load_config_file 与 merge_subscription_config 不丢更新回归：
-    /// merge 是读-改-写，与 apply_config（load_config_file）并发交错时，
-    /// merge 末段写回会覆盖 apply 的新配置（lost-update）。config_mutex
-    /// 必须序列化两路径，最终磁盘/内存都同时保留新 base 与订阅合并。
+    /// Regression: concurrent load_config_file and merge_subscription_config
+    /// must not lose updates. merge is read-modify-write; when interleaved
+    /// concurrently with apply_config (load_config_file), merge's final
+    /// writeback can overwrite apply's new config (lost-update). config_mutex
+    /// must serialize both paths so that disk/memory retain both the new base
+    /// and the subscription merge.
     #[tokio::test]
     async fn concurrent_merge_and_load_config_do_not_lose_updates() {
         let path = temp_config_path("concurrent-merge-load");
         let router = Arc::new(RoutingEngine::new(base_config().routing.clone()));
         let mgr = Arc::new(HotReloadManager::new(path.clone(), base_config(), router).unwrap());
 
-        // 先落一份合法 base，供 load_config_file 并发读。
+        // First write a valid base for load_config_file to read concurrently.
         std::fs::write(&path, serde_yaml::to_string(&base_config()).unwrap()).unwrap();
 
         let merge_mgr = Arc::clone(&mgr);
@@ -816,44 +851,47 @@ routing:
         let final_config = mgr.get_current_config();
         assert!(
             final_config.egress.iter().any(|e| e.name == "direct-main"),
-            "并发加载的 base 配置不得被 merge 覆盖丢失"
+            "the concurrently loaded base config must not be lost to merge"
         );
         assert!(
             final_config.egress.iter().any(|e| e.name == "sub-node-1"),
-            "订阅合并结果不得被并发加载覆盖丢失"
+            "the subscription merge result must not be lost to concurrent load"
         );
         let on_disk = RillaneConfig::load_from_path(&path).unwrap();
         assert!(
             on_disk.egress.iter().any(|e| e.name == "direct-main"),
-            "磁盘配置不得丢 base"
+            "on-disk config must not lose the base"
         );
         assert!(
             on_disk.egress.iter().any(|e| e.name == "sub-node-1"),
-            "磁盘配置不得丢订阅"
+            "on-disk config must not lose the subscription"
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// 配置监听间隔等字段可正常读（冒烟）
+    /// Smoke test: config watch interval and other fields can be read
     #[test]
     fn hot_reload_config_defaults_sane() {
         let cfg = HotReloadConfig::default();
         assert_eq!(cfg.subscription_refresh_interval, Duration::from_secs(3600));
     }
 
-    /// 回归：reload_rx 已被取走（首次 start 消费 / 外部 take_reload_rx）时，
-    /// 再次 handle_reload_events 不得 panic（原 `take().expect` 二次启动即崩）。
+    /// Regression: when reload_rx is already taken (consumed by the first
+    /// start or an external take_reload_rx), calling handle_reload_events
+    /// again must not panic (the old `take().expect` crashed on double start).
     #[tokio::test]
     async fn handle_reload_events_after_rx_taken_returns_quietly() {
         let path = temp_config_path("rx-taken");
         let router = Arc::new(RoutingEngine::new(base_config().routing.clone()));
         let mgr = HotReloadManager::new(path.clone(), base_config(), router).unwrap();
 
-        // 模拟首次 start 已 take（事件处理任务持 rx），或外部取走。
-        assert!(mgr.take_reload_rx().is_some(), "取走前置 receiver");
+        // Simulate the first start having taken it (event handling task holds
+        // rx), or an external caller taking it.
+        assert!(mgr.take_reload_rx().is_some(), "receiver taken beforehand");
 
-        // 二次调用不得 panic（修复后 None 分支静默 return）。
+        // A second call must not panic (after the fix, the None branch returns
+        // silently).
         let mgr = Arc::new(mgr);
         mgr.handle_reload_events().await;
 

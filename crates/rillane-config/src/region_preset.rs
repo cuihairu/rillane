@@ -1,25 +1,31 @@
-//! RIL-141 区域绕过预设与样例预览（纯面）。
+//! RIL-141 region bypass presets and sample preview (pure surface).
 //!
-//! 设计口径（ui-prototype-v1.md §4）：普通规则模式建议明确顺序——硬性
-//! 边界 → 用户明确的高优先级应用/域名规则 → 选定区域规则 → 默认动作；
-//! **导入时展示相对顺序，不能在刷新时改写用户优先级**；GeoIP/域名证据
-//! 缺失或矛盾时使用配置的兜底并显示原因；局域网/代理节点/DNS 引导等
-//! 旁路独立于区域预设。
+//! Design basis (ui-prototype-v1.md §4): the normal rule mode recommends an
+//! explicit ordering -- hard boundaries -> user's explicit high-priority
+//! application/domain rules -> selected region rules -> default action;
+//! **relative order is shown at import time and user priority must never be
+//! rewritten on refresh**; when GeoIP/domain evidence is missing or
+//! contradictory the configured fallback is used with the reason shown;
+//! LAN / proxy-node / DNS-guidance bypasses are independent of region presets.
 //!
-//! 本模块交付：
-//! - 两个 in-tree 版本化预设：[`RegionPresetKind::MainlandDirect`]（大陆
-//!   直连/其余走默认=代理方向）与 [`RegionPresetKind::MainlandProxy`]
-//!   （反向：大陆走代理、其余走默认=直连方向）；
-//! - 版本化域名/IP 规则集（in-tree 常量载荷 + 来源卡片可查；样例种子
-//!   集如实标注非全量，全量面走 geosite_db/geoip_db 数据库条件）；
-//! - [`RoutingConfig::apply_region_preset`]：模板展开（追加在用户规则
-//!   之后——先用户后区域，用户优先级不被改写；同名规则/规则集用户
-//!   显式声明优先，模板退让；重复展开幂等）；
-//! - [`region_preset_preview`]：样例预览（求值序、规则集来源卡片、
-//!   方向提示与未知地理兜底说明）。
+//! This module delivers:
+//! - two in-tree versioned presets: [`RegionPresetKind::MainlandDirect`]
+//!   (mainland direct / everything else on default = proxy direction) and
+//!   [`RegionPresetKind::MainlandProxy`] (reverse: mainland via proxy,
+//!   everything else on default = direct direction);
+//! - versioned domain/IP rule sets (in-tree constant payload + inspectable
+//!   source cards; sample seed sets are honestly labeled non-exhaustive --
+//!   the full surface uses geosite_db/geoip_db database conditions);
+//! - [`RoutingConfig::apply_region_preset`]: template expansion (appended
+//!   after user rules -- user first then region, user priority is never
+//!   rewritten; same-named rules/rule-sets the user explicitly declared win
+//!   and the template steps back; repeated expansion is idempotent);
+//! - [`region_preset_preview`]: sample preview (evaluation order,
+//!   rule-set source cards, direction hint and unknown-geo fallback note).
 //!
-//! 全局/直连模式暂停预设规则由 RIL-140 `mode::mode_override_preview`
-//! 的暂停清单自然覆盖（预设规则就是普通规则）——集成测试钉住。
+//! Global/direct mode pauses preset rules via RIL-140
+//! `mode::mode_override_preview`'s pause list (preset rules are ordinary
+//! rules) -- integration tests pin this down.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,92 +33,109 @@ use crate::MatchCondition;
 use crate::RouteRule;
 use crate::RoutingConfig;
 
-/// 预设版本（in-tree 载荷变更时递增；来源卡片随预览交付可查）
+/// Preset version (incremented when the in-tree payload changes; the source
+/// card ships with the preview for inspection)
 pub const REGION_PRESET_VERSION: u32 = 1;
 
-/// 预设规则名前缀（模板命名空间——用户同名声明视为显式覆盖，模板退让）
+/// Preset rule name prefix (template namespace -- a same-named user
+/// declaration counts as an explicit override and the template steps back)
 pub const REGION_RULE_PREFIX: &str = "region-";
 
-/// LAN 绕过规则集名（IP 面；载荷 = RFC 1918/4193/4291 在网段，完整稳定）
+/// LAN bypass rule-set name (IP surface; payload = RFC 1918/4193/4291
+/// private ranges, complete and stable)
 pub const REGION_LAN_SET: &str = "region-lan";
-/// CN 域名样例规则集名（域名面种子；全量走 geo_site `cn` 类别）
+/// CN domain sample rule-set name (domain-surface seeds; full coverage uses
+/// the geo_site `cn` category)
 pub const REGION_CN_DOMAIN_SAMPLE_SET: &str = "region-cn-domain-sample";
-/// CN IP 样例规则集名（IP 面种子；全量走 geoip 数据库）
+/// CN IP sample rule-set name (IP-surface seeds; full coverage uses the
+/// geoip database)
 pub const REGION_CN_IP_SAMPLE_SET: &str = "region-cn-ip-sample";
 
-/// 预设规则名（展开产物；同名在场即视为已展开/用户声明）
+/// Preset rule names (expansion products; a same name in place means already
+/// expanded or user-declared)
 pub const REGION_LAN_RULE: &str = "region-lan";
 pub const REGION_CN_DOMAIN_RULE: &str = "region-cn-domain";
 pub const REGION_CN_IP_RULE: &str = "region-cn-ip";
 
-/// 区域预设方向（RIL-141）：
-/// - `mainland_direct`（大陆直连）：CN 域名/IP 与 LAN → `direct` 出口，
-///   其余流量走 `routing.default_node`（期望指向代理组/节点）；
-/// - `mainland_proxy`（反向预设）：CN 域名/IP → `proxy` 出口、LAN 恒
-///   直连（旁路独立），其余流量走 `routing.default_node`（期望指向
-///   直连出口）。
+/// Region preset direction (RIL-141):
+/// - `mainland_direct` (mainland direct): CN domains/IPs and LAN -> `direct`
+///   egress, other traffic uses `routing.default_node` (expected to point to
+///   a proxy group/node);
+/// - `mainland_proxy` (reverse preset): CN domains/IPs -> `proxy` egress,
+///   LAN always direct (independent bypass), other traffic uses
+///   `routing.default_node` (expected to point to a direct egress).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionPresetKind {
-    /// 大陆直连：CN → 直连出口，其余走默认（代理方向）
+    /// Mainland direct: CN -> direct egress, everything else on default
+    /// (proxy direction)
     MainlandDirect,
-    /// 反向预设：CN → 代理出口，其余走默认（直连方向）
+    /// Reverse preset: CN -> proxy egress, everything else on default
+    /// (direct direction)
     MainlandProxy,
 }
 
-/// 区域预设置块（RIL-141）：`routing.region_preset` 声明面。块在场即
-/// 展开生效；`direct`/`proxy` 为组名或出口节点名（与规则 target 同
-/// 口径）。deny_unknown_fields 让拼错子字段立刻报错。
+/// Region preset block (RIL-141): the `routing.region_preset` declaration
+/// surface. When present the block expands into effect; `direct`/`proxy`
+/// are group names or egress node names (same contract as rule targets).
+/// deny_unknown_fields makes a misspelled subfield fail immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegionPresetBlock {
-    /// 预设方向
+    /// Preset direction
     pub kind: RegionPresetKind,
-    /// 直连侧目标（组名或 Direct 出口节点名；LAN 绕过恒用它）
+    /// Direct-side target (group name or Direct egress node name; LAN
+    /// bypass always uses it)
     pub direct: String,
-    /// 代理侧目标（组名或节点名；反向预设的 CN 面用它）
+    /// Proxy-side target (group name or node name; the reverse preset's CN
+    /// face uses it)
     pub proxy: String,
 }
 
-/// 版本化规则集来源卡片（`来源范围可查`验收面）：名字/语义域/版本/
-/// 来源/条目数随预览交付。
+/// Versioned rule-set source card (`source scope is inspectable` acceptance
+/// surface): name/semantic domain/version/source/entry count ship with the
+/// preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RegionRuleSetCard {
-    /// 规则集名（config.rule_sets 键）
+    /// Rule-set name (a `config.rule_sets` key)
     pub name: String,
-    /// 语义域：`domain` / `ipcidr`
+    /// Semantic domain: `domain` / `ipcidr`
     pub behavior: String,
-    /// 载荷版本（`REGION_PRESET_VERSION`）
+    /// Payload version (`REGION_PRESET_VERSION`)
     pub version: u32,
-    /// 来源说明（in-tree 常量的出处口径）
+    /// Source note (provenance wording of the in-tree constants)
     pub source: String,
-    /// 载荷条件条数
+    /// Number of payload conditions
     pub entries: usize,
 }
 
-/// 样例预览（RIL-141 `样例预览`验收面）：导入/切换前可读的求值序、
-/// 来源卡片与固定说明。全部可序列化、无敏感值。
+/// Sample preview (RIL-141 `sample preview` acceptance surface): the
+/// evaluation order, source cards and fixed notes readable before
+/// import/switch. All serializable, no sensitive values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RegionPresetPreview {
-    /// 预设版本
+    /// Preset version
     pub version: u32,
-    /// 预设方向
+    /// Preset direction
     pub kind: RegionPresetKind,
-    /// 直连侧目标
+    /// Direct-side target
     pub direct: String,
-    /// 代理侧目标
+    /// Proxy-side target
     pub proxy: String,
-    /// 版本化规则集来源卡片（声明序）
+    /// Versioned rule-set source cards (declaration order)
     pub rule_sets: Vec<RegionRuleSetCard>,
-    /// 求值序样例：`规则名 → target`（用户规则之后的追加段——先用户
-    /// 后区域；不含用户自身规则，其顺序不被改写）
+    /// Evaluation-order sample: `rule name -> target` (the appended segment
+    /// after user rules -- user first then region; user's own rules are not
+    /// included and their order is never rewritten)
     pub order_sample: Vec<String>,
-    /// 固定说明（方向提示/未知地理兜底/LAN 独立/模式暂停）
+    /// Fixed notes (direction hint / unknown-geo fallback / LAN
+    /// independence / mode pause)
     pub notes: Vec<String>,
 }
 
-/// LAN 绕过 IP 面（RFC 1918 / RFC 4193 ULA / RFC 4291 loopback 与
-/// link-local）——完整、稳定、in-tree 版本化；旁路独立于预设方向。
+/// LAN bypass IP surface (RFC 1918 / RFC 4193 ULA / RFC 4291 loopback and
+/// link-local) -- complete, stable, in-tree versioned; the bypass is
+/// independent of the preset direction.
 fn lan_cidrs() -> &'static [&'static str] {
     &[
         "127.0.0.0/8",    // IPv4 loopback
@@ -126,8 +149,9 @@ fn lan_cidrs() -> &'static [&'static str] {
     ]
 }
 
-/// CN 域名样例种子（**非全量**——文档化样例；全量面走 geo_site `cn`
-/// 类别，geosite_db 缺席时种子集仍提供可查的兜底识别面）
+/// CN domain sample seeds (**non-exhaustive** -- documented examples; full
+/// coverage uses the geo_site `cn` category, and when geosite_db is absent
+/// the seed set still provides an inspectable fallback detection surface)
 fn cn_domain_seeds() -> &'static [&'static str] {
     &[
         "baidu.com",
@@ -143,25 +167,27 @@ fn cn_domain_seeds() -> &'static [&'static str] {
     ]
 }
 
-/// CN IP 样例种子（**非全量**——文档化样例；全量面走 geoip 数据库）。
-/// 取公共基础设施网段（公共 DNS 等），来源口径见卡片 source。
+/// CN IP sample seeds (**non-exhaustive** -- documented examples; full
+/// coverage uses the geoip database). Public infrastructure ranges (public
+/// DNS, etc.) are used; see the card's `source` for provenance.
 fn cn_ip_seeds() -> &'static [&'static str] {
     &[
-        "223.5.5.0/24",     // AliDNS 公共 DNS
-        "119.29.29.0/24",   // DNSPod 公共 DNS
-        "114.114.114.0/24", // 114DNS 公共 DNS
-        "1.2.4.0/24",       // CNNIC（APNIC CN 段样例）
+        "223.5.5.0/24",     // AliDNS public DNS
+        "119.29.29.0/24",   // DNSPod public DNS
+        "114.114.114.0/24", // 114DNS public DNS
+        "1.2.4.0/24",       // CNNIC (APNIC CN range sample)
     ]
 }
 
-/// 版本化规则集来源卡片（声明序：LAN → CN 域名样例 → CN IP 样例）
+/// Versioned rule-set source cards (declaration order: LAN -> CN domain
+/// sample -> CN IP sample)
 pub fn rule_set_cards() -> Vec<RegionRuleSetCard> {
     vec![
         RegionRuleSetCard {
             name: REGION_LAN_SET.to_string(),
             behavior: "ipcidr".to_string(),
             version: REGION_PRESET_VERSION,
-            source: "in-tree: RFC 1918 / RFC 4193 ULA / RFC 4291 loopback+link-local（完整稳定）"
+            source: "in-tree: RFC 1918 / RFC 4193 ULA / RFC 4291 loopback+link-local (complete and stable)"
                 .to_string(),
             entries: lan_cidrs().len(),
         },
@@ -169,21 +195,22 @@ pub fn rule_set_cards() -> Vec<RegionRuleSetCard> {
             name: REGION_CN_DOMAIN_SAMPLE_SET.to_string(),
             behavior: "domain".to_string(),
             version: REGION_PRESET_VERSION,
-            source: "in-tree 样例种子（非全量；全量面走 geo_site `cn` 类别）".to_string(),
+            source: "in-tree sample seeds (non-exhaustive; full coverage uses the geo_site `cn` category)".to_string(),
             entries: cn_domain_seeds().len(),
         },
         RegionRuleSetCard {
             name: REGION_CN_IP_SAMPLE_SET.to_string(),
             behavior: "ipcidr".to_string(),
             version: REGION_PRESET_VERSION,
-            source: "in-tree 样例种子（非全量；全量面走 geoip 数据库）".to_string(),
+            source: "in-tree sample seeds (non-exhaustive; full coverage uses the geoip database)".to_string(),
             entries: cn_ip_seeds().len(),
         },
     ]
 }
 
-/// 预设规则集载荷（`config.rule_sets` 注入面）：名字 → 条件列表。
-/// 规则集条目独立参与 OR 语义（首匹配层每条单独命中即中）。
+/// Preset rule-set payload (the `config.rule_sets` injection surface):
+/// name -> condition list. Rule-set entries join the OR semantics
+/// independently (at the first-match layer each one hits on its own).
 pub fn preset_rule_sets() -> Vec<(&'static str, Vec<MatchCondition>)> {
     vec![
         (
@@ -207,16 +234,18 @@ pub fn preset_rule_sets() -> Vec<(&'static str, Vec<MatchCondition>)> {
     ]
 }
 
-/// 预设展开产物规则（声明序：LAN 绕过 → CN 域名 → CN IP）。
-/// `cn_target` 按 [`RegionPresetKind`] 取向：大陆直连 = `direct`、
-/// 反向 = `proxy`；LAN 恒 `direct`（旁路独立于方向）。
+/// Preset expansion product rules (declaration order: LAN bypass -> CN
+/// domain -> CN IP). `cn_target` follows [`RegionPresetKind`]: mainland
+/// direct = `direct`, reverse = `proxy`; LAN is always `direct` (bypass is
+/// independent of direction).
 pub fn preset_rules(kind: RegionPresetKind, direct: &str, proxy: &str) -> Vec<RouteRule> {
     let cn_target = match kind {
         RegionPresetKind::MainlandDirect => direct,
         RegionPresetKind::MainlandProxy => proxy,
     };
     vec![
-        // LAN 绕过：独立于预设方向，恒直连目标（设计 §4 口径）
+        // LAN bypass: independent of preset direction, always the direct
+        // target (design §4 contract)
         RouteRule {
             name: REGION_LAN_RULE.to_string(),
             matches: vec![MatchCondition::RuleSetRef {
@@ -224,7 +253,8 @@ pub fn preset_rules(kind: RegionPresetKind, direct: &str, proxy: &str) -> Vec<Ro
             }],
             target: direct.to_string(),
         },
-        // CN 域名面：geo_site 数据库类别 + 版本化样例种子（任一命中即中）
+        // CN domain face: geo_site database category + versioned sample
+        // seeds (any match wins)
         RouteRule {
             name: REGION_CN_DOMAIN_RULE.to_string(),
             matches: vec![MatchCondition::Any {
@@ -239,7 +269,8 @@ pub fn preset_rules(kind: RegionPresetKind, direct: &str, proxy: &str) -> Vec<Ro
             }],
             target: cn_target.to_string(),
         },
-        // CN IP 面：geoip 数据库国家 + 版本化样例种子（任一命中即中）
+        // CN IP face: geoip database country + versioned sample seeds
+        // (any match wins)
         RouteRule {
             name: REGION_CN_IP_RULE.to_string(),
             matches: vec![MatchCondition::Any {
@@ -258,23 +289,29 @@ pub fn preset_rules(kind: RegionPresetKind, direct: &str, proxy: &str) -> Vec<Ro
 }
 
 impl RoutingConfig {
-    /// 区域预设展开（RIL-141）：块在场即生效——规则集载荷按名注入
-    /// （同名用户声明优先，模板退让），预设规则**追加在用户规则之后**
-    /// （先用户后区域——用户优先级不被改写；设计 §4 顺序口径），同名
-    /// 规则在场即跳过（幂等；用户显式声明/前次展开均不再重复追加）。
-    /// 刷新/重解析时随解析面重新展开（块在场即生效语义），用户规则
-    /// 面原序保留。
+    /// Region preset expansion (RIL-141): the block takes effect when
+    /// present -- rule-set payload is injected by name (same-named user
+    /// declarations win and the template steps back), and preset rules are
+    /// **appended after user rules** (user first then region -- user
+    /// priority is never rewritten; design §4 ordering contract). A
+    /// same-named rule already in place is skipped (idempotent; neither an
+    /// explicit user declaration nor a previous expansion is appended
+    /// again). On refresh/re-parse the block is expanded again from the
+    /// parsed surface (present-block-means-effective semantics), and user
+    /// rules keep their original order.
     pub fn apply_region_preset(&mut self) {
         let Some(block) = self.region_preset.clone() else {
             return;
         };
-        // 规则集载荷注入：同名在场不覆盖（用户显式声明优先）
+        // Rule-set payload injection: do not overwrite a same name already
+        // present (explicit user declarations win)
         for (name, conditions) in preset_rule_sets() {
             if self.rule_sets.get(name).is_none() {
                 self.rule_sets.insert(name, conditions);
             }
         }
-        // 规则追加：同名在场即跳过（幂等 + 用户声明退让）
+        // Rule appending: skip when a same name is present (idempotent +
+        // user declarations win)
         for rule in preset_rules(block.kind, &block.direct, &block.proxy) {
             if self.rules.iter().any(|r| r.name == rule.name) {
                 continue;
@@ -284,9 +321,11 @@ impl RoutingConfig {
     }
 }
 
-/// 样例预览（RIL-141）：无预置块时 None；有块时给出求值序样例、
-/// 来源卡片与固定说明（方向提示点名当前 default_node、未知地理兜底、
-/// LAN 独立、全局/直连模式暂停本预设规则）。
+/// Sample preview (RIL-141): None when no block is present; with a block it
+/// gives an evaluation-order sample, source cards and fixed notes (the
+/// direction hint names the current `default_node`, plus unknown-geo
+/// fallback, LAN independence, and global/direct mode pausing these preset
+/// rules).
 pub fn region_preset_preview(routing: &RoutingConfig) -> Option<RegionPresetPreview> {
     let block = routing.region_preset.as_ref()?;
     let order_sample = preset_rules(block.kind, &block.direct, &block.proxy)
@@ -295,18 +334,18 @@ pub fn region_preset_preview(routing: &RoutingConfig) -> Option<RegionPresetPrev
         .collect();
     let direction = match block.kind {
         RegionPresetKind::MainlandDirect => {
-            "其余流量走 routing.default_node（期望指向代理组/代理节点）"
+            "other traffic uses routing.default_node (expected to point at a proxy group/proxy node)"
         }
-        RegionPresetKind::MainlandProxy => "其余流量走 routing.default_node（期望指向直连出口）",
+        RegionPresetKind::MainlandProxy => "other traffic uses routing.default_node (expected to point at a direct egress)",
     };
     let notes = vec![
-        format!("方向提示：CN 面（域名/IP）按预设走向，{direction}；当前 default_node: `{}`。", routing.default_node),
-        "未知地理兜底：geoip/geosite 数据库缺席或证据缺失时对应条件恒不命中，流量落 routing.default_node（不猜测归属）。"
+        format!("Direction hint: the CN face (domains/IPs) follows the preset direction, {direction}; current default_node: `{}`.", routing.default_node),
+        "Unknown-geo fallback: when geoip/geosite databases are absent or evidence is missing, the corresponding condition never matches and traffic lands on routing.default_node (no ownership guessing)."
             .to_string(),
-        "LAN 旁路独立于预设方向：region-lan 恒走直连侧目标（节点/引导旁路面与此互不影响）".to_string(),
-        "全局/直连选路模式暂停本预设规则（mode_override_preview 暂停清单可见）；预设规则即普通规则，不是硬性安全边界。"
+        "LAN bypass is independent of the preset direction: region-lan always goes to the direct-side target (node/guidance bypass surfaces are unaffected)".to_string(),
+        "Global/direct routing mode pauses these preset rules (visible in the mode_override_preview pause list); preset rules are ordinary rules, not a hard security boundary."
             .to_string(),
-        format!("预设版本 {REGION_PRESET_VERSION}：规则集载荷 in-tree 版本化，来源卡片见 rule_sets。"),
+        format!("Preset version {REGION_PRESET_VERSION}: rule-set payload is in-tree versioned; see rule_sets for source cards."),
     ];
     Some(RegionPresetPreview {
         version: REGION_PRESET_VERSION,
@@ -319,8 +358,9 @@ pub fn region_preset_preview(routing: &RoutingConfig) -> Option<RegionPresetPrev
     })
 }
 
-/// 模式集成便捷面：预设规则名（全局/直连模式下的暂停清单应包含这些
-/// 名字——RIL-141 验收「全局/直连显示暂停」）。
+/// Mode-integration convenience surface: preset rule names (the pause list
+/// under global/direct mode should include these names -- RIL-141 acceptance
+/// "global/direct shows pause").
 pub fn preset_rule_names() -> Vec<&'static str> {
     vec![REGION_LAN_RULE, REGION_CN_DOMAIN_RULE, REGION_CN_IP_RULE]
 }
@@ -344,7 +384,7 @@ mod tests {
             "fe80::/10",
             "fc00::/7",
         ] {
-            assert!(cidrs.contains(&expect), "LAN 面须含 {expect}");
+            assert!(cidrs.contains(&expect), "LAN surface must contain {expect}");
         }
     }
 
@@ -356,8 +396,11 @@ mod tests {
             "proxy-group",
         );
         assert_eq!(md.len(), 3);
-        assert_eq!(md[0].target, "direct-main", "LAN 恒直连");
-        assert_eq!(md[1].target, "direct-main", "大陆直连 CN 面→直连");
+        assert_eq!(md[0].target, "direct-main", "LAN is always direct");
+        assert_eq!(
+            md[1].target, "direct-main",
+            "mainland-direct CN face maps to direct"
+        );
         assert_eq!(md[2].target, "direct-main");
 
         let mp = preset_rules(
@@ -365,8 +408,14 @@ mod tests {
             "direct-main",
             "proxy-group",
         );
-        assert_eq!(mp[0].target, "direct-main", "LAN 旁路独立于方向");
-        assert_eq!(mp[1].target, "proxy-group", "反向预设 CN 面→代理");
+        assert_eq!(
+            mp[0].target, "direct-main",
+            "LAN bypass is independent of direction"
+        );
+        assert_eq!(
+            mp[1].target, "proxy-group",
+            "reverse preset CN face maps to proxy"
+        );
         assert_eq!(mp[2].target, "proxy-group");
     }
 
@@ -392,7 +441,7 @@ mod tests {
             default_node: "proxy-group".to_string(),
             ..RoutingConfig::default()
         };
-        let p = region_preset_preview(&routing).expect("有块须有预览");
+        let p = region_preset_preview(&routing).expect("a block must produce a preview");
         assert_eq!(p.version, REGION_PRESET_VERSION);
         assert_eq!(p.order_sample.len(), 3);
         assert_eq!(
@@ -402,19 +451,20 @@ mod tests {
         let joined = p.notes.join("\n");
         assert!(
             joined.contains("proxy-group"),
-            "方向提示点名当前 default_node"
+            "direction hint names the current default_node"
         );
-        assert!(joined.contains("兜底"));
+        assert!(joined.contains("fallback"));
         assert!(joined.contains("LAN"));
-        assert!(joined.contains("暂停"));
-        // 无块 → None
+        assert!(joined.contains("pauses"));
+        // No block -> None
         let bare = RoutingConfig::default();
         assert!(region_preset_preview(&bare).is_none());
     }
 
     #[test]
     fn paused_names_match_mode_preview_for_preset_rules() {
-        // 集成面：预设展开后的配置在全局模式下，暂停清单应含预设规则名
+        // Integration surface: with the block expanded under global mode, the
+        // pause list should contain the preset rule names
         let mut routing = RoutingConfig {
             region_preset: Some(RegionPresetBlock {
                 kind: RegionPresetKind::MainlandDirect,
@@ -429,7 +479,7 @@ mod tests {
         for name in preset_rule_names() {
             assert!(
                 preview.paused_rules.iter().any(|r| r == name),
-                "全局模式暂停清单须含预设规则 {name}: {:?}",
+                "global-mode pause list must contain preset rule {name}: {:?}",
                 preview.paused_rules
             );
         }

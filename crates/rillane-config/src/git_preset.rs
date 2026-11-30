@@ -1,18 +1,24 @@
-//! RIL-146 Git/SSH/GitHub 路由预设（纯面）。
+//! RIL-146 Git/SSH/GitHub routing preset (pure surface).
 //!
-//! 口径：in-tree 版本化预设——Git HTTPS/API、release/LFS/下载（重定向
-//! CDN 面）与 Git over SSH 的域名/端口规则模板；展开追加在用户规则之后、
-//! 泛化区域规则之前（先用户 → 应用预设 → 区域），同名规则/规则集用户
-//! 显式声明优先、模板退让、重复展开幂等。
+//! Stance: in-tree versioned preset — domain/port rule templates for Git
+//! HTTPS/API, release/LFS/downloads (redirect CDN surface), and Git over
+//! SSH; expansion appends after user rules and before generic region rules
+//! (user first -> preset -> region). For same-named rules/rule sets, an
+//! explicit user declaration wins and the template yields; repeated
+//! expansion is idempotent.
 //!
-//! 边界（验收原文）：
-//! - **连通不等于加速**：预设只按域名/端口改写路由走向，不承诺 Git 传输
-//!   更快——速度取决于所选出口的实际链路质量；
-//! - **SSH 主机密钥与认证保持**：预设只做「移动哪些域名/端口」的域名
-//!   能力路由，SSH 的 known_hosts/主机密钥校验与端到端认证不受影响，
-//!   也不把 SSH 面混同成 HTTPS 出口协议（载体协议由出口自身决定）；
-//! - **样例种子非全量**：重定向/下载 CDN 域以各托管商官方文档为准，
-//!   用户规则可自由扩展；规则来源卡片随预览交付可查。
+//! Boundaries (acceptance text):
+//! - **Connectivity is not acceleration**: the preset only rewrites routing
+//!   direction by domain/port; it promises no faster Git transfer — speed
+//!   depends on the actual link quality of the chosen egress;
+//! - **SSH host keys and authentication preserved**: the preset only does
+//!   domain-capability routing of "which domains/ports to move"; SSH
+//!   known_hosts/host-key verification and end-to-end authentication are
+//!   unaffected, and the SSH surface is not conflated with an HTTPS egress
+//!   protocol (the carrier protocol is decided by the egress itself);
+//! - **Sample seeds are not exhaustive**: redirect/download CDN domains
+//!   follow each hoster's official docs, and user rules may extend freely;
+//!   rule-source cards ship with the preview for inspection.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,83 +26,96 @@ use crate::MatchCondition;
 use crate::RouteRule;
 use crate::RoutingConfig;
 
-/// 预设版本（in-tree 载荷变更时递增；来源卡片随预览交付可查）
+/// Preset version (incremented when the in-tree payload changes; source
+/// cards ship with the preview for inspection)
 pub const GIT_PRESET_VERSION: u32 = 1;
 
-/// 预设规则名前缀（模板命名空间——用户同名声明视为显式覆盖，模板退让）
+/// Preset rule-name prefix (template namespace — a same-named user
+/// declaration counts as an explicit override and the template yields)
 pub const GIT_RULE_PREFIX: &str = "git-";
 
-/// Git over SSH 主机域名集（SSH 面 + port 22）
+/// Git over SSH host domain set (SSH surface + port 22)
 pub const GIT_SSH_HOSTS_SET: &str = "git-ssh-hosts";
-/// SSH-over-443 备用入口域名集（ssh.github.com 等 + port 443）
+/// SSH-over-443 alternate entry domain set (ssh.github.com etc. + port 443)
 pub const GIT_SSH_ALT_HOSTS_SET: &str = "git-ssh-alt-hosts";
-/// Git HTTPS/API 主域集（API 均为主域子域，suffix 语义一并覆盖）
+/// Git HTTPS/API main-domain set (APIs are all subdomains of main domains,
+/// covered by suffix semantics)
 pub const GIT_HTTPS_HOSTS_SET: &str = "git-https-hosts";
-/// release/LFS/下载 CDN 面（重定向域）集
+/// release/LFS/download CDN surface (redirect domain) set
 pub const GIT_ASSETS_HOSTS_SET: &str = "git-assets-hosts";
 
-/// 预设规则名（展开产物；同名在场即视为已展开/用户声明）
+/// Preset rule names (expansion products; a same-named rule present counts
+/// as already expanded / user-declared)
 pub const GIT_SSH_RULE: &str = "git-ssh";
 pub const GIT_SSH_ALT_RULE: &str = "git-ssh-alt";
 pub const GIT_HTTPS_RULE: &str = "git-https";
 pub const GIT_ASSETS_RULE: &str = "git-assets";
 
-/// Git 路由预置块（RIL-146）：`routing.git_preset` 声明面。块在场即
-/// 展开生效；`target` 为组名或出口节点名（与规则 target 同口径）。
-/// deny_unknown_fields 让拼错子字段立刻报错。
+/// Git routing preset block (RIL-146): the `routing.git_preset` declaration
+/// surface. A present block takes effect on expansion; `target` is a group
+/// name or egress node name (same convention as rule targets).
+/// deny_unknown_fields makes misspelled subfields fail immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitPresetBlock {
-    /// Git HTTPS/API/release/LFS/下载面走向目标（组或出口名）
+    /// Routing target for the Git HTTPS/API/release/LFS/download surface
+    /// (group or egress name)
     pub target: String,
-    /// Git over SSH 面走向目标；缺席 = 同 `target`
+    /// Routing target for the Git over SSH surface; absent = same as
+    /// `target`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
 }
 
 impl GitPresetBlock {
-    /// SSH 面目标（缺席回落 `target`）
+    /// SSH surface target (falls back to `target` when absent)
     pub fn ssh_target(&self) -> &str {
         self.ssh.as_deref().unwrap_or(&self.target)
     }
 }
 
-/// 版本化规则集来源卡片（`规则来源可查`验收面）：名字/语义域/版本/
-/// 来源/条目数随预览交付。
+/// Versioned rule-set source card (the "rule sources inspectable" acceptance
+/// surface): name/behavior domain/version/source/entry count ship with the
+/// preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GitRuleSetCard {
-    /// 规则集名（config.rule_sets 键）
+    /// Rule-set name (`config.rule_sets` key)
     pub name: String,
-    /// 语义域：`domain`
+    /// Behavior domain: `domain`
     pub behavior: String,
-    /// 载荷版本（`GIT_PRESET_VERSION`）
+    /// Payload version (`GIT_PRESET_VERSION`)
     pub version: u32,
-    /// 来源说明（in-tree 常量的出处口径）
+    /// Source description (provenance of the in-tree constant)
     pub source: String,
-    /// 载荷条件条数
+    /// Number of payload condition entries
     pub entries: usize,
 }
 
-/// Git 路由预设样例预览（RIL-146）：导入/切换前可读的求值序、来源卡片
-/// 与固定说明。全部可序列化、无敏感值。
+/// Git routing preset sample preview (RIL-146): readable evaluation order,
+/// source cards, and fixed notes before import/switch. All serializable,
+/// no sensitive values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GitPresetPreview {
-    /// 预设版本
+    /// Preset version
     pub version: u32,
-    /// Git HTTPS/API/release/LFS/下载面目标
+    /// Target for the Git HTTPS/API/release/LFS/download surface
     pub target: String,
-    /// Git over SSH 面目标（展开后的实际值，含回落）
+    /// Target for the Git over SSH surface (actual value after expansion,
+    /// including fallback)
     pub ssh: String,
-    /// 版本化规则集来源卡片（声明序）
+    /// Versioned rule-set source cards (declaration order)
     pub rule_sets: Vec<GitRuleSetCard>,
-    /// 求值序样例：`规则名 → target`（用户规则之后的追加段——先用户 →
-    /// 应用预设 → 区域；不含用户自身规则，其顺序不被改写）
+    /// Evaluation-order sample: `rule name -> target` (the appended segment
+    /// after user rules — user first -> preset -> region; excludes the
+    /// user's own rules, whose order is never rewritten)
     pub order_sample: Vec<String>,
-    /// 固定说明（连通不等于加速 / SSH 密钥认证保持 / 样例非全量 / 模式暂停）
+    /// Fixed notes (connectivity is not acceleration / SSH key auth
+    /// preserved / samples not exhaustive / mode pausing)
     pub notes: Vec<String>,
 }
 
-/// Git over SSH 主机种子（**非全量**——文档化样例；SSH 面按域名+端口 22）
+/// Git over SSH host seeds (**not exhaustive** — documented samples; SSH
+/// surface by domain + port 22)
 fn git_ssh_host_seeds() -> &'static [&'static str] {
     &[
         "github.com",
@@ -108,12 +127,14 @@ fn git_ssh_host_seeds() -> &'static [&'static str] {
     ]
 }
 
-/// SSH-over-443 备用入口种子（GitHub/GitLab 官方 443 SSH 端点样例）
+/// SSH-over-443 alternate entry seeds (GitHub/GitLab official 443 SSH
+/// endpoint samples)
 fn git_ssh_alt_host_seeds() -> &'static [&'static str] {
     &["ssh.github.com", "altssh.gitlab.com"]
 }
 
-/// Git HTTPS/API 主域种子（**非全量**——API 均为主域子域，suffix 覆盖）
+/// Git HTTPS/API main-domain seeds (**not exhaustive** — APIs are all
+/// subdomains of main domains, covered by suffix)
 fn git_https_host_seeds() -> &'static [&'static str] {
     &[
         "github.com",
@@ -125,21 +146,23 @@ fn git_https_host_seeds() -> &'static [&'static str] {
     ]
 }
 
-/// release/LFS/下载 CDN 面种子（**非全量**——重定向/下载域以托管商
-/// 官方文档为准；githubusercontent.com suffix 覆盖 raw/objects/releases
-/// 等子域）
+/// release/LFS/download CDN surface seeds (**not exhaustive** — redirect/
+/// download domains follow hosters' official docs; the
+/// githubusercontent.com suffix covers raw/objects/releases and other
+/// subdomains)
 fn git_assets_host_seeds() -> &'static [&'static str] {
     &["githubusercontent.com", "github-cloud.s3.amazonaws.com"]
 }
 
-/// 版本化规则集来源卡片（声明序：SSH → SSH-443 → HTTPS → 下载面）
+/// Versioned rule-set source cards (declaration order: SSH -> SSH-443 ->
+/// HTTPS -> download surface)
 pub fn git_rule_set_cards() -> Vec<GitRuleSetCard> {
     vec![
         GitRuleSetCard {
             name: GIT_SSH_HOSTS_SET.to_string(),
             behavior: "domain".to_string(),
             version: GIT_PRESET_VERSION,
-            source: "in-tree 样例种子（非全量）：Git over SSH 主机，配 port 22 使用"
+            source: "in-tree sample seeds (not exhaustive): Git over SSH hosts, for use with port 22"
                 .to_string(),
             entries: git_ssh_host_seeds().len(),
         },
@@ -147,7 +170,7 @@ pub fn git_rule_set_cards() -> Vec<GitRuleSetCard> {
             name: GIT_SSH_ALT_HOSTS_SET.to_string(),
             behavior: "domain".to_string(),
             version: GIT_PRESET_VERSION,
-            source: "in-tree 样例种子：SSH-over-443 官方备用入口，配 port 443 使用"
+            source: "in-tree sample seeds: SSH-over-443 official alternate entries, for use with port 443"
                 .to_string(),
             entries: git_ssh_alt_host_seeds().len(),
         },
@@ -155,7 +178,7 @@ pub fn git_rule_set_cards() -> Vec<GitRuleSetCard> {
             name: GIT_HTTPS_HOSTS_SET.to_string(),
             behavior: "domain".to_string(),
             version: GIT_PRESET_VERSION,
-            source: "in-tree 样例种子（非全量）：Git HTTPS/API 主域——API 均为主域子域（api.github.com 等），suffix 语义一并覆盖"
+            source: "in-tree sample seeds (not exhaustive): Git HTTPS/API main domains — APIs are all subdomains of main domains (api.github.com etc.), covered by suffix semantics"
                 .to_string(),
             entries: git_https_host_seeds().len(),
         },
@@ -163,14 +186,15 @@ pub fn git_rule_set_cards() -> Vec<GitRuleSetCard> {
             name: GIT_ASSETS_HOSTS_SET.to_string(),
             behavior: "domain".to_string(),
             version: GIT_PRESET_VERSION,
-            source: "in-tree 样例种子（非全量）：release/LFS/下载 CDN 面（重定向域以托管商官方文档为准）"
+            source: "in-tree sample seeds (not exhaustive): release/LFS/download CDN surface (redirect domains follow hosters' official docs)"
                 .to_string(),
             entries: git_assets_host_seeds().len(),
         },
     ]
 }
 
-/// 预设规则集载荷（`config.rule_sets` 注入面）：名字 → 条件列表。
+/// Preset rule-set payload (`config.rule_sets` injection surface): name ->
+/// condition list.
 pub fn git_preset_rule_sets() -> Vec<(&'static str, Vec<MatchCondition>)> {
     vec![
         (
@@ -212,12 +236,15 @@ pub fn git_preset_rule_sets() -> Vec<(&'static str, Vec<MatchCondition>)> {
     ]
 }
 
-/// 预设展开产物规则（声明序：SSH:22 → SSH:443 备用 → HTTPS/API → 下载面）。
-/// 同规则内多条件 = AND（主机面 + 端口面同时命中才中——端口条件限定 SSH
-/// 面不被泛化劫持，HTTPS 面不设端口条件即全端口）。
+/// Preset expansion product rules (declaration order: SSH:22 -> SSH:443
+/// alternate -> HTTPS/API -> download surface). Multiple conditions within
+/// one rule are AND (host surface and port surface must both match — the
+/// port condition keeps the SSH surface from being broadly hijacked; the
+/// HTTPS surface has no port condition, so it covers all ports).
 pub fn git_preset_rules(target: &str, ssh_target: &str) -> Vec<RouteRule> {
     vec![
-        // Git over SSH：SSH 主机 + port 22（AND 限定——不泛化劫持所有 22 端口流量）
+        // Git over SSH: SSH hosts + port 22 (AND restriction — does not
+        // broadly hijack all port-22 traffic)
         RouteRule {
             name: GIT_SSH_RULE.to_string(),
             matches: vec![
@@ -228,7 +255,7 @@ pub fn git_preset_rules(target: &str, ssh_target: &str) -> Vec<RouteRule> {
             ],
             target: ssh_target.to_string(),
         },
-        // SSH-over-443 官方备用入口 + port 443
+        // SSH-over-443 official alternate entries + port 443
         RouteRule {
             name: GIT_SSH_ALT_RULE.to_string(),
             matches: vec![
@@ -239,7 +266,8 @@ pub fn git_preset_rules(target: &str, ssh_target: &str) -> Vec<RouteRule> {
             ],
             target: ssh_target.to_string(),
         },
-        // Git HTTPS/API 主域（无端口条件——443 与镜像端口一并覆盖）
+        // Git HTTPS/API main domains (no port condition — covers 443 and
+        // mirror ports alike)
         RouteRule {
             name: GIT_HTTPS_RULE.to_string(),
             matches: vec![MatchCondition::RuleSetRef {
@@ -247,7 +275,7 @@ pub fn git_preset_rules(target: &str, ssh_target: &str) -> Vec<RouteRule> {
             }],
             target: target.to_string(),
         },
-        // release/LFS/下载 CDN 面（重定向域）
+        // release/LFS/download CDN surface (redirect domains)
         RouteRule {
             name: GIT_ASSETS_RULE.to_string(),
             matches: vec![MatchCondition::RuleSetRef {
@@ -259,22 +287,27 @@ pub fn git_preset_rules(target: &str, ssh_target: &str) -> Vec<RouteRule> {
 }
 
 impl RoutingConfig {
-    /// Git 路由预设展开（RIL-146）：块在场即生效——规则集载荷按名注入
-    /// （同名用户声明优先，模板退让），预设规则**追加在用户规则之后**
-    /// （先用户 → 应用预设 → 区域：解析面在 `apply_region_preset` 之前
-    /// 调用本展开，应用预设先于泛化区域规则），同名规则在场即跳过
-    /// （幂等；用户显式声明/前次展开均不再重复追加）。
+    /// Git routing preset expansion (RIL-146): a present block takes effect
+    /// — rule-set payloads are injected by name (same-named user declarations
+    /// win, the template yields), and preset rules are **appended after user
+    /// rules** (user first -> preset -> region: the parse surface calls this
+    /// expansion before `apply_region_preset`, so the preset precedes generic
+    /// region rules). A same-named rule already present is skipped (idempotent
+    /// — explicit user declarations and prior expansions are never appended
+    /// again).
     pub fn apply_git_preset(&mut self) {
         let Some(block) = self.git_preset.clone() else {
             return;
         };
-        // 规则集载荷注入：同名在场不覆盖（用户显式声明优先）
+        // Rule-set payload injection: do not overwrite a same-named set
+        // already present (explicit user declarations win)
         for (name, conditions) in git_preset_rule_sets() {
             if self.rule_sets.get(name).is_none() {
                 self.rule_sets.insert(name, conditions);
             }
         }
-        // 规则追加：同名在场即跳过（幂等 + 用户声明退让）
+        // Rule append: skip when a same-named rule is present (idempotent +
+        // user declarations take precedence)
         let ssh_target = block.ssh_target().to_string();
         for rule in git_preset_rules(&block.target, &ssh_target) {
             if self.rules.iter().any(|r| r.name == rule.name) {
@@ -285,9 +318,11 @@ impl RoutingConfig {
     }
 }
 
-/// Git 路由预设样例预览（RIL-146）：无块时 None；有块时给出求值序样例、
-/// 来源卡片与固定说明（连通不等于加速 / SSH 主机密钥与认证保持 / 样例
-/// 非全量 / 全局与直连模式暂停本预设规则）。
+/// Git routing preset sample preview (RIL-146): None when no block is
+/// present; when present, gives an evaluation-order sample, source cards,
+/// and fixed notes (connectivity is not acceleration / SSH host keys and
+/// authentication preserved / samples not exhaustive / global and direct
+/// modes pause these preset rules).
 pub fn git_preset_preview(routing: &RoutingConfig) -> Option<GitPresetPreview> {
     let block = routing.git_preset.as_ref()?;
     let ssh_target = block.ssh_target().to_string();
@@ -296,11 +331,11 @@ pub fn git_preset_preview(routing: &RoutingConfig) -> Option<GitPresetPreview> {
         .map(|r| format!("{} → {}", r.name, r.target))
         .collect();
     let notes = vec![
-        "连通不等于加速：预设只按域名/端口改写路由走向，不承诺 Git 传输更快——速度取决于所选出口的实际链路质量。".to_string(),
-        "SSH 主机密钥与认证保持：预设只做「移动哪些域名/端口」的域名能力路由，known_hosts/主机密钥校验与端到端认证不受影响；不把 SSH 面混同成 HTTPS 出口协议（载体协议由出口自身决定）。".to_string(),
-        "样例种子非全量：重定向/下载 CDN 域以各托管商官方文档为准，用户规则可自由扩展；来源卡片见 rule_sets。".to_string(),
-        "全局/直连选路模式暂停本预设规则（mode_override_preview 暂停清单可见）；预设规则即普通规则，不是硬性安全边界。".to_string(),
-        format!("预设版本 {GIT_PRESET_VERSION}：规则集载荷 in-tree 版本化；SSH 面缺省跟随 target（本块 ssh 目标：`{ssh_target}`）。"),
+        "Connectivity is not acceleration: the preset only rewrites routing direction by domain/port and promises no faster Git transfer — speed depends on the actual link quality of the chosen egress.".to_string(),
+        "SSH host keys and authentication preserved: the preset only does domain-capability routing of \"which domains/ports to move\"; known_hosts/host-key verification and end-to-end authentication are unaffected; the SSH surface is not conflated with an HTTPS egress protocol (the carrier protocol is decided by the egress itself).".to_string(),
+        "Sample seeds are not exhaustive: redirect/download CDN domains follow each hoster's official docs, and user rules may extend freely; see rule_sets for source cards.".to_string(),
+        "Global/direct selection modes pause these preset rules (visible in the mode_override_preview pause list); preset rules are ordinary rules, not a hard security boundary.".to_string(),
+        format!("Preset version {GIT_PRESET_VERSION}: rule-set payloads versioned in-tree; the SSH surface follows `target` by default (this block's ssh target: `{ssh_target}`)."),
     ];
     Some(GitPresetPreview {
         version: GIT_PRESET_VERSION,
@@ -312,8 +347,9 @@ pub fn git_preset_preview(routing: &RoutingConfig) -> Option<GitPresetPreview> {
     })
 }
 
-/// 模式集成便捷面：预设规则名（全局/直连模式下的暂停清单应包含这些
-/// 名字——预设规则即普通规则）。
+/// Mode-integration convenience surface: preset rule names (the pause list
+/// under global/direct modes should contain these names — preset rules are
+/// ordinary rules).
 pub fn git_preset_rule_names() -> Vec<&'static str> {
     vec![
         GIT_SSH_RULE,
@@ -336,31 +372,48 @@ mod tests {
         }
     }
 
-    /// 展开形状：4 规则追加 + 4 规则集注入；SSH 面目标回落/显式两态
+    /// Expansion shape: 4 rules appended + 4 rule sets injected; SSH target
+    /// fallback/explicit two states
     #[test]
     fn preset_rules_shape_and_ssh_fallback() {
         let same = git_preset_rules("proxy-group", "proxy-group");
         assert_eq!(same.len(), 4);
-        assert_eq!(same[0].target, "proxy-group", "SSH 缺席回落 target");
+        assert_eq!(
+            same[0].target, "proxy-group",
+            "SSH falls back to target when absent"
+        );
         assert_eq!(same[2].target, "proxy-group");
 
         let split = git_preset_rules("proxy-group", "direct-main");
-        assert_eq!(split[0].target, "direct-main", "SSH:22 面走 ssh 目标");
-        assert_eq!(split[1].target, "direct-main", "SSH:443 备用走 ssh 目标");
-        assert_eq!(split[2].target, "proxy-group", "HTTPS 面走 target");
-        assert_eq!(split[3].target, "proxy-group", "下载面走 target");
-        // AND 语义：SSH 规则带端口条件，HTTPS 规则不带
+        assert_eq!(
+            split[0].target, "direct-main",
+            "SSH:22 surface uses ssh target"
+        );
+        assert_eq!(
+            split[1].target, "direct-main",
+            "SSH:443 alternate uses ssh target"
+        );
+        assert_eq!(split[2].target, "proxy-group", "HTTPS surface uses target");
+        assert_eq!(
+            split[3].target, "proxy-group",
+            "download surface uses target"
+        );
+        // AND semantics: SSH rules carry a port condition, HTTPS rules do not
         assert!(
             split[0]
                 .matches
                 .iter()
                 .any(|m| matches!(m, MatchCondition::Port { values } if values == &[22][..])),
-            "SSH 规则须带 port 22 条件"
+            "SSH rule must carry a port 22 condition"
         );
-        assert!(split[2].matches.len() == 1, "HTTPS 规则仅主机面");
+        assert!(
+            split[2].matches.len() == 1,
+            "HTTPS rule has only the host surface"
+        );
     }
 
-    /// 端口条件限定：预设不产生无主机限定的裸端口规则（不泛化劫持）
+    /// Port-condition restriction: the preset produces no bare port rules
+    /// without host qualification (no broad hijacking)
     #[test]
     fn ssh_rules_are_host_scoped() {
         for rule in git_preset_rules("t", "s") {
@@ -368,11 +421,15 @@ mod tests {
                 .matches
                 .iter()
                 .any(|m| matches!(m, MatchCondition::RuleSetRef { .. }));
-            assert!(has_host, "规则 {} 必须有主机面条件", rule.name);
+            assert!(
+                has_host,
+                "rule {} must have a host-surface condition",
+                rule.name
+            );
         }
     }
 
-    /// 卡片：版本/来源/条数
+    /// Cards: version/source/entry count
     #[test]
     fn cards_carry_version_and_source() {
         let cards = git_rule_set_cards();
@@ -384,7 +441,8 @@ mod tests {
         }
     }
 
-    /// 预览：求值序、卡片、固定说明（连通不等于加速 / SSH 密钥 / 暂停）
+    /// Preview: evaluation order, cards, fixed notes (connectivity is not
+    /// acceleration / SSH keys / pausing)
     #[test]
     fn preview_reports_order_cards_and_notes() {
         let mut routing = RoutingConfig {
@@ -393,24 +451,28 @@ mod tests {
             ..RoutingConfig::default()
         };
         routing.apply_git_preset();
-        let p = git_preset_preview(&routing).expect("有块须有预览");
+        let p = git_preset_preview(&routing).expect("block present must yield a preview");
         assert_eq!(p.version, GIT_PRESET_VERSION);
         assert_eq!(p.target, "proxy-group");
-        assert_eq!(p.ssh, "direct-main", "预览点名展开后的 SSH 目标");
+        assert_eq!(
+            p.ssh, "direct-main",
+            "preview names the expanded SSH target"
+        );
         assert_eq!(p.order_sample.len(), 4);
         assert!(p.order_sample[0].starts_with(GIT_SSH_RULE));
         let joined = p.notes.join("\n");
-        assert!(joined.contains("连通不等于加速"));
-        assert!(joined.contains("主机密钥"));
-        assert!(joined.contains("非全量"));
-        assert!(joined.contains("暂停"));
+        assert!(joined.contains("Connectivity is not acceleration"));
+        assert!(joined.contains("host keys"));
+        assert!(joined.contains("not exhaustive"));
+        assert!(joined.contains("pause"));
 
-        // 无块 → None
+        // No block -> None
         let bare = RoutingConfig::default();
         assert!(git_preset_preview(&bare).is_none());
     }
 
-    /// 模式集成：展开后的配置在全局模式下，暂停清单含预设规则名
+    /// Mode integration: with the block expanded, the pause list under global
+    /// mode contains the preset rule names
     #[test]
     fn paused_names_match_mode_preview_for_preset_rules() {
         let mut routing = RoutingConfig {
@@ -423,7 +485,7 @@ mod tests {
         for name in git_preset_rule_names() {
             assert!(
                 preview.paused_rules.iter().any(|r| r == name),
-                "全局模式暂停清单须含预设规则 {name}: {:?}",
+                "global-mode pause list must contain preset rule {name}: {:?}",
                 preview.paused_rules
             );
         }

@@ -1,16 +1,17 @@
-//! P3-2 示例插件：首块关键词内容过滤（docs/design/plugin-loader.md §1.2/§2.2）。
+//! P3-2 example plugin: first-chunk keyword content filter (docs/design/plugin-loader.md §1.2/§2.2).
 //!
-//! 导出面：`memory` / `alloc` / `plugin_name` / `wants_payload`(=1) / `on_flow`。
-//! 裁决面：ctx.first_chunk（base64，宿主首块探测注入，≤4096B）命中内置禁词表
-//! 即 deny——MVP 只 allow/deny 二值不改写（§0 范围裁决）；纯计算零 WASI。
+//! Export surface: `memory` / `alloc` / `plugin_name` / `wants_payload`(=1) / `on_flow`.
+//! Decision surface: deny when ctx.first_chunk (base64, injected by the host first-chunk probe,
+//! ≤4096B) hits the built-in banned-word list — MVP is binary allow/deny with no rewrite
+//! (§0 scope ruling); pure computation, zero WASI.
 
 use serde::Deserialize;
 
-/// 内置禁词表（示例取值：常见扫描器/注入探针；按需改后重编）。
-/// 匹配语义：首块字节（小写化后）子串命中。
+/// Built-in banned-word list (example values: common scanners/injection probes; edit and rebuild as needed).
+/// Matching semantics: substring hit on first-chunk bytes (lowercased).
 const BANNED: &[&str] = &["/wp-admin", "/.env", "phpmyadmin", "select%20", "<script"];
 
-/// 纯逻辑判定（可宿主单测）：返回命中的禁词。
+/// Pure decision logic (host-unit-testable): returns the matched banned word.
 fn find_banned(first_chunk: &[u8]) -> Option<&'static str> {
     let lowered: Vec<u8> = first_chunk.iter().map(|b| b.to_ascii_lowercase()).collect();
     BANNED
@@ -28,7 +29,7 @@ struct Ctx {
     first_chunk: Option<String>,
 }
 
-// ---- ABI 导出（plugin-loader.md §1.2，与 rate-limit 同脚手架）----
+// ---- ABI exports (plugin-loader.md §1.2, same scaffold as rate-limit) ----
 
 static HEAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65_536);
 
@@ -38,7 +39,7 @@ pub extern "C" fn alloc(size: u32) -> u32 {
     let align = 8u32;
     let size = size.div_ceil(align) * align;
     let old = HEAP.fetch_add(size, Ordering::SeqCst);
-    // 扩容面 wasm 专属（宿主 cargo test 只走纯逻辑面，不触 alloc）
+    // Growth path is wasm-only (host cargo test only exercises pure logic, never touches alloc)
     #[cfg(target_arch = "wasm32")]
     {
         let needed = (old + size) as usize;
@@ -59,13 +60,13 @@ pub extern "C" fn plugin_name() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn wants_payload() -> u32 {
-    1 // 内容过滤必须看首块（§2.2：宿主探测 + allow 回放）
+    1 // content filtering must inspect the first chunk (§2.2: host probe + allow replay)
 }
 
 #[no_mangle]
 pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32) -> i32 {
     use base64::Engine as _;
-    // SAFETY：宿主契约（§1.2）——ctx_ptr 指向宿主刚写入的 ctx_len 字节
+    // SAFETY: host contract (§1.2) — ctx_ptr points at ctx_len bytes just written by the host
     let ctx_bytes = unsafe {
         core::slice::from_raw_parts(ctx_ptr as *const u8, ctx_len as usize)
     };
@@ -78,7 +79,7 @@ pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32
             Ok(c) => c,
             Err(_) => return -3,
         },
-        None => Vec::new(), // 对端未发数据即 EOF：空载荷按 allow 放行
+        None => Vec::new(), // peer sent no data (EOF): empty payload passes as allow
     };
     let decision = match find_banned(&chunk) {
         Some(kw) => format!(
@@ -89,7 +90,8 @@ pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32
     if decision.len() > out_cap as usize {
         return -2;
     }
-    // SAFETY：宿主契约——out_ptr/out_cap 由宿主 alloc 分配且容量足够（上方已查）
+    // SAFETY: host contract — out_ptr/out_cap are allocated by the host alloc with sufficient
+    // capacity (checked above)
     unsafe {
         core::ptr::copy_nonoverlapping(
             decision.as_ptr(),
@@ -100,7 +102,7 @@ pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32
     decision.len() as i32
 }
 
-// ---- 宿主侧纯逻辑单测（cargo test 在 host 跑，§4.2）----
+// ---- Host-side pure-logic unit tests (cargo test runs on host, §4.2) ----
 
 #[cfg(test)]
 mod tests {
@@ -109,10 +111,10 @@ mod tests {
     #[test]
     fn keyword_hits_deny_clean_passes() {
         assert_eq!(find_banned(b"GET /wp-admin/setup.php"), Some("/wp-admin"));
-        assert_eq!(find_banned(b"GET /.ENV"), Some("/.env"), "大小写不敏感");
+        assert_eq!(find_banned(b"GET /.ENV"), Some("/.env"), "case-insensitive");
         assert_eq!(find_banned(b"q=SELECT%20*%20FROM"), Some("select%20"));
         assert_eq!(find_banned(b"<script>alert(1)</script>"), Some("<script"));
-        assert_eq!(find_banned(b"GET /index.html HTTP/1.1"), None, "干净载荷放行");
-        assert_eq!(find_banned(b""), None, "空载荷放行");
+        assert_eq!(find_banned(b"GET /index.html HTTP/1.1"), None, "clean payload passes");
+        assert_eq!(find_banned(b""), None, "empty payload passes");
     }
 }

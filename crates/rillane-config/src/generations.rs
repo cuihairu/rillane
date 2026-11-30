@@ -1,14 +1,20 @@
-//! 不可变代际模型（RIL-003 / C14）：RuntimeGeneration 是一次发布的原子
-//! 单元——节点、规则、DNS 不各自独立更新。候选代际先整体校验（引用图
-//! 拒绝悬空引用与循环引用，稳定原因码 `generation.reference.dangling` /
-//! `generation.reference.cycle`），只有完全合法的候选才能顶替发布位；
-//! 校验失败的候选不覆盖已发布代际。代际身份由内容摘要派生（对象内容
-//! 摘要 + 引用边一起进入 SHA-256）——同内容必同代际，任何子变化都产生
-//! 新代际。已发布代际不可变：会话持有 `Arc` 引用即可钉住旧代际，新发布
-//! 不使存活会话的引用失效。
+//! Immutable generation model (RIL-003 / C14): a RuntimeGeneration is the
+//! atomic unit of one publication — nodes, rules, and DNS are not updated
+//! independently. A candidate generation is validated as a whole first (the
+//! reference graph rejects dangling and cyclic references, stable reason
+//! codes `generation.reference.dangling` / `generation.reference.cycle`);
+//! only a fully valid candidate may take the published slot, and a failed
+//! candidate never overwrites a published generation. Generation identity
+//! derives from the content digest (object content digests + reference edges
+//! all enter SHA-256) — identical content means identical generation, and
+//! any sub-change produces a new generation. Published generations are
+//! immutable: a session holding an `Arc` reference pins the old generation,
+//! and a new publication does not invalidate references held by live
+//! sessions.
 //!
-//! 接线边界：本模块只定义契约与校验；订阅刷新发布（RIL-008）、
-//! RoutePlan/SessionPin 消费（RIL-006）在各自任务接入。
+//! Wiring boundary: this module defines only the contract and validation;
+//! subscription-refresh publication (RIL-008) and RoutePlan/SessionPin
+//! consumption (RIL-006) are wired in their respective tasks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,48 +24,52 @@ use sha2::{Digest, Sha256};
 
 use crate::source::{ObjectId, ObjectKind};
 
-/// 稳定原因码：引用了不存在（悬空）的对象。
+/// Stable reason code: a reference to a nonexistent (dangling) object.
 pub const CODE_GENERATION_DANGLING: &str = "generation.reference.dangling";
-/// 稳定原因码：引用图存在循环。
+/// Stable reason code: a cycle exists in the reference graph.
 pub const CODE_GENERATION_CYCLE: &str = "generation.reference.cycle";
-/// 稳定原因码：同一对象 ID 携带冲突内容（不静默合并）。
+/// Stable reason code: one object ID carries conflicting content (no silent
+/// merge).
 pub const CODE_GENERATION_DUPLICATE: &str = "generation.object.duplicate";
-/// 稳定原因码：代际身份与内容摘要不一致（反序列化防篡改）。
+/// Stable reason code: generation identity disagrees with the content digest
+/// (deserialization tamper check).
 pub const CODE_GENERATION_ID_MISMATCH: &str = "generation.id.mismatch";
 
-/// 代际契约错误（RIL-003）：文案可演进，`code()` 恒定。
+/// Generation contract errors (RIL-003): prose may evolve, `code()` is
+/// constant.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GenerationError {
-    /// 引用了代际内不存在的对象
+    /// References an object missing from the generation
     #[error(
-        "{CODE_GENERATION_DANGLING}: 引用悬空: {:?} -> {:?}（被引用对象不在本代际内）",
+        "{CODE_GENERATION_DANGLING}: dangling reference: {:?} -> {:?} (referenced object is not in this generation)",
         .from, .to
     )]
     DanglingReference {
-        /// 引用方对象
+        /// Referencing object
         from: ObjectId,
-        /// 被引用但缺失的对象
+        /// Referenced but missing object
         to: ObjectId,
     },
-    /// 引用图存在循环（path 为环上对象，首尾相同）
+    /// A cycle exists in the reference graph (`path` lists the objects on
+    /// the cycle; first and last are the same)
     #[error(
-        "{CODE_GENERATION_CYCLE}: 引用循环: {}",
+        "{CODE_GENERATION_CYCLE}: reference cycle: {}",
         .path.iter().map(|id| id.local_id.clone()).collect::<Vec<_>>().join(" -> ")
     )]
     ReferenceCycle {
-        /// 环路路径（首尾为同一对象）
+        /// Cycle path (first and last are the same object)
         path: Vec<ObjectId>,
     },
-    /// 同一对象 ID 携带冲突内容
-    #[error("{CODE_GENERATION_DUPLICATE}: 对象 {:?} 在候选代际内出现冲突内容", .id)]
+    /// One object ID carries conflicting content
+    #[error("{CODE_GENERATION_DUPLICATE}: object {:?} carries conflicting content within the candidate generation", .id)]
     DuplicateObject {
-        /// 冲突对象的稳定 ID
+        /// Stable ID of the conflicting object
         id: ObjectId,
     },
 }
 
 impl GenerationError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             GenerationError::DanglingReference { .. } => CODE_GENERATION_DANGLING,
@@ -69,37 +79,42 @@ impl GenerationError {
     }
 }
 
-/// 代际内的对象条目（RIL-003）：稳定 ID + 类别 + 对象级内容摘要。
-/// `content_hash` 由调用方按解析后的对象内容计算（[`digest_parts`] 是
-/// 规范算法）；同一对象内容变化 → 新摘要 → 新代际身份。
+/// Object entry within a generation (RIL-003): stable ID + kind + object-level
+/// content digest. `content_hash` is computed by the caller from parsed
+/// object content ([`digest_parts`] is the canonical algorithm); a change in
+/// the same object's content -> new digest -> new generation identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationObject {
-    /// 稳定身份（RIL-002 `(SourceId, local_id)` 口径）
+    /// Stable identity (RIL-002 `(SourceId, local_id)` convention)
     pub id: ObjectId,
-    /// 类别
+    /// Kind
     pub kind: ObjectKind,
-    /// 对象内容摘要（SHA-256 十六进制）
+    /// Object content digest (SHA-256 hex)
     pub content_hash: String,
 }
 
-/// 代际内引用边（RIL-003）：组→成员节点/嵌套组、规则→目标组/规则集等
-/// 对象间引用。方向语义由调用方解释，本模型只负责图完整性（悬空/循环）。
+/// Reference edge within a generation (RIL-003): inter-object references
+/// such as group -> member nodes/nested groups, rule -> target group/rule
+/// set. Direction semantics are interpreted by the caller; this model only
+/// handles graph integrity (dangling/cycles).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GenerationEdge {
-    /// 引用方
+    /// Referencing object
     pub from: ObjectId,
-    /// 被引用方
+    /// Referenced object
     pub to: ObjectId,
 }
 
-/// 规范内容摘要算法（RIL-003）：对字段序列做分隔哈希（与
-/// [`crate::source::derive_local_id`] 同分隔纪律，但取完整 64 位十六进制）。
-/// 对象级 content_hash 与代际身份都应经由此函数派生。
+/// Canonical content-digest algorithm (RIL-003): delimiter-separated hashing
+/// over a field sequence (same delimiter discipline as
+/// [`crate::source::derive_local_id`], but taking the full 64-digit hex).
+/// Both object-level content_hash and generation identity should derive via
+/// this function.
 pub fn digest_parts(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part.as_bytes());
-        // '\x1f' 分隔避免相邻字段拼接歧义
+        // '\x1f' delimiter avoids ambiguity when concatenating adjacent fields
         hasher.update([0x1f]);
     }
     let digest = hasher.finalize();
@@ -114,17 +129,22 @@ fn kind_tag(kind: ObjectKind) -> &'static str {
     }
 }
 
-/// 一个已发布（或候选）代际（RIL-003 / C14）：不可变、整体合法的对象图。
-/// 构造入口只有 [`RuntimeGeneration::build`]——通过悬空/循环校验并计算
-/// 内容摘要后才存在；字段只读。会话持有 `Arc<RuntimeGeneration>` 钉住
-/// 代际，发布位替换不影响已持有的引用。
+/// A published (or candidate) generation (RIL-003 / C14): an immutable,
+/// wholly valid object graph. The only construction entry is
+/// [`RuntimeGeneration::build`] — it exists only after passing
+/// dangling/cycle validation and computing the content digest; fields are
+/// read-only. A session holding an `Arc<RuntimeGeneration>` pins the
+/// generation, and replacing the published slot does not affect held
+/// references.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuntimeGeneration {
-    /// 内容摘要派生的代际身份（同内容必同身份）
+    /// Generation identity derived from the content digest (identical
+    /// content always yields identical identity)
     generation_id: String,
-    /// 代际内对象（按 ID 排序去重，保证摘要与序列化确定性）
+    /// Objects in the generation (sorted and deduplicated by ID for
+    /// deterministic digest and serialization)
     objects: Vec<GenerationObject>,
-    /// 引用边（排序去重，保证摘要确定性）
+    /// Reference edges (sorted and deduplicated for deterministic digest)
     edges: BTreeSet<GenerationEdge>,
 }
 
@@ -137,13 +157,14 @@ impl<'de> Deserialize<'de> for RuntimeGeneration {
             edges: Vec<GenerationEdge>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        // 反序列化走同一 build 校验，并核对内容身份——被篡改的代际
-        // （对象/边/身份不一致）在此拒绝，不静默接受
+        // Deserialization goes through the same build validation and checks
+        // content identity — a tampered generation (objects/edges/identity
+        // inconsistent) is rejected here, never silently accepted
         let rebuilt = RuntimeGeneration::build(raw.objects, raw.edges)
-            .map_err(|e| serde::de::Error::custom(format!("{e}（code: {}）", e.code())))?;
+            .map_err(|e| serde::de::Error::custom(format!("{e} (code: {})", e.code())))?;
         if rebuilt.generation_id != raw.generation_id {
             return Err(serde::de::Error::custom(format!(
-                "{CODE_GENERATION_ID_MISMATCH}: 代际身份与内容摘要不一致"
+                "{CODE_GENERATION_ID_MISMATCH}: generation identity disagrees with the content digest"
             )));
         }
         Ok(rebuilt)
@@ -151,15 +172,19 @@ impl<'de> Deserialize<'de> for RuntimeGeneration {
 }
 
 impl RuntimeGeneration {
-    /// 校验并构建候选代际：悬空引用与循环引用在此拒绝（验收口径），
-    /// 通过后按内容摘要定身份。同内容必同 `generation_id`。同一对象
-    /// ID 重复出现时：内容完全一致按一条计；内容冲突（同 ID 不同
-    /// 摘要/类别）拒绝，不静默合并。
+    /// Validate and build a candidate generation: dangling and cyclic
+    /// references are rejected here (acceptance stance); on success,
+    /// identity is determined by the content digest. Identical content
+    /// always yields the same `generation_id`. When an object ID appears
+    /// more than once: fully identical content counts as one entry;
+    /// conflicting content (same ID, different digest/kind) is rejected,
+    /// never silently merged.
     pub fn build(
         objects: Vec<GenerationObject>,
         edges: Vec<GenerationEdge>,
     ) -> Result<Self, GenerationError> {
-        // 去重 + 冲突检测：同 ID 同内容合并，同 ID 异内容显式拒绝
+        // Deduplication + conflict detection: same ID with same content
+        // merges; same ID with different content is explicitly rejected
         let mut by_id: BTreeMap<ObjectId, GenerationObject> = BTreeMap::new();
         for obj in objects {
             match by_id.get(&obj.id) {
@@ -175,7 +200,8 @@ impl RuntimeGeneration {
         }
         let objects: Vec<GenerationObject> = by_id.into_values().collect();
 
-        // 悬空引用：每条边的两端都必须在本代际内（已排序，二分查找）
+        // Dangling reference: both ends of every edge must be present in
+        // this generation (sorted, binary search)
         let contains = |id: &ObjectId| objects.binary_search_by(|obj| obj.id.cmp(id)).is_ok();
         for edge in &edges {
             let (from, to) = (&edge.from, &edge.to);
@@ -189,7 +215,8 @@ impl RuntimeGeneration {
             }
         }
 
-        // 循环引用：白灰黑 DFS，按排序顺序保证报出的环确定
+        // Cycle detection: white/gray/black DFS; sorted order guarantees
+        // deterministic reported cycles
         let mut adjacency: BTreeMap<&ObjectId, Vec<&ObjectId>> = BTreeMap::new();
         for edge in &edges {
             adjacency.entry(&edge.from).or_default().push(&edge.to);
@@ -215,8 +242,10 @@ impl RuntimeGeneration {
             if color[root] != Color::White {
                 continue;
             }
-            // 迭代 DFS：栈元素为 (节点, 是否已展开完)。done 弹出时收黑，
-            // 保证兄弟子树重复到达的节点不会被误报为环。
+            // Iterative DFS: stack entries are (node, done-expanding). A node
+            // is painted black when its done marker is popped, so nodes
+            // reached again from sibling subtrees are not misreported as a
+            // cycle.
             let mut stack: Vec<(&ObjectId, bool)> = vec![(root, false)];
             let mut path: Vec<&ObjectId> = Vec::new();
             while let Some((node, done)) = stack.pop() {
@@ -228,7 +257,8 @@ impl RuntimeGeneration {
                 match color[node] {
                     Color::Black => continue,
                     Color::Gray => {
-                        // 命中灰色节点：截取 path 中从该节点起的环路
+                        // Gray node hit: take the cycle from that node onward
+                        // within path
                         let start = path.iter().position(|id| *id == node).unwrap_or(0);
                         let cycle: Vec<ObjectId> = path[start..]
                             .iter()
@@ -252,7 +282,8 @@ impl RuntimeGeneration {
             }
         }
 
-        // 内容摘要：域分隔前缀 + 排序后的对象与边全部进入哈希
+        // Content digest: domain-separated prefix + all sorted objects and
+        // edges enter the hash
         let mut hasher = Sha256::new();
         hasher.update(b"rillane-generation-v1");
         hasher.update([0x1f]);
@@ -290,22 +321,22 @@ impl RuntimeGeneration {
         })
     }
 
-    /// 内容摘要派生的代际身份（64 位十六进制）
+    /// Generation identity derived from the content digest (64-digit hex)
     pub fn generation_id(&self) -> &str {
         &self.generation_id
     }
 
-    /// 代际内对象数
+    /// Number of objects in the generation
     pub fn len(&self) -> usize {
         self.objects.len()
     }
 
-    /// 代际是否为空
+    /// Whether the generation is empty
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
 
-    /// 按 ID 查找对象（对象按 ID 排序，二分查找）
+    /// Look up an object by ID (objects sorted by ID; binary search)
     pub fn get(&self, id: &ObjectId) -> Option<&GenerationObject> {
         self.objects
             .binary_search_by(|obj| obj.id.cmp(id))
@@ -313,39 +344,45 @@ impl RuntimeGeneration {
             .map(|index| &self.objects[index])
     }
 
-    /// 全部对象（按 ID 排序）
+    /// All objects (sorted by ID)
     pub fn objects(&self) -> impl Iterator<Item = &GenerationObject> {
         self.objects.iter()
     }
 
-    /// 全部引用边（排序）
+    /// All reference edges (sorted)
     pub fn edges(&self) -> impl Iterator<Item = &GenerationEdge> {
         self.edges.iter()
     }
 }
 
-/// 代际发布位（RIL-003）：事务式发布——候选先整体校验，失败不触碰
-/// 发布位（验收「失败候选不覆盖成功代际」）；成功则原子顶替，旧代际
-/// 由已持有的 `Arc` 存活会话继续引用（验收「旧代际可被存活会话引用」）。
-/// 同内容代际重复发布幂等返回现有代际，不产生假新版本。
+/// Generation publication slot (RIL-003): transactional publication — a
+/// candidate is validated as a whole first; failure leaves the published
+/// slot untouched (acceptance: "a failed candidate does not overwrite a
+/// successful generation"); success replaces it atomically, while the old
+/// generation continues to be referenced by live sessions through held
+/// `Arc`s (acceptance: "an old generation can be referenced by live
+/// sessions"). Republishing identical content is idempotent, returning the
+/// existing generation without producing a fake new version.
 #[derive(Debug, Clone, Default)]
 pub struct GenerationStore {
     published: Option<Arc<RuntimeGeneration>>,
 }
 
 impl GenerationStore {
-    /// 空发布位
+    /// Empty published slot
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 当前已发布代际
+    /// Currently published generation
     pub fn published(&self) -> Option<&Arc<RuntimeGeneration>> {
         self.published.as_ref()
     }
 
-    /// 事务式发布候选：`objects`/`edges` 先整体校验（悬空/循环拒绝），
-    /// 校验失败返回 Err 且发布位不变；成功则原子顶替并返回新代际句柄。
+    /// Transactionally publish a candidate: `objects`/`edges` are validated
+    /// as a whole first (dangling/cycles rejected); validation failure
+    /// returns Err with the published slot unchanged; success replaces it
+    /// atomically and returns a handle to the new generation.
     pub fn publish(
         &mut self,
         objects: Vec<GenerationObject>,
@@ -405,13 +442,13 @@ mod tests {
                 assert_eq!(from.local_id, "g1");
                 assert_eq!(to.local_id, "missing-node");
             }
-            other => panic!("应为 DanglingReference，实际 {other:?}"),
+            other => panic!("expected DanglingReference, got {other:?}"),
         }
     }
 
     #[test]
     fn build_rejects_reference_cycle_with_stable_code() {
-        // 二环：g1 -> g2 -> g1
+        // Two-node cycle: g1 -> g2 -> g1
         let objects = vec![
             obj("sub", "n1", ObjectKind::Node),
             obj("sub", "g1", ObjectKind::Group),
@@ -421,7 +458,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_GENERATION_CYCLE);
 
-        // 自环也是循环
+        // Self-loop is also a cycle
         let err = RuntimeGeneration::build(
             vec![obj("sub", "g1", ObjectKind::Group)],
             vec![edge("g1", "g1")],
@@ -430,10 +467,14 @@ mod tests {
         assert_eq!(err.code(), CODE_GENERATION_CYCLE);
         match err {
             GenerationError::ReferenceCycle { path } => {
-                assert_eq!(path.first(), path.last(), "环路首尾同一对象");
-                assert_eq!(path.len(), 2, "自环路径为 g1 -> g1");
+                assert_eq!(
+                    path.first(),
+                    path.last(),
+                    "cycle path starts and ends at the same object"
+                );
+                assert_eq!(path.len(), 2, "self-loop path is g1 -> g1");
             }
-            other => panic!("应为 ReferenceCycle，实际 {other:?}"),
+            other => panic!("expected ReferenceCycle, got {other:?}"),
         }
     }
 
@@ -441,13 +482,17 @@ mod tests {
     fn generation_id_is_content_addressed() {
         let a = RuntimeGeneration::build(objects(), vec![edge("g1", "n1")]).unwrap();
         let b = RuntimeGeneration::build(objects(), vec![edge("g1", "n1")]).unwrap();
-        assert_eq!(a.generation_id(), b.generation_id(), "同内容必同代际身份");
+        assert_eq!(
+            a.generation_id(),
+            b.generation_id(),
+            "identical content yields identical generation identity"
+        );
 
-        // 换边 → 新代际
+        // Change an edge -> new generation
         let c = RuntimeGeneration::build(objects(), vec![edge("g1", "n2")]).unwrap();
         assert_ne!(a.generation_id(), c.generation_id());
 
-        // 对象内容变化 → 新代际
+        // Object content change -> new generation
         let mut changed = objects();
         changed[0].content_hash = digest_parts(&["n1", "content-v2"]);
         let d = RuntimeGeneration::build(changed, vec![edge("g1", "n1")]).unwrap();
@@ -456,16 +501,18 @@ mod tests {
 
     #[test]
     fn digest_parts_matches_derive_local_id_discipline() {
-        // 同分隔纪律：digest_parts 前缀扩展不改变 derive_local_id 的输入口径
+        // Same delimiter discipline: prefix expansion in digest_parts does not
+        // change derive_local_id's input stance
         let full = digest_parts(&["vmess", "example.com", "443"]);
-        assert_eq!(full.len(), 64, "完整 SHA-256 十六进制长度");
+        assert_eq!(full.len(), 64, "full SHA-256 hex length");
         let other = digest_parts(&["vmess", "example.com", "8443"]);
         assert_ne!(full, other);
     }
 
     #[test]
     fn build_rejects_conflicting_duplicate_object() {
-        // 同 ID 异内容：显式拒绝，不静默合并
+        // Same ID with different content: explicitly rejected, never silently
+        // merged
         let mut conflict_objects = objects();
         let extra = obj("sub", "n1", ObjectKind::Node);
         let conflicting = GenerationObject {
@@ -476,7 +523,8 @@ mod tests {
         let err = RuntimeGeneration::build(conflict_objects, vec![]).unwrap_err();
         assert_eq!(err.code(), CODE_GENERATION_DUPLICATE);
 
-        // 同 ID 同内容重复：按一条计，不报错
+        // Same ID with identical content repeated: counts as one entry, no
+        // error
         let mut dup_objects = objects();
         dup_objects.push(obj("sub", "n1", ObjectKind::Node));
         let gen = RuntimeGeneration::build(dup_objects, vec![edge("g1", "n1")]).unwrap();
@@ -487,14 +535,14 @@ mod tests {
     fn deserialization_rejects_tampered_identity() {
         let gen = RuntimeGeneration::build(objects(), vec![edge("g1", "n1")]).unwrap();
         let mut json = serde_json::to_value(&gen).unwrap();
-        // 篡改代际身份 → 反序列化拒绝
+        // Tampered generation identity -> deserialization rejects
         json["generation_id"] = serde_json::Value::String("0".repeat(64));
         let err = serde_json::from_value::<RuntimeGeneration>(json).unwrap_err();
         assert!(
             err.to_string().contains(CODE_GENERATION_ID_MISMATCH),
-            "错误须含稳定码 {CODE_GENERATION_ID_MISMATCH}，实际: {err}"
+            "error must contain stable code {CODE_GENERATION_ID_MISMATCH}, got: {err}"
         );
-        // 未篡改 → 通过
+        // Untampered -> passes
         let json = serde_json::to_value(&gen).unwrap();
         let back: RuntimeGeneration = serde_json::from_value(json).unwrap();
         assert_eq!(back, gen);

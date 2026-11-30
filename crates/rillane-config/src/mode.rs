@@ -1,48 +1,62 @@
-//! RIL-140 选路模式覆盖预览与有效回执（纯面，零 IO 零时钟）。
+//! RIL-140 selection-mode override preview and effective receipt (pure
+//! surface, zero IO, zero clock).
 //!
-//! 设计口径（ui-prototype-v1.md §3）：普通订阅 REJECT 不是硬性安全拒绝，
-//! 全局/直连绕过普通路由规则时必须在预览里**明示影响**，不能含糊承诺
-//! 「所有拦截保持」。本模块给出两份纯推演报告：
+//! Design stance (ui-prototype-v1.md §3): ordinary subscription REJECT is
+//! not a hard security rejection. When global/direct mode bypasses ordinary
+//! routing rules, the preview must **state the impact explicitly** — vague
+//! promises of "all blocks stay in place" are not acceptable. This module
+//! delivers two purely derived reports:
 //!
-//! - [`mode_override_preview`]：切换到请求模式前的影响预览——暂停哪些
-//!   场景/规则、其中哪些是普通 REJECT 拦截、逐模式固定说明（认证/资源
-//!   限制/硬性拒绝/防环不受影响；模式不改变 DNS 应答；仅作用已接管流）；
-//! - [`mode_receipt`]：应用后的有效回执——已请求模式、已生效模式（读
-//!   自发布代际的 routing 面）、代际与冲突（请求≠生效时点名，不静默）。
+//! - [`mode_override_preview`]: impact preview before switching to the
+//!   requested mode — which scenarios/rules pause, which of those are
+//!   ordinary REJECT blocks, and per-mode fixed notes (auth/resource
+//!   limits/hard rejections/loop prevention are unaffected; the mode does
+//!   not change DNS answers; only already-intercepted traffic is affected);
+//! - [`mode_receipt`]: effective receipt after applying — the requested
+//!   mode, the effective mode (read from the published generation's
+//!   routing surface), generation and conflicts (named explicitly when
+//!   requested != effective, never silent).
 //!
-//! 控制面（HTTP/CLI/MCP）接线归 rillaned；本面只交付可核验的纯契约。
+//! Wiring into the control plane (HTTP/CLI/MCP) belongs to rillaned; this
+//! surface only delivers a verifiable pure contract.
 
 use serde::Serialize;
 
 use crate::RoutingConfig;
 use crate::SelectionMode;
 
-/// 内建拒绝出口的规则 target 名（G0-5 reject 出口；路由规则以
-/// `target: reject` 引用）。普通 REJECT 规则在全局/直连模式下随普通
-/// 规则面一起暂停——这不是硬性安全边界，预览必须点名。
+/// Rule target name for the built-in reject egress (G0-5 reject egress;
+/// routing rules reference it as `target: reject`). Ordinary REJECT rules
+/// pause along with the ordinary rule surface in global/direct mode — this
+/// is not a hard security boundary, so the preview must name it.
 pub const REJECT_TARGET: &str = "reject";
 
-/// 选路模式覆盖预览（RIL-140）：切换前的影响明示。全部字段可序列化，
-/// 无敏感值（只含规则/场景名与固定说明文案）。
+/// Selection-mode override preview (RIL-140): states the impact before
+/// switching. All fields are serializable; no sensitive values (only rule /
+/// scenario names and fixed note text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModeOverridePreview {
-    /// 请求切换到的模式
+    /// Requested mode to switch to
     pub requested: SelectionMode,
-    /// 当前配置的模式
+    /// Currently configured mode
     pub current: SelectionMode,
-    /// 全局/直连下暂停的场景名（声明序；规则模式为空）
+    /// Scenario names paused under global/direct (declaration order; empty
+    /// in rule mode)
     pub paused_scenarios: Vec<String>,
-    /// 全局/直连下暂停的普通规则名（声明序；规则模式为空）
+    /// Ordinary rule names paused under global/direct (declaration order;
+    /// empty in rule mode)
     pub paused_rules: Vec<String>,
-    /// 暂停规则中 target 为 reject 的普通 REJECT 拦截（子集；预览点名
-    /// ——这些拦截在全局/直连下不再生效，不是「所有拦截保持」）
+    /// Ordinary REJECT blocks among the paused rules whose target is reject
+    /// (subset; named by the preview — these blocks no longer apply under
+    /// global/direct, so "all blocks stay in place" does not hold)
     pub paused_reject_rules: Vec<String>,
-    /// 逐模式固定说明（口径见模块文档）
+    /// Fixed note per mode (see module docs for the stance)
     pub note: String,
 }
 
-/// 切换预览：纯推演，不改配置。规则模式 = 无覆盖（空列表 + 固定说明）；
-/// 全局/直连 = 场景与普通规则全量暂停、REJECT 子集点名。
+/// Switching preview: purely derived, does not change configuration. Rule
+/// mode = no override (empty lists + fixed note); global/direct = all
+/// scenarios and ordinary rules paused, REJECT subset named.
 pub fn mode_override_preview(
     config: &RoutingConfig,
     requested: SelectionMode,
@@ -50,7 +64,9 @@ pub fn mode_override_preview(
     let current = config.mode;
     let (paused_scenarios, paused_rules, paused_reject_rules, note) = match requested {
         SelectionMode::Rule => {
-            let note = "规则模式：场景、区域与普通规则按声明优先级正常求值，无覆盖。".to_string();
+            let note = "Rule mode: scenarios, regions and ordinary rules are evaluated \
+                        normally by declared priority, with no override."
+                .to_string();
             (Vec::new(), Vec::new(), Vec::new(), note)
         }
         SelectionMode::Global | SelectionMode::Direct => {
@@ -64,16 +80,25 @@ pub fn mode_override_preview(
                 .map(|r| r.name.clone())
                 .collect();
             let note = if requested == SelectionMode::Global {
-                "全局模式：普通场景/区域/规则求值暂停（含上列普通 REJECT 拦截——\
-                 普通订阅 REJECT 不是硬性安全拒绝）；身份认证、资源限制、硬性\
-                 安全拒绝与防环仍生效；模式不改变 DNS 应答；仅作用已接管业务流；\
-                 全局出口不可用时按显式失败返回，不静默落直连。"
+                "Global mode: ordinary scenario/region/rule evaluation is \
+                 paused (including the ordinary REJECT blocks listed above \
+                 — ordinary subscription REJECT is not a hard security \
+                 rejection); authentication, resource limits, hard security \
+                 rejections and loop prevention still apply; the mode does \
+                 not change DNS answers; only already-intercepted traffic is \
+                 affected; if the global egress is unavailable, an explicit \
+                 failure is returned rather than silently falling back to \
+                 direct."
                     .to_string()
             } else {
-                "直连模式：已接管业务流走显式直连出口——普通场景/区域/规则求值\
-                 暂停（含上列普通 REJECT 拦截，同全局模式口径）；不等于关闭 \
-                 TUN/VPN、DNS、统计或系统代理配置；身份认证、资源限制、硬性\
-                 安全拒绝与防环仍生效；模式不改变 DNS 应答。"
+                "Direct mode: already-intercepted traffic uses the explicit \
+                 direct egress — ordinary scenario/region/rule evaluation is \
+                 paused (including the ordinary REJECT blocks listed above, \
+                 same stance as global mode); this does not mean TUN/VPN, \
+                 DNS, statistics or system proxy configuration is turned \
+                 off; authentication, resource limits, hard security \
+                 rejections and loop prevention still apply; the mode does \
+                 not change DNS answers."
                     .to_string()
             };
             (paused_scenarios, paused_rules, paused_reject_rules, note)
@@ -89,23 +114,29 @@ pub fn mode_override_preview(
     }
 }
 
-/// 选路模式有效回执（RIL-140）：应用后读发布代际的 routing 面回填
-/// 「已生效」，与请求不一致时点名冲突（代际回执链的模式面投影）。
+/// Selection-mode effective receipt (RIL-140): after applying, reads the
+/// published generation's routing surface to fill in the "effective" mode,
+/// and names conflicts when it differs from the request (mode-surface
+/// projection of the generation receipt chain).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModeReceipt {
-    /// 已请求模式
+    /// Requested mode
     pub requested: SelectionMode,
-    /// 已生效模式（读自发布代际的 routing 配置）
+    /// Effective mode (read from the published generation's routing config)
     pub effective: SelectionMode,
-    /// 发布代际 ID（控制面接线时回填；纯面调用可为 None）
+    /// Published generation ID (filled in when wired to the control plane;
+    /// may be None for pure-surface calls)
     pub generation_id: Option<String>,
-    /// 冲突清单：请求 ≠ 生效时给出可读条目（不静默吞差异）
+    /// Conflict list: a readable entry when requested != effective (differences
+    /// are never silently swallowed)
     pub conflicts: Vec<String>,
 }
 
-/// 有效回执：`requested` 与发布代际 routing 面的实际模式比对——一致 =
-/// 空冲突；不一致 = 点名双方与代际（调用方据此决定重试或人工介入，
-/// 本面不自动重发）。
+/// Effective receipt: compares `requested` against the actual mode on the
+/// published generation's routing surface — equal = empty conflicts;
+/// different = names both sides and the generation (the caller decides
+/// whether to retry or escalate to a human; this surface never re-sends
+/// automatically).
 pub fn mode_receipt(
     requested: SelectionMode,
     published: &RoutingConfig,
@@ -115,8 +146,8 @@ pub fn mode_receipt(
     let mut conflicts = Vec::new();
     if effective != requested {
         conflicts.push(format!(
-            "已生效模式 {effective:?} 与请求 {requested:?} 不一致（代际 {}）",
-            generation_id.unwrap_or("<未提供>")
+            "Effective mode {effective:?} differs from requested {requested:?} (generation {})",
+            generation_id.unwrap_or("<not provided>")
         ));
     }
     ModeReceipt {
@@ -169,7 +200,7 @@ mod tests {
         assert!(p.paused_scenarios.is_empty());
         assert!(p.paused_rules.is_empty());
         assert!(p.paused_reject_rules.is_empty());
-        assert!(p.note.contains("无覆盖"));
+        assert!(p.note.contains("no override"));
     }
 
     #[test]
@@ -184,12 +215,15 @@ mod tests {
                 "proxy-rule".to_string()
             ]
         );
-        // 普通 REJECT 点名：只有 target=reject 的规则进 REJECT 清单
+        // Ordinary REJECT naming: only rules with target=reject enter the
+        // REJECT list
         assert_eq!(p.paused_reject_rules, vec!["ads-block".to_string()]);
         assert!(p.note.contains("REJECT"));
-        assert!(p.note.contains("不是硬性安全拒绝"));
-        assert!(p.note.contains("不改变 DNS 应答"));
-        assert!(p.note.contains("不静默落直连"));
+        assert!(p.note.contains("not a hard security"));
+        assert!(p.note.contains("does not change DNS answers"));
+        assert!(p
+            .note
+            .contains("rather than silently falling back to direct"));
     }
 
     #[test]
@@ -197,9 +231,9 @@ mod tests {
         let p = mode_override_preview(&config(SelectionMode::Global), SelectionMode::Direct);
         assert_eq!(p.current, SelectionMode::Global);
         assert_eq!(p.paused_reject_rules, vec!["ads-block".to_string()]);
-        assert!(p.note.contains("直连"));
-        assert!(p.note.contains("不等于关闭"));
-        assert!(p.note.contains("不改变 DNS 应答"));
+        assert!(p.note.contains("Direct mode"));
+        assert!(p.note.contains("does not mean"));
+        assert!(p.note.contains("does not change DNS answers"));
     }
 
     #[test]

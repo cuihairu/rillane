@@ -1,7 +1,8 @@
-//! 协议嗅探（G0-3 核心）：从流首包提取路由域名——TLS ClientHello SNI /
-//! HTTP Host / QUIC Initial SNI。纯解析、无 I/O，供 TUN/代理面首包缓冲
-//! 复用；不覆写 target，只返回 `Some(sni)` 供调用方按域名重路由（域名
-//! 分流的前提）。
+//! Protocol sniffing (G0-3 core): extract a routing domain from a flow's first
+//! packet — TLS ClientHello SNI / HTTP Host / QUIC Initial SNI. Pure parsing, no
+//! I/O, reusable by the TUN/proxy first-packet buffer; it does not overwrite the
+//! target, only returns `Some(sni)` so callers can reroute by domain (the
+//! prerequisite for domain-based splitting).
 
 use aes::cipher::{generic_array::GenericArray, Block, BlockEncrypt, KeyInit};
 use aes::Aes128;
@@ -10,21 +11,24 @@ use aes_gcm::Aes128Gcm;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-/// 单个 QUIC CRYPTO 帧（offset 是握手流偏移，不是包内偏移）。
+/// A single QUIC CRYPTO frame (the offset is a handshake-stream offset, not an
+/// offset within the packet).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CryptoFrame {
     pub(crate) offset: u64,
     pub(crate) data: Vec<u8>,
 }
 
-/// QUIC Initial 解密后的 CRYPTO 帧集合（DCID 用于密钥派生/流归属）。
+/// The CRYPTO frame set decrypted from a QUIC Initial (the DCID is used for key
+/// derivation / stream attribution).
 pub(crate) struct QuicCryptoFrames {
     pub(crate) dcid: Vec<u8>,
     pub(crate) frames: Vec<CryptoFrame>,
 }
 
-/// QUIC CRYPTO 重组结果：区分「不是 QUIC Initial」「无 CRYPTO」「仍需
-/// 更多分片」与「已提取 SNI」，避免调用方把无 CRYPTO 包永久缓存。
+/// QUIC CRYPTO reassembly result: distinguishes "not a QUIC Initial", "no CRYPTO",
+/// "needs more fragments" and "SNI extracted", so callers do not cache no-CRYPTO
+/// packets forever.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QuicSniffStep {
     NotInitial,
@@ -33,7 +37,8 @@ pub(crate) enum QuicSniffStep {
     Host(String),
 }
 
-/// 单流 QUIC CRYPTO 重组器：按握手流偏移拼接跨包 ClientHello。
+/// Per-flow QUIC CRYPTO reassembler: stitches a cross-packet ClientHello by
+/// handshake-stream offset.
 pub(crate) struct QuicCryptoReassembler {
     dcid: Vec<u8>,
     buffer: Vec<u8>,
@@ -68,13 +73,15 @@ impl QuicCryptoReassembler {
     }
 }
 
-/// QUIC CRYPTO 重组上限：Initial ClientHello 远小于此值；超限即丢弃缓存。
+/// QUIC CRYPTO reassembly cap: an Initial ClientHello is far smaller than this;
+/// exceeding it discards the buffer.
 const QUIC_MAX_CRYPTO_BYTES: usize = 64 * 1024;
 
-/// 从 TLS 记录首包提取 SNI（ClientHello server_name 扩展）。
-/// 返回 `Some(host)` 或 `None`（非 ClientHello/无法解析/无 SNI）。
+/// Extract SNI from a first packet containing a TLS record (the ClientHello
+/// server_name extension). Returns `Some(host)` or `None` (not a ClientHello /
+/// unparseable / no SNI).
 pub fn sniff_tls_sni(buf: &[u8]) -> Option<String> {
-    // 最小 TLS 记录头（content_type=22, version, length 2）+ ClientHello 骨架
+    // Minimal TLS record header (content_type=22, version, length 2) + ClientHello skeleton
     if buf.len() < 5 || buf[0] != 0x16 {
         return None;
     }
@@ -85,9 +92,10 @@ pub fn sniff_tls_sni(buf: &[u8]) -> Option<String> {
     sniff_tls_handshake_sni(&buf[5..5 + rec_len])
 }
 
-/// 从裸 TLS 握手消息（QUIC CRYPTO 载荷无记录层，RFC 9001 §4）提取 SNI。
+/// Extract SNI from a bare TLS handshake message (QUIC CRYPTO payloads have no
+/// record layer, RFC 9001 §4).
 fn sniff_tls_handshake_sni(hs: &[u8]) -> Option<String> {
-    // 握手头：type(1)=1 + length(3) + version(2) + random(32)
+    // Handshake header: type(1)=1 + length(3) + version(2) + random(32)
     if hs.len() < 4 || hs[0] != 0x01 {
         return None;
     }
@@ -121,7 +129,7 @@ fn sniff_tls_handshake_sni(hs: &[u8]) -> Option<String> {
         let el = u16::from_be_bytes([hs[i + 2], hs[i + 3]]) as usize;
         let data = hs.get(i + 4..i + 4 + el)?;
         if et == 0x0000 {
-            // server_name：list_len(2) + name_type(1) + name_len(2) + name
+            // server_name: list_len(2) + name_type(1) + name_len(2) + name
             if data.len() < 5 {
                 return None;
             }
@@ -138,16 +146,18 @@ fn sniff_tls_handshake_sni(hs: &[u8]) -> Option<String> {
     None
 }
 
-/// 从 HTTP/1.x 请求首包提取 Host 头（大小写不敏感）。
-/// 返回 `Some(host)` 或 `None`（非 HTTP 请求/无 Host/头部尚不完整）。
+/// Extract the Host header from a first packet of an HTTP/1.x request
+/// (case-insensitive). Returns `Some(host)` or `None` (not an HTTP request / no
+/// Host / headers not yet complete).
 ///
-/// 只解码 `\r\n\r\n` 之前的头部，避免合法请求体含二进制时 UTF-8 解码失败；
-/// 未见到头部结束标记即视为不完整，不用截断的域名参与路由。
+/// Only decodes the headers before `\r\n\r\n`, avoiding UTF-8 decode failures when
+/// a valid request body contains binary; without the header-end marker the request
+/// is considered incomplete, so a truncated domain never participates in routing.
 pub fn sniff_http_host(buf: &[u8]) -> Option<String> {
     let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&buf[..header_end]).ok()?;
     let mut lines = head.split("\r\n");
-    // 请求行：METHOD SP URI SP VERSION
+    // Request line: METHOD SP URI SP VERSION
     let request_line = lines.next()?;
     if !request_line.contains(" HTTP/") {
         return None;
@@ -161,8 +171,8 @@ pub fn sniff_http_host(buf: &[u8]) -> Option<String> {
     None
 }
 
-/// Host 头去端口：`example.com:443` → `example.com`，
-/// `[2001:db8::1]:443` → `2001:db8::1`，裸 IPv6 保持原样。
+/// Strip the port from a Host header: `example.com:443` → `example.com`,
+/// `[2001:db8::1]:443` → `2001:db8::1`; bare IPv6 is left as-is.
 fn strip_host_port(raw: &str) -> Option<String> {
     let host = raw.trim();
     if host.is_empty() {
@@ -182,7 +192,7 @@ fn strip_host_port(raw: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// 统一嗅探入口：按协议分发（TLS SNI / HTTP Host / QUIC SNI）。
+/// Unified sniffing entry point: dispatch by protocol (TLS SNI / HTTP Host / QUIC SNI).
 pub fn sniff_host(proto: &str, buf: &[u8]) -> Option<String> {
     match proto {
         "tls" => sniff_tls_sni(buf),
@@ -192,7 +202,8 @@ pub fn sniff_host(proto: &str, buf: &[u8]) -> Option<String> {
     }
 }
 
-/// 单包 QUIC Initial 提取 SNI（跨包分片由 [`QuicCryptoReassembler`] 处理）。
+/// Extract SNI from a single-packet QUIC Initial (cross-packet fragments are
+/// handled by [`QuicCryptoReassembler`]).
 pub fn sniff_quic_sni(buf: &[u8]) -> Option<String> {
     let decoded = quic_initial_crypto_frames(buf)?;
     let mut buffer = Vec::new();
@@ -200,11 +211,11 @@ pub fn sniff_quic_sni(buf: &[u8]) -> Option<String> {
     sniff_tls_handshake_sni(&buffer)
 }
 
-/// QUIC v1 Initial 包解密 + 返回 CRYPTO 帧（RFC 9000 §17.2 +
-/// RFC 9001 §5.2/§5.4.4 + HKDF-Expand-Label RFC 8446 §7.1）。
+/// Decrypt a QUIC v1 Initial packet and return its CRYPTO frames (RFC 9000 §17.2 +
+/// RFC 9001 §5.2/§5.4.4 + HKDF-Expand-Label RFC 8446 §7.1).
 pub(crate) fn quic_initial_crypto_frames(buf: &[u8]) -> Option<QuicCryptoFrames> {
     if buf.len() < 5 || buf[0] & 0xC0 != 0xC0 || buf[0] & 0x30 != 0x00 {
-        return None; // 非长头或非 Initial（长头 bit7=1 + bit6=1；type Initial=0b00）
+        return None; // not long-header or not Initial (long-header bit7=1 + bit6=1; type Initial=0b00)
     }
     let version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
     if version != 0x0000_0001 {
@@ -224,7 +235,7 @@ pub(crate) fn quic_initial_crypto_frames(buf: &[u8]) -> Option<QuicCryptoFrames>
         return None;
     }
     i += scid_len;
-    // RFC 9000 §17.2：Token Length / Length 均为 QUIC varint，不是固定 u32。
+    // RFC 9000 §17.2: Token Length / Length are both QUIC varints, not fixed u32.
     let (token_len, n) = read_varint(buf, i)?;
     i = i
         .checked_add(n)?
@@ -239,7 +250,7 @@ pub(crate) fn quic_initial_crypto_frames(buf: &[u8]) -> Option<QuicCryptoFrames>
     if buf.len() < payload_end {
         return None;
     }
-    let sample_offset = pn_offset + 4; // PN 最大 4 字节；RFC 9001 §5.4.2 固定取
+    let sample_offset = pn_offset + 4; // PN is at most 4 bytes; RFC 9001 §5.4.2 fixes the offset
     if buf.len() < sample_offset + 16 {
         return None;
     }
@@ -274,8 +285,9 @@ pub(crate) fn quic_initial_crypto_frames(buf: &[u8]) -> Option<QuicCryptoFrames>
     })
 }
 
-/// RFC 9001 §5.3：nonce = IV XOR 左填充 packet number。IV 前 4 字节不是
-/// 零填充区，必须完整拷入，再对最低 8 字节异或 PN。
+/// RFC 9001 §5.3: nonce = IV XOR a left-padded packet number. The first 4 IV bytes
+/// are not the padding area and must be copied verbatim; XOR the PN into the low
+/// 8 bytes.
 fn quic_aead_nonce(iv: &[u8; 12], pn: u64) -> [u8; 12] {
     let mut nonce = *iv;
     let pn_be = pn.to_be_bytes();
@@ -285,7 +297,7 @@ fn quic_aead_nonce(iv: &[u8; 12], pn: u64) -> [u8; 12] {
     nonce
 }
 
-/// RFC 9001 §5.2 QUIC v1 Initial 密钥派生（HKDF-SHA256）。
+/// RFC 9001 §5.2 QUIC v1 Initial key derivation (HKDF-SHA256).
 const QUIC_V1_INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
@@ -297,13 +309,13 @@ fn quic_initial_keys_v1(dcid: &[u8]) -> ([u8; 16], [u8; 12], [u8; 16]) {
     (
         hkdf_expand_label(&initial_secret, b"quic key", &[], 16)
             .try_into()
-            .expect("quic key 恒 16B"),
+            .expect("quic key is always 16B"),
         hkdf_expand_label(&initial_secret, b"quic iv", &[], 12)
             .try_into()
-            .expect("quic iv 恒 12B"),
+            .expect("quic iv is always 12B"),
         hkdf_expand_label(&initial_secret, b"quic hp", &[], 16)
             .try_into()
-            .expect("quic hp 恒 16B"),
+            .expect("quic hp is always 16B"),
     )
 }
 
@@ -317,13 +329,13 @@ fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], len: usize) ->
     info.extend_from_slice(full_label.as_bytes());
     info.push(context.len() as u8);
     info.extend_from_slice(context);
-    let hk = Hkdf::<Sha256>::from_prk(secret).expect("Initial secret 恒 32B");
+    let hk = Hkdf::<Sha256>::from_prk(secret).expect("Initial secret is always 32B");
     let mut okm = vec![0u8; len];
     hk.expand(&info, &mut okm).expect("OKM ≤255B");
     okm
 }
 
-/// AES-128-ECB 单块加密（header protection mask，RFC 9001 §5.4.3）。
+/// AES-128-ECB single-block encryption (header protection mask, RFC 9001 §5.4.3).
 fn aes_ecb_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> Option<[u8; 16]> {
     let cipher = Aes128::new(GenericArray::from_slice(key));
     let mut out = <Block<Aes128>>::clone_from_slice(block);
@@ -331,7 +343,7 @@ fn aes_ecb_encrypt_block(key: &[u8; 16], block: &[u8; 16]) -> Option<[u8; 16]> {
     Some(out.into())
 }
 
-/// AES-128-GCM 解密（QUIC Initial payload，RFC 9001 §5.4.1）。
+/// AES-128-GCM decryption (QUIC Initial payload, RFC 9001 §5.4.1).
 fn aes128gcm_decrypt(
     key: &[u8],
     nonce: &[u8; 12],
@@ -351,7 +363,8 @@ fn aes128gcm_decrypt(
         .map(|p| p.to_vec())
 }
 
-/// 按握手流 offset 拼接 CRYPTO 帧；出现空洞或超限返回 None。
+/// Concatenate CRYPTO frames by handshake-stream offset; return None on a gap or
+/// when the cap is exceeded.
 fn append_crypto_frames(buffer: &mut Vec<u8>, frames: &[CryptoFrame]) -> Option<()> {
     for frame in frames {
         let offset = usize::try_from(frame.offset).ok()?;
@@ -370,9 +383,10 @@ fn append_crypto_frames(buffer: &mut Vec<u8>, frames: &[CryptoFrame]) -> Option<
     Some(())
 }
 
-/// 从 QUIC payload 解析 CRYPTO 帧（type 0x06，RFC 9000 §19.6）。
-/// 跳过 Initial 包内合法的 PADDING/PING/ACK 等帧，收集全部 CRYPTO 帧；
-/// offset 保持握手流语义，由调用方负责跨包重组。
+/// Parse CRYPTO frames from a QUIC payload (type 0x06, RFC 9000 §19.6).
+/// Skip PADDING/PING/ACK and other frames legal inside an Initial, collect all
+/// CRYPTO frames; offsets keep handshake-stream semantics, and the caller is
+/// responsible for cross-packet reassembly.
 fn parse_crypto_frames(payload: &[u8]) -> Option<Vec<CryptoFrame>> {
     let mut frames = Vec::new();
     let mut i = 0usize;
@@ -383,7 +397,7 @@ fn parse_crypto_frames(payload: &[u8]) -> Option<Vec<CryptoFrame>> {
             0x00 | 0x01 => {}
             0x02 | 0x03 => {
                 // ACK: largest_ack, ack_delay, range_count, first_range,
-                //       range_count × (gap, range)；0x03 追加 ECN 三计数。
+                //      range_count × (gap, range); 0x03 appends three ECN counters.
                 let (_, n) = read_varint(payload, i)?;
                 i = i.checked_add(n)?;
                 let (_, n) = read_varint(payload, i)?;
@@ -508,7 +522,7 @@ fn parse_crypto_frames(payload: &[u8]) -> Option<Vec<CryptoFrame>> {
     Some(frames)
 }
 
-/// QUIC 变长整数解码（RFC 9000 §16）。
+/// QUIC varint decoding (RFC 9000 §16).
 fn read_varint(buf: &[u8], start: usize) -> Option<(u64, usize)> {
     let first = *buf.get(start)?;
     let prefix = first >> 6;
@@ -543,10 +557,10 @@ pub(crate) mod tests {
 
     #[test]
     fn tls_sni_extracts_server_name() {
-        // 手工构造最小 ClientHello：仅 server_name 扩展。
+        // Manually build a minimal ClientHello with only the server_name extension.
         let mut hs = Vec::new();
         hs.push(0x01); // ClientHello
-        hs.extend_from_slice(&[0x00, 0x00, 0x00]); // length 占位（3 字节）
+        hs.extend_from_slice(&[0x00, 0x00, 0x00]); // length placeholder (3 bytes)
         hs.extend_from_slice(&[0x03, 0x03]); // version TLS1.2
         hs.extend_from_slice(&[0u8; 32]); // random
         hs.push(0); // session_id len
@@ -565,7 +579,7 @@ pub(crate) mod tests {
         ext.extend_from_slice(&server_name);
         hs.extend_from_slice(&(ext.len() as u16).to_be_bytes());
         hs.extend_from_slice(&ext);
-        // 回填握手长度
+        // backfill the handshake length
         let hs_len = (hs.len() - 4) as u16;
         hs[1] = (hs_len >> 8) as u8;
         hs[2] = hs_len as u8;
@@ -582,8 +596,8 @@ pub(crate) mod tests {
         assert_eq!(sniff_tls_sni(&[0x15, 0x03, 0x03, 0x00, 0x00]), None);
     }
 
-    /// 构造仅携带单个任意扩展、无 server_name 的 ClientHello
-    /// （ECH/未知扩展验收面用）。
+    /// Build a ClientHello carrying a single arbitrary extension and no server_name
+    /// (used for ECH / unknown-extension acceptance tests).
     fn build_client_hello_with_ext(ext_type: u16, payload: &[u8]) -> Vec<u8> {
         let mut hs = Vec::new();
         hs.push(0x01);
@@ -605,20 +619,22 @@ pub(crate) mod tests {
         hs
     }
 
-    /// RIL-143 验收「ECH 返回未知」：ECH（加密 ClientHello）只有
-    /// encrypted_client_hello(0xFE0D) 扩展、真实 SNI 在密文内不可见——
-    /// 解析返回 None，不猜测域名。
+    /// RIL-143 acceptance "ECH returns unknown": an ECH (encrypted ClientHello)
+    /// carries only the encrypted_client_hello(0xFE0D) extension and the real SNI
+    /// is invisible inside the ciphertext — parsing returns None without guessing
+    /// a domain.
     #[test]
     fn ech_client_hello_without_sni_is_unknown() {
         let hs = build_client_hello_with_ext(0xFE0D, &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(sniff_tls_sni(&wrap_tls_record(&hs)), None);
-        // ECH 外层带公开扩展 + 无 server_name：同样未知
+        // ECH outer layer with a public extension + no server_name: still unknown
         let hs = build_client_hello_with_ext(0x0017, &[0x00, 0x10]);
         assert_eq!(sniff_tls_sni(&wrap_tls_record(&hs)), None);
     }
 
-    /// RIL-143 验收「不支持版本返回未知」：SSLv2 式记录（首字节为长度
-    /// 高位、非 0x16 record）不解析——未知，不猜测。
+    /// RIL-143 acceptance "unsupported version returns unknown": SSLv2-style records
+    /// (first byte is the length high bits, not a 0x16 record) are not parsed —
+    /// unknown, no guessing.
     #[test]
     fn sslv2_style_record_is_unknown() {
         let mut rec = vec![0x80, 0x2E];
@@ -627,8 +643,9 @@ pub(crate) mod tests {
         assert_eq!(sniff_tls_sni(&rec), None);
     }
 
-    /// RIL-143 验收「不支持版本返回未知」：QUIC 仅认 v1——draft 版本
-    /// Initial 返回未知（None），不猜测域名。
+    /// RIL-143 acceptance "unsupported version returns unknown": QUIC only accepts
+    /// v1 — draft-version Initial returns unknown (None) without guessing a
+    /// domain.
     #[test]
     fn quic_draft_version_is_unknown() {
         let mut pkt = build_quic_initial(&[0xAA; 8], b"draft.example");
@@ -648,11 +665,12 @@ pub(crate) mod tests {
 
     #[test]
     fn http_host_ignores_binary_body_and_requires_complete_headers() {
-        // 头部完整、请求体含非法 UTF-8：仍应提取 Host。
+        // Header complete but body contains invalid UTF-8: Host should still be extracted.
         let mut req = b"POST / HTTP/1.1\r\nHost: body.example\r\n\r\n".to_vec();
         req.extend_from_slice(&[0xff, 0x00, 0xfe]);
         assert_eq!(sniff_http_host(&req).as_deref(), Some("body.example"));
-        // Host 行截断 / 缺头部结束标记：不得用不完整域名路由。
+        // Host line truncated / missing header-end marker: must not route with an
+        // incomplete domain.
         assert_eq!(
             sniff_http_host(b"GET / HTTP/1.1\r\nHost: partial.exa"),
             None
@@ -669,7 +687,8 @@ pub(crate) mod tests {
         assert_eq!(sniff_http_host(b"GET / HTTP/1.0\r\n\r\n"), None);
     }
 
-    /// 构造最小裸 TLS ClientHello 握手消息（无记录层，QUIC CRYPTO 载荷）。
+    /// Build a minimal bare TLS ClientHello handshake message (no record layer;
+    /// a QUIC CRYPTO payload).
     fn build_client_hello(name: &[u8]) -> Vec<u8> {
         let mut hs = Vec::new();
         hs.push(0x01);
@@ -696,21 +715,23 @@ pub(crate) mod tests {
         hs
     }
 
-    /// RFC 9000 §16 变长整数编码（测试加密端使用）。
+    /// RFC 9000 §16 varint encoding (used by the test-side encryption).
     fn write_varint(buf: &mut Vec<u8>, value: u64) {
         if value < 64 {
             buf.push(value as u8);
         } else if value < 16384 {
             buf.extend_from_slice(&[0x40 | (value >> 8) as u8, value as u8]);
         } else if value < 1073741824 {
-            // 4 字节宽度：prefix=2，值低 30 位按 4 字节大端编码，首字节
-            // 高 2 位 = 0b10，其余 6 位为值最高 6 位（bit 29..24）。
+            // 4-byte width: prefix=2, the value's low 30 bits big-endian in 4
+            // bytes, the first byte's high 2 bits = 0b10, remaining 6 bits are the
+            // value's top 6 bits (bit 29..24).
             let be = value.to_be_bytes();
             buf.push(0x80 | ((value >> 24) as u8 & 0x3f));
             buf.extend_from_slice(&be[5..]);
         } else {
-            // 8 字节宽度：prefix=3，值低 62 位按 8 字节大端编码，首字节
-            // 高 2 位 = 0b11，其余 6 位为值最高 6 位（bit 61..56）。
+            // 8-byte width: prefix=3, the value's low 62 bits big-endian in 8
+            // bytes, the first byte's high 2 bits = 0b11, remaining 6 bits are the
+            // value's top 6 bits (bit 61..56).
             let be = value.to_be_bytes();
             buf.push(0xC0 | ((value >> 56) as u8 & 0x3f));
             buf.extend_from_slice(&be[1..]);
@@ -728,9 +749,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// 构造加密的 QUIC v1 Initial 包（合成回环：加密 → 解密 → 提取 SNI）。
-    /// 覆盖 RFC 9001 §5.2 密钥派生 + §5.4 header protection + §5.4.1 AEAD
-    /// 全链路，证明解密端实现正确。
+    /// Build an encrypted QUIC v1 Initial packet (synthetic loopback: encrypt →
+    /// decrypt → extract SNI). Covers the full chain of RFC 9001 §5.2 key derivation
+    /// + §5.4 header protection + §5.4.1 AEAD, proving the decryption side is
+    /// implemented correctly.
     pub(crate) fn build_quic_initial(dcid: &[u8], name: &[u8]) -> Vec<u8> {
         let hs = build_client_hello(name);
         build_quic_initial_with_crypto(dcid, 0, &hs)
@@ -747,13 +769,13 @@ pub(crate) mod tests {
         let pn: u64 = 0;
         let pn_len = 1usize;
         let mut header = Vec::new();
-        header.push(0xC0); // 长头 + Initial + reserved + pn_len=1（低 2 位=00）
+        header.push(0xC0); // long header + Initial + reserved + pn_len=1 (low 2 bits=00)
         header.extend_from_slice(&0x0000_0001u32.to_be_bytes());
         header.push(dcid.len() as u8);
         header.extend_from_slice(dcid);
-        header.push(0); // SCID 空
+        header.push(0); // empty SCID
         write_varint(&mut header, 0); // token_len=0
-                                      // length = pn_len + payload_len + tag16，占位回填
+                                      // length = pn_len + payload_len + tag16, backfilled placeholder
         let length = pn_len + payload.len() + 16;
         write_varint(&mut header, length as u64);
         header.push(pn as u8);
@@ -771,7 +793,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let mut packet = header.clone();
-        let pn_pos = packet.len() - 1; // PN 位于 header 末尾（append 前）
+        let pn_pos = packet.len() - 1; // PN is at the end of the header (before append)
         packet.append(&mut ciphertext);
         let sample = packet[pn_pos + 4..pn_pos + 20].to_vec();
         let mask = aes_ecb_encrypt_block(&hp, &sample.try_into().unwrap()).unwrap();
@@ -793,11 +815,11 @@ pub(crate) mod tests {
     fn quic_sni_none_for_non_initial_or_short() {
         assert_eq!(sniff_quic_sni(&[]), None);
         assert_eq!(sniff_quic_sni(&[0xC0, 0, 0, 0, 1]), None);
-        // version 不支持（非 v1）→ None
+        // unsupported version (not v1) → None
         let mut bad = build_quic_initial(&[1, 2, 3, 4], b"example.com");
         bad[1..5].copy_from_slice(&0xff00_002du32.to_be_bytes());
         assert_eq!(sniff_quic_sni(&bad), None);
-        // 非 Initial 长头（type=0b01 → 0xD0）
+        // long header but not Initial (type=0b01 → 0xD0)
         let mut not_initial = build_quic_initial(&[1, 2, 3, 4], b"example.com");
         not_initial[0] = 0xD0 | (not_initial[0] & 0x0F);
         assert_eq!(sniff_quic_sni(&not_initial), None);
@@ -814,7 +836,7 @@ pub(crate) mod tests {
         assert_eq!(
             reassembler.push(&first),
             QuicSniffStep::Incomplete,
-            "首片不应提前命中"
+            "first fragment should not hit early"
         );
         assert_eq!(
             reassembler.push(&second),
@@ -844,7 +866,7 @@ pub(crate) mod tests {
                 0xed, 0xd2
             ]
         );
-        // RFC 8446 §7.1 编码：uint16 length + u8 label len + label + u8 context len
+        // RFC 8446 §7.1 encoding: uint16 length + u8 label len + label + u8 context len
         let (prk, _) = Hkdf::<Sha256>::extract(Some(&QUIC_V1_INITIAL_SALT), &dcid);
         assert_eq!(
             hkdf_expand_label(&prk, b"client in", &[], 32),

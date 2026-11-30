@@ -119,7 +119,10 @@ fn phase_failures_preserve_state_and_replay() {
     let PublishError::JournalCorrupt { detail } = &err else {
         panic!("prepare 失败应为 JournalCorrupt: {err:?}");
     };
-    assert!(detail.contains("暂存失败"), "失败点可解释: {detail}");
+    assert!(
+        detail.contains("stage candidate generation"),
+        "失败点可解释: {detail}"
+    );
     assert_eq!(coord.effective(), Some(g1.generation_id()), "旧代际保留");
 
     // 重开即一致：磁盘权威无半态（pending 不存在——prepare 未过账）
@@ -249,7 +252,10 @@ fn disk_faults_reopen_consistent_and_uncompensated_visible() {
     let PublishError::JournalCorrupt { detail } = &err else {
         panic!("落盘失败应为 JournalCorrupt: {err:?}");
     };
-    assert!(detail.contains("落盘失败"), "失败点可解释: {detail}");
+    assert!(
+        detail.contains("journal write failed"),
+        "失败点可解释: {detail}"
+    );
     assert_eq!(err.code(), CODE_JOURNAL_CORRUPT, "磁盘错误走损坏码");
     // 暂存目录已落（prepare 先于落盘）——重开对账可见
     assert!(

@@ -1,22 +1,26 @@
-//! 提案验证与变更预览（RIL-074）：纯推演面——把提案补丁应用到当前配置的
-//! 序列化副本上（RFC 7396 JSON Merge Patch 语义），产出四份报告：
+//! Proposal validation and change preview (RIL-074): a pure what-if surface -- applies the
+//! proposal patch to a serialized copy of the current config (RFC 7396 JSON Merge Patch
+//! semantics) and produces four reports:
 //!
-//! 1. **规范化 diff**：当前配置 → 补丁后配置的逐路径差异（键序规范、
-//!    数组位置对齐），秘密键路径一律占位脱敏；
-//! 2. **引用/能力校验诊断**：补丁应用后的配置走与守护进程装配同一校验链
-//!    （路由引用图/块值域 + `CapabilitySet` 组合门）——校验失败即
-//!    `applicable=false`，提案不得进入后续授权/Apply；
-//! 3. **受影响流类别预测**：由 diff 路径投影的类别级影响——恒标注「预测」，
-//!    只描述「新流将按新配置求值、既有连接不重演」，绝不冒充实际连接结果；
-//! 4. **副作用提示**：`network` 块路径映射的系统接管层副作用种类（路由表、
-//!    TUN 设备、DNS 监听、fwmark）——预览不预执行，提示 Apply 侧经
-//!    side_effects 所有权登记。
+//! 1. **Normalized diff**: per-path differences from current to patched config (canonical key
+//!    order, positional array alignment); secret key paths are always redacted with a placeholder.
+//! 2. **Reference/capability validation diagnostics**: the patched config goes through the same
+//!    validation chain as daemon assembly (routing reference graph/block ranges +
+//!    `CapabilitySet` combination gate) -- failure sets `applicable=false`, and the proposal may
+//!    not proceed to authorization/Apply.
+//! 3. **Affected-flow category prediction**: category-level impact projected from diff paths --
+//!    always marked "prediction"; it only says "new flows are evaluated against the new config,
+//!    existing connections are not replayed" and never poses as an actual connection result.
+//! 4. **Side-effect hints**: kinds of system-takeover side effects mapped from `network` block
+//!    paths (routing table, TUN device, DNS listener, fwmark) -- preview does not execute them;
+//!    it only hints that the Apply side should register side_effects ownership.
 //!
-//! 验收锚点：**校验不改变有效配置**（入参全借用，应用发生在序列化副本上，
-//! 纯函数无时钟无 IO）；**诊断与 diff 脱敏**（秘密键的祖先路径一律占位，
-//! serde 错误文案不回显补丁值）；**预测影响不冒充实测**（类别注记恒带
-//! 「预测」边界）。提案范围外的路径在此仅**报告**（`scope_violations`），
-//! 授权执行归 RIL-075/076。
+//! Acceptance anchors: **validation does not change the live config** (all inputs are borrowed,
+//! application happens on a serialized copy, the function is pure with no clock/IO);
+//! **diagnostics and diff are redacted** (ancestor paths of secret keys are always placeholders,
+//! serde error text does not echo patch values); **predicted impact never poses as measured**
+//! (category notes always carry a "prediction" boundary). Paths outside the proposal scope are
+//! only **reported** here (`scope_violations`); authorized execution belongs to RIL-075/076.
 
 use std::collections::BTreeSet;
 
@@ -26,13 +30,14 @@ use serde_json::{Map, Value};
 use crate::contract::CapabilitySet;
 use crate::RillaneConfig;
 
-/// 稳定原因码：补丁非法（合并后反序列化失败——形状/类型/版本门）。
+/// Stable reason code: patch invalid (post-merge deserialization failed -- shape/type/version gate).
 pub const CODE_PREVIEW_PATCH_INVALID: &str = "preview.patch.invalid";
-/// 稳定原因码：补丁应用后的配置整体校验未通过（引用图/块值域/能力组合）。
+/// Stable reason code: whole-config validation of the patched config failed (reference graph/
+/// block ranges/capability combination).
 pub const CODE_PREVIEW_CONFIG_INVALID: &str = "preview.config.invalid";
 
-/// 秘密键名集合（逐段匹配——祖先路径命中即整棵子树占位）：diff 与预测
-/// 注记绝不携带这些键下的任何值。
+/// Secret key name set (matched per segment -- an ancestor-path hit placeholders the entire
+/// subtree): the diff and prediction notes never carry any value under these keys.
 const SECRET_KEYS: &[&str] = &[
     "password",
     "private_key",
@@ -44,23 +49,23 @@ const SECRET_KEYS: &[&str] = &[
     "token",
 ];
 
-/// 秘密占位符（不带长度——长度本身也是侧信道）。
+/// Secret placeholder (no length -- the length itself would be a side channel).
 const REDACTED_PLACEHOLDER: &str = "[redacted]";
 
-/// diff 条目操作。
+/// Diff entry operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffOp {
-    /// 补丁新增的路径
+    /// Path added by the patch
     Added,
-    /// 补丁删除的路径
+    /// Path removed by the patch
     Removed,
-    /// 补丁修改的路径
+    /// Path modified by the patch
     Changed,
 }
 
 impl DiffOp {
-    /// 稳定字面量（机器口径）
+    /// Stable literal (machine-readable)
     pub fn as_str(self) -> &'static str {
         match self {
             DiffOp::Added => "added",
@@ -70,75 +75,78 @@ impl DiffOp {
     }
 }
 
-/// 规范化 diff 条目：点分路径（对象键按字典序、数组按位置索引），before/
-/// after 为脱敏后的 JSON 值（秘密路径恒占位）。
+/// Normalized diff entry: dotted path (object keys sorted lexicographically, arrays aligned by
+/// position), before/after are redacted JSON values (secret paths are always placeholders).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DiffEntry {
     pub op: DiffOp,
-    /// 规范化路径（如 `routing.default_node`、`egress.0.password`）
+    /// Normalized path (e.g. `routing.default_node`, `egress.0.password`)
     pub path: String,
-    /// 变更前值（脱敏后；added 时为 null）
+    /// Value before the change (redacted; null for Added)
     pub before: Value,
-    /// 变更后值（脱敏后；removed 时为 null）
+    /// Value after the change (redacted; null for Removed)
     pub after: Value,
 }
 
-/// 校验诊断：稳定原因码 + 人读消息（消息不回显补丁值——防秘密经
-/// serde 错误文案泄漏）。
+/// Validation diagnostic: stable reason code + human-readable message (the message does not echo
+/// patch values -- prevents secrets from leaking through serde error text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PreviewDiagnostic {
-    /// 稳定原因码（`preview.patch.invalid` / `preview.config.invalid` /
-    /// `config.combo.unsupported` 等契约码）
+    /// Stable reason code (`preview.patch.invalid` / `preview.config.invalid` /
+    /// `config.combo.unsupported` and other contract codes)
     pub code: &'static str,
-    /// 人读消息（已脱敏——不含补丁值原文）
+    /// Human-readable message (redacted -- no raw patch values)
     pub message: String,
 }
 
-/// 受影响流类别预测（由 diff 路径投影）：恒为**预测**——只描述新流将按
-/// 新配置求值，绝不冒充实际连接结果。
+/// Affected-flow category prediction (projected from diff paths): always a **prediction** -- it
+/// only says "new flows are evaluated against the new config" and never poses as an actual
+/// connection result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AffectedCategory {
-    /// 类别名（routing / endpoints / dns / udp / relay / platform / management）
+    /// Category name (routing / endpoints / dns / udp / relay / platform / management)
     pub category: &'static str,
-    /// 预测注记（恒含「预测」边界——新流重演、既有连接不重演）
+    /// Prediction note (always carries the "prediction" boundary -- new flows are re-evaluated,
+    /// existing connections are not)
     pub note: &'static str,
-    /// 触发本类别的 diff 路径（脱敏后）
+    /// Diff paths that triggered this category (redacted)
     pub paths: Vec<String>,
 }
 
-/// 系统接管层副作用提示：预览不预执行——提示 Apply 侧需经 side_effects
-/// 所有权登记/撤销（RIL-019 执行侧接线）。
+/// System-takeover side-effect hint: preview does not execute -- hints that the Apply side should
+/// register/revoke side_effects ownership (RIL-019 execution-side wiring).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SideEffectHint {
-    /// 触发路径
+    /// Trigger path
     pub path: String,
-    /// 副作用种类（route / tun-device / dns-listen / dns-config / fwmark）
+    /// Side-effect kind (route / tun-device / dns-listen / dns-config / fwmark)
     pub kind: &'static str,
-    /// 提示注记
+    /// Hint note
     pub note: &'static str,
 }
 
-/// 提案预览报告（RIL-074）：全部字段为脱敏后的报告面——本结构可安全
-/// 进入答复/日志面。
+/// Proposal preview report (RIL-074): all fields are redacted for the report surface -- this
+/// structure is safe to enter the response/log surface.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConfigPreview {
-    /// 补丁应用后的配置是否通过全部校验（反序列化 + 整体校验链 + 能力门）
+    /// Whether the patched config passes all validation (deserialization + whole-chain validation
+    /// + capability gate)
     pub applicable: bool,
-    /// 规范化 diff（脱敏后）
+    /// Normalized diff (redacted)
     pub diff: Vec<DiffEntry>,
-    /// 校验诊断（空 = 全部通过）
+    /// Validation diagnostics (empty = all passed)
     pub diagnostics: Vec<PreviewDiagnostic>,
-    /// 受影响流类别预测
+    /// Affected-flow category prediction
     pub affected: Vec<AffectedCategory>,
-    /// 系统接管层副作用提示
+    /// System-takeover side-effect hints
     pub side_effects: Vec<SideEffectHint>,
-    /// 提案范围外的 diff 路径（仅报告——授权执行归 RIL-075/076；
-    /// scope = None 时恒空）
+    /// Diff paths outside the proposal scope (reported only -- authorized execution belongs to
+    /// RIL-075/076; empty when scope = None)
     pub scope_violations: Vec<String>,
 }
 
-/// RFC 7396 JSON Merge Patch：对象递归合并、null 删除键、非对象补丁
-/// 整体替换。提案补丁（`ConfigProposal.patch`）按此语义应用。
+/// RFC 7396 JSON Merge Patch: objects merge recursively, null deletes keys, non-object patches
+/// replace wholesale. Proposal patches (`ConfigProposal.patch`) are applied with these semantics.
 pub fn merge_patch(target: &Value, patch: &Value) -> Value {
     match patch {
         Value::Object(fields) => {
@@ -160,15 +168,17 @@ pub fn merge_patch(target: &Value, patch: &Value) -> Value {
     }
 }
 
-/// 预览入口（纯函数）：对当前配置应用补丁并产出四份报告。不改变任何
-/// 有效状态——`current` 只被借用，应用发生在序列化副本上。
+/// Preview entry point (pure function): applies the patch to the current config and produces
+/// the four reports. No live state is changed -- `current` is only borrowed; application happens
+/// on a serialized copy.
 pub fn preview_config_patch(
     current: &RillaneConfig,
     patch: &Value,
     capabilities: &CapabilitySet,
     scope: Option<&[String]>,
 ) -> ConfigPreview {
-    let current_value = serde_json::to_value(current).expect("有效配置序列化不可失败");
+    let current_value =
+        serde_json::to_value(current).expect("serializing a valid config must not fail");
     let merged = merge_patch(&current_value, patch);
     let mut diff = Vec::new();
     diff_values(&current_value, &merged, "", &mut diff);
@@ -203,7 +213,8 @@ pub fn preview_config_patch(
         Err(_) => {
             preview.diagnostics.push(PreviewDiagnostic {
                 code: CODE_PREVIEW_PATCH_INVALID,
-                message: "补丁应用后配置反序列化失败（形状/类型/版本不合法）——详见 diff 定位"
+                message: "deserializing the patched config failed (invalid shape/type/version) \
+                          -- see the diff for location"
                     .to_string(),
             });
             preview.applicable = false;
@@ -212,7 +223,7 @@ pub fn preview_config_patch(
     preview
 }
 
-/// 把 diff 路径投影进 affected / side_effects / scope_violations。
+/// Project diff paths into affected / side_effects / scope_violations.
 fn project_reports_into(preview: &mut ConfigPreview, scope: Option<&[String]>) {
     let mut affected: Vec<AffectedCategory> = Vec::new();
     let mut side_effects: Vec<SideEffectHint> = Vec::new();
@@ -248,62 +259,63 @@ fn project_reports_into(preview: &mut ConfigPreview, scope: Option<&[String]>) {
     preview.side_effects = side_effects;
 }
 
-/// 类别投影：diff 顶层段 → 受影响流类别（注记恒含「预测」边界）。
+/// Category projection: diff top-level segment -> affected-flow category (notes always carry a
+/// "prediction" boundary).
 fn category_of(top: &str, path: &str) -> Option<(&'static str, &'static str)> {
     match top {
         "routing" => Some((
             "routing",
-            "预测：路由规则/组/场景变更后，新流按新配置重演求值；既有已建立连接钉在原代际不重演（预测不冒充实测）",
+            "Prediction: after routing rule/group/scenario changes, new flows are re-evaluated against the new config; established connections stay pinned to their original generation and are not replayed (prediction, not measurement)",
         )),
         "ingress" | "egress" => Some((
             "endpoints",
-            "预测：入口/出口端点变更后，新连接按新端点建立；既有连接维持原路径（预测不冒充实测）",
+            "Prediction: after endpoint changes, new connections are established against the new endpoints; existing connections keep their original path (prediction, not measurement)",
         )),
         "udp" => Some((
             "udp",
-            "预测：UDP 数据面参数变更后，新会话按新参数；既有会话沿用建立时参数（预测不冒充实测）",
+            "Prediction: after UDP data-plane parameter changes, new sessions use the new parameters; existing sessions keep the parameters from their establishment (prediction, not measurement)",
         )),
         "obfuscation" | "egress_pool" | "performance" => Some((
             "relay",
-            "预测：转发链行为（混淆/连接池/缓冲）变更后，新连接按新行为；既有连接不回切（预测不冒充实测）",
+            "Prediction: after forwarding-chain behavior changes (obfuscation/pool/buffering), new connections follow the new behavior; existing connections do not switch back (prediction, not measurement)",
         )),
         "network" => {
             if path.contains(".dns") {
                 Some((
                     "dns",
-                    "预测：DNS 分流行为变更后，新解析按新分流；既有缓存/映射不清空（预测不冒充实测）",
+                    "Prediction: after DNS split behavior changes, new resolutions follow the new split; existing caches/mappings are not flushed (prediction, not measurement)",
                 ))
             } else {
                 Some((
                     "platform",
-                    "预测：网络接管块变更后，接管面按新块重建；需系统副作用（见 side_effects）（预测不冒充实测）",
+                    "Prediction: after a network takeover block change, the takeover surface is rebuilt from the new block; system side effects required (see side_effects) (prediction, not measurement)",
                 ))
             }
         }
         "control" | "telemetry" => Some((
             "management",
-            "预测：管理面参数变更，重装配后生效；不影响数据面转发（预测不冒充实测）",
+            "Prediction: management-plane parameter changes take effect after re-assembly; data-plane forwarding is unaffected (prediction, not measurement)",
         )),
         _ => None,
     }
 }
 
-/// 副作用投影：network 块路径 → 系统接管层副作用种类。
+/// Side-effect projection: network block path -> system-takeover side-effect kind.
 fn side_effect_of(path: &str) -> Option<(&'static str, &'static str)> {
     if path.starts_with("network.routing") {
         Some((
             "route",
-            "需内核路由表变更——Apply 侧经 side_effects 所有权登记、逆序撤销（RIL-019 执行侧接线）",
+            "Requires kernel routing table changes -- the Apply side registers side_effects ownership and revokes in reverse order (RIL-019 execution-side wiring)",
         ))
     } else if path.starts_with("network.dns.listen_") {
         Some((
             "dns-listen",
-            "需本地 DNS 监听套接字变更——Apply 侧副作用经所有权登记",
+            "Requires local DNS listener socket changes -- Apply-side side effects registered via ownership",
         ))
     } else if path.starts_with("network.dns") {
         Some((
             "dns-config",
-            "DNS 引擎配置变更——预览不预启动监听，Apply 侧生效",
+            "DNS engine config change -- preview does not pre-start listeners; it takes effect on the Apply side",
         ))
     } else if path.starts_with("network.tun")
         || path == "network"
@@ -311,20 +323,21 @@ fn side_effect_of(path: &str) -> Option<(&'static str, &'static str)> {
     {
         Some((
             "tun-device",
-            "需 TUN 设备/地址/模式变更——Apply 侧副作用经所有权登记",
+            "Requires TUN device/address/mode changes -- Apply-side side effects registered via ownership",
         ))
     } else if path.starts_with("network.egress_fwmark") {
         Some((
             "fwmark",
-            "需 fwmark 逃逸规则变更——Apply 侧副作用经所有权登记",
+            "Requires fwmark escape-rule changes -- Apply-side side effects registered via ownership",
         ))
     } else {
         None
     }
 }
 
-/// 整体校验链（与守护进程装配同一组块校验）：收集全部人读问题——
-/// 这些消息含组名/规则名等定位信息（非秘密值），可进入诊断面。
+/// Whole-config validation chain (the same per-block validation as daemon assembly): collects all
+/// human-readable issues -- these messages carry group names/rule names and other location info
+/// (non-secret values) and may enter the diagnostic surface.
 fn validate_whole(config: &RillaneConfig) -> Vec<String> {
     let mut issues = Vec::new();
     if let Err(err) = config.routing.validate() {
@@ -361,7 +374,8 @@ fn validate_whole(config: &RillaneConfig) -> Vec<String> {
     issues
 }
 
-/// 规范化 diff（键序字典序、数组位置对齐）：产出脱敏后的条目流。
+/// Normalized diff (lexicographic key order, positional array alignment): produces the redacted
+/// entry stream.
 fn diff_values(base: &Value, after: &Value, path: &str, out: &mut Vec<DiffEntry>) {
     match (base, after) {
         (Value::Object(b), Value::Object(a)) => {
@@ -373,13 +387,13 @@ fn diff_values(base: &Value, after: &Value, path: &str, out: &mut Vec<DiffEntry>
                     (Some(bv), Some(av)) => diff_values(bv, av, &child, out),
                     (Some(bv), None) => push_entry(out, DiffOp::Removed, &child, Some(bv), None),
                     (None, Some(av)) => push_entry(out, DiffOp::Added, &child, None, Some(av)),
-                    (None, None) => unreachable!("键来自两侧并集"),
+                    (None, None) => unreachable!("keys come from the union of both sides"),
                 }
             }
         }
         (Value::Array(b), Value::Array(a)) => {
-            // 位置对齐：长度差即尾部 added/removed——不做语义配对，
-            // 索引位移诚实报告（规范化位置 diff）
+            // Positional alignment: a length difference is tail added/removed -- no semantic
+            // pairing; index shifts are reported honestly (normalized positional diff)
             let len = b.len().max(a.len());
             for i in 0..len {
                 let child = join_index(path, i);
@@ -387,7 +401,7 @@ fn diff_values(base: &Value, after: &Value, path: &str, out: &mut Vec<DiffEntry>
                     (Some(bv), Some(av)) => diff_values(bv, av, &child, out),
                     (Some(bv), None) => push_entry(out, DiffOp::Removed, &child, Some(bv), None),
                     (None, Some(av)) => push_entry(out, DiffOp::Added, &child, None, Some(av)),
-                    (None, None) => unreachable!("索引 < max(len)"),
+                    (None, None) => unreachable!("index < max(len)"),
                 }
             }
         }
@@ -419,8 +433,9 @@ fn push_entry(
     });
 }
 
-/// 秘密路径判定：任一路径段命中秘密键即整棵子树占位（祖先命中也脱敏
-/// ——整块替换的凭据数组不得经 mismatched-shape 条目泄漏）。
+/// Secret path test: any path segment hitting a secret key placeholders the entire subtree
+/// (ancestor hits are redacted too -- credential arrays replaced wholesale must not leak through
+/// mismatched-shape entries).
 fn is_secret_path(path: &str) -> bool {
     path.split('.').any(|seg| SECRET_KEYS.contains(&seg))
 }
@@ -450,7 +465,7 @@ mod preview_tests {
             "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: null\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress: []\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\n",
             Some("yaml"),
         )
-        .expect("基线配置应解析")
+        .expect("baseline config should parse")
     }
 
     fn full_caps() -> CapabilitySet {
@@ -460,7 +475,7 @@ mod preview_tests {
     #[test]
     fn merge_patch_semantics() {
         let base = serde_json::json!({"a": {"b": 1, "c": 2}, "d": 3});
-        // null 删除、嵌套合并保留兄弟键、非对象整体替换
+        // null deletes keys, nested merge keeps sibling keys, non-object replaces wholesale
         let patched = merge_patch(
             &base,
             &serde_json::json!({"a": {"b": null, "b2": 9}, "d": null, "e": [1]}),
@@ -468,9 +483,9 @@ mod preview_tests {
         assert_eq!(
             patched,
             serde_json::json!({"a": {"c": 2, "b2": 9}, "e": [1]}),
-            "RFC 7396 语义：null 删、合并留兄弟、新增落位"
+            "RFC 7396 semantics: null deletes, merge keeps siblings, additions land in place"
         );
-        // 非对象补丁 = 整体替换
+        // Non-object patch = wholesale replacement
         assert_eq!(
             merge_patch(&base, &serde_json::json!([])),
             serde_json::json!([])
@@ -481,8 +496,8 @@ mod preview_tests {
     fn empty_patch_is_noop_preview() {
         let cfg = base_config();
         let preview = preview_config_patch(&cfg, &serde_json::json!({}), &full_caps(), None);
-        assert!(preview.applicable, "空补丁 = 基线配置自身合法");
-        assert!(preview.diff.is_empty(), "空补丁无 diff");
+        assert!(preview.applicable, "empty patch = baseline config is valid");
+        assert!(preview.diff.is_empty(), "empty patch has no diff");
         assert!(preview.diagnostics.is_empty());
         assert!(preview.affected.is_empty());
         assert!(preview.side_effects.is_empty());
@@ -503,7 +518,7 @@ mod preview_tests {
             .diff
             .iter()
             .find(|e| e.path == "routing.default_node")
-            .expect("变更条目应在 diff 内");
+            .expect("changed entry should be in the diff");
         assert_eq!(changed.op, DiffOp::Changed);
         assert_eq!(changed.before, serde_json::json!("direct"));
         assert_eq!(changed.after, serde_json::json!("proxy"));
@@ -512,18 +527,18 @@ mod preview_tests {
             .diff
             .iter()
             .find(|e| e.path == "profile")
-            .expect("null 合并删除 → removed");
+            .expect("null merge deletion should be removed");
         assert_eq!(removed.op, DiffOp::Removed);
 
         let added = preview
             .diff
             .iter()
             .find(|e| e.path == "telemetry.enable_metrics")
-            .expect("false→true 为 changed");
+            .expect("false-to-true is changed");
         assert_eq!(added.op, DiffOp::Changed);
         assert!(
             preview.diff.iter().any(|e| e.op == DiffOp::Removed),
-            "至少含一个 removed（profile）"
+            "at least one removed entry (profile)"
         );
     }
 
@@ -533,7 +548,7 @@ mod preview_tests {
             "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: topsecret\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress:\n  - name: p\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n    username: u1\n    password: s3cret\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\n",
             Some("yaml"),
         )
-        .expect("含凭据基线应解析");
+        .expect("baseline with credentials should parse");
         let patch = serde_json::json!({
             "egress": [
                 {"name": "p", "type": "socks5", "server": "127.0.0.1",
@@ -541,24 +556,24 @@ mod preview_tests {
             ]
         });
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
-        let rendered = serde_json::to_string(&preview).expect("报告可序列化");
+        let rendered = serde_json::to_string(&preview).expect("report serializes");
         assert!(
             !rendered.contains("s3cret") && !rendered.contains("topsecret"),
-            "秘密值不得出现在任何报告面: {rendered}"
+            "secret values must not appear on any report surface: {rendered}"
         );
         let entry = preview
             .diff
             .iter()
             .find(|e| e.path == "egress.0.password")
-            .expect("密码路径条目应在 diff 内");
+            .expect("password path entry should be in the diff");
         assert_eq!(entry.before, serde_json::json!(REDACTED_PLACEHOLDER));
         assert_eq!(entry.after, serde_json::json!(REDACTED_PLACEHOLDER));
-        // 阳性对照：非秘密同层字段照常可见（证明脱敏没把整份 diff 打哑）
+        // Positive control: non-secret sibling fields stay visible (proves redaction did not mute the whole diff)
         let user = preview
             .diff
             .iter()
             .find(|e| e.path == "egress.0.username")
-            .expect("username 变更条目应在 diff 内");
+            .expect("username change entry should be in the diff");
         assert_eq!(user.before, serde_json::json!("u1"));
         assert_eq!(user.after, serde_json::json!("u2"));
     }
@@ -575,17 +590,20 @@ mod preview_tests {
         assert!(!preview.applicable);
         assert_eq!(
             preview.diagnostics[0].code, CODE_PREVIEW_PATCH_INVALID,
-            "类型不合法 → 稳定码"
+            "invalid type should report a stable code"
         );
         let msg = &preview.diagnostics[0].message;
-        assert!(!msg.contains("12345"), "诊断消息不回显补丁值: {msg}");
-        // diff 仍列出肇事路径（形状侦察靠 diff，不靠错误文案）
+        assert!(
+            !msg.contains("12345"),
+            "diagnostic message must not echo the patch value: {msg}"
+        );
+        // The diff still lists the offending path (shape probing relies on the diff, not the error text)
         assert!(
             preview
                 .diff
                 .iter()
                 .any(|e| e.path == "control.api_bind" && e.op == DiffOp::Changed),
-            "diff 定位肇事路径"
+            "diff locates the offending path"
         );
     }
 
@@ -596,21 +614,24 @@ mod preview_tests {
             "routing": {"selections": {"auto": "node-a"}}
         });
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
-        assert!(!preview.applicable, "悬空选择引用 → applicable=false");
+        assert!(
+            !preview.applicable,
+            "dangling selection reference makes applicable=false"
+        );
         assert!(
             preview
                 .diagnostics
                 .iter()
                 .any(|d| d.code == CODE_PREVIEW_CONFIG_INVALID),
-            "整体校验链诊断: {:?}",
+            "whole-config validation diagnostics: {:?}",
             preview.diagnostics
         );
         assert!(
             preview
                 .diagnostics
                 .iter()
-                .any(|d| d.message.contains("未声明的组")),
-            "引用错误消息点名: {:?}",
+                .any(|d| d.message.contains("undeclared group")), // asserts on lib.rs validation message text (synced with its translation)
+            "reference error message names the group: {:?}",
             preview.diagnostics
         );
     }
@@ -638,17 +659,18 @@ mod preview_tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.code == "config.combo.unsupported"),
-            "能力门稳定码透传: {:?}",
+            "capability gate stable code passes through: {:?}",
             preview.diagnostics
         );
     }
 
-    /// 验收「校验不改变有效配置」：纯函数借用入参，连续两次预览后
-    /// 当前配置逐字节不变。
+    /// Acceptance "validation does not mutate a valid config": pure function
+    /// borrows its inputs; after two consecutive previews the current config
+    /// stays byte-for-byte unchanged.
     #[test]
     fn preview_does_not_mutate_current_config() {
         let cfg = base_config();
-        let before = serde_json::to_string(&cfg).expect("序列化");
+        let before = serde_json::to_string(&cfg).expect("serializes");
         let patch = serde_json::json!({
             "routing": {"default_node": "proxy"},
             "network": {"mode": "tun", "routing": {"include": ["10.0.0.0/8"]}}
@@ -656,21 +678,23 @@ mod preview_tests {
         let _first =
             preview_config_patch(&cfg, &patch, &full_caps(), Some(&["routing".to_string()]));
         let _second = preview_config_patch(&cfg, &patch, &full_caps(), None);
-        let after = serde_json::to_string(&cfg).expect("序列化");
-        assert_eq!(before, after, "预览不得改变有效配置");
+        let after = serde_json::to_string(&cfg).expect("serializes");
+        assert_eq!(before, after, "preview must not mutate the valid config");
     }
 
-    /// 类别投影：块内变更产生子路径 diff → routing/udp/dns 三类别；
-    /// 注记恒带「预测」边界。
+    /// Category projection: in-block changes produce sub-path diffs projected
+    /// into the routing/udp/dns categories; notes always carry the prediction
+    /// boundary.
     #[test]
     fn affected_categories_project_from_diff_paths() {
-        // 基线已含 network.dns 块——块内变更才有子路径 diff（整块新增在
-        // 类型变更边界收拢为单条目，见 whole_block_addition 测试）
+        // The baseline already has a network.dns block -- only in-block changes
+        // produce sub-path diffs (whole-block additions collapse to a single
+        // entry at the type-change boundary; see the whole_block_addition test)
         let cfg = RillaneConfig::from_str(
             "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: null\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress: []\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\nudp:\n  enabled: false\n  session_idle_secs: 180\nnetwork:\n  mode: tun\n  tun:\n    mtu: 1500\n  routing:\n    include: []\n  dns:\n    enabled: true\n    rules:\n      - pattern: \".cn\"\n        group: domestic\n",
             Some("yaml"),
         )
-        .expect("含 DNS 块基线应解析");
+        .expect("baseline with a DNS block should parse");
         let patch = serde_json::json!({
             "routing": {"default_node": "proxy"},
             "udp": {"session_idle_secs": 120},
@@ -678,20 +702,31 @@ mod preview_tests {
         });
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         let categories: Vec<&str> = preview.affected.iter().map(|a| a.category).collect();
-        assert!(categories.contains(&"routing"), "类别: {categories:?}");
-        assert!(categories.contains(&"udp"), "类别: {categories:?}");
+        assert!(
+            categories.contains(&"routing"),
+            "categories: {categories:?}"
+        );
+        assert!(categories.contains(&"udp"), "categories: {categories:?}");
         assert!(
             categories.contains(&"dns"),
-            "network.dns 子路径 → dns 类别: {categories:?}"
+            "network.dns sub-path maps to the dns category: {categories:?}"
         );
         for a in &preview.affected {
-            assert!(a.note.contains("预测"), "注记恒带预测边界: {}", a.note);
-            assert!(!a.paths.is_empty(), "类别须携带触发路径");
+            assert!(
+                a.note.contains("Prediction"),
+                "notes always carry the prediction boundary: {}",
+                a.note
+            );
+            assert!(
+                !a.paths.is_empty(),
+                "categories must carry triggering paths"
+            );
         }
     }
 
-    /// 整块新增在类型变更边界收拢为单条目（network null→对象）——
-    /// 投影为 platform 类别 + tun-device 副作用，不伪造子路径。
+    /// A whole-block addition collapses to a single entry at the type-change
+    /// boundary (network null-to-object) -- projected as the platform category
+    /// plus a tun-device side effect, without fabricating sub-paths.
     #[test]
     fn whole_block_addition_collapses_to_block_entry() {
         let cfg = base_config();
@@ -704,12 +739,12 @@ mod preview_tests {
                 .diff
                 .iter()
                 .any(|e| e.path == "network" && e.op == DiffOp::Changed),
-            "整块新增 = 单条目: {:?}",
+            "whole-block addition is a single entry: {:?}",
             preview.diff
         );
         assert!(
             preview.affected.iter().any(|a| a.category == "platform"),
-            "network 非子路径 → platform 类别: {:?}",
+            "network without sub-paths maps to the platform category: {:?}",
             preview.affected
         );
         assert!(
@@ -717,20 +752,20 @@ mod preview_tests {
                 .side_effects
                 .iter()
                 .any(|s| s.kind == "tun-device" && s.path == "network"),
-            "整块新增 → tun-device 副作用提示: {:?}",
+            "whole-block addition produces a tun-device side effect hint: {:?}",
             preview.side_effects
         );
     }
 
-    /// 副作用投影：network 块内子路径变更 → route/tun-device；非 network
-    /// 变更零副作用提示。
+    /// Side-effect projection: sub-path changes inside the network block map
+    /// to route/tun-device; non-network changes produce no side-effect hints.
     #[test]
     fn side_effects_report_network_paths_only() {
         let cfg = RillaneConfig::from_str(
             "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: null\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress: []\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\nnetwork:\n  mode: tun\n  tun:\n    mtu: 1500\n  routing:\n    include: []\n",
             Some("yaml"),
         )
-        .expect("含 network 块基线应解析");
+        .expect("baseline with a network block should parse");
         let patch = serde_json::json!({
             "network": {"routing": {"include": ["10.0.0.0/8"]},
                         "tun": {"mtu": 1400}},
@@ -751,10 +786,10 @@ mod preview_tests {
                 .side_effects
                 .iter()
                 .all(|s| s.path.starts_with("network")),
-            "副作用只来自 network 块: {:?}",
+            "side effects come only from the network block: {:?}",
             preview.side_effects
         );
-        // 非 network 变更零副作用提示
+        // Non-network changes produce no side-effect hints
         let plain = preview_config_patch(
             &cfg,
             &serde_json::json!({"routing": {"default_node": "proxy"}}),
@@ -778,7 +813,7 @@ mod preview_tests {
                 .scope_violations
                 .iter()
                 .all(|p| p.starts_with("control")),
-            "越界路径只报 control: {:?}",
+            "out-of-scope paths report only control: {:?}",
             preview.scope_violations
         );
         assert!(
@@ -786,21 +821,22 @@ mod preview_tests {
                 .scope_violations
                 .iter()
                 .any(|p| p.starts_with("routing")),
-            "范围内路径不报越界"
+            "in-scope paths are not flagged"
         );
-        // scope = None → 不报
+        // scope = None means no flagging
         let unscoped = preview_config_patch(&cfg, &patch, &full_caps(), None);
         assert!(unscoped.scope_violations.is_empty());
     }
 
-    /// 数组位置对齐：尾部增删按位置报告，索引进路径。
+    /// Positional array diff: tail add/remove is reported by position, with
+    /// the index included in the path.
     #[test]
     fn array_diff_is_positional() {
         let cfg = RillaneConfig::from_str(
             "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: null\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress:\n  - name: a\n    type: direct\n  - name: b\n    type: direct\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\n",
             Some("yaml"),
         )
-        .expect("双出口基线应解析");
+        .expect("baseline with two egress entries should parse");
         let patch = serde_json::json!({"egress": [{"name": "a", "type": "direct"}]});
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         assert!(
@@ -808,7 +844,7 @@ mod preview_tests {
                 .diff
                 .iter()
                 .any(|e| e.path == "egress.1" && e.op == DiffOp::Removed),
-            "尾元素删除按位置报告: {:?}",
+            "tail element removal is reported by position: {:?}",
             preview.diff
         );
     }

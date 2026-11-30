@@ -1,8 +1,9 @@
-//! network 配置区块 → rillane-platform 类型转换（network-route.md §1.2）
+//! network config block → rillane-platform type conversion (network-route.md §1.2)
 //!
-//! 裁决：rillane-config 定义镜像 serde 类型（零 platform 依赖），转换落本 crate
-//! （`UdpConfig` → `UdpSessionConfig` 同模式先例）。消费点 = R1 rillaned 派生开关
-//! （`cfg.network.map(network_block_to_platform)`）。
+//! Decision: rillane-config defines mirrored serde types (zero platform
+//! dependency), with conversion landing in this crate (same pattern as
+//! `UdpConfig` → `UdpSessionConfig`). Consumer = the R1 rillaned derivation switch
+//! (`cfg.network.map(network_block_to_platform)`).
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -19,13 +20,15 @@ use rillane_platform::network::{
     NetworkConfig, NetworkMode, RoutingConfig as PlatformRoutingConfig, TunConfig,
 };
 
-/// `NetworkBlockConfig` → platform `NetworkConfig`（§1.2 转换映射表）。
+/// `NetworkBlockConfig` → platform `NetworkConfig` (§1.2 conversion mapping table).
 ///
-/// filtering/dns 恒 None（P2-8，schema 层 deny 已拦）；策略维度不在 config 暴露，
-/// 转换处固定 `RoutingMode::Ip` / priority `100+i` / `Some(0)`（§9-6）。
-/// E5（include 命中 auto-bypass 剔除 + warning）在此落：validate 是只读检查，
-/// 剔除必须改写 rules——当前可比对集 = tun 自身网段；egress/mesh/control 地址
-/// 集 R1 接线时并入（tun-dataplane §2.7）。
+/// filtering/dns are always None (P2-8, already denied at the schema layer);
+/// policy dimensions are not exposed in config, so the conversion fixes
+/// `RoutingMode::Ip` / priority `100+i` / `Some(0)` (§9-6).
+/// E5 (an include matching auto-bypass is removed + warning) lands here: validate
+/// is a read-only check, so removal must rewrite rules — the current comparable
+/// set is the tun's own networks; egress/mesh/control address sets are folded in
+/// at R1 wiring time (tun-dataplane §2.7).
 pub fn network_block_to_platform(cfg: &NetworkBlockConfig) -> Result<NetworkConfig> {
     let mode = match cfg.mode {
         NetworkBlockMode::Tun => NetworkMode::Tun,
@@ -52,9 +55,9 @@ pub fn network_block_to_platform(cfg: &NetworkBlockConfig) -> Result<NetworkConf
     })
 }
 
-/// tun 块 → `TunConfig`：CIDR 拆 addr/netmask（v4）/addr/prefix_len（v6）；
-/// `enable_routing = routing.is_some()`（R1 消费）、`enable_dns = false`（P2-8）、
-/// 网关字段 None（默认路由归 V2 全局接管）。
+/// tun block → `TunConfig`: CIDR splits into addr/netmask (v4) or addr/prefix_len
+/// (v6); `enable_routing = routing.is_some()` (R1 consumer), `enable_dns = false`
+/// (P2-8), gateway fields None (the default route is taken over globally by V2).
 fn tun_block_to_platform(tun: &TunBlockConfig, enable_routing: bool) -> Result<TunConfig> {
     let mut out = TunConfig {
         name: tun.name.clone(),
@@ -65,7 +68,7 @@ fn tun_block_to_platform(tun: &TunBlockConfig, enable_routing: bool) -> Result<T
         let (addr, prefix) = parse_cidr_pair(ipv4)?;
         let addr = match addr {
             IpAddr::V4(v4) => v4,
-            IpAddr::V6(_) => anyhow::bail!("network.tun.ipv4 应为 IPv4 CIDR：{ipv4:?}"),
+            IpAddr::V6(_) => anyhow::bail!("network.tun.ipv4 should be an IPv4 CIDR: {ipv4:?}"),
         };
         out.ipv4_addr = Some(addr);
         out.ipv4_netmask = Some(Ipv4Addr::from(ipv4_netmask(prefix)));
@@ -74,7 +77,7 @@ fn tun_block_to_platform(tun: &TunBlockConfig, enable_routing: bool) -> Result<T
         let (addr, prefix) = parse_cidr_pair(ipv6)?;
         let addr = match addr {
             IpAddr::V6(v6) => v6,
-            IpAddr::V4(_) => anyhow::bail!("network.tun.ipv6 应为 IPv6 CIDR：{ipv6:?}"),
+            IpAddr::V4(_) => anyhow::bail!("network.tun.ipv6 should be an IPv6 CIDR: {ipv6:?}"),
         };
         out.ipv6_addr = Some(addr);
         out.ipv6_prefix_len = Some(prefix);
@@ -85,9 +88,10 @@ fn tun_block_to_platform(tun: &TunBlockConfig, enable_routing: bool) -> Result<T
     Ok(out)
 }
 
-/// routing 块 → `RoutingConfig`：include 逐条 → `RouteRule{name: "include[i]",
-/// priority: 100+i, metric: Some(0), Unicast, enabled}`；auto-bypass 命中剔除
-/// + warning（E5）；bypass_rules = `default_bypass_rules()` 兜底。
+/// routing block → `RoutingConfig`: each include entry → `RouteRule{name:
+/// "include[i]", priority: 100+i, metric: Some(0), Unicast, enabled}`; an
+/// auto-bypass match is removed + warning (E5); bypass_rules fall back to
+/// `default_bypass_rules()`.
 fn routing_block_to_platform(
     routing: &RoutingBlockConfig,
     tun: Option<&TunBlockConfig>,
@@ -97,11 +101,11 @@ fn routing_block_to_platform(
     for (i, cidr) in routing.include.iter().enumerate() {
         let dest = parse_destination(cidr)?;
         if auto_bypass.iter().any(|b| b == &dest) {
-            // 防环优先于严格（§1.4-3）：剔除不 Err
+            // Loop prevention takes priority over strictness (§1.4-3): removal is not an Err
             warn!(
                 target: "rillane::network",
                 cidr,
-                "network.routing.include 命中 auto-bypass（tun 自身网段），已剔除"
+                "network.routing.include matched auto-bypass (the tun's own network); entry removed"
             );
             continue;
         }
@@ -121,8 +125,8 @@ fn routing_block_to_platform(
     })
 }
 
-/// 构建期可得的 auto-bypass 集 = tun 自身网段（egress/mesh/control 地址集
-/// R1 接线时并入，tun-dataplane §2.7）。
+/// The build-time auto-bypass set = the tun's own networks (egress/mesh/control
+/// address sets are folded in at R1 wiring time, tun-dataplane §2.7).
 fn tun_auto_bypass(tun: Option<&TunBlockConfig>) -> Vec<RouteDestination> {
     let Some(tun) = tun else {
         return Vec::new();
@@ -172,28 +176,28 @@ mod tests {
         }
     }
 
-    /// §1.2 tun 行：CIDR 拆 addr/netmask（v4）+ addr/prefix_len（v6），
-    /// enable_routing/enable_dns/gateway 派生口径。
+    /// §1.2 tun row: CIDR splits into addr/netmask (v4) + addr/prefix_len (v6),
+    /// with enable_routing/enable_dns/gateway derivation rules.
     #[test]
     fn tun_block_maps_cidr_and_derivations() {
-        let out = network_block_to_platform(&block()).expect("转换应成功");
+        let out = network_block_to_platform(&block()).expect("conversion should succeed");
         assert!(matches!(out.mode, NetworkMode::Tun));
         assert!(out.filtering.is_none() && out.dns.is_none());
 
-        let tun = out.tun.as_ref().expect("tun 应存在");
+        let tun = out.tun.as_ref().expect("tun should be present");
         assert_eq!(tun.name.as_deref(), Some("rillane0"));
         assert_eq!(tun.mtu, 1400);
         assert_eq!(
             tun.ipv4_addr,
             Some(Ipv4Addr::new(10, 255, 0, 1)),
-            "ipv4 地址段拆解"
+            "ipv4 address block split"
         );
         assert_eq!(
             tun.ipv4_netmask,
             Some(Ipv4Addr::new(255, 255, 255, 0)),
             "/24 → 255.255.255.0"
         );
-        assert_eq!(tun.ipv4_gateway, None, "网关归 V2 全局接管");
+        assert_eq!(tun.ipv4_gateway, None, "gateway handled globally by V2");
         assert_eq!(
             tun.ipv6_addr,
             Some(Ipv6Addr::new(0xfd00, 0xdb8, 0, 0, 0, 0, 0, 1))
@@ -201,7 +205,7 @@ mod tests {
         assert_eq!(tun.ipv6_prefix_len, Some(64));
         assert_eq!(tun.dns_servers, vec!["1.1.1.1".parse::<IpAddr>().unwrap()]);
 
-        // enable_dns 恒 false（P2-8）；enable_routing 派生 = routing.is_some()
+        // enable_dns always false (P2-8); enable_routing derives from routing.is_some()
         assert!(!tun.enable_dns);
 
         let no_routing = NetworkBlockConfig {
@@ -210,19 +214,20 @@ mod tests {
             routing: None,
             ..block()
         };
-        let out = network_block_to_platform(&no_routing).expect("无 routing 应成功");
+        let out = network_block_to_platform(&no_routing).expect("no routing should succeed");
         assert!(
             !out.tun.as_ref().unwrap().enable_routing,
-            "routing 缺省 → enable_routing=false（E4：只建设备）"
+            "routing absent → enable_routing=false (E4: only create the device)"
         );
     }
 
-    /// §1.2 routing 行：include → RouteRule 全字段（name/priority 递增/metric 0/
-    /// Unicast/enabled），RoutingMode::Ip，bypass 兜底，dns_servers 承接 tun 块。
+    /// §1.2 routing row: include → all RouteRule fields (name / priority increment /
+    /// metric 0 / Unicast / enabled), RoutingMode::Ip, bypass fallback, dns_servers
+    /// carried over from the tun block.
     #[test]
     fn routing_block_builds_route_rules() {
-        let out = network_block_to_platform(&block()).expect("转换应成功");
-        let routing = out.routing.as_ref().expect("routing 应存在");
+        let out = network_block_to_platform(&block()).expect("conversion should succeed");
+        let routing = out.routing.as_ref().expect("routing should be present");
         assert!(matches!(
             routing.mode,
             rillane_platform::network::RoutingMode::Ip
@@ -244,7 +249,10 @@ mod tests {
             RouteDestination::ipv4("203.0.113.0".parse().unwrap(), 24).unwrap()
         );
         assert_eq!(r0.gateway, None);
-        assert_eq!(r0.interface, None, "接口由设备启动期注入（R1）");
+        assert_eq!(
+            r0.interface, None,
+            "interface injected at device startup (R1)"
+        );
         assert_eq!(r0.metric, Some(0));
         assert!(matches!(
             r0.route_type,
@@ -254,7 +262,7 @@ mod tests {
 
         let r1 = &routing.rules[1];
         assert_eq!(r1.name, "include[1]");
-        assert_eq!(r1.priority, 101, "priority 随序号递增");
+        assert_eq!(r1.priority, 101, "priority increases with the index");
         assert_eq!(
             r1.destination,
             RouteDestination::ipv6("2001:db8::".parse().unwrap(), 32).unwrap()
@@ -266,29 +274,38 @@ mod tests {
                 r2.destination,
                 RouteDestination::Ipv4Network { prefix: 32, .. }
             ),
-            "/32 即主机路由（§9-10）"
+            "/32 is a host route (§9-10)"
         );
     }
 
-    /// §1.4-3 E5：include 命中 tun 自身网段 → 剔除（不 Err），其余保留；
-    /// 剔除后序号仍按原 include 下标（对账可回溯原配置行）。
+    /// §1.4-3 E5: an include hitting the tun's own network → removed (not Err), the
+    /// rest kept; after removal, indices still follow the original include index
+    /// (so reconciliation can trace back to the original config lines).
     #[test]
     fn include_hits_auto_bypass_filtered() {
         let mut cfg = block();
         cfg.routing.as_mut().unwrap().include = vec![
             "203.0.113.0/24".to_string(),
-            "10.255.0.1/24".to_string(), // = tun.ipv4 自身网段
-            "10.255.0.0/24".to_string(), // 同网段不同主机地址——字面前缀不等，保留
+            "10.255.0.1/24".to_string(), // = tun.ipv4's own network
+            "10.255.0.0/24".to_string(), // same network, different host address — literal prefix differs, kept
         ];
-        let out = network_block_to_platform(&cfg).expect("剔除不应 Err");
+        let out = network_block_to_platform(&cfg).expect("removal should not Err");
         let routing = out.routing.unwrap();
-        assert_eq!(routing.rules.len(), 2, "仅字面命中项被剔除");
+        assert_eq!(
+            routing.rules.len(),
+            2,
+            "only literally matching entries removed"
+        );
         assert_eq!(routing.rules[0].destination.as_string(), "203.0.113.0/24");
         assert_eq!(routing.rules[1].destination.as_string(), "10.255.0.0/24");
-        assert_eq!(routing.rules[1].name, "include[2]", "name 保留原下标可对账");
+        assert_eq!(
+            routing.rules[1].name, "include[2]",
+            "name retains the original index for reconciliation"
+        );
     }
 
-    /// 四 mode 枚举映射（拒绝在 validate E1，转换层如实映射供 §2.2 让路条件判别）。
+    /// Four-mode enum mapping (rejected at validate E1; the conversion layer maps
+    /// faithfully for the §2.2 yield condition checks).
     #[test]
     fn mode_maps_all_variants() {
         for (block_mode, expect) in [
@@ -306,23 +323,31 @@ mod tests {
                 routing: None,
                 dns: None,
             };
-            let out = network_block_to_platform(&cfg).expect("空块转换应成功");
+            let out =
+                network_block_to_platform(&cfg).expect("empty block conversion should succeed");
             assert!(out.tun.is_none() && out.routing.is_none());
             assert_eq!(out.mode, expect);
         }
     }
 
-    /// 转换防御面：坏 CIDR（validate 未前置时）逐条传播 Err 带原串。
+    /// Conversion defense surface: a bad CIDR (when validate did not run)
+    /// propagates Err per entry with the original string.
     #[test]
     fn invalid_cidr_propagates() {
         let mut cfg = block();
         cfg.tun.as_mut().unwrap().ipv4 = Some("10.0.0.999/24".to_string());
-        let err = network_block_to_platform(&cfg).expect_err("坏 tun.ipv4 应传播");
-        assert!(err.to_string().contains("10.0.0.999/24"), "应带原串：{err}");
+        let err = network_block_to_platform(&cfg).expect_err("bad tun.ipv4 should propagate");
+        assert!(
+            err.to_string().contains("10.0.0.999/24"),
+            "should include the original string: {err}"
+        );
 
         let mut cfg = block();
         cfg.routing.as_mut().unwrap().include = vec!["::/129".to_string()];
-        let err = network_block_to_platform(&cfg).expect_err("坏 include 应传播");
-        assert!(err.to_string().contains("/129"), "应带原串：{err}");
+        let err = network_block_to_platform(&cfg).expect_err("bad include should propagate");
+        assert!(
+            err.to_string().contains("/129"),
+            "should include the original string: {err}"
+        );
     }
 }

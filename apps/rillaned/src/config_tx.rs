@@ -1,34 +1,38 @@
-//! 配置事务服务（RIL-079）：把 RIL-073/074/075/076/077 的纯面装配成
-//! 守护进程侧的单一权威——提案、批准、应用、回滚、回执审计。
+//! Config transaction service (RIL-079): assembles the pure surfaces of RIL-073/074/075/076/077
+//! into the daemon-side single authority — propose, approve, apply, rollback, receipt audit.
 //!
-//! **为什么装配在守护进程**：CLI / MCP 都走同一组端点（验收「不接 AI
-//! 完成相同闭环」「授权与版本检查不能被 CLI 绕过」的结构性保证）——
-//! 基准代际 / 内容摘要 / live 面 / 候选身份全部由本服务自填（不信任
-//! 客户端转述），凭证核销与版本前置检查全在纯面内发生，客户端没有
-//! 任何本地旁路。
+//! **Why assembled in the daemon**: CLI / MCP both hit the same set of endpoints (the structural
+//! guarantee behind the acceptance items "completing the same loop without an AI" and "authorization
+//! and version checks cannot be bypassed by the CLI") — base generation / content digest / live
+//! face / candidate identity are all filled in by this service (client relays are not trusted);
+//! credential consumption and version pre-checks all happen inside the pure surface, the client
+//! has no local bypass.
 //!
-//! **身份与内容**：live_generation / live_hash 都是配置规范序列化的
-//! SHA-256（不同版本标签派生，见 [`config_identity`]）；提案创建以
-//! 服务端 live 面为基；正向执行器 = merge patch（RFC 7396）→ 反序列化
-//! → 能力集校验 → 翻新 live 面（旧面进内容历史）；回滚执行器 = 按
-//! 服务端内容历史恢复候选（候选身份 = 目标回执 base_*，逐字校验由
-//! RIL-077 纯面完成——本服务只提供内容，不参与裁决）。历史有界
-//! （[`CONFIG_TX_HISTORY_CAP`]），超界候选显式报失败（不冒充恢复）。
+//! **Identity and content**: live_generation / live_hash are both SHA-256 digests of the config's
+//! canonical serialization (derived with distinct version tags, see [`config_identity`]); proposal
+//! creation bases on the server-side live face; the forward executor = merge patch (RFC 7396) ->
+//! deserialize -> capability-set validation -> renew the live face (the old face goes into the
+//! content history); the rollback executor = restore the candidate from the server-side content
+//! history (candidate identity = the target receipt's base_*, verbatim verification is done by
+//! the RIL-077 pure surface — this service only supplies the content, it takes no part in the
+//! verdict). History is bounded ([`CONFIG_TX_HISTORY_CAP`]); an out-of-window candidate fails
+//! explicitly (it does not impersonate a restore).
 //!
-//! **回滚标记范围**：回滚提案范围固定 `rollback`（本服务
-//! `create_rollback_proposal` 创建）——正向 apply 拒绝回滚标记提案、
-//! 回滚要求回滚标记提案，两路不能互串。
+//! **Rollback marker scope**: the rollback proposal scope is fixed to `rollback` (created by this
+//! service's `create_rollback_proposal`) — forward apply rejects rollback-marked proposals, and
+//! rollback requires a rollback-marked proposal; the two paths cannot be crossed.
 //!
-//! **授权边界**：本服务不持有任何凭证签发捷径——批准走
-//! [`ApprovalAuthority::approve`]（操作员显式决定），daemon 不自我
-//! 批准；`self_approve` / 预授权档不在本服务装配面（需要有限自动化
-//! 时由宿主另行装配）。
+//! **Authorization boundary**: this service holds no shortcut for issuing credentials — approval
+//! goes through [`ApprovalAuthority::approve`] (the operator's explicit decision), the daemon
+//! does not self-approve; `self_approve` / pre-authorized tiers are not part of this service's
+//! assembly surface (when limited automation is needed, the host assembles it separately).
 //!
-//! **接线边界**：本服务维护配置事务账与配置内容面（daemon 权威）。
-//! 运行时热更 / TUN / 路由 OS 面的落地与 side_effects 所有权登记归
-//! 后续接线项；`ExecutionOutcome::os_applied = true` 在本服务的语义
-//! 是「本服务落地面（配置内容账 + 代际账）已全部落地」。看门狗
-//! （RIL-078）归宿主侧装配，不在本服务内。
+//! **Wiring boundary**: this service maintains the config transaction ledger and the config
+//! content face (daemon authority). Landing runtime hot-reload / TUN / routing OS surfaces and
+//! the side_effects ownership registry belongs to later wiring items; `ExecutionOutcome::os_applied
+//! = true` means, under this service's semantics, "this service's landing surface (config content
+//! ledger + generation ledger) has fully landed". The watchdog (RIL-078) is assembled on the host
+//! side, not inside this service.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -43,19 +47,22 @@ use rillane_config::{
     RillaneConfig, RollbackError, RollbackExecution, RollbackReport, RollbackRequest,
 };
 
-/// 回滚提案的标记范围（daemon 创建回滚提案时固定使用；正向提案禁用）。
+/// Marker scope of rollback proposals (always used when the daemon creates a rollback proposal;
+/// forbidden on forward proposals).
 pub const ROLLBACK_SCOPE_MARKER: &str = "rollback";
-/// 内容历史保留界（超界候选显式失败——不冒充恢复）。
+/// Content history retention bound (out-of-window candidates fail explicitly — no impersonated
+/// restore).
 pub const CONFIG_TX_HISTORY_CAP: usize = 8;
 
-/// 服务错误：HTTP 状态 + 稳定码 + 人读消息（稳定码 = 纯面 code() 原样）。
+/// Service error: HTTP status + stable code + human-readable message (stable code = the pure
+/// surface's code() verbatim).
 #[derive(Debug, Clone)]
 pub struct TxError {
-    /// HTTP 状态
+    /// HTTP status
     pub status: u16,
-    /// 稳定原因码
+    /// Stable reason code
     pub code: String,
-    /// 人读消息
+    /// Human-readable message
     pub message: String,
 }
 
@@ -100,7 +107,7 @@ impl TxError {
         }
     }
 
-    /// 提案存储错误 → HTTP（unknown=404、foreign=403、其余 400/409）。
+    /// Proposal store error -> HTTP (unknown=404, foreign=403, rest 400/409).
     fn from_proposal(err: &ProposalStoreError) -> Self {
         let code = err.code();
         match code {
@@ -114,7 +121,7 @@ impl TxError {
         }
     }
 
-    /// 授权错误 → HTTP（required 族=403、unknown=404、容量=409）。
+    /// Approval error -> HTTP (required family=403, unknown=404, capacity=409).
     fn from_approval(err: &ApprovalError) -> Self {
         let code = err.code();
         match code {
@@ -127,8 +134,8 @@ impl TxError {
         }
     }
 
-    /// apply 错误 → HTTP（版本/内容冲突=409、执行失败=422、守卫透传
-    /// 按 proposal./approval. 前缀分派）。
+    /// Apply error -> HTTP (version/content conflict=409, execution failure=422, guard pass-through
+    /// dispatched by the proposal./approval. prefixes).
     fn from_apply(err: &ApplyError) -> Self {
         let code = err.code();
         match code {
@@ -144,7 +151,7 @@ impl TxError {
         }
     }
 
-    /// 回滚错误 → HTTP（盲覆盖=409、目标裁决按码、候选失配=409）。
+    /// Rollback error -> HTTP (blind overwrite=409, target verdicts by code, candidate mismatch=409).
     fn from_rollback(err: &RollbackError) -> Self {
         let code = err.code();
         match code {
@@ -161,63 +168,68 @@ impl TxError {
         }
     }
 
-    /// 守卫透传码（proposal.*）→ HTTP。
+    /// Guard pass-through codes (proposal.*) -> HTTP.
     fn from_guard_code(code: &str) -> Self {
         match code {
-            "proposal.unknown" => Self::not_found(code, "提案不在账或已过期"),
-            "proposal.foreign" => Self::forbidden(code, "提案所有者与调用者不符"),
-            "proposal.expired" => Self::conflict(code, "提案已过期"),
-            "proposal.base_changed" => Self::conflict(code, "提案基础内容已变"),
-            _ => Self::bad_request(code, "提案守卫拒绝"),
+            "proposal.unknown" => {
+                Self::not_found(code, "proposal is not on the books or has expired")
+            }
+            "proposal.foreign" => Self::forbidden(code, "proposal owner does not match the caller"),
+            "proposal.expired" => Self::conflict(code, "proposal has expired"),
+            "proposal.base_changed" => Self::conflict(code, "proposal base content has changed"),
+            _ => Self::bad_request(code, "rejected by the proposal guard"),
         }
     }
 
-    /// 授权透传码（approval.*）→ HTTP。
+    /// Approval pass-through codes (approval.*) -> HTTP.
     fn from_approval_code(code: &str) -> Self {
         match code {
-            "approval.required" => Self::forbidden(code, "写操作需要授权凭证"),
-            "approval.unknown" => Self::not_found(code, "授权凭证不存在"),
-            _ => Self::forbidden(code, "凭证校验失败"),
+            "approval.required" => {
+                Self::forbidden(code, "write operations require an approval credential")
+            }
+            "approval.unknown" => Self::not_found(code, "approval credential does not exist"),
+            _ => Self::forbidden(code, "credential verification failed"),
         }
     }
 }
 
-/// 配置身份派生：generation / hash 都是配置规范序列化的 SHA-256（不同
-/// 版本标签）——同内容必同身份，同身份必同内容（身份是内容的纯函数）。
+/// Config identity derivation: generation / hash are both SHA-256 digests of the config's
+/// canonical serialization (with distinct version tags) — same content implies same identity,
+/// same identity implies same content (identity is a pure function of content).
 fn config_identity(config: &RillaneConfig) -> (String, String) {
-    let canonical = serde_json::to_string(config).expect("有效配置序列化不可失败");
+    let canonical = serde_json::to_string(config).expect("serializing a valid config cannot fail");
     (
         digest_parts(&["config-generation-v1", &canonical]),
         digest_parts(&["config-content-v1", &canonical]),
     )
 }
 
-/// 服务内部状态（Mutex 保护——端点串行化裁决）。
+/// Service internal state (Mutex-guarded — endpoint verdicts are serialized).
 struct ConfigTxInner {
     proposals: ProposalStore,
     approvals: ApprovalAuthority,
     ledger: ApplyLedger,
-    /// 内容历史：(generation, hash, config)——回滚恢复的内容来源，
-    /// 有界（超界弃最旧）。
+    /// Content history: (generation, hash, config) — the content source for rollback restore,
+    /// bounded (oldest discarded past the bound).
     history: VecDeque<(String, String, RillaneConfig)>,
-    /// 现役配置面（内容 + 身份）——daemon 权威，客户端不转述。
+    /// Live config face (content + identity) — daemon authority, not relayed by clients.
     live: LiveState,
 }
 
-/// 现役配置面。
+/// Live config face.
 struct LiveState {
     generation: String,
     hash: String,
     config: RillaneConfig,
 }
 
-/// 配置事务服务（守护进程侧单一权威）。
+/// Config transaction service (daemon-side single authority).
 pub struct ConfigTxService {
     inner: Mutex<ConfigTxInner>,
     capabilities: CapabilitySet,
 }
 
-/// live 面快照（GET /config/state 响应体）。
+/// Live face snapshot (GET /config/state response body).
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigStateDto {
     pub live_generation: String,
@@ -228,8 +240,8 @@ pub struct ConfigStateDto {
     pub history: usize,
 }
 
-/// 回执审计条目（ApplyReceipt 的序列化投影——纯面回执不带 Serialize，
-/// 守护进程侧投影为审计面）。
+/// Receipt audit entry (serialized projection of ApplyReceipt — the pure-surface receipt does
+/// not carry Serialize, the daemon side projects it into the audit face).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReceiptDto {
     pub seq: u64,
@@ -265,7 +277,7 @@ impl From<&ApplyReceipt> for ReceiptDto {
     }
 }
 
-/// 对账投影（ApplyReconcile 的序列化投影）。
+/// Reconcile projection (serialized projection of ApplyReconcile).
 #[derive(Debug, Clone, Serialize)]
 pub struct ReconcileDto {
     pub live_generation: String,
@@ -287,12 +299,14 @@ impl From<&ApplyReconcile> for ReconcileDto {
     }
 }
 
-/// 提案登记答复（POST /config/proposals 响应体）：提案身份字段平铺
-///（CLI 既有消费面不变）+ 提案期预检投影 `preview`（RIL-080 MCP 工具
-/// 与 CLI 共用的 diff/诊断/限制面）。**不含补丁回显**——patch 是调用者
-/// 自给的输入，不必回读；缩小答复面（大补丁不占答复、秘密键值不因
-/// 回显而多一处副本）。预检与登记同锁同刻——`preview.diff` 就是登记
-/// 依据，不是事后另算的近似。
+/// Proposal registration answer (POST /config/proposals response body): proposal identity fields
+/// flattened (the CLI's existing consumption surface stays unchanged) + proposal-stage pre-check
+/// projection `preview` (the diff/diagnostics/limits surface shared by the RIL-080 MCP tools and
+/// the CLI). **Carries no patch echo** — the patch is input the caller supplied itself and does
+/// not need to be read back; this keeps the answer surface small (a large patch does not bloat
+/// the answer, secret key-values do not gain an extra copy through the echo). The pre-check and
+/// the registration share one lock at one instant — `preview.diff` is the registration basis,
+/// not an approximation computed afterwards.
 #[derive(Debug, Clone, Serialize)]
 pub struct CreatedProposalDto {
     pub id: String,
@@ -320,8 +334,8 @@ impl CreatedProposalDto {
     }
 }
 
-/// 审计摘要（GET /config/receipts 响应体）：回执链（seq 降序）+
-/// 回执链 vs 现役面 reconcile。
+/// Audit summary (GET /config/receipts response body): the receipt chain (seq descending) +
+/// the receipt chain vs the live face reconcile.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigAuditDto {
     pub live_generation: String,
@@ -330,54 +344,58 @@ pub struct ConfigAuditDto {
     pub receipts: Vec<ReceiptDto>,
 }
 
-/// 正向 apply 请求（daemon 面——live 身份由服务端自填，客户端不转述）。
+/// Forward apply request (daemon face — the live identity is filled in by the server, not relayed
+/// by the client).
 #[derive(Debug, Clone)]
 pub struct TxApplyRequest {
-    /// 幂等键（重试须逐字同键）
+    /// Idempotency key (retries must reuse the exact same key)
     pub idempotency_key: String,
-    /// 目标提案 id
+    /// Target proposal id
     pub proposal_id: String,
-    /// 授权凭证 id；None = 默认只读（`approval.required`）
+    /// Approval credential id; None = read-only by default (`approval.required`)
     pub approval_id: Option<String>,
-    /// 调用者所有者（与提案所有者同校验）
+    /// Caller owner (checked against the proposal owner)
     pub caller_owner: String,
 }
 
-/// AI 分流模板一次回合结果（RIL-153）：规则面变化计数 + 登记的提案投影。
-/// `proposal = None` = 规则面零差异（no-op——不登记提案不动代际）。
+/// One round of the AI routing template (RIL-153): rule-face change counts + the registered
+/// proposal projection. `proposal = None` = zero rule-face diff (no-op — no proposal registered,
+/// no generation moved).
 #[derive(Debug, Clone, Serialize)]
 pub struct AiPresetOutcome {
-    /// 模板规则名（合入面固定 4 条；摘除面为空）
+    /// Template rule names (fixed at 4 on the merge surface; empty on the removal surface)
     pub rules: Vec<String>,
-    /// 本次摘除的在场 `ai-` 前缀规则数
+    /// Number of present `ai-` prefixed rules removed this round
     pub removed: usize,
-    /// 本次插入的模板规则数
+    /// Number of template rules inserted this round
     pub added: usize,
-    /// 登记的提案（含预览；零差异 no-op 时 None）
+    /// Registered proposal (with preview; None on a zero-diff no-op)
     pub proposal: Option<CreatedProposalDto>,
 }
 
-/// 回滚请求（daemon 面——候选身份由服务端自目标回执取得）。
+/// Rollback request (daemon face — the candidate identity is taken by the server from the target
+/// receipt).
 #[derive(Debug, Clone)]
 pub struct TxRollbackRequest {
-    /// 回滚自身的幂等键（重试须逐字同键）
+    /// The rollback's own idempotency key (retries must reuse the exact same key)
     pub idempotency_key: String,
-    /// 被回退 apply 的幂等键（回执寻址）
+    /// Idempotency key of the apply being rolled back (receipt addressing)
     pub target_key: String,
-    /// 回滚提案 id（回滚标记提案——由 `create_rollback_proposal` 签发）
+    /// Rollback proposal id (a rollback-marked proposal — issued by `create_rollback_proposal`)
     pub proposal_id: String,
-    /// 回滚凭证；None = 默认只读
+    /// Rollback credential; None = read-only by default
     pub approval_id: Option<String>,
-    /// 调用者所有者
+    /// Caller owner
     pub caller_owner: String,
-    /// 排空时限（epoch 毫秒；None = 操作员未定——计划仍产出）
+    /// Drain deadline (epoch ms; None = the operator has not decided — the plan is still produced)
     pub drain_deadline_ms: Option<u64>,
 }
 
-/// apply 一回合结果（ApplyResult 的序列化投影）。
+/// One round of apply (serialized projection of ApplyResult).
 #[derive(Debug, Clone, Serialize)]
 pub struct ApplyOutcomeDto {
-    /// `executed` = 本次触达执行器；`replayed` = 幂等重试领回执
+    /// `executed` = the executor was reached this time; `replayed` = idempotent retry picking up
+    /// the receipt
     pub phase: &'static str,
     pub receipt: ReceiptDto,
 }
@@ -397,7 +415,7 @@ impl From<&ApplyResult> for ApplyOutcomeDto {
     }
 }
 
-/// 排空补偿计划投影。
+/// Drain compensation plan projection.
 #[derive(Debug, Clone, Serialize)]
 pub struct DrainPlanDto {
     pub retired_generation: String,
@@ -406,14 +424,14 @@ pub struct DrainPlanDto {
     pub note: String,
 }
 
-/// 连接真相投影。
+/// Connection truth projection.
 #[derive(Debug, Clone, Serialize)]
 pub struct ConnectionTruthDto {
     pub pinned_generation: String,
     pub statement: String,
 }
 
-/// 回滚报告投影（RollbackReport 的序列化投影）。
+/// Rollback report projection (serialized projection of RollbackReport).
 #[derive(Debug, Clone, Serialize)]
 pub struct RollbackReportDto {
     pub receipt: ReceiptDto,
@@ -439,7 +457,8 @@ impl From<&RollbackReport> for RollbackReportDto {
     }
 }
 
-/// 历史入列（有界——超界弃最旧；回滚面「候选在历史」的可用窗口即此界）。
+/// Enqueue into history (bounded — oldest discarded past the bound; this bound is exactly the
+/// availability window of "candidate in history" on the rollback surface).
 fn push_history(
     history: &mut VecDeque<(String, String, RillaneConfig)>,
     entry: (String, String, RillaneConfig),
@@ -450,8 +469,8 @@ fn push_history(
     history.push_back(entry);
 }
 
-/// 当前时刻（epoch 毫秒，宿主时钟——纯面「调用方供钟」纪律的 daemon
-/// 侧实现；控制面端点统一取此钟）。
+/// Current time (epoch ms, host clock — the daemon-side implementation of the pure surface's
+/// "caller supplies the clock" discipline; control-plane endpoints uniformly take this clock).
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -460,7 +479,8 @@ pub fn now_ms() -> u64 {
 }
 
 impl ConfigTxService {
-    /// 以初始配置装配（boot 面调）：live 面即初始配置的身份。
+    /// Assemble from the initial config (called on the boot face): the live face is the initial
+    /// config's identity.
     pub fn new(config: RillaneConfig, capabilities: CapabilitySet) -> Self {
         let (generation, hash) = config_identity(&config);
         Self {
@@ -479,9 +499,12 @@ impl ConfigTxService {
         }
     }
 
-    /// live 面快照（GET /config/state）。
+    /// Live face snapshot (GET /config/state).
     pub fn state(&self) -> ConfigStateDto {
-        let inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         ConfigStateDto {
             live_generation: inner.live.generation.clone(),
             live_hash: inner.live.hash.clone(),
@@ -492,12 +515,14 @@ impl ConfigTxService {
         }
     }
 
-    /// 登记正向提案：daemon 自填 base（live 面）+ 提案期 preview 预检
-    /// （不落状态、不烧凭证——坏 patch 在提案期就显式报）。范围含
-    /// `rollback` 标记者拒绝（标记范围由 `create_rollback_proposal`
-    /// 专用）。返回提案身份（无补丁回显——调用者自给自足，缩小答复
-    /// 面）+ 提案期预检投影（RIL-080 MCP 工具与 CLI 共用的 diff/诊断
-    /// /限制面——预检与登记同锁同刻，diff 就是登记依据不是事后拼凑）。
+    /// Register a forward proposal: the daemon fills in the base (the live face) + a
+    /// proposal-stage preview pre-check (no state lands, no credential burned — a bad patch
+    /// fails explicitly at proposal time). Scopes containing the `rollback` marker are rejected
+    /// (the marker scope is reserved for `create_rollback_proposal`). Returns the proposal
+    /// identity (no patch echo — the caller is self-sufficient, keeping the answer surface
+    /// small) + the proposal-stage preview projection (the diff/diagnostics/limits surface
+    /// shared by the RIL-080 MCP tools and the CLI — pre-check and registration share one lock
+    /// at one instant; the diff is the registration basis, not a afterwards patchwork).
     pub fn create_proposal(
         &self,
         owner: &str,
@@ -509,10 +534,13 @@ impl ConfigTxService {
         if scope.iter().any(|s| s == ROLLBACK_SCOPE_MARKER) {
             return Err(TxError::bad_request(
                 "proposal.scope.invalid",
-                "rollback 标记范围由 /config/rollback-proposal 创建，正向提案不得使用",
+                "the rollback marker scope is created by /config/rollback-proposal and must not be used on forward proposals",
             ));
         }
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals, live, ..
         } = &mut *inner;
@@ -534,13 +562,16 @@ impl ConfigTxService {
         Ok(CreatedProposalDto::from_proposal(&proposal, preview))
     }
 
-    /// AI 分流模板提案（RIL-153 `ai on`）：目标校验 → 规则面补丁计算 →
-    /// 提案登记，全程持锁（live 面快照与补丁同窗，无并发漂移窗）。目标须为
-    /// 已声明组或已声明出口（引用图口径，`ai.target.unknown` 点名拒绝）；
-    /// 补丁为 RFC 7396 merge patch 的 `routing.rules` 全量数组（数组在
-    /// merge 语义下为替换——模板插入位置由守护进程按现役规则面计算：泛化
-    /// 区域规则之前）。规则面零差异 = 显式 no-op（不登记提案不动代际）。
-    /// 返回的提案仍走 /config/approve + /config/apply 既有链（不旁路事务）。
+    /// AI routing template proposal (RIL-153 `ai on`): target validation -> rule-face patch
+    /// computation -> proposal registration, all under one lock (the live-face snapshot and the
+    /// patch share one window, no concurrent-drift window). The target must be a declared group
+    /// or a declared egress (reference-graph pass, rejected by name via `ai.target.unknown`);
+    /// the patch is the full `routing.rules` array inside an RFC 7396 merge patch (arrays are
+    /// replacements under merge semantics — the template's insertion position is computed by the
+    /// daemon against the live rule face: before the generalized region rules). A zero rule-face
+    /// diff = explicit no-op (no proposal registered, no generation moved). The returned proposal
+    /// still goes through the existing /config/approve + /config/apply chain (no transaction
+    /// bypass).
     pub fn create_ai_preset_proposal(
         &self,
         owner: &str,
@@ -551,10 +582,13 @@ impl ConfigTxService {
         if target.trim().is_empty() {
             return Err(TxError::bad_request(
                 "ai.target.empty",
-                "AI 分流目标（target）不能为空",
+                "AI routing target (target) must not be empty",
             ));
         }
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals, live, ..
         } = &mut *inner;
@@ -563,7 +597,7 @@ impl ConfigTxService {
         if !declared {
             return Err(TxError::bad_request(
                 "ai.target.unknown",
-                format!("AI 分流目标 `{target}` 未声明（须为已声明组或已声明出口）"),
+                format!("AI routing target `{target}` is not declared (must be a declared group or a declared egress)"),
             ));
         }
         let mut scratch = live.config.routing.clone();
@@ -581,16 +615,20 @@ impl ConfigTxService {
         )
     }
 
-    /// AI 分流模板摘除提案（RIL-153 `ai off`）：按 `ai-` 前缀摘除（模板
-    /// 命名空间，用户规则零触碰），同锁同窗计算补丁。无在场模板规则 =
-    /// 显式 no-op（不登记提案不动代际）。
+    /// AI routing template removal proposal (RIL-153 `ai off`): removes by the `ai-` prefix (the
+    /// template namespace, user rules untouched), the patch computed under the same lock and
+    /// window. No template rules present = explicit no-op (no proposal registered, no generation
+    /// moved).
     pub fn create_ai_preset_removal(
         &self,
         owner: &str,
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<AiPresetOutcome, TxError> {
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals, live, ..
         } = &mut *inner;
@@ -609,8 +647,9 @@ impl ConfigTxService {
         )
     }
 
-    /// AI 提案登记的持锁尾段（on/off 共用）：规则面零差异 → 显式 no-op；
-    /// 有差异 → preview_checked + 提案登记（scope 固定 routing）。
+    /// Lock-held tail of AI proposal registration (shared by on/off): zero rule-face diff ->
+    /// explicit no-op; a diff present -> preview_checked + proposal registration (scope fixed to
+    /// routing).
     #[allow(clippy::too_many_arguments)]
     fn ai_preset_commit_locked(
         proposals: &mut ProposalStore,
@@ -650,7 +689,7 @@ impl ConfigTxService {
                 .join(",");
             return Err(TxError::bad_request(
                 "preview.config.invalid",
-                format!("补丁不适用（{codes}）"),
+                format!("patch not applicable ({codes})"),
             ));
         }
         let proposal = proposals
@@ -675,9 +714,10 @@ impl ConfigTxService {
         })
     }
 
-    /// 登记回滚提案（daemon 创建）：范围固定 rollback 标记、patch 为空
-    /// 对象（回滚按候选代际恢复内容，不走 merge 语义）。目标回执必须
-    /// 在册且 Applied 且属调用者——回滚提案寻址真实事务。
+    /// Register a rollback proposal (daemon-created): the scope is fixed to the rollback marker
+    /// and the patch is the empty object (rollback restores content by candidate generation, not
+    /// via merge semantics). The target receipt must be registered, Applied, and owned by the
+    /// caller — a rollback proposal addresses a real transaction.
     pub fn create_rollback_proposal(
         &self,
         owner: &str,
@@ -685,26 +725,32 @@ impl ConfigTxService {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<ConfigProposal, TxError> {
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals,
             ledger,
             live,
             ..
         } = &mut *inner;
-        let target = ledger
-            .receipt(target_key)
-            .ok_or_else(|| TxError::not_found("rollback.target.unknown", "目标回执不在账"))?;
+        let target = ledger.receipt(target_key).ok_or_else(|| {
+            TxError::not_found(
+                "rollback.target.unknown",
+                "target receipt is not on the books",
+            )
+        })?;
         if target.status != ApplyStatus::Applied {
             return Err(TxError::conflict(
                 "rollback.target.not_applied",
-                "目标回执非 Applied——无可回滚之物",
+                "target receipt is not Applied — nothing to roll back",
             ));
         }
         if target.owner != owner {
             return Err(TxError::forbidden(
                 "rollback.target.foreign",
-                "目标回执所有者与调用者不符",
+                "target receipt owner does not match the caller",
             ));
         }
         proposals
@@ -723,9 +769,9 @@ impl ConfigTxService {
             .map_err(|e| TxError::from_proposal(&e))
     }
 
-    /// 显式批准（操作员决定）：凭证绑定提案内容摘要 + 所有者 + 授权
-    /// 范围 + 有效期；一次性核销归 apply/rollback 的 consume。范围缺省
-    /// = 提案全范围。
+    /// Explicit approval (the operator's decision): the credential binds the proposal content
+    /// digest + owner + authorized scope + validity period; one-time consumption belongs to
+    /// apply/rollback's consume. Scope omitted = the proposal's full scope.
     pub fn approve(
         &self,
         proposal_id: &str,
@@ -734,7 +780,10 @@ impl ConfigTxService {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<ProposalApproval, TxError> {
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals,
             approvals,
@@ -748,18 +797,26 @@ impl ConfigTxService {
             .map_err(|e| TxError::from_approval(&e))
     }
 
-    /// preview（只读投影面——不落任何状态、不烧凭证）：对现役配置应用
-    /// 补丁并产出 diff / 诊断 / 受影响类别 / 副作用提示四份报告。
+    /// preview (read-only projection surface — no state lands, no credential burned): applies the
+    /// patch to the live config and produces four reports: diff / diagnostics / affected
+    /// categories / side-effect notices.
     pub fn preview(&self, patch: &serde_json::Value, scope: Option<&[String]>) -> ConfigPreview {
-        let inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         preview_config_patch(&inner.live.config, patch, &self.capabilities, scope)
     }
 
-    /// 正向应用（提案守卫 → 版本/内容前置检查 → 凭证核销 → 执行 →
-    /// 终态回执；成败皆终态、幂等重试领同一回执）。执行器：merge patch
-    /// → 反序列化 → 能力校验 → 翻新 live 面（旧面进历史）。
+    /// Forward apply (proposal guard -> version/content pre-checks -> credential consumption ->
+    /// execution -> terminal receipt; both success and failure are terminal, an idempotent retry
+    /// picks up the same receipt). Executor: merge patch -> deserialize -> capability validation
+    /// -> renew the live face (the old face goes into history).
     pub fn apply(&self, request: TxApplyRequest, now_ms: u64) -> Result<ApplyOutcomeDto, TxError> {
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals,
             approvals,
@@ -768,16 +825,18 @@ impl ConfigTxService {
             history,
         } = &mut *inner;
 
-        // 回滚标记提案不能走正向 apply（两路不互串）
+        // A rollback-marked proposal cannot go through forward apply (the two paths cannot be
+        // crossed)
         if let Ok(proposal) = proposals.peek(&request.proposal_id, &request.caller_owner, now_ms) {
             if proposal.scope.len() == 1 && proposal.scope[0] == ROLLBACK_SCOPE_MARKER {
                 return Err(TxError::bad_request(
                     "proposal.scope.invalid",
-                    "回滚标记提案须走 /config/rollback",
+                    "a rollback-marked proposal must go through /config/rollback",
                 ));
             }
-            // 执行前 preview 兜底预检（不烧凭证——现役面形状失配在此
-            // 显式报，执行器失败只留给不可预知的内部错误）
+            // Pre-execution preview fallback pre-check (no credential burned — a live-face shape
+            // mismatch fails explicitly here, leaving executor failures only for
+            // unpredictable internal errors)
             self.preview_checked(&live.config, &proposal.patch, &proposal.scope)?;
         }
 
@@ -792,14 +851,16 @@ impl ConfigTxService {
 
         let result = ledger
             .execute(proposals, approvals, pure_request, now_ms, |proposal| {
-                let current = serde_json::to_value(&live.config)
-                    .map_err(|_| "现役配置序列化失败（内部形状错误）".to_string())?;
+                let current = serde_json::to_value(&live.config).map_err(|_| {
+                    "live config serialization failed (internal shape error)".to_string()
+                })?;
                 let merged = merge_patch(&current, &proposal.patch);
-                let next: RillaneConfig = serde_json::from_value(merged)
-                    .map_err(|_| "合并结果反序列化失败（形状失配——重新提案）".to_string())?;
+                let next: RillaneConfig = serde_json::from_value(merged).map_err(|_| {
+                    "merged result deserialization failed (shape mismatch — re-propose)".to_string()
+                })?;
                 self.capabilities
                     .validate_config(&next)
-                    .map_err(|e| format!("能力集校验失败: {e}"))?;
+                    .map_err(|e| format!("capability-set validation failed: {e}"))?;
                 let (generation, hash) = config_identity(&next);
                 let retired = std::mem::replace(
                     live,
@@ -824,16 +885,20 @@ impl ConfigTxService {
         Ok(ApplyOutcomeDto::from(&result))
     }
 
-    /// 回滚执行：候选身份由服务端自目标回执取得（客户端不供 candidate
-    /// / live——盲覆盖防线与候选比对基准全部服务端自证）；授权走新链
-    /// （回滚提案 → 操作员批准 → 核销）。报告三份如实（回执 + 排空
-    /// 补偿计划 + 连接真相）。
+    /// Rollback execution: the candidate identity is taken by the server from the target receipt
+    /// (the client supplies neither candidate nor live — both the blind-overwrite defense and
+    /// the candidate comparison baseline are server-side self-attested); authorization runs a
+    /// fresh chain (rollback proposal -> operator approval -> consumption). All three reports
+    /// are faithful (receipt + drain compensation plan + connection truth).
     pub fn rollback(
         &self,
         request: TxRollbackRequest,
         now_ms: u64,
     ) -> Result<RollbackReportDto, TxError> {
-        let mut inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let ConfigTxInner {
             proposals,
             approvals,
@@ -842,30 +907,34 @@ impl ConfigTxService {
             history,
         } = &mut *inner;
 
-        // 必须是回滚标记提案（正向提案不能被借用为回滚凭证载体）
+        // Must be a rollback-marked proposal (a forward proposal cannot be borrowed as the
+        // rollback credential carrier)
         if let Ok(proposal) = proposals.peek(&request.proposal_id, &request.caller_owner, now_ms) {
             if proposal.scope.len() != 1 || proposal.scope[0] != ROLLBACK_SCOPE_MARKER {
                 return Err(TxError::bad_request(
                     "proposal.scope.invalid",
-                    "回滚须用回滚标记提案（/config/rollback-proposal 创建）",
+                    "rollback requires a rollback-marked proposal (created by /config/rollback-proposal)",
                 ));
             }
         }
 
-        // 候选身份服务端自填（不信任请求侧转述）
-        let target = ledger
-            .receipt(&request.target_key)
-            .ok_or_else(|| TxError::not_found("rollback.target.unknown", "目标回执不在账"))?;
+        // Candidate identity is filled in server-side (request-side relays are not trusted)
+        let target = ledger.receipt(&request.target_key).ok_or_else(|| {
+            TxError::not_found(
+                "rollback.target.unknown",
+                "target receipt is not on the books",
+            )
+        })?;
         if target.status != ApplyStatus::Applied {
             return Err(TxError::conflict(
                 "rollback.target.not_applied",
-                "目标回执非 Applied",
+                "target receipt is not Applied",
             ));
         }
         if target.owner != request.caller_owner {
             return Err(TxError::forbidden(
                 "rollback.target.foreign",
-                "目标回执所有者与调用者不符",
+                "target receipt owner does not match the caller",
             ));
         }
         let candidate_generation = target.base_generation.clone();
@@ -896,11 +965,11 @@ impl ConfigTxService {
                     .find(|(g, h, _)| g == &candidate_generation && h == &candidate_hash)
                     .cloned()
                     .ok_or_else(|| {
-                        "候选代际不在服务内容历史（超出保留界）——按手工对账恢复".to_string()
+                        "candidate generation is not in the service content history (past the retention bound) — recover via manual reconciliation".to_string()
                     })?;
                 self.capabilities
                     .validate_config(&restored)
-                    .map_err(|e| format!("候选配置能力校验失败: {e}"))?;
+                    .map_err(|e| format!("candidate config capability validation failed: {e}"))?;
                 let (gen_id, hash, config) =
                     (candidate_generation.clone(), candidate_hash, restored);
                 let retired = std::mem::replace(
@@ -928,10 +997,14 @@ impl ConfigTxService {
         Ok(RollbackReportDto::from(&report))
     }
 
-    /// 审计摘要（GET /config/receipts）：回执链（seq 降序）+ 回执链
-    /// vs 服务端现役面对账（daemon 自证——不采信任何客户端转述）。
+    /// Audit summary (GET /config/receipts): the receipt chain (seq descending) + the receipt
+    /// chain vs the server-side live face reconcile (daemon self-attestation — no client relay
+    /// is believed).
     pub fn audit(&self) -> ConfigAuditDto {
-        let inner = self.inner.lock().expect("配置事务锁不可 poisoned");
+        let inner = self
+            .inner
+            .lock()
+            .expect("config tx lock must not be poisoned");
         let reconcile = inner.ledger.reconcile(&inner.live.generation);
         ConfigAuditDto {
             live_generation: inner.live.generation.clone(),
@@ -946,9 +1019,11 @@ impl ConfigTxService {
         }
     }
 
-    /// preview 预检口（guard 持有期调）：不适用即 400（稳定码并列为
-    /// 人读消息——消息面已脱敏）；适用则交还预检投影（提案登记据此
-    /// 同刻入账——RIL-080 答复里的 diff 与登记依据同源）。
+    /// preview pre-check entry (called while the guard is held): not applicable -> 400 (the
+    /// stable codes sit alongside the human-readable message — the message surface is already
+    /// sanitized); applicable -> hand back the preview projection (proposal registration books
+    /// it at the same instant — the diff in the RIL-080 answer shares its source with the
+    /// registration basis).
     fn preview_checked(
         &self,
         current: &RillaneConfig,
@@ -965,7 +1040,7 @@ impl ConfigTxService {
                 .join(",");
             return Err(TxError::bad_request(
                 "preview.config.invalid",
-                format!("补丁不适用（{codes}）"),
+                format!("patch not applicable ({codes})"),
             ));
         }
         Ok(preview)
@@ -983,7 +1058,7 @@ mod config_tx_tests {
             "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: null\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress: []\nrouting:\n  default_node: direct\n  groups: []\n  rules: []\n",
             Some("yaml"),
         )
-        .expect("基线配置应解析")
+        .expect("baseline config should parse")
     }
 
     fn patch() -> serde_json::Value {
@@ -999,8 +1074,9 @@ mod config_tx_tests {
         }
     }
 
-    /// 全闭环：提案（daemon 自填 base）→ 批准 → 应用 → 现役翻新 +
-    /// 旧面入历史；同键重试领回执不翻新；新提案基于新现役可再应用。
+    /// Full loop: propose (daemon fills in the base) -> approve -> apply -> live renewed +
+    /// the old face enters history; a same-key retry picks up the receipt without renewing;
+    /// a new proposal based on the new live can be applied again.
     #[test]
     fn propose_approve_apply_roundtrip_and_idempotent_retry() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
@@ -1008,70 +1084,73 @@ mod config_tx_tests {
 
         let proposal = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 0)
-            .expect("登记提案");
+            .expect("proposal registration");
         assert_eq!(
             proposal.base_generation, before.live_generation,
-            "daemon 自填 base"
+            "daemon fills in the base itself"
         );
         assert_eq!(proposal.base_hash, before.live_hash);
 
         let approval = service
             .approve(&proposal.id, OWNER, None, 60_000, 1)
-            .expect("批准");
+            .expect("approval");
         assert_eq!(approval.proposal_id, proposal.id);
 
         let outcome = service
             .apply(apply_req("k1", &proposal.id, &approval.approval_id), 2)
-            .expect("应用成功");
+            .expect("apply should succeed");
         assert_eq!(outcome.phase, "executed");
         assert_eq!(outcome.receipt.status, "apply.applied");
 
         let after = service.state();
-        assert_ne!(after.live_generation, before.live_generation, "现役已翻新");
-        assert_eq!(after.history, 1, "旧面进历史");
+        assert_ne!(
+            after.live_generation, before.live_generation,
+            "live should have been renewed"
+        );
+        assert_eq!(after.history, 1, "the old face enters history");
 
-        // 幂等重试：同键领回执，现役与历史不动
+        // Idempotent retry: same key picks up the receipt, live and history untouched
         let replay = service
             .apply(apply_req("k1", &proposal.id, &approval.approval_id), 3)
-            .expect("同键重试");
+            .expect("same-key retry");
         assert_eq!(replay.phase, "replayed");
         assert_eq!(replay.receipt, outcome.receipt);
         assert_eq!(service.state().live_generation, after.live_generation);
         assert_eq!(service.state().history, 1);
 
-        // 新提案基于新现役：闭环可继续
+        // New proposal based on the new live: the loop can continue
         let p2 = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 4)
-            .expect("第二提案");
+            .expect("second proposal");
         let a2 = service
             .approve(&p2.id, OWNER, None, 60_000, 4)
-            .expect("第二批准");
+            .expect("second approval");
         let o2 = service
             .apply(apply_req("k2", &p2.id, &a2.approval_id), 5)
-            .expect("第二应用");
+            .expect("second apply");
         assert_eq!(o2.receipt.status, "apply.applied");
         assert_eq!(service.state().history, 2);
     }
 
-    /// 授权与版本检查不能被绕过：无凭证 403（approval.required）、
-    /// 他人提案 foreign、同键换提案 key.mismatch（挪用防线）、旧提案
-    /// 对翻新后的现役 = base.conflict（daemon 自填 live 决定——客户端
-    /// 无法谎报基准）。
+    /// Authorization and version checks cannot be bypassed: no credential 403
+    /// (approval.required), a foreign proposal, same key with a different proposal = key.mismatch
+    /// (misappropriation defense), a stale proposal against the renewed live = base.conflict
+    /// (decided by the daemon-filled live — the client cannot lie about its base).
     #[test]
     fn authorization_and_version_checks_cannot_be_bypassed() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
         let proposal = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 0)
-            .expect("登记提案");
+            .expect("proposal registration");
 
-        // 无凭证
+        // No credential
         let mut noauth = apply_req("k-noauth", &proposal.id, "unused");
         noauth.approval_id = None;
         let err = service.apply(noauth, 1).unwrap_err();
         assert_eq!(err.code, "approval.required");
         assert_eq!(err.status, 403);
 
-        // 他人提案（foreign）：调用者非所有者
+        // Someone else's proposal (foreign): the caller is not the owner
         let intruder = TxApplyRequest {
             idempotency_key: "k-f".to_string(),
             proposal_id: proposal.id.clone(),
@@ -1081,34 +1160,35 @@ mod config_tx_tests {
         let err = service.apply(intruder, 1).unwrap_err();
         assert_eq!(err.code, "proposal.foreign");
 
-        // 批准后正常应用（内容翻新 gen-A → gen-B），再以同键换提案 =
-        // key.mismatch（挪用防线）
+        // Apply normally after approval (content renews gen-A -> gen-B), then reuse the same key
+        // with a different proposal = key.mismatch (misappropriation defense)
         let approval = service
             .approve(&proposal.id, OWNER, None, 60_000, 1)
-            .expect("批准");
+            .expect("approval");
         service
             .apply(apply_req("k-id", &proposal.id, &approval.approval_id), 2)
-            .expect("应用");
+            .expect("apply");
         let p_other = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 3)
-            .expect("第二提案");
+            .expect("second proposal");
         let a_other = service
             .approve(&p_other.id, OWNER, None, 60_000, 3)
-            .expect("第二批准");
+            .expect("second approval");
         let err = service
             .apply(apply_req("k-id", &p_other.id, &a_other.approval_id), 3)
             .unwrap_err();
         assert_eq!(err.code, "apply.key.mismatch");
 
-        // 版本检查：旧提案（base = gen-B）对翻新后的现役 = base.conflict
-        // ——先登记旧提案，再用**内容不同**的提案翻新（gen-B → gen-C），
-        // 旧提案即撞版本门（daemon 自填 live，客户端无法谎报基准）
+        // Version check: a stale proposal (base = gen-B) against the renewed live = base.conflict
+        // — register the stale proposal first, then renew with a proposal of **different content**
+        // (gen-B -> gen-C); the stale proposal then hits the version gate (the daemon fills in
+        // live, the client cannot lie about its base)
         let stale = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 4)
-            .expect("翻新前登记的提案");
+            .expect("proposal registered before renewal");
         let a_stale = service
             .approve(&stale.id, OWNER, None, 60_000, 4)
-            .expect("批准");
+            .expect("approval");
         let mover = service
             .create_proposal(
                 OWNER,
@@ -1117,57 +1197,58 @@ mod config_tx_tests {
                 60_000,
                 4,
             )
-            .expect("内容翻新提案");
+            .expect("content-renewal proposal");
         let a_mover = service
             .approve(&mover.id, OWNER, None, 60_000, 4)
-            .expect("批准");
+            .expect("approval");
         service
             .apply(apply_req("k-move", &mover.id, &a_mover.approval_id), 5)
-            .expect("内容翻新应用");
+            .expect("content-renewal apply");
         let err = service
             .apply(apply_req("k-stale", &stale.id, &a_stale.approval_id), 6)
             .unwrap_err();
         assert_eq!(
             err.code, "apply.base.conflict",
-            "旧提案对翻新后现役必须冲突"
+            "a stale proposal against the renewed live must conflict"
         );
         assert_eq!(err.status, 409);
     }
 
-    /// 回滚闭环：回滚提案（标记范围）→ 批准 → 执行 → 内容恢复到候选
-    /// 身份 + 对账闭合；回滚的回滚亦可行（内容历史双向面）；报告三份
-    /// 如实（回执 + 排空计划 + 连接真相）。
+    /// Rollback loop: rollback proposal (marker scope) -> approval -> execution -> content
+    /// restored to the candidate identity + reconcile closed; rolling back the rollback is also
+    /// possible (the content history is bidirectional); all three reports faithful (receipt +
+    /// drain plan + connection truth).
     #[test]
     fn rollback_restores_content_and_reconciles() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
         let boot = service.state();
 
-        // 正向应用（内容真实变化）
+        // Forward apply (content genuinely changes)
         let p1 = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 0)
-            .expect("提案");
+            .expect("proposal");
         let a1 = service
             .approve(&p1.id, OWNER, None, 60_000, 0)
-            .expect("批准");
+            .expect("approval");
         let fwd = service
             .apply(apply_req("k-fwd", &p1.id, &a1.approval_id), 1)
-            .expect("应用");
+            .expect("apply");
         let after = service.state();
         assert_ne!(after.live_generation, boot.live_generation);
         let fwd_gen = fwd
             .receipt
             .generation
             .clone()
-            .expect("Applied 回执带产物代际");
+            .expect("an Applied receipt carries the product generation");
 
-        // 回滚提案 + 批准 + 执行
+        // Rollback proposal + approval + execution
         let rp = service
             .create_rollback_proposal(OWNER, "k-fwd", 60_000, 2)
-            .expect("回滚提案");
+            .expect("rollback proposal");
         assert_eq!(rp.scope, vec![ROLLBACK_SCOPE_MARKER.to_string()]);
         let ra = service
             .approve(&rp.id, OWNER, None, 60_000, 2)
-            .expect("回滚批准");
+            .expect("rollback approval");
         let report = service
             .rollback(
                 TxRollbackRequest {
@@ -1180,35 +1261,48 @@ mod config_tx_tests {
                 },
                 3,
             )
-            .expect("回滚成功");
+            .expect("rollback should succeed");
         assert_eq!(report.receipt.status, "apply.applied");
-        let drain = report.drain.expect("Applied 回滚带排空计划");
-        assert_eq!(drain.retired_generation, fwd_gen, "退役代际 = 原产物");
+        let drain = report
+            .drain
+            .expect("an Applied rollback carries the drain plan");
+        assert_eq!(
+            drain.retired_generation, fwd_gen,
+            "retired generation = the original product"
+        );
         assert_eq!(
             drain.readmitted_generation, boot.live_generation,
-            "重接入候选 = boot 代际"
+            "readmitted candidate = the boot generation"
         );
-        let truth = report.connections.expect("Applied 回滚带连接真相");
+        let truth = report
+            .connections
+            .expect("an Applied rollback carries the connection truth");
         assert_eq!(truth.pinned_generation, fwd_gen);
 
-        // 内容恢复：live 身份回到 boot 身份；对账闭合
+        // Content restore: the live identity returns to the boot identity; reconcile closed
         let restored = service.state();
         assert_eq!(
             restored.live_generation, boot.live_generation,
-            "恢复到候选代际"
+            "restored to the candidate generation"
         );
-        assert_eq!(restored.live_hash, boot.live_hash, "内容逐字恢复");
+        assert_eq!(
+            restored.live_hash, boot.live_hash,
+            "content restored verbatim"
+        );
         let audit = service.audit();
         assert!(audit.reconcile.agrees);
-        assert_eq!(audit.reconcile.applied_count, 2, "正向 + 回滚两条 Applied");
+        assert_eq!(
+            audit.reconcile.applied_count, 2,
+            "two Applied entries: forward + rollback"
+        );
 
-        // 回滚的回滚：目标 k-rb（候选 = gen-B），历史在册 → 可行
+        // Rollback of the rollback: target k-rb (candidate = gen-B), history has it -> feasible
         let rp2 = service
             .create_rollback_proposal(OWNER, "k-rb", 60_000, 4)
-            .expect("回滚的回滚提案");
+            .expect("rollback-of-rollback proposal");
         let ra2 = service
             .approve(&rp2.id, OWNER, None, 60_000, 4)
-            .expect("批准");
+            .expect("approval");
         let report2 = service
             .rollback(
                 TxRollbackRequest {
@@ -1221,32 +1315,41 @@ mod config_tx_tests {
                 },
                 5,
             )
-            .expect("回滚的回滚成功");
+            .expect("rollback of the rollback should succeed");
         assert_eq!(report2.receipt.status, "apply.applied");
-        assert_eq!(service.state().live_generation, fwd_gen, "内容回到正向产物");
+        assert_eq!(
+            service.state().live_generation,
+            fwd_gen,
+            "content returns to the forward product"
+        );
     }
 
-    /// 提案期预检与标记隔离：坏 patch 提案期显式报（不落提案）；回滚
-    /// 标记范围不得用于正向提案；非在册回执不可寻址（404）。
+    /// Proposal-time pre-checks and marker isolation: a bad patch fails explicitly at proposal
+    /// time (no proposal lands); the rollback marker scope must not be used on forward
+    /// proposals; an unregistered receipt is not addressable (404).
     #[test]
     fn proposal_time_gates_and_marker_isolation() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
 
-        // 坏 patch：提案期报、不落账
+        // Bad patch: reported at proposal time, nothing lands
         let bad = serde_json::json!({"routing": {"default_node": 42}});
         let err = service
             .create_proposal(OWNER, &["routing".to_string()], &bad, 60_000, 0)
             .unwrap_err();
         assert_eq!(err.code, "preview.config.invalid");
-        assert_eq!(service.state().proposals, 0, "被拒提案不落账");
+        assert_eq!(
+            service.state().proposals,
+            0,
+            "a rejected proposal lands nothing"
+        );
 
-        // 回滚标记范围禁用于正向提案
+        // The rollback marker scope is forbidden on forward proposals
         let err = service
             .create_proposal(OWNER, &["rollback".to_string()], &patch(), 60_000, 0)
             .unwrap_err();
         assert_eq!(err.code, "proposal.scope.invalid");
 
-        // 未在册回执不可寻址
+        // An unregistered receipt is not addressable
         let err = service
             .create_rollback_proposal(OWNER, "nope", 60_000, 0)
             .unwrap_err();
@@ -1254,31 +1357,36 @@ mod config_tx_tests {
         assert_eq!(err.status, 404);
     }
 
-    /// 审计摘要：回执按 seq 降序、对账字段如实、live 身份在册。
+    /// Audit summary: receipts in seq descending order, reconcile fields faithful, the live
+    /// identity on the books.
     #[test]
     fn audit_summary_lists_receipts_newest_first() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
         let p = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 0)
-            .expect("提案");
+            .expect("proposal");
         let a = service
             .approve(&p.id, OWNER, None, 60_000, 0)
-            .expect("批准");
+            .expect("approval");
         service
             .apply(apply_req("k-a", &p.id, &a.approval_id), 1)
-            .expect("应用");
+            .expect("apply");
 
         let audit = service.audit();
         assert_eq!(audit.receipts.len(), 1);
         assert_eq!(audit.receipts[0].idempotency_key, "k-a");
         assert_eq!(audit.receipts[0].status, "apply.applied");
         assert_eq!(audit.receipts[0].owner, OWNER);
-        assert!(audit.reconcile.agrees, "回执链与现役面闭合");
+        assert!(
+            audit.reconcile.agrees,
+            "the receipt chain closes against the live face"
+        );
         assert_eq!(audit.reconcile.applied_count, 1);
         assert_eq!(audit.live_generation, service.state().live_generation);
     }
 
-    /// preview 投影面：只读（现役不变、不落提案）、diff / 诊断如实。
+    /// preview projection surface: read-only (live unchanged, no proposal lands), diff /
+    /// diagnostics faithful.
     #[test]
     fn preview_is_read_only_projection() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
@@ -1286,46 +1394,62 @@ mod config_tx_tests {
 
         let preview = service.preview(&patch(), Some(&["routing".to_string()]));
         assert!(preview.applicable);
-        assert!(!preview.diff.is_empty(), "有变化的 diff 如实呈现");
+        assert!(
+            !preview.diff.is_empty(),
+            "a non-empty diff is presented faithfully"
+        );
         assert!(preview.scope_violations.is_empty());
 
         let bad = service.preview(&serde_json::json!({"routing": {"default_node": 42}}), None);
-        assert!(!bad.applicable, "非法补丁在诊断面显式报");
+        assert!(
+            !bad.applicable,
+            "an invalid patch is reported explicitly on the diagnostics face"
+        );
         assert!(!bad.diagnostics.is_empty());
 
         assert_eq!(
             service.state().live_generation,
             before.live_generation,
-            "preview 不翻新现役"
+            "preview does not renew the live face"
         );
         assert_eq!(
             service.state().proposals,
             before.proposals,
-            "preview 不落提案"
+            "preview does not land a proposal"
         );
     }
 
-    /// RIL-080：提案登记答复带提案期预检投影（同锁同刻——diff 就是
-    /// 登记依据）且**不回显补丁**（序列化面无 patch 键——调用者自给
-    /// 自足，大补丁不占答复、秘密值不多一处副本）。
+    /// RIL-080: the proposal registration answer carries the proposal-stage preview projection
+    /// (one lock, one instant — the diff is the registration basis) and **does not echo the
+    /// patch** (no patch key on the serialized surface — the caller is self-sufficient, a large
+    /// patch does not bloat the answer, secret values do not gain an extra copy).
     #[test]
     fn created_proposal_carries_preview_and_omits_patch_echo() {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
         let created = service
             .create_proposal(OWNER, &["routing".to_string()], &patch(), 60_000, 0)
-            .expect("登记提案");
-        assert!(created.preview.applicable, "登记面预检必已过");
+            .expect("proposal registration");
+        assert!(
+            created.preview.applicable,
+            "the registration-surface pre-check must have passed"
+        );
         assert!(
             !created.preview.diff.is_empty(),
-            "diff 非空（default_node 变更）"
+            "diff is non-empty (default_node changed)"
         );
         assert_eq!(created.preview.diff[0].path, "routing.default_node");
         assert_eq!(created.scope, vec!["routing".to_string()]);
 
-        let text = serde_json::to_string(&created).expect("序列化");
-        let v: serde_json::Value = serde_json::from_str(&text).expect("解析");
-        assert!(v.get("patch").is_none(), "登记答复不回显补丁——缩小面");
-        assert!(v.get("preview").is_some(), "预检投影在场");
+        let text = serde_json::to_string(&created).expect("serialization");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("parsing");
+        assert!(
+            v.get("patch").is_none(),
+            "the registration answer does not echo the patch — a smaller surface"
+        );
+        assert!(
+            v.get("preview").is_some(),
+            "the preview projection is present"
+        );
         assert!(v["preview"]["diff"].is_array());
     }
 }

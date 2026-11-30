@@ -1,29 +1,40 @@
-//! 提案授权绑定（RIL-075）：把「批准」绑定为一份可校验的凭证——绑定
-//! 提案内容摘要、提案 ID、所有者与授权范围。Apply 入口（RIL-076）必须
-//! 出示一份与当前提案内容、所有者、范围三方都吻合的凭证才能执行：
+//! Proposal authorization binding (RIL-075): bind "approval" into a
+//! verifiable credential -- binding the proposal content digest, proposal
+//! ID, owner, and authorized scope. The apply entry (RIL-076) must present a
+//! credential that matches the current proposal's content, owner, and scope
+//! on all three sides before executing:
 //!
-//! - **改参数不能越权**：凭证绑定提案内容摘要（SHA-256，含提案 ID 与
-//!   全部字段）——批准后提案内容任何变化即摘要失配 → `approval.stale`；
-//! - **重放不能越权**：凭证单次有效——消耗登记一次性核销，二次使用
-//!   → `approval.replayed`（先核先赢）；
-//! - **借用其他用户提案不能越权**：凭证绑定所有者（双向：提案所有者
-//!   ≠ 凭证所有者、调用者 ≠ 提案所有者都拒）→ `approval.foreign`；
-//! - **默认只读无法写入**：`ApprovalAuthority` 初始为空、无任何隐式
-//!   写授权——没有凭证就是没有写权限（RIL-076 入口对 None 凭证直接
-//!   以 `approval.required` 拒绝）；凭证本身经 `new_proposal_id()` 同源
-//!   随机生成，不可猜测；
-//! - **超范围需新增授权**：请求范围超出凭证授权范围 → `approval.scope.
-//!   exceeded`——扩大范围必须走一次新的显式批准。
+//! - **Parameter changes cannot escalate**: the credential binds the proposal
+//!   content digest (SHA-256, covering the proposal ID and all fields) --
+//!   any change to the proposal after approval mismatches the digest ->
+//!   `approval.stale`;
+//! - **Replay cannot escalate**: the credential is single-use -- consumption
+//!   is registered as a one-shot redemption, a second use ->
+//!   `approval.replayed` (first to redeem wins);
+//! - **Borrowing another user's proposal cannot escalate**: the credential
+//!   binds the owner (bidirectionally: proposal owner != credential owner,
+//!   caller != proposal owner, both rejected) -> `approval.foreign`;
+//! - **Read-only by default means no writes**: `ApprovalAuthority` starts
+//!   empty with no implicit write authorization -- no credential means no
+//!   write permission (the RIL-076 entry rejects a None credential outright
+//!   with `approval.required`); the credential itself is randomly generated
+//!   from the same source as `new_proposal_id()` and cannot be guessed;
+//! - **Exceeding scope needs fresh authorization**: a requested scope beyond
+//!   the credential's authorized scope -> `approval.scope.exceeded` --
+//!   widening the scope must go through a new explicit approval.
 //!
-//! **有限自动化**：操作员可预授权一份**有主、有界、有期**的授权档
-//! （`PreauthorizedGrant`：绑所有者 + 范围 + 剩余次数 + 过期时刻）——
-//! 落在档内的提案可 `self_approve` 自动获批，但每次自动批准都消耗一档
-//! 次数且产物仍是单次凭证（重放防线对自动化产物同样成立）。
+//! **Bounded automation**: an operator can pre-authorize an **owned, bounded,
+//! time-limited** grant (`PreauthorizedGrant`: bound owner + scopes +
+//! remaining uses + expiry) -- proposals falling within the grant can be
+//! auto-approved via `self_approve`, but every auto-approval consumes one use
+//! and the artifact is still a single-use credential (the replay defense
+//! applies equally to automation output).
 //!
-//! 资源边界与时间纪律同 [`crate::proposal`]：容量硬上限、调用方供钟、
-//! 纯存储面。拒绝顺序契约：`unknown → foreign → replayed/expired →
-//! stale → scope.exceeded`（foreign 先于 replayed——非所有者探测他人
-//! 凭证的核销状态只得到 foreign）。
+//! Resource bounds and time discipline are the same as [`crate::proposal`]:
+//! hard capacity caps, caller-supplied clock, pure storage face. Rejection
+//! ordering contract: `unknown -> foreign -> replayed/expired -> stale ->
+//! scope.exceeded` (foreign precedes replayed -- a non-owner probing another
+//! user's credential consumption state only gets foreign).
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,103 +43,117 @@ use serde::Serialize;
 use crate::generations::digest_parts;
 use crate::proposal::{new_proposal_id, ConfigProposal};
 
-/// 稳定原因码：未出示凭证（默认只读——写入口对 None 凭证的拒绝）。
+/// Stable reason code: no credential presented (read-only by default -- the
+/// write entry's rejection of a None credential).
 pub const CODE_APPROVAL_REQUIRED: &str = "approval.required";
-/// 稳定原因码：凭证不存在。
+/// Stable reason code: credential does not exist.
 pub const CODE_APPROVAL_UNKNOWN: &str = "approval.unknown";
-/// 稳定原因码：凭证已过期。
+/// Stable reason code: credential has expired.
 pub const CODE_APPROVAL_EXPIRED: &str = "approval.expired";
-/// 稳定原因码：凭证与提案内容失配（批准后提案已变——含提案 ID 调换）。
+/// Stable reason code: credential mismatches the proposal content (proposal
+/// changed after approval -- including proposal ID swaps).
 pub const CODE_APPROVAL_STALE: &str = "approval.stale";
-/// 稳定原因码：所有者不符（借用他人提案/他人凭证）。
+/// Stable reason code: owner mismatch (borrowing another's proposal /
+/// credential).
 pub const CODE_APPROVAL_FOREIGN: &str = "approval.foreign";
-/// 稳定原因码：凭证已被消耗（重放拒绝）。
+/// Stable reason code: credential already consumed (replay rejection).
 pub const CODE_APPROVAL_REPLAYED: &str = "approval.replayed";
-/// 稳定原因码：请求范围超出凭证授权范围（超范围需新增授权）。
+/// Stable reason code: requested scope exceeds the credential's authorized
+/// scope (exceeding scope needs fresh authorization).
 pub const CODE_APPROVAL_SCOPE_EXCEEDED: &str = "approval.scope.exceeded";
-/// 稳定原因码：批准范围不是提案范围的子集（签发期校验）。
+/// Stable reason code: approved scope is not a subset of the proposal scope
+/// (issuance-time check).
 pub const CODE_APPROVAL_SCOPE_INVALID: &str = "approval.scope.invalid";
-/// 稳定原因码：凭证存储已满且无过期项可回收。
+/// Stable reason code: credential store is full with no expired items to
+/// reclaim.
 pub const CODE_APPROVAL_CAPACITY: &str = "approval.capacity";
-/// 稳定原因码：预授权档次数耗尽（有限自动化的界）。
+/// Stable reason code: pre-authorized grant uses exhausted (the bound of
+/// bounded automation).
 pub const CODE_APPROVAL_POLICY_EXHAUSTED: &str = "approval.policy.exhausted";
 
-/// 凭证存储容量硬上限。
+/// Credential store hard capacity cap.
 pub const APPROVAL_STORE_CAP: usize = 64;
-/// 预授权档数量上限。
+/// Pre-authorized grant count cap.
 pub const PREAUTH_GRANT_CAP: usize = 16;
 
-/// 授权标签/范围条目的共享校验上限（与提案存储同值）。
+/// Shared validation caps for authorization labels/scope entries (same values
+/// as the proposal store).
 const MAX_LABEL_CHARS: usize = 128;
 const MAX_SCOPE_ITEMS: usize = 16;
 const MAX_SCOPE_ITEM_CHARS: usize = 64;
 
-/// 授权凭证（RIL-075）：绑定一份提案的内容摘要 + 所有者 + 授权范围 +
-/// 有效期。字段只读——凭证一经签发不可改写（改参数要走新提案 + 新批准）。
+/// Authorization credential (RIL-075): binds one proposal's content digest +
+/// owner + authorized scope + validity. Fields are read-only -- once issued,
+/// a credential cannot be rewritten (changing parameters requires a new
+/// proposal + a new approval).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProposalApproval {
-    /// 不可猜测凭证 ID（与提案 ID 同源随机）
+    /// Unguessable credential ID (same random source as proposal IDs)
     pub approval_id: String,
-    /// 绑定的提案 ID
+    /// Bound proposal ID
     pub proposal_id: String,
-    /// 绑定的提案内容摘要（含提案 ID——ID 调换即失配）
+    /// Bound proposal content digest (covers the proposal ID -- an ID swap
+    /// mismatches)
     pub proposal_digest: String,
-    /// 绑定的提案所有者（双向绑定——借他人提案或他人凭证皆拒）
+    /// Bound proposal owner (bidirectional binding -- borrowing another's
+    /// proposal or another's credential is rejected)
     pub owner: String,
-    /// 授权范围（提案范围的子集；Apply 请求范围不得超出）
+    /// Authorized scope (a subset of the proposal scope; apply-request scope
+    /// must not exceed it)
     pub scope: Vec<String>,
-    /// 签发时刻（调用方时钟，毫秒）
+    /// Issuance time (caller's clock, milliseconds)
     pub granted_ms: u64,
-    /// 过期时刻
+    /// Expiry time
     pub expires_ms: u64,
 }
 
-/// 计算提案内容摘要（规范算法）：覆盖全部字段（含提案 ID）的序列化
-/// 原文 + 版本标签——任何字段变化即摘要变化。
+/// Compute the proposal content digest (canonical algorithm): the serialized
+/// form covering all fields (including the proposal ID) + a version tag --
+/// any field change changes the digest.
 pub fn proposal_digest(proposal: &ConfigProposal) -> String {
-    let canonical = serde_json::to_string(proposal).expect("提案序列化不可失败");
+    let canonical = serde_json::to_string(proposal).expect("proposal serialization cannot fail");
     digest_parts(&["proposal-v1", &canonical])
 }
 
-/// 授权错误（文案可演进，`code()` 恒定）。
+/// Authorization error (wording may evolve, `code()` stays constant).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApprovalError {
-    /// 未出示凭证（默认只读）
-    #[error("{CODE_APPROVAL_REQUIRED}: 写操作需要授权凭证——默认只读，无凭证即无写权限")]
+    /// No credential presented (read-only by default)
+    #[error("{CODE_APPROVAL_REQUIRED}: write operations require an authorization credential -- read-only by default, no credential means no write permission")]
     Required,
-    /// 凭证不存在
-    #[error("{CODE_APPROVAL_UNKNOWN}: 授权凭证不存在")]
+    /// Credential does not exist
+    #[error("{CODE_APPROVAL_UNKNOWN}: authorization credential does not exist")]
     Unknown,
-    /// 凭证已过期
-    #[error("{CODE_APPROVAL_EXPIRED}: 授权凭证已过期")]
+    /// Credential has expired
+    #[error("{CODE_APPROVAL_EXPIRED}: authorization credential has expired")]
     Expired,
-    /// 凭证与提案内容失配
+    /// Credential mismatches the proposal content
     #[error(
-        "{CODE_APPROVAL_STALE}: 提案内容与凭证绑定摘要不一致（批准后提案已变——须重新提案并批准）"
+        "{CODE_APPROVAL_STALE}: proposal content does not match the digest bound to the credential (proposal changed after approval -- re-propose and approve again)"
     )]
     Stale,
-    /// 所有者不符
-    #[error("{CODE_APPROVAL_FOREIGN}: 凭证所有者与提案/调用者不符")]
+    /// Owner mismatch
+    #[error("{CODE_APPROVAL_FOREIGN}: credential owner does not match the proposal/caller")]
     Foreign,
-    /// 凭证已被消耗
-    #[error("{CODE_APPROVAL_REPLAYED}: 授权凭证已消耗（单次有效）")]
+    /// Credential already consumed
+    #[error("{CODE_APPROVAL_REPLAYED}: authorization credential already consumed (single use)")]
     Replayed,
-    /// 请求范围超界
-    #[error("{CODE_APPROVAL_SCOPE_EXCEEDED}: 请求范围超出凭证授权范围——扩大范围须新增授权")]
+    /// Requested scope out of bounds
+    #[error("{CODE_APPROVAL_SCOPE_EXCEEDED}: requested scope exceeds the credential's authorized scope -- widening the scope requires fresh authorization")]
     ScopeExceeded,
-    /// 批准范围不是提案范围子集
-    #[error("{CODE_APPROVAL_SCOPE_INVALID}: 批准范围须为提案范围的子集且非空")]
+    /// Approved scope is not a subset of the proposal scope
+    #[error("{CODE_APPROVAL_SCOPE_INVALID}: approved scope must be a non-empty subset of the proposal scope")]
     ScopeInvalid,
-    /// 存储已满
-    #[error("{CODE_APPROVAL_CAPACITY}: 凭证存储已满且无过期项可回收")]
+    /// Store is full
+    #[error("{CODE_APPROVAL_CAPACITY}: credential store is full with no expired items to reclaim")]
     Capacity,
-    /// 预授权次数耗尽
-    #[error("{CODE_APPROVAL_POLICY_EXHAUSTED}: 预授权档剩余次数耗尽")]
+    /// Pre-authorized uses exhausted
+    #[error("{CODE_APPROVAL_POLICY_EXHAUSTED}: pre-authorized grant has no remaining uses")]
     PolicyExhausted,
 }
 
 impl ApprovalError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             ApprovalError::Required => CODE_APPROVAL_REQUIRED,
@@ -145,9 +170,10 @@ impl ApprovalError {
     }
 }
 
-/// 凭证的三方校验（提案内容 × 所有者 × 范围）：不消耗凭证——消耗
-/// 是 [`ApprovalAuthority::consume`] 的一次性核销。顺序：foreign →
-/// expired → stale → scope.exceeded。
+/// Three-way credential verification (proposal content x owner x scope):
+/// does not consume the credential -- consumption is the one-shot redemption
+/// in [`ApprovalAuthority::consume`]. Order: foreign -> expired -> stale ->
+/// scope.exceeded.
 impl ProposalApproval {
     pub fn verify(
         &self,
@@ -172,22 +198,24 @@ impl ProposalApproval {
     }
 }
 
-/// 预授权档（有限自动化）：绑所有者 + 范围 + 剩余次数 + 过期时刻。
-/// 档内提案自动获批，每次消耗一次次数；产物仍为单次凭证。
+/// Pre-authorized grant (bounded automation): binds owner + scopes +
+/// remaining uses + expiry. Proposals within the grant are auto-approved,
+/// consuming one use each time; the artifact is still a single-use credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PreauthorizedGrant {
-    /// 适用的提案所有者（档不跨所有者）
+    /// Proposal owner the grant applies to (grants do not cross owners)
     pub owner: String,
-    /// 预授权范围（提案范围须为其子集）
+    /// Pre-authorized scopes (proposal scope must be a subset)
     pub scopes: Vec<String>,
-    /// 剩余可用次数（有限自动化的界）
+    /// Remaining uses (the bound of bounded automation)
     pub remaining_uses: u32,
-    /// 过期时刻（调用方时钟，毫秒）
+    /// Expiry time (caller's clock, milliseconds)
     pub expires_ms: u64,
 }
 
-/// 授权权威（RIL-075）：凭证账本 + 预授权档。初始为空 = 默认只读——
-/// 无凭证无写权限；一切写路径必须经 `consume` 核销一份有效凭证。
+/// Authorization authority (RIL-075): credential ledger + pre-authorized
+/// grants. Starts empty = read-only by default -- no credential, no write
+/// permission; every write path must redeem a valid credential via `consume`.
 #[derive(Debug, Default)]
 pub struct ApprovalAuthority {
     approvals: HashMap<String, ProposalApproval>,
@@ -200,7 +228,8 @@ impl ApprovalAuthority {
         Self::default()
     }
 
-    /// 当前登记凭证数（含已消耗/未清扫过期项）。
+    /// Current registered credential count (including consumed/unswept
+    /// expired items).
     pub fn len(&self) -> usize {
         self.approvals.len()
     }
@@ -209,8 +238,9 @@ impl ApprovalAuthority {
         self.approvals.is_empty()
     }
 
-    /// 显式批准（操作员决定）：授权范围缺省 = 提案全范围；显式给定须为
-    /// 提案范围的非空子集。
+    /// Explicit approval (the operator decides): default authorized scope =
+    /// the whole proposal scope; an explicit scope must be a non-empty subset
+    /// of the proposal scope.
     pub fn approve(
         &mut self,
         proposal: &ConfigProposal,
@@ -231,9 +261,11 @@ impl ApprovalAuthority {
         self.register(proposal, scope, now_ms, ttl_ms)
     }
 
-    /// 预授权自动批准（有限自动化）：提案所有者与范围落在某档内、该档
-    /// 未过期且剩余次数 > 0 → 签发凭证并消耗一档次数。无匹配档 = 默认
-    /// 拒绝（`approval.scope.exceeded`——档面就是预授权边界）。
+    /// Pre-authorized auto-approval (bounded automation): if the proposal's
+    /// owner and scope fall within a grant that is unexpired and has uses > 0
+    /// -> issue a credential and consume one use. No matching grant = default
+    /// rejection (`approval.scope.exceeded` -- the grants are the
+    /// pre-authorization boundary).
     pub fn self_approve(
         &mut self,
         proposal: &ConfigProposal,
@@ -257,14 +289,16 @@ impl ApprovalAuthority {
         match self.register(proposal, scope, now_ms, ttl_ms) {
             Ok(approval) => Ok(approval),
             Err(err) => {
-                // 登记失败回滚次数消耗（容量拒绝不留档损）
+                // Registration failed: roll back the use consumption (a
+                // capacity rejection leaves the grant undamaged)
                 self.grants[index].remaining_uses += 1;
                 Err(err)
             }
         }
     }
 
-    /// 登记预授权档（有主、有界、有期）。过期时刻必须在未来。
+    /// Register a pre-authorized grant (owned, bounded, time-limited). The
+    /// expiry time must be in the future.
     pub fn grant_preauthorized(
         &mut self,
         grant: PreauthorizedGrant,
@@ -285,10 +319,12 @@ impl ApprovalAuthority {
         Ok(())
     }
 
-    /// 写路径闸门（RIL-076 消费）：出示凭证 → 三方校验 + 一次性核销。
-    /// 顺序契约：unknown → foreign → replayed → expired → stale →
-    /// scope.exceeded。校验失败不核销（凭证仍可修正后续次使用——核销
-    /// 只发生在全部检查通过之后）。
+    /// Write-path gate (consumed by RIL-076): present a credential ->
+    /// three-way verification + one-shot redemption. Ordering contract:
+    /// unknown -> foreign -> replayed -> expired -> stale -> scope.exceeded.
+    /// Failed checks do not consume (the credential remains usable for a
+    /// corrected later attempt -- redemption happens only after every check
+    /// passes).
     #[allow(clippy::too_many_arguments)]
     pub fn consume(
         &mut self,
@@ -309,9 +345,12 @@ impl ApprovalAuthority {
         Ok(())
     }
 
-    /// 清扫过期凭证（预授权档不清扫——档面由操作员显式管理）。已消耗
-    /// 凭证一并回收（一次性核销后无再校验价值——重放防线依赖核销记录
-    /// 仅在凭证仍在册期间成立；回收即凭证彻底消失，再出示即 unknown）。
+    /// Sweep expired credentials (pre-authorized grants are not swept -- the
+    /// grants are managed explicitly by the operator). Consumed credentials
+    /// are reclaimed together (after one-shot redemption there is no value in
+    /// re-verification -- the replay defense relies on redemption records only
+    /// while the credential remains on the books; once reclaimed the credential
+    /// is gone entirely, and presenting it again yields unknown).
     pub fn sweep(&mut self, now_ms: u64) -> usize {
         let before = self.approvals.len();
         let reclaim: Vec<String> = self
@@ -399,91 +438,111 @@ mod approval_tests {
             ttl_ms: 60_000,
         };
         let mut store = crate::proposal::ProposalStore::new();
-        store.create(new_proposal_id(), input, 0).expect("提案登记")
+        store
+            .create(new_proposal_id(), input, 0)
+            .expect("proposal registered")
     }
 
-    /// 改参数即换摘要：内容任何字段变化 → digest 变（摘要覆盖全字段
-    /// 含提案 ID）。
+    /// Changing a parameter changes the digest: any content field change ->
+    /// digest changes (the digest covers all fields including the proposal
+    /// ID).
     #[test]
     fn digest_changes_when_content_changes() {
         let p = proposal();
         let d1 = proposal_digest(&p);
         let mut p2 = p.clone();
         p2.patch = serde_json::json!({"routing": {"default_node": "web"}});
-        assert_ne!(proposal_digest(&p2), d1, "改参数即换摘要");
+        assert_ne!(
+            proposal_digest(&p2),
+            d1,
+            "parameter change changes the digest"
+        );
         let mut p3 = p.clone();
         p3.id = new_proposal_id();
-        assert_ne!(proposal_digest(&p3), d1, "提案 ID 调换即换摘要");
+        assert_ne!(
+            proposal_digest(&p3),
+            d1,
+            "proposal ID swap changes the digest"
+        );
     }
 
-    /// 正路径：显式批准 → 三方校验通过 → 一次性核销成功。
+    /// Happy path: explicit approval -> three-way verification passes ->
+    /// one-shot redemption succeeds.
     #[test]
     fn approve_and_consume_roundtrip() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal();
         let approval = auth
             .approve(&p, None, 1_000, 60_000)
-            .expect("显式批准应签发");
+            .expect("explicit approval should issue");
         assert_eq!(approval.owner, "cli:local");
-        assert_eq!(approval.scope, p.scope, "缺省范围 = 提案全范围");
+        assert_eq!(
+            approval.scope, p.scope,
+            "default scope = full proposal scope"
+        );
         assert!(auth.len() == 1);
         auth.consume(&approval.approval_id, &p, "cli:local", 2_000, &p.scope)
-            .expect("三方吻合应核销");
+            .expect("matching three ways should redeem");
     }
 
-    /// 验收「改参数不能越权」：批准后提案内容变化 → `approval.stale`。
+    /// Acceptance "parameter changes cannot escalate": proposal content change
+    /// after approval -> `approval.stale`.
     #[test]
     fn content_change_invalidates_approval() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal();
-        let approval = auth.approve(&p, None, 0, 60_000).expect("批准");
+        let approval = auth.approve(&p, None, 0, 60_000).expect("approve");
         let mut p2 = p.clone();
         p2.patch = serde_json::json!({"routing": {"default_node": "evil"}});
         let err = auth
             .consume(&approval.approval_id, &p2, "cli:local", 1, &p2.scope)
-            .expect_err("改参数须拒绝");
+            .expect_err("parameter change must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_STALE);
-        // 校验失败不核销——原提案仍可用原凭证（修正后重试）
+        // Failed check does not consume -- the original credential still works
+        // for the original proposal (retry after correcting)
         auth.consume(&approval.approval_id, &p, "cli:local", 1, &p.scope)
-            .expect("失败校验不核销原凭证");
+            .expect("failed check does not consume the credential");
     }
 
-    /// 验收「重放不能越权」：凭证单次有效，二次使用 `approval.replayed`。
+    /// Acceptance "replay cannot escalate": the credential is single-use; a
+    /// second use yields `approval.replayed`.
     #[test]
     fn replay_rejected() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal();
-        let approval = auth.approve(&p, None, 0, 60_000).expect("批准");
+        let approval = auth.approve(&p, None, 0, 60_000).expect("approve");
         auth.consume(&approval.approval_id, &p, "cli:local", 1, &p.scope)
-            .expect("首次核销");
+            .expect("first redemption");
         let err = auth
             .consume(&approval.approval_id, &p, "cli:local", 1, &p.scope)
-            .expect_err("重放须拒绝");
+            .expect_err("replay must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_REPLAYED);
     }
 
-    /// 验收「借用其他用户提案不能越权」：提案所有者 ≠ 凭证所有者、
-    /// 调用者 ≠ 提案所有者两个方向都拒；foreign 先于 replayed（非所有者
-    /// 探测他人凭证核销状态只得 foreign）。
+    /// Acceptance "borrowing another user's proposal cannot escalate": both
+    /// directions are rejected (proposal owner != credential owner, caller !=
+    /// proposal owner); foreign precedes replayed (a non-owner probing another
+    /// user's credential redemption state only gets foreign).
     #[test]
     fn foreign_proposal_rejected() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal(); // owner = cli:local
-        let approval = auth.approve(&p, None, 0, 60_000).expect("批准");
+        let approval = auth.approve(&p, None, 0, 60_000).expect("approve");
         auth.consume(&approval.approval_id, &p, "cli:local", 1, &p.scope)
-            .expect("首次核销");
+            .expect("first redemption");
 
-        // 他人提案（同形内容、不同所有者）借用他人凭证
+        // Another user's proposal (same shape, different owner) borrowing
+        // their credential
         let mut other = p.clone();
         other.owner = "ui:remote".to_string();
         let err = auth
             .consume(&approval.approval_id, &other, "ui:remote", 1, &other.scope)
-            .expect_err("借用他人凭证须拒绝");
+            .expect_err("borrowing another's credential must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_FOREIGN);
-        // 调用者与提案所有者不符
+        // Caller differs from proposal owner
         let err = auth
             .consume(&approval.approval_id, &p, "attacker", 1, &p.scope)
-            .expect_err("冒用提案须拒绝");
+            .expect_err("impersonating the proposal must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_FOREIGN);
     }
 
@@ -491,34 +550,37 @@ mod approval_tests {
     fn unknown_and_expired_rejected() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal();
-        // 未知凭证
+        // Unknown credential
         let err = auth
             .consume("nonexistent", &p, "cli:local", 0, &p.scope)
-            .expect_err("未知凭证须拒绝");
+            .expect_err("unknown credential must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_UNKNOWN);
-        // 过期凭证（未消耗、仍登记 → 显式 expired）
-        let approval = auth.approve(&p, None, 0, 1_000).expect("批准");
+        // Expired credential (not consumed, still registered -> explicit
+        // expired)
+        let approval = auth.approve(&p, None, 0, 1_000).expect("approve");
         let err = auth
             .consume(&approval.approval_id, &p, "cli:local", 1_000, &p.scope)
-            .expect_err("过期须拒绝");
+            .expect_err("expiry must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_EXPIRED);
     }
 
-    /// 验收「超范围需新增授权」：请求范围超出凭证范围 →
-    /// `approval.scope.exceeded`；签发期范围越界 → `approval.scope.invalid`。
+    /// Acceptance "exceeding scope needs fresh authorization": requested scope
+    /// beyond the credential's scope -> `approval.scope.exceeded`; out-of-bounds
+    /// scope at issuance -> `approval.scope.invalid`.
     #[test]
     fn scope_exceeded_requires_new_approval() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal(); // scope = [routing, dns]
-                            // 签发期：批准范围不是提案范围子集 → ScopeInvalid
+                            // Issuance: approved scope is not a subset of the
+                            // proposal scope -> ScopeInvalid
         let err = auth
             .approve(&p, Some(vec!["egress".to_string()]), 0, 60_000)
-            .expect_err("越界批准须拒绝");
+            .expect_err("out-of-bounds approval must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_INVALID);
-        // 窄范围批准合法
+        // Narrow-scope approval is valid
         let approval = auth
             .approve(&p, Some(vec!["routing".to_string()]), 0, 60_000)
-            .expect("窄范围批准");
+            .expect("narrow-scope approval");
         let err = auth
             .consume(
                 &approval.approval_id,
@@ -527,9 +589,9 @@ mod approval_tests {
                 1,
                 &["routing".to_string(), "dns".to_string()],
             )
-            .expect_err("超范围须拒绝");
+            .expect_err("out-of-scope request must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_EXCEEDED);
-        // 窄范围请求通过并核销
+        // A narrow-scope request passes and is redeemed
         auth.consume(
             &approval.approval_id,
             &p,
@@ -537,22 +599,24 @@ mod approval_tests {
             1,
             &["routing".to_string()],
         )
-        .expect("范围内请求应核销");
+        .expect("in-scope request should redeem");
     }
 
-    /// 验收「默认只读无法写入」+ 有限自动化：初始权威无任何隐式写授权
-    /// ——self_approve 无档即默认拒绝；档内自动获批但每次消耗次数，
-    /// 耗尽即 `approval.policy.exhausted`；过期档显式 `approval.expired`。
+    /// Acceptance "read-only by default means no writes" + bounded automation:
+    /// the initial authority has no implicit write authorization -- self_approve
+    /// with no grant is rejected by default; a grant auto-approves but consumes
+    /// a use each time, exhaustion yields `approval.policy.exhausted`, and an
+    /// expired grant explicitly yields `approval.expired`.
     #[test]
     fn preauthorized_automation_is_bounded() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal();
-        // 默认：无档 = 默认拒绝（默认只读无法写入）
+        // Default: no grant = rejection by default (read-only cannot write)
         let err = auth
             .self_approve(&p, 0, 60_000)
-            .expect_err("无预授权须拒绝");
+            .expect_err("without pre-authorization must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_EXCEEDED);
-        // 跨所有者档不适用
+        // A grant for a different owner does not apply
         auth.grant_preauthorized(
             PreauthorizedGrant {
                 owner: "ui:remote".to_string(),
@@ -562,10 +626,13 @@ mod approval_tests {
             },
             0,
         )
-        .expect("预授权档登记");
-        let err = auth.self_approve(&p, 0, 60_000).expect_err("他人档不适用");
+        .expect("pre-authorized grant registered");
+        let err = auth
+            .self_approve(&p, 0, 60_000)
+            .expect_err("another's grant does not apply");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_EXCEEDED);
-        // 本所有者档：范围覆盖提案、次数有界（2 次），第 3 次耗尽
+        // Grant for this owner: scopes cover the proposal, uses bounded (2),
+        // the 3rd attempt is exhausted
         auth.grant_preauthorized(
             PreauthorizedGrant {
                 owner: "cli:local".to_string(),
@@ -575,24 +642,26 @@ mod approval_tests {
             },
             0,
         )
-        .expect("预授权档登记");
-        let a1 = auth.self_approve(&p, 1, 60_000).expect("自动批准 1");
-        assert_eq!(a1.scope, p.scope, "自动批准范围 = 提案范围");
-        let a2 = auth.self_approve(&p, 1, 60_000).expect("自动批准 2");
+        .expect("pre-authorized grant registered");
+        let a1 = auth.self_approve(&p, 1, 60_000).expect("auto-approval 1");
+        assert_eq!(a1.scope, p.scope, "auto-approved scope = proposal scope");
+        let a2 = auth.self_approve(&p, 1, 60_000).expect("auto-approval 2");
         let err = auth
             .self_approve(&p, 1, 60_000)
-            .expect_err("次数耗尽须拒绝");
+            .expect_err("exhausted uses must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_POLICY_EXHAUSTED);
-        // 自动批准产物仍是单次凭证（重放防线对自动化产物同样成立）
+        // The auto-approval artifact is still a single-use credential (the
+        // replay defense applies equally to automation output)
         auth.consume(&a1.approval_id, &p, "cli:local", 2, &p.scope)
-            .expect("核销 1");
+            .expect("redemption 1");
         let err = auth
             .consume(&a1.approval_id, &p, "cli:local", 2, &p.scope)
-            .expect_err("自动化产物重放须拒绝");
+            .expect_err("automation output replay must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_REPLAYED);
         let _ = a2;
-        // 过期档显式 expired（独立权威——多档匹配按登记序取首个，
-        // 隔离前面的耗尽档）
+        // An expired grant explicitly yields expired (independent authority --
+        // multiple matching grants resolve to the first registered, isolating
+        // the earlier exhausted grant)
         let mut fresh = ApprovalAuthority::new();
         fresh
             .grant_preauthorized(
@@ -604,45 +673,54 @@ mod approval_tests {
                 },
                 0,
             )
-            .expect("预授权档登记");
+            .expect("pre-authorized grant registered");
         let err = fresh
             .self_approve(&p, 1_000, 60_000)
-            .expect_err("过期档须拒绝");
+            .expect_err("expired grant must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_EXPIRED);
     }
 
-    /// 容量硬上限 + 清扫：满员显式拒绝（不逐出活凭证）；过期清扫腾位；
-    /// 已消耗凭证一并回收。
+    /// Hard capacity cap + sweeping: full store rejects explicitly (living
+    /// credentials are not evicted); sweeping expired items frees space;
+    /// consumed credentials are reclaimed together.
     #[test]
     fn capacity_bounded_with_expired_reclaim() {
         let mut auth = ApprovalAuthority::new();
         let p = proposal();
         for _ in 0..APPROVAL_STORE_CAP {
-            auth.approve(&p, None, 0, 1_000).expect("签发应成功");
+            auth.approve(&p, None, 0, 1_000)
+                .expect("issuance should succeed");
         }
-        let err = auth.approve(&p, None, 0, 1_000).expect_err("满员须拒绝");
+        let err = auth
+            .approve(&p, None, 0, 1_000)
+            .expect_err("full store must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_CAPACITY);
-        // 过期后签发自动回收腾位
+        // After expiry, issuance auto-reclaims and frees space
         auth.approve(&p, None, 2_000, 60_000)
-            .expect("过期回收后应腾位");
-        assert_eq!(auth.len(), 1, "回收 64 + 新增 1");
-        // sweep 回收过期项
+            .expect("should free space after expiry reclamation");
+        assert_eq!(auth.len(), 1, "64 reclaimed + 1 added");
+        // sweep reclaims expired items
         let mut auth2 = ApprovalAuthority::new();
-        let early = auth2.approve(&p, None, 0, 1_000).expect("签发");
+        let early = auth2.approve(&p, None, 0, 1_000).expect("issue");
         auth2
             .consume(&early.approval_id, &p, "cli:local", 1, &p.scope)
-            .expect("核销");
-        let later = auth2.approve(&p, None, 1, 60_000).expect("签发第 2 份");
-        assert_eq!(auth2.sweep(2_000), 1, "已消耗凭证回收；活凭证留存");
+            .expect("redeem");
+        let later = auth2.approve(&p, None, 1, 60_000).expect("issue a 2nd one");
+        assert_eq!(
+            auth2.sweep(2_000),
+            1,
+            "consumed credential reclaimed; living credential kept"
+        );
         assert_eq!(auth2.len(), 1);
-        // 过期项到点回收
-        assert_eq!(auth2.sweep(61_000), 1, "过期凭证回收");
+        // Expired items are reclaimed when due
+        assert_eq!(auth2.sweep(61_000), 1, "expired credential reclaimed");
         assert!(auth2.is_empty());
         let _ = later;
     }
 
-    /// 签发期输入校验：预授权档字段非法（空范围/0 次/过期时刻在过去/
-    /// 空所有者/控制字符所有者）拒绝；被拒输入不留痕。
+    /// Issuance-time input validation: invalid grant fields (empty scope /
+    /// zero uses / expiry in the past / empty owner / owner with control
+    /// characters) are rejected; rejected inputs leave no trace.
     #[test]
     fn grant_input_validation() {
         let mut auth = ApprovalAuthority::new();
@@ -657,7 +735,7 @@ mod approval_tests {
                 },
                 0,
             )
-            .expect_err("空范围须拒绝");
+            .expect_err("empty scope must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_INVALID);
 
         let err = auth
@@ -670,7 +748,7 @@ mod approval_tests {
                 },
                 0,
             )
-            .expect_err("0 次档须拒绝");
+            .expect_err("zero-use grant must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_POLICY_EXHAUSTED);
 
         let err = auth
@@ -683,7 +761,7 @@ mod approval_tests {
                 },
                 0,
             )
-            .expect_err("过期时刻在过去须拒绝");
+            .expect_err("expiry in the past must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_EXPIRED);
 
         let err = auth
@@ -696,7 +774,7 @@ mod approval_tests {
                 },
                 0,
             )
-            .expect_err("空所有者须拒绝");
+            .expect_err("empty owner must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_INVALID);
 
         let err = auth
@@ -709,10 +787,10 @@ mod approval_tests {
                 },
                 0,
             )
-            .expect_err("控制字符所有者须拒绝");
+            .expect_err("owner with control characters must be rejected");
         assert_eq!(err.code(), CODE_APPROVAL_SCOPE_INVALID);
 
-        assert!(auth.is_empty(), "被拒输入不留痕");
+        assert!(auth.is_empty(), "rejected input leaves no trace");
         assert!(auth.grants.is_empty());
     }
 }

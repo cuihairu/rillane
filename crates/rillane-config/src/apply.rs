@@ -1,89 +1,120 @@
-//! 配置应用账本（RIL-076）：并发与幂等 Apply 纯面——版本前置检查、
-//! 幂等键、`ApplyReceipt`。
+//! Apply ledger (RIL-076): the concurrency and idempotency pure face of
+//! apply -- pre-flight version checks, idempotency key, `ApplyReceipt`.
 //!
-//! 三条验收的结构化对应：
+//! Structured mapping of the three acceptances:
 //!
-//! 1. **人工修改后旧提案返回冲突**——版本前置检查：apply 以调用方上报
-//!    的 `live_generation` + `live_hash` 与提案登记的 `base_generation` /
-//!    `base_hash` 逐项比对。人工带外写入必然移动 live 面：代际已前进
-//!    答 `apply.base.conflict`（订阅刷新 / 另一笔 apply 顶替）；同代际
-//!    内容漂移（原位手改）答 `apply.hash.conflict`。冲突后旧提案不自动
-//!    重定基——须重新提案（新提案以新 live 面为基）再走批准。
-//! 2. **客户端超时重试只执行一次**——幂等键账本：键首次触达执行器的
-//!    **结果（含失败）**登记为 `ApplyReceipt`；同键同身份（owner +
-//!    proposal_id + approval_id 三元全同）的重试不再触达执行器，原样
-//!    返回已登记回执（[`ApplyResult::Replayed`]）。同键换身份 = 键被
-//!    挪用，显式 `apply.key.mismatch`——想再执行须换新键（新键走完整
-//!    校验链）。回执查询先于一切状态面：提案此后被取消 / 过期 / 清扫
-//!    都不影响重试领回执。
-//! 3. **磁盘 / OS / 代际状态可对账**——回执链对账 [`ApplyLedger::reconcile`]
-//!    ：回执链最近一次 Applied 的产物代际与调用方现役代际比对，一致
-//!    即 `agrees`；分歧显式报告两侧值。磁盘目录 / journal 面的对账归
-//!    RIL-019 `PublishCoordinator::reconcile()`，控制面把两面接起来
-//!    归 RIL-079/081——本模块契约化「执行产物 = 现役」这条对账线。
+//! 1. **Old proposal returns conflict after manual change** -- pre-flight
+//!    version check: apply compares the caller-reported `live_generation` +
+//!    `live_hash` against the proposal's registered `base_generation` /
+//!    `base_hash`. Any out-of-band write moves the live surface: generation
+//!    has advanced answers `apply.base.conflict` (subscription refresh /
+//!    another apply superseded); same-generation content drift (in-place
+//!    manual edit) answers `apply.hash.conflict`. After a conflict, the old
+//!    proposal is not automatically rebased -- you must re-propose (new
+//!    proposal based on the new live surface) and seek approval again.
+//! 2. **Client timeout retries execute only once** -- idempotency key
+//!    ledger: the **result (including failure)** of the first execution is
+//!    recorded as `ApplyReceipt`; retries with the same key and identity
+//!    (owner + proposal_id + approval_id all identical) no longer reach the
+//!    executor and return the registered receipt verbatim
+//!    ([`ApplyResult::Replayed`]). Same key with a different identity means
+//!    the key was hijacked -- explicit `apply.key.mismatch`; to execute
+//!    again you must use a new key (new keys go through the full validation
+//!    chain). Receipt lookup precedes all state surfaces: proposal
+//!    cancellation / expiration / pruning afterwards does not affect the
+//!    retry receiving its receipt.
+//! 3. **Disk / OS / generation state is reconcilable** -- receipt trail
+//!    reconciliation [`ApplyLedger::reconcile`]: compare the latest Applied
+//!    artifact generation in the receipt trail against the caller's live
+//!    generation; agreement yields `agrees`; divergence reports both sides.
+//!    Disk directory / journal reconciliation belongs to RIL-019
+//!    `PublishCoordinator::reconcile()`, and the control plane wires the
+//!    two sides together under RIL-079/081 -- this module contracts "execution
+//!    artifact = live" as the reconciliation line.
 //!
-//! **单入口 [`ApplyLedger::execute`] 顺序契约**：`apply.input.invalid`
-//! → `approval.required`（None 凭证——码常量冻结在 approval 模块）→
-//! 幂等键裁决（Replayed / `apply.key.mismatch`）→ `apply.capacity`
-//! （满员不烧凭证）→ 提案守卫（`proposal.unknown/foreign/expired`
-//! 原码透传）→ 版本前置检查（`apply.base.conflict` / `apply.hash.conflict`）
-//! → 凭证核销（`approval.*` 原码透传；核销在前——防检查与执行之间
-//! 被并发出示同一凭证二次通过；校验失败不核销）→ 执行器（成败皆登记
-//! 为终态回执；执行器故障产物标签非法同样按失败登记）。
+//! **Single-entry [`ApplyLedger::execute`] ordering contract**:
+//! `apply.input.invalid` -> `approval.required` (None credential -- the
+//! stable code constant is frozen in the approval module) -> idempotency
+//! key verdict (Replayed / `apply.key.mismatch`) -> `apply.capacity`
+//! (reject when full without consuming a credential) -> proposal guard
+//! (`proposal.unknown/foreign/expired` pass-through) -> pre-flight version
+//! check (`apply.base.conflict` / `apply.hash.conflict`) -> credential
+//! consumption (`approval.*` pass-through; consumption happens before
+//! execution -- so that the same credential cannot be presented twice
+//! between the check and the execution; failed checks are not consumed) ->
+//! executor (both success and failure are recorded as terminal receipts;
+//! executor malfunction with an illegal artifact label is also recorded
+//! as failure).
 //!
-//! **边界**：执行器由调用方注入（本层零 IO 零线程——OS 面 / 磁盘面
-//! / runtime 面的落地归执行器实现侧）；执行失败是终态——幂等键登记
-//! 失败回执，重试不得重放半途 OS 操作，修复后须换新键并重新批准
-//! （失败路径凭证已核销）。错误正文与失败理由不得携带敏感值——调用
-//! 方纪律（预览面已按此纪律脱敏，本模块只登记不加工）。
+//! **Boundary**: the executor is injected by the caller (this layer has
+//! zero IO and zero threads -- OS surface / disk surface / runtime surface
+//! landing belongs to the executor side); execution failure is terminal --
+//! the idempotency key records a failure receipt, retries must not replay
+//! a half-executed OS operation, and after a fix you must use a new key
+//! and obtain new approval (the credential for the failure path is
+//! consumed). Error body and failure reason must not carry sensitive
+//! values -- caller discipline (the preview surface has already redacted
+//! per this discipline; this module only records and does not process).
 
 use std::collections::HashMap;
 
 use crate::approval::{ApprovalAuthority, ApprovalError, CODE_APPROVAL_REQUIRED};
 use crate::proposal::{ConfigProposal, ProposalStore};
 
-/// 稳定原因码：幂等键 / 标签输入非法（空、超长、控制字符）。
+/// Stable reason code: invalid idempotency key / label input (empty,
+/// overlong, control characters).
 pub const CODE_APPLY_INPUT_INVALID: &str = "apply.input.invalid";
-/// 稳定原因码：幂等键已被**不同身份**使用——键挪用显式拒绝。
+/// Stable reason code: idempotency key used by a **different identity** --
+/// key hijacking is explicitly rejected.
 pub const CODE_APPLY_KEY_MISMATCH: &str = "apply.key.mismatch";
-/// 稳定原因码：回执账已满（[`APPLY_RECEIPT_CAP`]）且未清扫——不逐出
-/// 既有回执（逐出即重放防线破洞）。
+/// Stable reason code: receipt ledger is full ([`APPLY_RECEIPT_CAP`]) and not
+/// swept -- existing receipts are never evicted (eviction would breach the
+/// replay defense).
 pub const CODE_APPLY_CAPACITY: &str = "apply.capacity";
-/// 稳定原因码：代际前置检查失配——live 代际已前进（人工修改 / 订阅
-/// 刷新 / 另一笔 apply），旧提案基于旧代际，冲突。
+/// Stable reason code: generation pre-flight mismatch -- live generation has
+/// advanced (manual change / subscription refresh / another apply), while the
+/// old proposal was based on the old generation: conflict.
 pub const CODE_APPLY_BASE_CONFLICT: &str = "apply.base.conflict";
-/// 稳定原因码：内容前置检查失配——同代际内容漂移（原位手改）。
+/// Stable reason code: content pre-flight mismatch -- same-generation content
+/// drift (in-place manual edit).
 pub const CODE_APPLY_HASH_CONFLICT: &str = "apply.hash.conflict";
-/// 稳定原因码：执行器失败（OS / 磁盘 / runtime 落地失败或产物标签
-/// 非法）——旧 live 面保持有效，失败已登记为终态回执。
+/// Stable reason code: executor failure (OS / disk / runtime landing failure
+/// or illegal artifact label) -- the old live surface stays valid, and the
+/// failure is recorded as a terminal receipt.
 pub const CODE_APPLY_EXECUTE_FAILED: &str = "apply.execute.failed";
 
-/// 回执账硬上限：满员显式拒绝新 apply，重试（同键）不受影响。
+/// Receipt ledger hard cap: reject new applies explicitly when full; retries
+/// (same key) are unaffected.
 pub const APPLY_RECEIPT_CAP: usize = 64;
-/// 幂等键 / 标签字段字符上限（与 proposal / approval 面同纪律）。
+/// Idempotency key / label field character cap (same discipline as the
+/// proposal / approval faces).
 pub const APPLY_LABEL_MAX_CHARS: usize = 128;
 
-/// 执行器成功产物（OS / 代际两个对账面的最小回执原料）。
+/// Successful executor artifact (minimal receipt material for the OS /
+/// generation reconciliation surfaces).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionOutcome {
-    /// 执行产物代际身份（执行器自证——账本回执尾据此与现役对账）
+    /// Artifact generation identity (self-reported by the executor -- the
+    /// ledger uses it to reconcile the receipt trail against live)
     pub generation_id: String,
-    /// OS 面副作用是否全部落地（路由 / 设备 / DNS 监听等——预览面
-    /// 提示的 side_effects 在此兑现；false = 部分落地，按失败登记）
+    /// Whether all OS-side side effects landed (routes / devices / DNS
+    /// listeners etc. -- the side_effects advertised by the preview surface
+    /// are realized here; false = partially landed, recorded as failure)
     pub os_applied: bool,
 }
 
-/// 应用终态。
+/// Apply terminal state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyStatus {
-    /// 已应用（执行器成功且产物标签合法）
+    /// Applied (executor succeeded and artifact label is valid)
     Applied,
-    /// 已失败（执行器 Err / 产物标签非法）——终态，重试不得重放
+    /// Failed (executor Err / invalid artifact label) -- terminal, retries
+    /// must not replay
     Failed,
 }
 
 impl ApplyStatus {
-    /// 稳定状态码（机器口径）
+    /// Stable status code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             ApplyStatus::Applied => "apply.applied",
@@ -92,112 +123,126 @@ impl ApplyStatus {
     }
 }
 
-/// 一次 apply 的终态回执（幂等键唯一绑定；成败皆登记）。
+/// Terminal receipt for one apply (uniquely bound to an idempotency key;
+/// both success and failure are recorded).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyReceipt {
-    /// 账内单调序号（对账排序用——HashMap 无序，回执链按 seq 定「最近」）
+    /// Monotonic sequence within the ledger (for reconciliation ordering --
+    /// HashMap is unordered, the trail uses seq to define "most recent")
     pub seq: u64,
-    /// 幂等键（客户端供；重试须逐字同键）
+    /// Idempotency key (supplied by the client; retries must use the exact key)
     pub idempotency_key: String,
-    /// 发起者（与提案所有者同校验）
+    /// Initiator (verified the same way as the proposal owner)
     pub owner: String,
-    /// 应用目标提案
+    /// Target proposal
     pub proposal_id: String,
-    /// 核销的授权凭证（三元身份之一）
+    /// Consumed authorization credential (one of the three identity elements)
     pub approval_id: String,
-    /// 提案登记的前置代际（冲突对账面）
+    /// Pre-flight generation registered by the proposal (conflict
+    /// reconciliation surface)
     pub base_generation: String,
-    /// 提案登记的前置内容摘要
+    /// Pre-flight content digest registered by the proposal
     pub base_hash: String,
-    /// 终态
+    /// Terminal state
     pub status: ApplyStatus,
-    /// 产物代际（Applied 时在场）
+    /// Artifact generation (present when Applied)
     pub generation: Option<String>,
-    /// OS 面是否全部落地（Applied 时为执行器上报值；Failed 时 false）
+    /// Whether all OS-side effects landed (executor-reported when Applied;
+    /// false when Failed)
     pub os_applied: bool,
-    /// 失败理由（Failed 时在场；不含敏感值——调用方纪律）
+    /// Failure reason (present when Failed; no sensitive values -- caller
+    /// discipline)
     pub failure_reason: Option<String>,
-    /// 终态登记时刻（epoch 毫秒，调用方供钟）
+    /// Time the terminal state was registered (epoch milliseconds, caller's
+    /// clock)
     pub executed_ms: u64,
 }
 
 impl ApplyReceipt {
-    /// 产物代际或空串（对账面便捷读法——Failed 无产物）
+    /// Artifact generation or empty string (convenience read for
+    /// reconciliation -- Failed has no artifact)
     pub fn generation_or_empty(&self) -> &str {
         self.generation.as_deref().unwrap_or_default()
     }
 }
 
-/// execute 的一回合结果：区分「本次触达执行器」与「幂等重试领回执」
-/// ——回执内容全同，`Replayed` 保证执行器未再触达。
+/// Result of one execute round: distinguishes "the executor was reached this
+/// time" from "an idempotent retry collected the receipt" -- receipt content
+/// is identical in both; `Replayed` guarantees the executor was not reached
+/// again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyResult {
-    /// 本次执行（成败皆此——见回执 status）
+    /// This execution (both outcomes -- see receipt status)
     Executed(ApplyReceipt),
-    /// 幂等重试：同键同身份命中已登记回执，执行器未触达
+    /// Idempotent retry: same key and identity hit a registered receipt, and
+    /// the executor was not reached
     Replayed(ApplyReceipt),
 }
 
-/// apply 请求（调用方上报 live 面——账本不持有 IO，无从自证现役，
-/// 上报即责任签收；对账面 [`ApplyLedger::reconcile`] 检验上报一致性）。
+/// Apply request (caller reports the live surface -- the ledger holds no IO
+/// and cannot self-attest to live state; the report is an accepted
+/// responsibility; [`ApplyLedger::reconcile`] checks report consistency).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyRequest {
-    /// 幂等键（重试须逐字同键；换身份同键 = 挪用）
+    /// Idempotency key (retries must use the exact key; same key with a
+    /// different identity = hijacking)
     pub idempotency_key: String,
-    /// 目标提案 id
+    /// Target proposal id
     pub proposal_id: String,
-    /// 授权凭证 id；None = 默认只读，写路径直接拒绝（`approval.required`）
+    /// Authorization credential id; None = read-only by default, write paths
+    /// reject outright (`approval.required`)
     pub approval_id: Option<String>,
-    /// 调用者所有者（与提案所有者同校验）
+    /// Caller owner (verified the same way as the proposal owner)
     pub caller_owner: String,
-    /// 调用方现役代际身份（版本前置检查基准）
+    /// Caller's live generation identity (pre-flight version check baseline)
     pub live_generation: String,
-    /// 调用方现役内容摘要（人工修改检测基准）
+    /// Caller's live content digest (manual-change detection baseline)
     pub live_hash: String,
 }
 
-/// 应用账本错误（文案可演进，`code()` 恒定）。
+/// Apply ledger error (wording may evolve, `code()` stays constant).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApplyError {
-    /// 幂等键 / 标签非法
-    #[error("{CODE_APPLY_INPUT_INVALID}: 输入字段非法: {field}")]
+    /// Invalid idempotency key / label
+    #[error("{CODE_APPLY_INPUT_INVALID}: invalid input field: {field}")]
     InputInvalid {
-        /// 人读字段名（稳定字面量）
+        /// Human-readable field name (stable literal)
         field: &'static str,
     },
-    /// 未出示凭证（默认只读——码常量冻结在 approval 模块）
-    #[error("{CODE_APPROVAL_REQUIRED}: 写操作需要授权凭证——默认只读，无凭证即无写权限")]
+    /// No credential presented (read-only by default -- the code constant is
+    /// frozen in the approval module)
+    #[error("{CODE_APPROVAL_REQUIRED}: write operations require an authorization credential -- read-only by default, no credential means no write permission")]
     Required,
-    /// 幂等键被不同身份使用
-    #[error("{CODE_APPLY_KEY_MISMATCH}: 幂等键已绑定其他身份（owner/proposal/approval 任一不同）")]
+    /// Idempotency key used by a different identity
+    #[error("{CODE_APPLY_KEY_MISMATCH}: idempotency key is already bound to another identity (any of owner/proposal/approval differs)")]
     KeyMismatch,
-    /// 回执账已满
-    #[error("{CODE_APPLY_CAPACITY}: 应用回执账已满且未清扫——重试不受影响，新 apply 须先 prune")]
+    /// Receipt ledger is full
+    #[error("{CODE_APPLY_CAPACITY}: apply receipt ledger is full and unswept -- retries are unaffected; prune before a new apply")]
     Capacity,
-    /// 提案守卫拒绝（proposal.* 原码透传）
-    #[error("提案守卫拒绝: {0}")]
+    /// Proposal guard rejection (proposal.* pass-through)
+    #[error("proposal guard rejected: {0}")]
     Proposal(&'static str),
-    /// 代际前置检查失配
-    #[error("{CODE_APPLY_BASE_CONFLICT}: 现役代际已前进——旧提案基于旧代际，须重新提案（人工修改即触发此冲突）")]
+    /// Generation pre-flight mismatch
+    #[error("{CODE_APPLY_BASE_CONFLICT}: live generation has moved -- the old proposal is based on the old generation; re-propose (a manual change triggers this conflict)")]
     BaseConflict,
-    /// 内容前置检查失配
+    /// Content pre-flight mismatch
     #[error(
-        "{CODE_APPLY_HASH_CONFLICT}: 同代际内容已漂移（原位人工修改）——旧提案失效，须重新提案"
+        "{CODE_APPLY_HASH_CONFLICT}: content has drifted within the same generation (in-place manual edit) -- the old proposal is void; re-propose"
     )]
     HashConflict,
-    /// 凭证校验 / 核销失败（approval.* 原码透传）
+    /// Credential check / consumption failure (approval.* pass-through)
     #[error(transparent)]
     Approval(#[from] ApprovalError),
-    /// 执行器失败
-    #[error("{CODE_APPLY_EXECUTE_FAILED}: 执行器失败（旧现役面保持有效）: {reason}")]
+    /// Executor failure
+    #[error("{CODE_APPLY_EXECUTE_FAILED}: executor failed (the old live surface remains valid): {reason}")]
     ExecutionFailed {
-        /// 人读理由（不含敏感值——调用方纪律）
+        /// Human-readable reason (no sensitive values -- caller discipline)
         reason: String,
     },
 }
 
 impl ApplyError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             ApplyError::InputInvalid { .. } => CODE_APPLY_INPUT_INVALID,
@@ -213,31 +258,38 @@ impl ApplyError {
     }
 }
 
-/// 对账报告（验收「磁盘 / OS / 代际状态可对账」的纯面）：回执链最近
-/// 一次 Applied 的产物代际 vs 调用方现役代际。
+/// Reconciliation report (pure face of the "disk / OS / generation state is
+/// reconcilable" acceptance): latest Applied artifact generation in the
+/// receipt trail vs. the caller's live generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyReconcile {
-    /// 调用方上报的现役代际
+    /// Caller-reported live generation
     pub live_generation: String,
-    /// 回执链最近一次 Applied 的产物代际（None = 无应用史）
+    /// Latest Applied artifact generation in the trail (None = no apply
+    /// history)
     pub last_applied_generation: Option<String>,
-    /// 两面是否闭合（None 应用史不算一致——首启装配由 RIL-019 发布
-    /// 协调器自证，不在本面对账范围）
+    /// Whether the two surfaces close (None apply history does not count as
+    /// agreement -- first-boot assembly is self-attested by the RIL-019
+    /// publish coordinator and outside this face's reconciliation scope)
     pub agrees: bool,
-    /// 链上 Applied 回执数
+    /// Number of Applied receipts on the trail
     pub applied_count: usize,
-    /// 链上 Failed 回执数
+    /// Number of Failed receipts on the trail
     pub failed_count: usize,
 }
 
-/// 应用账本（RIL-076 纯面）：提案存储 + 授权账 + 回执账的单点编排。
-/// 持有二者使 `execute` 单入口无借用纠缠；控制面按需可变借用各分册
-/// （`proposals_mut` / `approvals_mut`）做提案登记、批准等前置步骤。
+/// Apply ledger (RIL-076 pure face): single-point orchestration of proposal
+/// store + authorization authority + receipt ledger. Holding both avoids
+/// borrow entanglement in the single `execute` entry; the control plane
+/// mutably borrows each volume as needed (`proposals_mut` / `approvals_mut`)
+/// for pre-steps like proposal registration and approval.
 #[derive(Default)]
 pub struct ApplyLedger {
-    /// 回执账：幂等键 → 终态回执（含失败——失败也占键，防半途 OS 操作重放）
+    /// Receipt ledger: idempotency key -> terminal receipt (including
+    /// failures -- failures also occupy the key, preventing replay of
+    /// half-done OS operations)
     receipts: HashMap<String, ApplyReceipt>,
-    /// 单调序号（对账排序）
+    /// Monotonic sequence (reconciliation ordering)
     next_seq: u64,
 }
 
@@ -246,7 +298,8 @@ impl ApplyLedger {
         Self::default()
     }
 
-    /// 当前回执数（含失败回执——重试防线依赖其在册）。
+    /// Current receipt count (including failed receipts -- the retry defense
+    /// depends on them being on the books).
     pub fn len(&self) -> usize {
         self.receipts.len()
     }
@@ -255,21 +308,23 @@ impl ApplyLedger {
         self.receipts.is_empty()
     }
 
-    /// 按幂等键查回执（控制面查询口）。
+    /// Look up a receipt by idempotency key (control-plane query port).
     pub fn receipt(&self, idempotency_key: &str) -> Option<&ApplyReceipt> {
         self.receipts.get(idempotency_key)
     }
 
-    /// 全部回执（审计只读口——seq 降序快照：回执链「最近优先」；
-    /// HashMap 无序，审计面的稳定次序由本方法定）。
+    /// All receipts (audit read-only port -- seq-descending snapshot: the
+    /// receipt trail is "most recent first"; HashMap is unordered, this
+    /// method defines the stable order for the audit surface).
     pub fn receipts(&self) -> Vec<&ApplyReceipt> {
         let mut all: Vec<&ApplyReceipt> = self.receipts.values().collect();
         all.sort_by_key(|r| std::cmp::Reverse(r.seq));
         all
     }
 
-    /// 清扫早于窗口的回执（显式回收——绝不自动逐出：回执在册期重试
-    /// 才有「只执行一次」保证）。返回回收数。
+    /// Sweep receipts older than the window (explicit reclamation -- never
+    /// evict automatically: the "execute once" guarantee holds only while
+    /// the receipt is on the books). Returns the number reclaimed.
     pub fn prune_older_than(&mut self, now_ms: u64, older_than_ms: u64) -> usize {
         let before = self.receipts.len();
         self.receipts
@@ -277,9 +332,11 @@ impl ApplyLedger {
         before - self.receipts.len()
     }
 
-    /// 单入口 apply（顺序契约见模块文档）。执行器由调用方注入：收到
-    /// 提案本体（patch 已过守卫与前置检查），返回产物代际 + OS 落地面；
-    /// Err 即失败终态。
+    /// Single-entry apply (ordering contract in the module docs). The
+    /// executor is injected by the caller: it receives the proposal itself
+    /// (the patch has passed the guard and pre-flight checks), and returns
+    /// the artifact generation + OS landing surface; Err means terminal
+    /// failure.
     pub fn execute<F>(
         &mut self,
         proposals: &mut ProposalStore,
@@ -291,7 +348,8 @@ impl ApplyLedger {
     where
         F: FnOnce(&ConfigProposal) -> Result<ExecutionOutcome, String>,
     {
-        // —— 1 输入面（标签纪律同 proposal / approval 模块）——
+        // -- 1 Input surface (label discipline as in the proposal / approval
+        //    modules) --
         validate_label(&request.idempotency_key).map_err(|_| ApplyError::InputInvalid {
             field: "idempotency_key",
         })?;
@@ -308,8 +366,10 @@ impl ApplyLedger {
             field: "approval_id",
         })?;
 
-        // —— 2 幂等键裁决（先于一切状态面：提案此后取消 / 过期 / 清扫
-        //    都不影响重试领回执——重试窗口不依赖提案在册）——
+        // -- 2 Idempotency key verdict (precedes all state surfaces: proposal
+        //    cancellation / expiration / pruning afterwards does not affect
+        //    the retry receiving its receipt -- the retry window does not
+        //    depend on the proposal staying on the books) --
         if let Some(seen) = self.receipts.get(&request.idempotency_key) {
             if seen.owner == request.caller_owner
                 && seen.proposal_id == request.proposal_id
@@ -320,18 +380,21 @@ impl ApplyLedger {
             return Err(ApplyError::KeyMismatch);
         }
 
-        // —— 3 容量（先于核销与执行——满员不烧凭证，重试不受影响）——
+        // -- 3 Capacity (precedes consumption and execution -- when full, no
+        //    credential is burned; retries are unaffected) --
         if self.receipts.len() >= APPLY_RECEIPT_CAP {
             return Err(ApplyError::Capacity);
         }
 
-        // —— 4 提案守卫（unknown → foreign → expired 原码透传）——
+        // -- 4 Proposal guard (unknown -> foreign -> expired pass-through) --
         let proposal = proposals
             .peek(&request.proposal_id, &request.caller_owner, now_ms)
             .map_err(ApplyError::Proposal)?;
 
-        // —— 5 版本前置检查（人工修改冲突面；代际优先于内容——代际
-        //    前进是粗粒度事实，内容漂移是同代际细化）——
+        // -- 5 Pre-flight version check (manual-change conflict surface;
+        //    generation takes precedence over content -- generation advance
+        //    is the coarse fact, content drift is the fine-grained one within
+        //    a generation) --
         if request.live_generation != proposal.base_generation {
             return Err(ApplyError::BaseConflict);
         }
@@ -339,8 +402,10 @@ impl ApplyLedger {
             return Err(ApplyError::HashConflict);
         }
 
-        // —— 6 凭证核销（一次性——请求范围即提案全范围；校验失败不
-        //    核销，核销在前防检查与执行之间同一凭证二次通过）——
+        // -- 6 Credential consumption (one-shot -- request scope is the whole
+        //    proposal scope; failed checks are not consumed; consumption
+        //    happens before execution to prevent the same credential being
+        //    presented twice between the check and the execution) --
         approvals
             .consume(
                 approval_id,
@@ -351,8 +416,9 @@ impl ApplyLedger {
             )
             .map_err(ApplyError::Approval)?;
 
-        // —— 7 执行器（成败皆登记终态——失败回执同样占键，防半途
-        //    OS 操作被重放）——
+        // -- 7 Executor (both outcomes are recorded as terminal state -- a
+        //    failure receipt also occupies the key, preventing replay of a
+        //    half-done OS operation) --
         let seq = self.next_seq;
         self.next_seq += 1;
         let receipt = match executor(proposal) {
@@ -362,7 +428,7 @@ impl ApplyLedger {
                         seq,
                         status: ApplyStatus::Failed,
                         failure_reason: Some(
-                            "执行器产物代际标签非法（空 / 超长 / 控制字符）".to_string(),
+                            "executor artifact generation label is illegal (empty / overlong / control characters)".to_string(),
                         ),
                         ..base_receipt(seq, &request, approval_id, proposal, now_ms)
                     }
@@ -370,7 +436,9 @@ impl ApplyLedger {
                     ApplyReceipt {
                         seq,
                         status: ApplyStatus::Failed,
-                        failure_reason: Some("执行器上报 OS 面未全部落地".to_string()),
+                        failure_reason: Some(
+                            "executor did not land all OS-side effects".to_string(),
+                        ),
                         ..base_receipt(seq, &request, approval_id, proposal, now_ms)
                     }
                 } else {
@@ -398,8 +466,9 @@ impl ApplyLedger {
         Ok(ApplyResult::Executed(receipt))
     }
 
-    /// 对账（验收「磁盘 / OS / 代际状态可对账」）：回执链最近一次
-    /// Applied 的产物代际与调用方现役比对。
+    /// Reconcile (acceptance "disk / OS / generation state is reconcilable"):
+    /// compare the latest Applied artifact generation in the receipt trail
+    /// against the caller's live state.
     pub fn reconcile(&self, live_generation: &str) -> ApplyReconcile {
         let mut last: Option<&ApplyReceipt> = None;
         let mut applied_count = 0;
@@ -426,7 +495,7 @@ impl ApplyLedger {
     }
 }
 
-/// 回执公共字段底座（成败分支共享）。
+/// Shared base for receipt common fields (used by both outcome branches).
 fn base_receipt(
     seq: u64,
     request: &ApplyRequest,
@@ -450,7 +519,8 @@ fn base_receipt(
     }
 }
 
-/// 标签纪律（与 proposal / approval 面同款）：非空、不超限、无控制字符。
+/// Label discipline (same as the proposal / approval faces): non-empty, within
+/// the limit, no control characters.
 fn validate_label(field: &str) -> Result<(), &'static str> {
     if field.is_empty() || field.chars().count() > APPLY_LABEL_MAX_CHARS {
         return Err(CODE_APPLY_INPUT_INVALID);
@@ -486,15 +556,16 @@ mod apply_tests {
         }
     }
 
-    /// 登记提案并显式批准，返回（提案 id，凭证 id）。
+    /// Register a proposal and explicitly approve it, returning (proposal id,
+    /// credential id).
     fn seeded(
         proposals: &mut ProposalStore,
         approvals: &mut ApprovalAuthority,
     ) -> (String, String) {
         let p = proposals
             .create(new_proposal_id(), proposal_input(), 0)
-            .expect("登记提案");
-        let a: ProposalApproval = approvals.approve(&p, None, 0, 60_000).expect("批准");
+            .expect("register proposal");
+        let a: ProposalApproval = approvals.approve(&p, None, 0, 60_000).expect("approve");
         (p.id, a.approval_id)
     }
 
@@ -520,7 +591,8 @@ mod apply_tests {
         }
     }
 
-    /// 输入面与默认只读：无凭证 `approval.required`；输入非法先行。
+    /// Input surface and read-only default: no credential yields
+    /// `approval.required`; invalid input takes precedence.
     #[test]
     fn requires_approval_and_valid_input() {
         let mut ledger = ApplyLedger::new();
@@ -528,7 +600,8 @@ mod apply_tests {
         let mut approvals = ApprovalAuthority::new();
         let (pid, _) = seeded(&mut proposals, &mut approvals);
 
-        // None 凭证：写路径直接拒绝（码冻结在 approval 模块）
+        // None credential: write path rejects outright (code frozen in the
+        // approval module)
         let mut req = request("k1", &pid, "unused");
         req.approval_id = None;
         let err = ledger
@@ -542,7 +615,7 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_APPROVAL_REQUIRED);
 
-        // 空键 / 超长键 / 控制字符键
+        // Empty key / overlong key / key with control characters
         for bad in ["", &"x".repeat(APPLY_LABEL_MAX_CHARS + 1), "bad\u{7}key"] {
             req.idempotency_key = bad.to_string();
             let err = ledger
@@ -554,13 +627,19 @@ mod apply_tests {
                     ok_executor(GEN_2),
                 )
                 .unwrap_err();
-            assert_eq!(err.code(), CODE_APPLY_INPUT_INVALID, "键 {bad:?} 应拒");
+            assert_eq!(
+                err.code(),
+                CODE_APPLY_INPUT_INVALID,
+                "key {bad:?} must be rejected"
+            );
         }
-        assert!(ledger.is_empty(), "失败输入不留回执");
+        assert!(ledger.is_empty(), "invalid input leaves no receipt");
     }
 
-    /// 验收「人工修改后旧提案返回冲突」：代际前进 / 同代际内容漂移
-    /// 各有独立稳定码；冲突不烧凭证、不触达执行器。
+    /// Acceptance "old proposal returns conflict after manual change":
+    /// generation advance / same-generation content drift have separate
+    /// stable codes; conflicts burn no credential and do not reach the
+    /// executor.
     #[test]
     fn manual_move_conflicts_old_proposal() {
         let mut ledger = ApplyLedger::new();
@@ -568,7 +647,8 @@ mod apply_tests {
         let mut approvals = ApprovalAuthority::new();
         let (pid, aid) = seeded(&mut proposals, &mut approvals);
 
-        // 人工修改：代际前进（订阅刷新 / 另一笔 apply / 带外发布）
+        // Manual change: generation advanced (subscription refresh / another
+        // apply / out-of-band publish)
         let mut req = request("k-move", &pid, &aid);
         req.live_generation = GEN_2.to_string();
         let err = ledger
@@ -582,7 +662,8 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_APPLY_BASE_CONFLICT);
 
-        // 人工修改：同代际原位手改（内容漂移）
+        // Manual change: in-place edit within the same generation (content
+        // drift)
         req.live_generation = GEN_1.to_string();
         req.live_hash = HASH_2.to_string();
         let err = ledger
@@ -596,7 +677,8 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_APPLY_HASH_CONFLICT);
 
-        // 冲突不烧凭证：修正回 live 基准后原凭证仍可核销
+        // Conflict burns no credential: after correcting back to the live
+        // baseline, the original credential can still be consumed
         assert!(approvals
             .consume(
                 &aid,
@@ -609,8 +691,11 @@ mod apply_tests {
         assert!(ledger.is_empty());
     }
 
-    /// 验收「客户端超时重试只执行一次」：同键重试领同一回执，执行器
-    /// 只触达一次；提案此后被取消也照常领回执（重试不依赖提案在册）。
+    /// Acceptance "client timeout retry executes only once": retries with the
+    /// same key receive the same receipt and the executor is reached exactly
+    /// once; even if the proposal is cancelled afterwards, retries still
+    /// collect the receipt (retry does not depend on the proposal staying
+    /// registered).
     #[test]
     fn timeout_retry_executes_once() {
         let mut ledger = ApplyLedger::new();
@@ -627,23 +712,28 @@ mod apply_tests {
                 1,
                 |p| {
                     calls += 1;
-                    assert_eq!(p.scope, &["routing".to_string()], "执行器收守卫后提案");
+                    assert_eq!(
+                        p.scope,
+                        &["routing".to_string()],
+                        "executor receives guarded proposal"
+                    );
                     Ok(ExecutionOutcome {
                         generation_id: GEN_2.to_string(),
                         os_applied: true,
                     })
                 },
             )
-            .expect("首次执行");
+            .expect("first execution");
         let ApplyResult::Executed(receipt) = &first else {
-            panic!("首次应是 Executed");
+            panic!("expected Executed on first call");
         };
         assert_eq!(receipt.status, ApplyStatus::Applied);
         assert_eq!(receipt.generation_or_empty(), GEN_2);
         assert!(receipt.os_applied);
-        assert_eq!(calls, 1, "执行器恰好触达一次");
+        assert_eq!(calls, 1, "executor reached exactly once");
 
-        // 超时重试：同键同身份 → Replayed，执行器不再触达
+        // Timeout retry: same key and identity -> Replayed, executor not
+        // reached again
         let replay = ledger
             .execute(
                 &mut proposals,
@@ -652,16 +742,20 @@ mod apply_tests {
                 2,
                 ok_executor(GEN_2),
             )
-            .expect("重试应领回执");
+            .expect("retry should collect the receipt");
         let ApplyResult::Replayed(replayed) = &replay else {
-            panic!("重试应是 Replayed");
+            panic!("expected Replayed on retry");
         };
-        assert_eq!(replayed, receipt, "回执逐字段同");
-        assert_eq!(replayed.executed_ms, 1, "回执保持首次终态时刻");
-        assert_eq!(calls, 1, "重试不触达执行器");
+        assert_eq!(replayed, receipt, "receipts identical field by field");
+        assert_eq!(
+            replayed.executed_ms, 1,
+            "receipt keeps original terminal time"
+        );
+        assert_eq!(calls, 1, "retry does not reach the executor");
 
-        // 提案此后被取消：重试仍领回执（裁决先于状态面）
-        proposals.cancel(&pid, OWNER, 3).expect("取消");
+        // Proposal cancelled afterwards: retry still collects the receipt
+        // (verdict precedes state surfaces)
+        proposals.cancel(&pid, OWNER, 3).expect("cancel");
         let replay = ledger
             .execute(
                 &mut proposals,
@@ -670,12 +764,13 @@ mod apply_tests {
                 4,
                 ok_executor(GEN_2),
             )
-            .expect("取消后重试仍领回执");
+            .expect("retry after cancellation still collects the receipt");
         assert!(matches!(replay, ApplyResult::Replayed(_)));
         assert_eq!(calls, 1);
     }
 
-    /// 键挪用防线：同键换提案 / 换凭证 / 换所有者一律 `apply.key.mismatch`。
+    /// Key hijacking defense: same key with a different proposal / credential /
+    /// owner always yields `apply.key.mismatch`.
     #[test]
     fn key_mismatch_rejects_identity_swap() {
         let mut ledger = ApplyLedger::new();
@@ -692,10 +787,10 @@ mod apply_tests {
                 1,
                 ok_executor(GEN_2),
             )
-            .expect("首次执行");
+            .expect("first execution");
         assert!(matches!(first, ApplyResult::Executed(_)));
 
-        // 换提案 / 换凭证 / 换所有者——逐路显式拒绝
+        // Swap proposal / credential / owner -- each path explicitly rejected
         let mut req = request("k-swap", &pid2, &aid);
         let err = ledger
             .execute(
@@ -727,8 +822,9 @@ mod apply_tests {
         assert_eq!(err.code(), CODE_APPLY_KEY_MISMATCH);
     }
 
-    /// 守卫与凭证透传：unknown / foreign 提案、stale / replayed 凭证
-    /// 各按原码答；校验失败不核销、不触达执行器。
+    /// Guard and credential pass-through: unknown / foreign proposals and
+    /// stale / replayed credentials each answer with the original code;
+    /// failed checks consume nothing and do not reach the executor.
     #[test]
     fn guard_and_approval_failures_preserve_state() {
         let mut ledger = ApplyLedger::new();
@@ -736,7 +832,7 @@ mod apply_tests {
         let mut approvals = ApprovalAuthority::new();
         let (pid, aid) = seeded(&mut proposals, &mut approvals);
 
-        // 未知提案
+        // Unknown proposal
         let err = ledger
             .execute(
                 &mut proposals,
@@ -748,7 +844,7 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_PROPOSAL_UNKNOWN);
 
-        // 他人提案
+        // Another user's proposal
         let (foreign_pid, foreign_aid) = seeded_as(&mut proposals, &mut approvals, "cli:other");
         let err = ledger
             .execute(
@@ -761,7 +857,8 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_PROPOSAL_FOREIGN);
 
-        // 借用他人凭证出示（凭证所有者与提案所有者不符 → foreign 先于 stale）
+        // Presenting another user's credential (credential owner != proposal
+        // owner -> foreign takes precedence over stale)
         let err = ledger
             .execute(
                 &mut proposals,
@@ -773,7 +870,8 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), "approval.foreign");
 
-        // 同所有者的内容失配（stale——P2 凭证对 P1 提案出示，摘要不含彼此）
+        // Same-owner content mismatch (stale -- P2 credential presented for
+        // the P1 proposal; neither digest covers the other)
         let (_pid2, aid2) = seeded(&mut proposals, &mut approvals);
         let err = ledger
             .execute(
@@ -786,7 +884,8 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), "approval.stale");
 
-        // 失败不核销：P1 原凭证对 P1 仍可用且可成功应用
+        // Failed check does not consume: P1's original credential still works
+        // for P1 and can apply successfully
         let first = ledger
             .execute(
                 &mut proposals,
@@ -795,7 +894,7 @@ mod apply_tests {
                 1,
                 ok_executor(GEN_2),
             )
-            .expect("原凭证仍可用");
+            .expect("original credential still works");
         assert!(matches!(
             first,
             ApplyResult::Executed(ApplyReceipt {
@@ -804,7 +903,8 @@ mod apply_tests {
             })
         ));
 
-        // 核销一次性：新键出示已消耗凭证 → approval.replayed 透传
+        // Consumption is one-shot: presenting a consumed credential with a
+        // new key -> approval.replayed pass-through
         let err = ledger
             .execute(
                 &mut proposals,
@@ -815,11 +915,16 @@ mod apply_tests {
             )
             .unwrap_err();
         assert_eq!(err.code(), "approval.replayed");
-        assert!(ledger.receipt("k-u").is_none(), "被拒路径不留回执");
+        assert!(
+            ledger.receipt("k-u").is_none(),
+            "rejected paths leave no receipt"
+        );
     }
 
-    /// 验收「超时重试」失败分支：执行器失败登记为终态失败回执；同键
-    /// 重试领失败回执不重放半途操作；换新键 + 新凭证才可再尝试。
+    /// Acceptance "timeout retry" failure branch: executor failure is recorded
+    /// as a terminal failure receipt; a same-key retry collects the failure
+    /// receipt without replaying half-done operations; only a new key plus a
+    /// new credential allows another attempt.
     #[test]
     fn execution_failure_is_terminal_and_replayable() {
         let mut ledger = ApplyLedger::new();
@@ -837,21 +942,25 @@ mod apply_tests {
                 |p| {
                     calls += 1;
                     let _ = p;
-                    Err("路由表写入被拒".to_string())
+                    Err("routing table write rejected".to_string())
                 },
             )
-            .expect("失败也返回回执");
+            .expect("failure also returns a receipt");
         let ApplyResult::Executed(receipt) = &first else {
-            panic!("失败也是本次执行");
+            panic!("failure is still this execution");
         };
         assert_eq!(receipt.status, ApplyStatus::Failed);
         assert_eq!(receipt.status.code(), CODE_APPLY_EXECUTE_FAILED);
-        assert_eq!(receipt.failure_reason.as_deref(), Some("路由表写入被拒"));
+        assert_eq!(
+            receipt.failure_reason.as_deref(),
+            Some("routing table write rejected")
+        );
         assert!(!receipt.os_applied);
         assert!(receipt.generation.is_none());
         assert_eq!(calls, 1);
 
-        // 重试：领失败回执，不再触达执行器（半途 OS 操作不得重放）
+        // Retry: collect the failure receipt, executor not reached again (a
+        // half-done OS operation must not be replayed)
         let replay = ledger
             .execute(
                 &mut proposals,
@@ -860,14 +969,16 @@ mod apply_tests {
                 2,
                 ok_executor(GEN_2),
             )
-            .expect("重试领失败回执");
+            .expect("retry collects the failure receipt");
         let ApplyResult::Replayed(replayed) = &replay else {
-            panic!("重试应是 Replayed");
+            panic!("expected Replayed on retry");
         };
         assert_eq!(replayed.status, ApplyStatus::Failed);
-        assert_eq!(calls, 1, "失败重试不重放执行");
+        assert_eq!(calls, 1, "failed retry does not replay the execution");
 
-        // 恢复路径：新提案 + 新凭证 + 新键 → 可再尝试（凭证已被首笔核销）
+        // Recovery path: new proposal + new credential + new key -> another
+        // attempt is possible (the credential was consumed by the first
+        // attempt)
         let (pid2, aid2) = seeded(&mut proposals, &mut approvals);
         let retry = ledger
             .execute(
@@ -877,7 +988,7 @@ mod apply_tests {
                 3,
                 ok_executor(GEN_2),
             )
-            .expect("恢复路径应可执行");
+            .expect("recovery path should be executable");
         assert!(matches!(
             retry,
             ApplyResult::Executed(ApplyReceipt {
@@ -887,8 +998,9 @@ mod apply_tests {
         ));
     }
 
-    /// 执行器产物面故障：代际标签非法 / OS 未全部落地 → 按失败登记，
-    /// 不产 Applied 回执（对账面不被脏产物污染）。
+    /// Executor artifact faults: illegal generation label / OS effects not
+    /// fully landed -> recorded as failure, no Applied receipt produced (the
+    /// reconciliation surface is not polluted by dirty artifacts).
     #[test]
     fn malformed_executor_outcomes_register_as_failed() {
         let mut ledger = ApplyLedger::new();
@@ -896,7 +1008,7 @@ mod apply_tests {
         let mut approvals = ApprovalAuthority::new();
         let (pid, aid) = seeded(&mut proposals, &mut approvals);
 
-        // 产物代际标签非法
+        // Illegal artifact generation label
         let outcome = ledger
             .execute(
                 &mut proposals,
@@ -910,29 +1022,31 @@ mod apply_tests {
                     })
                 },
             )
-            .expect("返回回执");
+            .expect("receipt returned");
         let ApplyResult::Executed(receipt) = &outcome else {
-            panic!("应是 Executed");
+            panic!("expected Executed");
         };
         assert_eq!(receipt.status, ApplyStatus::Failed);
         assert!(receipt.generation.is_none());
     }
 
-    /// 容量：满员拒绝新 apply（不烧凭证），同键重试不受影响；
-    /// prune 腾位后新 apply 恢复。
+    /// Capacity: a full ledger rejects new applies (burning no credential) and
+    /// same-key retries are unaffected; after prune frees space, a new apply
+    /// goes through again.
     #[test]
     fn capacity_rejects_new_but_replay_still_works() {
         let mut ledger = ApplyLedger::new();
         let mut proposals = ProposalStore::new();
         let mut approvals = ApprovalAuthority::new();
 
-        // 单提案复用（apply 不注销提案）——逐笔新凭证装满 CAP 份回执
+        // Reuse one proposal (apply does not deregister proposals) -- use a
+        // fresh credential per apply to fill CAP receipts
         let p = proposals
             .create(new_proposal_id(), proposal_input(), 0)
-            .expect("登记提案");
+            .expect("register proposal");
         let mut aids: Vec<String> = Vec::new();
         for i in 0..APPLY_RECEIPT_CAP {
-            let a = approvals.approve(&p, None, 0, 60_000).expect("批准");
+            let a = approvals.approve(&p, None, 0, 60_000).expect("approve");
             let req = request(&format!("k{i}"), &p.id, &a.approval_id);
             aids.push(a.approval_id);
             let outcome = ledger.execute(
@@ -942,15 +1056,22 @@ mod apply_tests {
                 1 + i as u64,
                 ok_executor(&format!("gen-{i}")),
             );
-            assert!(matches!(outcome, Ok(ApplyResult::Executed(_))), "第 {i} 笔");
+            assert!(
+                matches!(outcome, Ok(ApplyResult::Executed(_))),
+                "apply #{i}"
+            );
         }
         assert_eq!(ledger.len(), APPLY_RECEIPT_CAP);
 
-        // 清扫已消耗凭证腾出授权位（回执账仍满——apply 容量独立受检）
+        // Sweep consumed credentials to free authorization slots (the
+        // receipt ledger is still full -- apply capacity is checked
+        // independently)
         assert_eq!(approvals.sweep(1), APPLY_RECEIPT_CAP);
-        let a = approvals.approve(&p, None, 1, 60_000).expect("新批准");
+        let a = approvals
+            .approve(&p, None, 1, 60_000)
+            .expect("new approval");
 
-        // 满：新 apply 显式拒绝且不烧凭证
+        // Full: a new apply is explicitly rejected and burns no credential
         let err = ledger
             .execute(
                 &mut proposals,
@@ -962,7 +1083,9 @@ mod apply_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_APPLY_CAPACITY);
 
-        // 在册键重试不受容量影响（裁决先于容量——身份逐字同才领回执）
+        // Retry with an on-the-books key is unaffected by capacity (verdict
+        // precedes capacity -- only an exact identity match collects the
+        // receipt)
         let replay = ledger
             .execute(
                 &mut proposals,
@@ -971,14 +1094,15 @@ mod apply_tests {
                 1,
                 ok_executor(GEN_2),
             )
-            .expect("在册键重试不受容量影响");
+            .expect("on-the-books key retry unaffected by capacity");
         assert!(matches!(replay, ApplyResult::Replayed(_)));
 
-        // prune 腾位：窗口外回执回收，原凭证未被烧毁——新 apply 恢复
+        // prune frees space: receipts outside the window are reclaimed, the
+        // original credential was not burned -- a new apply goes through
         let pruned = ledger.prune_older_than(500, 100);
         assert_eq!(
             pruned, APPLY_RECEIPT_CAP,
-            "窗口 100ms 早于全部 1+ms 时刻+窗口"
+            "the 100ms window precedes all 1+ms timestamps plus the window"
         );
         assert!(ledger.is_empty());
         let outcome = ledger
@@ -989,12 +1113,13 @@ mod apply_tests {
                 600,
                 ok_executor(GEN_2),
             )
-            .expect("腾位后恢复");
+            .expect("recovers after prune frees space");
         assert!(matches!(outcome, ApplyResult::Executed(_)));
     }
 
-    /// 验收「磁盘 / OS / 代际状态可对账」：回执尾与现役闭合 / 分歧两侧
-    /// 显式；无应用史不算一致。
+    /// Acceptance "disk / OS / generation state is reconcilable": the receipt
+    /// trail either closes with live or reports both sides of a divergence;
+    /// no apply history does not count as agreement.
     #[test]
     fn reconcile_compares_receipt_trail_with_live() {
         let mut ledger = ApplyLedger::new();
@@ -1002,13 +1127,13 @@ mod apply_tests {
         let mut approvals = ApprovalAuthority::new();
         let (pid, aid) = seeded(&mut proposals, &mut approvals);
 
-        // 无应用史：不算一致
+        // No apply history: does not count as agreement
         let report = ledger.reconcile(GEN_1);
         assert!(report.last_applied_generation.is_none());
         assert!(!report.agrees);
         assert_eq!(report.applied_count, 0);
 
-        // 应用后闭合
+        // Closed after apply
         ledger
             .execute(
                 &mut proposals,
@@ -1017,34 +1142,39 @@ mod apply_tests {
                 1,
                 ok_executor(GEN_2),
             )
-            .expect("应用");
+            .expect("apply");
         let report = ledger.reconcile(GEN_2);
         assert_eq!(report.last_applied_generation.as_deref(), Some(GEN_2));
         assert!(report.agrees);
         assert_eq!(report.applied_count, 1);
 
-        // 人工带外修改：现役前进，回执尾停在旧代际——分歧两侧显式
+        // Manual out-of-band change: live moved ahead while the receipt trail
+        // stopped at the old generation -- both sides reported explicitly
         let report = ledger.reconcile(GEN_1);
         assert!(!report.agrees);
         assert_eq!(report.live_generation, GEN_1);
         assert_eq!(report.last_applied_generation.as_deref(), Some(GEN_2));
 
-        // 失败回计入 failed_count，不进回执尾
+        // Failures count into failed_count and do not enter the receipt trail
         let (pid2, aid2) = seeded(&mut proposals, &mut approvals);
         let _ = ledger.execute(
             &mut proposals,
             &mut approvals,
             request("k-r2", &pid2, &aid2),
             2,
-            |_| Err("失败".to_string()),
+            |_| Err("failure".to_string()),
         );
         let report = ledger.reconcile(GEN_2);
         assert_eq!(report.failed_count, 1);
         assert_eq!(report.applied_count, 1);
-        assert!(report.agrees, "失败回执不挪回执尾");
+        assert!(
+            report.agrees,
+            "failed receipts do not move the receipt trail"
+        );
     }
 
-    /// 跨所有者登记辅助（foreign 用例）：owner 不同的提案 + 凭证。
+    /// Cross-owner registration helper (foreign case): a proposal plus
+    /// credential with a different owner.
     fn seeded_as(
         proposals: &mut ProposalStore,
         approvals: &mut ApprovalAuthority,
@@ -1052,13 +1182,15 @@ mod apply_tests {
     ) -> (String, String) {
         let mut input = proposal_input();
         input.owner = owner.to_string();
-        let p = proposals.create(new_proposal_id(), input, 0).expect("登记");
-        let a = approvals.approve(&p, None, 0, 60_000).expect("批准");
+        let p = proposals
+            .create(new_proposal_id(), input, 0)
+            .expect("register");
+        let a = approvals.approve(&p, None, 0, 60_000).expect("approve");
         (p.id, a.approval_id)
     }
 
-    /// 审计只读口：receipts() 按 seq 降序返回全部回执（成败混列，
-    /// 「最近优先」次序稳定）。
+    /// Audit read-only port: receipts() returns all receipts in seq-descending
+    /// order (successes and failures mixed, stable "most recent first" order).
     #[test]
     fn receipts_lists_full_chain_newest_first() {
         let mut ledger = ApplyLedger::new();
@@ -1074,7 +1206,7 @@ mod apply_tests {
                 1,
                 ok_executor(GEN_2),
             )
-            .expect("应用");
+            .expect("apply");
         let (pid2, aid2) = seeded(&mut proposals, &mut approvals);
         let failed = ledger
             .execute(
@@ -1082,18 +1214,20 @@ mod apply_tests {
                 &mut approvals,
                 request("k-bad", &pid2, &aid2),
                 2,
-                |_| Err("失败".to_string()),
+                |_| Err("failure".to_string()),
             )
-            .expect("失败也是终态登记");
+            .expect("failure is also a terminal registration");
 
         let all = ledger.receipts();
-        assert_eq!(all.len(), 2, "全部回执（含失败）");
-        assert_eq!(all[0].seq, all[1].seq + 1, "seq 降序");
-        assert_eq!(all[0].idempotency_key, "k-bad", "最近优先");
+        assert_eq!(all.len(), 2, "all receipts including failures");
+        assert_eq!(all[0].seq, all[1].seq + 1, "seq descending");
+        assert_eq!(all[0].idempotency_key, "k-bad", "most recent first");
         assert_eq!(all[0].status, ApplyStatus::Failed);
         assert_eq!(all[1].idempotency_key, "k-ok");
         assert_eq!(all[1].status, ApplyStatus::Applied);
-        // 终态产物与审计口同账（status 已验）；单键查询口与审计口同源
+        // Terminal artifacts share the ledger with the audit port (status
+        // checked); the single-key query port shares its source with the audit
+        // port
         let _ = (applied, failed);
         assert_eq!(ledger.receipt("k-ok").map(|r| r.seq), Some(all[1].seq));
     }

@@ -186,11 +186,11 @@ mod tests {
         // 稳定码照取，message 进 context（daemon 侧消息已脱敏）
         let err = AppError::from_response(
             409,
-            r#"{"error":{"code":"apply.base.conflict","message":"现役代际已前进"}}"#,
+            r#"{"error":{"code":"apply.base.conflict","message":"live generation has moved"}}"#,
         );
         assert_eq!(err.status, Some(409));
         assert_eq!(err.code, "apply.base.conflict");
-        assert_eq!(err.context, "现役代际已前进");
+        assert_eq!(err.context, "live generation has moved");
     }
 
     #[test]

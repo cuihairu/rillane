@@ -285,7 +285,7 @@ fn dns_block_encrypted_upstream_forms() {
         serde_yaml::from_str("enabled: true\ntrusted: ['tls://h:0']\ndefault_group: trusted\n")
             .unwrap();
     let err = cfg.validate().expect_err("DoT 端口 0 应拒绝");
-    assert!(err.to_string().contains("端口"), "{err}");
+    assert!(err.to_string().contains("port"), "{err}");
 
     let cfg: DnsBlockConfig =
         serde_yaml::from_str("enabled: true\ntrusted: ['https://']\ndefault_group: trusted\n")
@@ -324,12 +324,12 @@ fn dns_block_fake_ip_range_matrix() {
         .expect("应可解析")
     };
     for (range, expect) in [
-        ("198.18.0.0", "缺前缀"),
-        ("host/24", "IPv4"),
-        ("198.18.0.0/x", "数字"),
+        ("198.18.0.0", "missing prefix length"),
+        ("host/24", "must be IPv4"),
+        ("198.18.0.0/x", "must be numeric"),
         ("198.18.0.0/0", "1..=30"),
         ("198.18.0.0/31", "1..=30"),
-        ("198.18.1.1/15", "主机位"),
+        ("198.18.1.1/15", "host bits"),
     ] {
         let cfg = block(range);
         let err = cfg.validate().expect_err(range);
@@ -375,11 +375,11 @@ fn dns_block_hosts_schema_and_matrix() {
         ),
         (
             "enabled: true\ntrusted: ['1.1.1.1:53']\nhosts:\n  \"   \": \"10.0.0.1\"",
-            "键不能为空",
+            "key must not be empty",
         ),
         (
             "enabled: true\ntrusted: ['1.1.1.1:53']\nhosts:\n  \"10.0.0.1\": \"10.0.0.2\"",
-            "而非 IP",
+            "not an IP address",
         ),
     ] {
         let cfg: DnsBlockConfig = serde_yaml::from_str(yaml).expect("应可解析");

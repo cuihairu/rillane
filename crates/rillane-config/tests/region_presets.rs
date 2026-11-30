@@ -157,8 +157,8 @@ fn preview_reports_order_cards_and_notes() {
     }
     let joined = p.notes.join("\n");
     assert!(joined.contains("proxy-group"), "方向提示点名 default_node");
-    assert!(joined.contains("兜底"));
-    assert!(joined.contains("暂停"));
+    assert!(joined.contains("fallback"));
+    assert!(joined.contains("pauses"));
 
     let bare = RillaneConfig::from_str(BASE_YAML, None).expect("解析");
     assert!(region_preset_preview(&bare.routing).is_none(), "无块无预览");

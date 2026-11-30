@@ -5,8 +5,8 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-// SystemTime：route handler 的 at 时间戳（Linux 门控体，platform-packaging.md）
-// 与测试临时目录名用——SystemTime 另供平台无关的 trace 历史时间戳（handle_trace_history_delete）
+// SystemTime: at timestamps for route handlers (Linux-gated, platform-packaging.md)
+// and test temp dir names — SystemTime also supplies platform-independent trace history timestamps
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -29,12 +29,14 @@ use rillane_subscription::{Subscription, SubscriptionConverter, SubscriptionType
 
 use crate::config_tx::{ConfigTxService, TxApplyRequest, TxError, TxRollbackRequest};
 
-/// 请求体统一形（hyper 1.x 迁移）：产线路径 `Incoming`（服务）与测试
-/// 直调 `Full<Bytes>`（`Incoming` 无公开构造）共用 handle/路由/read_json。
+/// Unified request body surface (hyper 1.x migration): production `Incoming` (server) and
+/// directly-called `Full<Bytes>` in tests (`Incoming` has no public constructor) share
+/// handle/routing/read_json.
 trait RequestBody: hyper::body::Body<Data = Bytes> + Unpin + Send + 'static {}
 impl<T: hyper::body::Body<Data = Bytes> + Unpin + Send + 'static> RequestBody for T {}
 
-/// 响应体统一形：全部端点均为内存完结体（无流式响应），`Full<Bytes>` 即够。
+/// Unified response body surface: all endpoints are in-memory complete bodies (no streaming
+/// responses), so `Full<Bytes>` suffices.
 type RespBody = Full<Bytes>;
 
 #[derive(Clone)]
@@ -47,13 +49,14 @@ pub struct ControlPlane {
     max_event_log_lines: usize,
     telemetry_export: Arc<tokio::sync::RwLock<TelemetryExport>>,
     event_counters: Arc<tokio::sync::RwLock<CounterExport>>,
-    /// RIL-061：主动探测作业服务（None = 探测面关闭——端点 503）。
-    /// 装配在 rillaned 侧（build_probe_service）：探测授权只来自操作员
-    /// 本地 config 的 probe 块，与 runtime 数据面零耦合。
+    /// RIL-061: active probe job service (None = probe surface disabled — endpoints 503).
+    /// Assembled on the rillaned side (build_probe_service): probe authority comes only from the
+    /// operator's local config probe block, with zero coupling to the runtime data plane.
     probe: Option<Arc<ProbeService>>,
-    /// RIL-079：配置事务服务（None = 配置事务面关闭——端点 503）。
-    /// 装配在 rillaned 侧（with_config_service）：提案/批准/应用/回滚/
-    /// 审计的单一权威——CLI 与 MCP 同门，授权与版本检查无本地旁路。
+    /// RIL-079: config transaction service (None = config tx surface disabled — endpoints 503).
+    /// Assembled on the rillaned side (with_config_service): single authority for
+    /// propose/approve/apply/rollback/audit — CLI and MCP share the same gate, with no local
+    /// bypass of authorization or version checks.
     config_tx: Option<Arc<ConfigTxService>>,
 }
 
@@ -71,35 +74,37 @@ impl ControlPlane {
             probe: None,
             config_tx: None,
         };
-        // 立即订阅事件：ControlPlane::new 在 runtime.start() 之前构造（main.rs），
-        // 提前 subscribe 避免启动初段事件（ConfigUpdated/链路建链等）在 serve 才
-        // 订阅而被广播通道静默丢弃（P2：事件广播 fire-and-forget）。
+        // Subscribe to events immediately: ControlPlane::new is constructed before
+        // runtime.start() (main.rs); subscribing early avoids startup-phase events
+        // (ConfigUpdated, link setup, etc.) being silently dropped by the broadcast channel
+        // if subscription only happened in serve (P2: event broadcast is fire-and-forget).
         cp.spawn_event_log_task();
         cp
     }
 
-    /// RIL-061：挂探测作业服务（builder 风格——不改动既有 new 签名与
-    /// 全部既有测试调用点；None 保持探测面关闭）。
+    /// RIL-061: attach the probe job service (builder style — does not change the existing
+    /// new signature or any existing test call sites; None keeps the probe surface disabled).
     pub fn with_probe_service(mut self, probe: Option<Arc<ProbeService>>) -> Self {
         self.probe = probe;
         self
     }
 
-    /// RIL-079：挂配置事务服务（builder 风格同上；None 保持配置事务
-    /// 面关闭——端点 503）。
+    /// RIL-079: attach the config transaction service (same builder style; None keeps the
+    /// config tx surface disabled — endpoints 503).
     pub fn with_config_service(mut self, service: Option<Arc<ConfigTxService>>) -> Self {
         self.config_tx = service;
         self
     }
 
-    // —— RIL-079 配置事务面（提案/批准/应用/回滚/审计）——
+    // ---- RIL-079 config tx surface (propose/approve/apply/rollback/audit) ----
     //
-    // 端点只是装配：裁决全在 ConfigTxService + 纯面（提案守卫 / 版本
-    // 前置检查 / 凭证核销 / 回执审计）。CLI / MCP 同门——授权与版本
-    // 检查没有本地旁路。全部写端点过 admin_token 门（is_mutating）。
+    // Endpoints are only wiring: all decisions live in ConfigTxService + pure surface
+    // (proposal guard / version precheck / credential consumption / receipt audit).
+    // CLI / MCP share the same gate — no local bypass of authorization or version checks.
+    // All write endpoints pass through the admin_token gate (is_mutating).
 
-    /// 配置事务服务取用口（None = 503——探测面同分层口径）。Err 响应体
-    /// 大小与 read_json 同款豁免（端点惯例，见下 `#[allow]`）。
+    /// Config tx service accessor (None = 503 — same layering as the probe surface). Err body
+    /// size gets the same exemption as read_json (endpoint convention, see `#[allow]` below).
     #[allow(clippy::result_large_err)]
     fn config_tx_or_503(&self) -> Result<Arc<ConfigTxService>, Response<RespBody>> {
         self.config_tx.clone().ok_or_else(|| {
@@ -110,8 +115,8 @@ impl ControlPlane {
         })
     }
 
-    /// TxError → 稳定码信封（与 trace_error 同形：code + message，
-    /// 消息面已脱敏——不含补丁值原文）。
+    /// TxError -> stable-code envelope (same shape as trace_error: code + message;
+    /// messages are redacted — no raw patch values).
     fn tx_error_response(err: &TxError) -> Response<RespBody> {
         let out = serde_json::json!({
             "error": {
@@ -141,8 +146,9 @@ impl ControlPlane {
         json_v1(StatusCode::OK, &service.audit())
     }
 
-    /// POST /config/proposals：登记正向提案（base 由 daemon 自填——
-    /// 客户端不转述 live 面；坏 patch 在提案期就 400，不落账）。
+    /// POST /config/proposals: register a forward proposal (base is filled by the daemon —
+    /// the client does not relay the live surface; a bad patch returns 400 at proposal time
+    /// and is never recorded).
     async fn handle_config_propose(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -171,10 +177,11 @@ impl ControlPlane {
         }
     }
 
-    /// POST /routing/ai：AI 分流模板合入提案（RIL-153 `ai on`）。目标校验
-    /// （已声明组/出口，稳定码 `ai.target.empty` / `ai.target.unknown`）与
-    /// 规则面补丁计算同锁同窗；规则面零差异 = 显式 no-op（200，无提案不落
-    /// 账），有差异 → 201 + 提案身份（仍走 /config/approve + /config/apply）。
+    /// POST /routing/ai: AI routing preset merge proposal (RIL-153 `ai on`). Target validation
+    /// (declared group/egress, stable codes `ai.target.empty` / `ai.target.unknown`) and rule
+    /// patch computation share one lock window; zero rule diff = explicit no-op (200, no proposal
+    /// recorded), otherwise 201 + proposal identity (still goes through /config/approve +
+    /// /config/apply).
     async fn handle_routing_ai_on(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -208,9 +215,9 @@ impl ControlPlane {
         }
     }
 
-    /// DELETE /routing/ai：AI 分流模板摘除提案（RIL-153 `ai off`）——按
-    /// `ai-` 前缀摘除（模板命名空间，用户规则零触碰）；无在场模板规则 =
-    /// 显式 no-op（200，无提案），有摘除 → 201 + 提案身份。
+    /// DELETE /routing/ai: AI routing preset removal proposal (RIL-153 `ai off`) — removes by
+    /// `ai-` prefix (template namespace, user rules untouched); no present template rules =
+    /// explicit no-op (200, no proposal), otherwise 201 + proposal identity.
     async fn handle_routing_ai_off(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -239,8 +246,8 @@ impl ControlPlane {
         }
     }
 
-    /// POST /config/rollback-proposal：登记回滚提案（标记范围 rollback；
-    /// 目标回执须在册且 Applied 且属调用者）。
+    /// POST /config/rollback-proposal: register a rollback proposal (scope tagged rollback;
+    /// the target receipt must be on file, Applied, and owned by the caller).
     async fn handle_config_rollback_proposal(
         &self,
         req: Request<impl RequestBody>,
@@ -270,8 +277,8 @@ impl ControlPlane {
         }
     }
 
-    /// POST /config/preview：只读投影面（diff / 诊断 / 受影响类别 /
-    /// 副作用提示）——不落任何状态。
+    /// POST /config/preview: read-only projection surface (diff / diagnostics / affected
+    /// categories / side-effect hints) — records no state.
     async fn handle_config_preview(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -292,8 +299,8 @@ impl ControlPlane {
         )
     }
 
-    /// POST /config/approve：操作员显式批准（凭证绑定提案摘要 + 所有
-    /// 者 + 范围 + 有效期；一次性核销归 apply/rollback）。
+    /// POST /config/approve: explicit operator approval (credential bound to the proposal
+    /// digest + owner + scope + validity; one-time consumption happens in apply/rollback).
     async fn handle_config_approve(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -322,8 +329,9 @@ impl ControlPlane {
         }
     }
 
-    /// POST /config/apply：正向应用（版本/内容前置检查 + 凭证核销 +
-    /// 执行 + 终态回执；幂等重试领回执）。live 身份 daemon 自填。
+    /// POST /config/apply: forward apply (version/content precheck + credential consumption +
+    /// execution + terminal receipt; idempotent retries collect the same receipt). Live identity
+    /// is filled by the daemon.
     async fn handle_config_apply(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -352,8 +360,9 @@ impl ControlPlane {
         }
     }
 
-    /// POST /config/rollback：可校验回滚（候选身份 daemon 自目标回执
-    /// 取得——客户端不供 candidate/live；报告三份如实）。
+    /// POST /config/rollback: verifiable rollback (candidate identity comes from the target
+    /// receipt, filled by the daemon — the client supplies no candidate/live; all three reports
+    /// are truthful).
     async fn handle_config_rollback(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
@@ -391,10 +400,11 @@ impl ControlPlane {
         bind: SocketAddr,
         shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
-        // hyper 1.x：`hyper::Server` 已移除，监听/连接循环显式化——hyper-util
-        // auto Builder + 每连接 `serve_connection_with_shutdown`；oneshot 关桥
-        // 转 watch 广播（Receiver 不可克隆）给在途连接，停止 accept 后存量
-        // 请求排空再返回，语义对齐旧 `with_graceful_shutdown`。
+        // hyper 1.x: `hyper::Server` was removed; the accept/connection loop is explicit —
+        // hyper-util auto Builder + `serve_connection_with_shutdown` per connection; the
+        // oneshot shutdown bridge is converted to a watch broadcast (Receiver is not Clone)
+        // for in-flight connections. After stopping accept, existing requests drain before
+        // returning, matching the old `with_graceful_shutdown` semantics.
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let mut shutdown = shutdown;
         let builder =
@@ -411,7 +421,7 @@ impl ControlPlane {
                             tracing::warn!(
                                 target: "rillane::control",
                                 error = %e,
-                                "control plane accept 失败，继续"
+                                "control plane accept failed, continuing"
                             );
                             continue;
                         }
@@ -437,7 +447,8 @@ impl ControlPlane {
                 }
             }
         }
-        // 停止 accept 后等待在途请求排空（语义对齐旧 with_graceful_shutdown）
+        // After stopping accept, wait for in-flight requests to drain (matching the old
+        // with_graceful_shutdown semantics)
         graceful.shutdown().await;
         while conns.join_next().await.is_some() {}
         Ok(())
@@ -457,8 +468,9 @@ impl ControlPlane {
             method,
             Method::POST | Method::PUT | Method::PATCH | Method::DELETE
         );
-        // 敏感读面（RIL-063：逐连接轨迹携带详细身份——域名/进程/地址，
-        // 权限控制归 admin_token；未配置 token 的本机部署照常开放）
+        // Sensitive read surface (RIL-063: per-connection traces carry detailed identity —
+        // domain/process/address; access control is via admin_token; local deployments with no
+        // token configured remain open as before)
         let is_sensitive_read = matches!(
             path.as_str(),
             "/runtime/config"
@@ -532,7 +544,7 @@ impl ControlPlane {
             (Method::POST, "/network/route/apply") => self.handle_route_apply(req).await,
             (Method::POST, "/network/route/clear") => self.handle_route_clear(req).await,
             (Method::GET, "/network/route/status") => self.handle_route_status().await,
-            // —— RIL-079 配置事务面 ——
+            // ---- RIL-079 config tx surface ----
             (Method::GET, "/config/state") => self.handle_config_state().await,
             (Method::GET, "/config/receipts") => self.handle_config_receipts().await,
             (Method::POST, "/config/proposals") => self.handle_config_propose(req).await,
@@ -543,8 +555,9 @@ impl ControlPlane {
             (Method::POST, "/config/approve") => self.handle_config_approve(req).await,
             (Method::POST, "/config/apply") => self.handle_config_apply(req).await,
             (Method::POST, "/config/rollback") => self.handle_config_rollback(req).await,
-            // —— RIL-153 AI 分流模板面（复用配置事务链：产物是普通提案，
-            // 仍走 /config/approve + /config/apply，不旁路事务）——
+            // ---- RIL-153 AI routing preset surface (reuses the config tx chain: the product
+            // is an ordinary proposal, still going through /config/approve + /config/apply,
+            // no bypass) ----
             (Method::POST, "/routing/ai") => self.handle_routing_ai_on(req).await,
             (Method::DELETE, "/routing/ai") => self.handle_routing_ai_off(req).await,
 
@@ -647,7 +660,7 @@ impl ControlPlane {
         false
     }
 
-    // Err = 错误响应体（handler ? 早退惯例），不装箱
+    // Err = error response body (early-return convention via handler ?), not boxed
     #[allow(clippy::result_large_err)]
     fn mesh(&self) -> Result<Arc<MeshRegistry>, Response<RespBody>> {
         self.runtime
@@ -655,7 +668,7 @@ impl ControlPlane {
             .ok_or_else(|| text(StatusCode::SERVICE_UNAVAILABLE, "mesh not enabled"))
     }
 
-    // Err = 错误响应体（handler ? 早退惯例），不装箱
+    // Err = error response body (early-return convention via handler ?), not boxed
     #[allow(clippy::result_large_err)]
     fn chain_mgr(&self) -> Result<Arc<rillane_runtime::ChainManager>, Response<RespBody>> {
         self.runtime
@@ -663,7 +676,7 @@ impl ControlPlane {
             .ok_or_else(|| text(StatusCode::SERVICE_UNAVAILABLE, "chain not enabled"))
     }
 
-    // Err = 错误响应体（handler ? 早退惯例），不装箱
+    // Err = error response body (early-return convention via handler ?), not boxed
     #[allow(clippy::result_large_err)]
     fn subscription_mgr(
         &self,
@@ -805,9 +818,9 @@ impl ControlPlane {
                     );
                 }
 
-                // P2-1 §5：观测形丢包派生（D-2 = errors/connections；分母 0
-                // 不出序列，E4——0/0 无意义。上报形 rillane_mesh_packet_loss_rate
-                // 语义不同，保留不动不合并）
+                // P2-1 §5: observed-form loss derived (D-2 = errors/connections; no series when
+                // denominator is 0, E4 — 0/0 is meaningless. The reported-form
+                // rillane_mesh_packet_loss_rate has different semantics; left as-is, not merged)
                 if traffic.iter().any(|t| t.connections_total > 0) {
                     push_metric_header(
                         &mut out,
@@ -826,8 +839,8 @@ impl ControlPlane {
                 }
             }
 
-            // P2-1 §5：per-link RTT 分位（D-1 上报流入环样本；环空链路不出
-            // 序列，E3——无样本画 0ms 是误导）
+            // P2-1 §5: per-link RTT quantiles (D-1 reported stream feeds ring samples; links
+            // with an empty ring emit no series, E3 — plotting 0ms without samples is misleading)
             let rtts = mesh.get_all_link_rtt();
             if !rtts.is_empty() {
                 push_metric_header(
@@ -924,8 +937,9 @@ impl ControlPlane {
                 stats.last_failover_epoch_seconds.unwrap_or(0) as f64,
             );
 
-            // P2-1 §5：切换/终止原因计数族（恒渲染——四因零值也在，便于
-            // Grafana absent 告警语义与按维查询）
+            // P2-1 §5: switch/termination reason counter family (always rendered — all four
+            // reasons present even at zero, for Grafana absent-alert semantics and
+            // dimension-based queries)
             let counters = chain_mgr.switch_counters_snapshot();
             push_metric_header(
                 &mut out,
@@ -1001,8 +1015,8 @@ impl ControlPlane {
             );
         }
 
-        // ---- UDP 数据面（P0-5 §2.2–2.4，恒渲染：udp_service None / mesh 面未装配时全零，
-        // 端点不因开关消失，§6-2）----
+        // ---- UDP data plane (P0-5 §2.2–2.4, always rendered: all zeros when udp_service is
+        // None / mesh face not assembled; endpoints do not disappear with the toggle, §6-2) ----
         let (udp_table, udp_ingress) = match self.runtime.get_udp_service() {
             Some(svc) => (svc.table().snapshot(), svc.ingress_snapshot()),
             None => (
@@ -1011,7 +1025,7 @@ impl ControlPlane {
             ),
         };
 
-        // §2.2 会话表序列
+        // §2.2 session table series
         push_gauge(
             &mut out,
             "rillane_udp_sessions_active",
@@ -1101,7 +1115,7 @@ impl ControlPlane {
             );
         }
 
-        // §2.3 ingress / ASSOCIATE 序列
+        // §2.3 ingress / ASSOCIATE series
         push_gauge(
             &mut out,
             "rillane_udp_associates_active",
@@ -1145,7 +1159,8 @@ impl ControlPlane {
             udp_ingress.malformed_dropped as f64,
         );
 
-        // §2.4 mesh UDP 面序列（面未启用/未 start → 全零；client 侧分立不混入面族）
+        // §2.4 mesh UDP face series (all zeros when face not enabled/started; client side is
+        // separate and does not mix into the face family)
         let udp_mesh = self.runtime.get_mesh_udp_snapshot().unwrap_or_default();
         push_gauge(
             &mut out,
@@ -1214,12 +1229,14 @@ impl ControlPlane {
                 .unwrap_or(0) as f64,
         );
 
-        // TUN 数据面序列（tun-dataplane.md §2.8，恒渲染：未装配 TUN 时全零
-        // ——与 UDP 族同口径，端点不因开关消失）。方向语义：up = tun 上行
-        // 读入，down = tun 下行写回；TUN 流量不进 rillane_udp_* 族（§2.8 计量
-        // 边界——两族口径不同，勿把 TUN 有流量时 rillane_udp_* 为零误读为故障）
-        // TUN 指标取数（Linux 门控——platform-packaging.md；非 Linux 恒零值面，
-        // TunIngressStats 平台无关、恒渲染口径 tun-dataplane.md §2.8 不变）
+        // TUN data plane series (tun-dataplane.md §2.8, always rendered: all zeros when TUN is
+        // not assembled — same convention as the UDP family; endpoints do not disappear with
+        // the toggle). Direction semantics: up = read from tun (uplink), down = written to tun
+        // (downlink); TUN traffic does not enter rillane_udp_* (§2.8 accounting boundary — the
+        // two families differ; do not misread zero rillane_udp_* while TUN has traffic as a fault)
+        // TUN metrics retrieval (Linux-gated — platform-packaging.md; always-zero surface on
+        // non-Linux; TunIngressStats is platform-independent, always-rendered convention from
+        // tun-dataplane.md §2.8 unchanged)
         #[cfg(target_os = "linux")]
         let (tun_stats, tun_flows) = match self.runtime.get_tun_ingress() {
             Some(t) => (t.get_stats(), t.active_flows()),
@@ -1294,8 +1311,9 @@ impl ControlPlane {
             tun_stats.process_attr_miss as f64,
         );
 
-        // P1-4 §5 obfs 序列（恒渲染：关闭态全零 = 零开销旁路的可观测证据
-        // §2.5/E11；invocations 的 {name} 标签 = 配置挂载集，空链无条目）
+        // P1-4 §5 obfs series (always rendered: all zeros when disabled = observable evidence
+        // of zero-overhead bypass §2.5/E11; the {name} label on invocations = configured
+        // middleware set, an empty chain yields no entries)
         let obfs = self.runtime.get_obfs_pad_snapshot();
         push_metric_header(
             &mut out,
@@ -1356,8 +1374,9 @@ impl ControlPlane {
             );
         }
 
-        // P1-5 §6.1 池/握手序列：池启用才渲染（§8.2 对照关闭态 = 无
-        // rillane_pool_* 序列，非恒渲染——区别于 obfs E11 恒零纪律）
+        // P1-5 §6.1 pool/handshake series: only rendered when the pool is enabled (§8.2 closed
+        // state = no rillane_pool_* series, not always rendered — differs from obfs E11
+        // always-zero discipline)
         if let Some(pool) = self.runtime.get_transport_pool() {
             let s = pool.snapshot();
             push_metric_header(
@@ -1531,9 +1550,11 @@ impl ControlPlane {
             .unwrap_or_else(|_| Response::new(RespBody::new(Bytes::from("internal error"))))
     }
 
-    /// P0-5 §3.1/§9-1：UDP 观测 JSON。`table`/`ingress` 恒在（UDP 关闭时全零，
-    /// §6-2）；`mesh` 仅面启用时为对象、否则 null（两态可区分）；
-    /// `mesh_client` 仅 chain+udp client 桥装配时出现（§2.4 收编裁决：键省略）。
+    /// P0-5 §3.1/§9-1: UDP observability JSON. `table`/`ingress` are always present (all-zero
+    /// when UDP is disabled, §6-2); `mesh` is an object only when that surface is enabled,
+    /// otherwise null (two distinguishable states);
+    /// `mesh_client` only appears when the chain+udp client bridge is assembled (§2.4
+    /// subsumption ruling: omit the key).
     async fn handle_udp_stats(&self) -> Response<RespBody> {
         let (table, ingress) = match self.runtime.get_udp_service() {
             Some(svc) => (svc.table().snapshot(), svc.ingress_snapshot()),
@@ -1557,8 +1578,8 @@ impl ControlPlane {
         json(StatusCode::OK, &dto)
     }
 
-    /// P1-5 §6.2 `GET /egress/pool/stats`：池快照 + 每键 idle + 计数族。
-    /// 块缺席/未启用 = enabled:false 零值响应（形态稳定，脚本好消费）。
+    /// P1-5 §6.2 `GET /egress/pool/stats`: pool snapshot + per-key idle + counter family.
+    /// Block absent/disabled = enabled:false zero-valued response (stable shape, script-friendly).
     async fn handle_egress_pool_stats(&self) -> Response<RespBody> {
         let block = self.runtime.get_config().egress_pool;
         let (enabled, tls_resumption) = match &block {
@@ -1596,9 +1617,9 @@ impl ControlPlane {
         json(StatusCode::OK, &dto)
     }
 
-    /// P2-8 M1 dns-partition.md §6 `GET /dns/stats`：引擎统计快照（验收
-    /// 「缓存命中率有指标」）。块缺席/关闭 = enabled:false 零值响应
-    /// （形态稳定，脚本好消费——§4 观测先例同款）。
+    /// P2-8 M1 dns-partition.md §6 `GET /dns/stats`: engine stats snapshot (acceptance:
+    /// "cache hit rate has a metric"). Block absent/disabled = enabled:false zero-valued response
+    /// (stable shape, script-friendly — same as the §4 observability precedent).
     async fn handle_dns_stats(&self) -> Response<RespBody> {
         let dto = match self.runtime.get_dns_service() {
             Some(svc) => {
@@ -1632,10 +1653,11 @@ impl ControlPlane {
         json(StatusCode::OK, &dto)
     }
 
-    /// RIL-144 `GET /dns/resolvers`：解析器形状快照（验收「诊断展示实际
-    /// 解析器/查询出站」）——上游组/引导组/引导模式（排他与系统回落的
-    /// 具名区分）/旁路状态（DoH 缺口点名不冒充零泄漏）。块缺席 = 空
-    /// 形态稳定响应（/dns/stats 先例同款）。
+    /// RIL-144 `GET /dns/resolvers`: resolver shape snapshot (acceptance: "diagnostics show the
+    /// actual resolver/query egress") — upstream group/bootstrap group/bootstrap mode (named
+    /// distinction between exclusive and system fallback)/bypass status (DoH gap is named, not
+    /// passed off as zero leakage). Block absent = stable empty-shape response (same as the
+    /// /dns/stats precedent).
     async fn handle_dns_resolvers(&self) -> Response<RespBody> {
         let dto = match self.runtime.get_dns_service() {
             Some(svc) => {
@@ -1683,11 +1705,12 @@ impl ControlPlane {
         json(StatusCode::OK, &dto)
     }
 
-    /// 观测轮（plugin-loader.md §0 计数面）`GET /plugins/stats`：per-plugin
-    /// 计数快照（calls/denied/traps/fuel_exhausted）。空表 = obfs 未启用或
-    /// 无 plugins 声明（形态稳定恒 200，/dns/stats 先例同款——插件面缺席
-    /// 不是错误态）。RIL-040：small 档恒空表（无 WASM 插件面，路由形态不变
-    /// ——TUN「恒渲染、数据源门控」同口径）。
+    /// Observability round (plugin-loader.md §0 counter surface) `GET /plugins/stats`: per-plugin
+    /// counter snapshot (calls/denied/traps/fuel_exhausted). Empty table = obfs not enabled or
+    /// no plugins declared (stable shape, always 200 — same as the /dns/stats precedent; an
+    /// absent plugin surface is not an error state). RIL-040: the small profile is always an
+    /// empty table (no WASM plugin surface, route shape unchanged — same policy as TUN
+    /// "always rendered, data-source gated").
     #[cfg(feature = "full")]
     async fn handle_plugins_stats(&self) -> Response<RespBody> {
         let plugins: Vec<PluginStatsDto> = self
@@ -1705,7 +1728,8 @@ impl ControlPlane {
         json(StatusCode::OK, &PluginsStatsDto { plugins })
     }
 
-    /// RIL-040：small/mobile 档（无插件面）——路由形态稳定恒 200 空表。
+    /// RIL-040: small/mobile profiles (no plugin surface) — stable route shape, always 200
+    /// with an empty table.
     #[cfg(not(feature = "full"))]
     async fn handle_plugins_stats(&self) -> Response<RespBody> {
         json(
@@ -1716,8 +1740,9 @@ impl ControlPlane {
         )
     }
 
-    /// P2-7 M0 §2.2：撤销生效面快照（静态 env 条目 + 文件载体态）。
-    /// 503 语义 = 未装配 mesh / 纯明文 TCP 面（/nodes 先例分层口径）。
+    /// P2-7 M0 §2.2: revocation effective-surface snapshot (static env entries + file carrier
+    /// state). 503 means mesh not assembled / plaintext-only TCP surface (same layered policy
+    /// as the /nodes precedent).
     async fn handle_mtls_revoked(&self) -> Response<RespBody> {
         let snap = match self.runtime.get_mesh_revoked_snapshot().await {
             Some(s) => s,
@@ -1753,10 +1778,9 @@ impl ControlPlane {
         json(StatusCode::OK, &stats)
     }
 
-    /// Trace 查询面（RIL-060，schema_version=1 冻结）：活动/近期连接
-    /// 分页列表（RIL-055 查询服务）。参数 offset/limit/origin(stream|
-    /// association)/state(active|closed)/generation；limit=0 与非法
-    /// 取值 400 + 稳定码。
+    /// Trace query surface (RIL-060, schema_version=1 frozen): paginated list of active/recent
+    /// connections (RIL-055 query service). Parameters offset/limit/origin (stream|association)/
+    /// state (active|closed)/generation; limit=0 and invalid values return 400 + a stable code.
     async fn handle_trace_flows(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let query = req.uri().query().unwrap_or("");
         let mut offset = 0usize;
@@ -1825,8 +1849,9 @@ impl ControlPlane {
         json(StatusCode::OK, &out)
     }
 
-    /// 单流详情（RIL-060）：命中 = 完整轨迹；缺席 = 200 + found:false
-    /// + 稳定缺席码与采集计数（显式缺席不是 404 错误——CLI 据此退出码 2）。
+    /// Single-flow detail (RIL-060): hit = full trace; absence = 200 + found:false + stable
+    /// absence code and collector counts (explicit absence is not a 404 error — the CLI maps
+    /// this to exit code 2).
     async fn handle_trace_flow(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let query = req.uri().query().unwrap_or("");
         let Some(id) = query.split('&').find_map(|kv| {
@@ -1865,9 +1890,10 @@ impl ControlPlane {
         json(StatusCode::OK, &out)
     }
 
-    /// 流轨迹 SVG 导出（RIL-062）：与 `/trace/flow` 同一查询快照——
-    /// 图与 JSON 内容一致由「同一快照两种渲染」构造性保证。缺席
-    /// （含未知 ID）→ 404 稳定码信封，不拿图糊弄缺席。
+    /// Flow trace SVG export (RIL-062): same query snapshot as `/trace/flow` — graph/JSON
+    /// consistency is guaranteed constructively by "two renderings of one snapshot". Absence
+    /// (including an unknown ID) → 404 stable-code envelope; do not pass off an empty graph as
+    /// an answer.
     async fn handle_trace_flow_svg(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let query = req.uri().query().unwrap_or("");
         let Some(id) = query.split('&').find_map(|kv| {
@@ -1895,9 +1921,10 @@ impl ControlPlane {
         }
     }
 
-    /// 诊断历史显式清除（RIL-064 留存面）：只删已关闭迹（活动流不拆），
-    /// 缺席答复从此带 `collector.flow.purged`。TTL 过期另有周期 sweeper
-    /// （runtime start 装配）——本端点是操作员的显式「立即清」。
+    /// Explicit diagnostic history purge (RIL-064 retention surface): only closed traces are
+    /// removed (active flows are not torn down), and absence responses now carry
+    /// `collector.flow.purged`. TTL expiry is handled by a periodic sweeper (assembled at runtime
+    /// start) — this endpoint is the operator's explicit "purge now".
     async fn handle_trace_history_delete(&self) -> Response<RespBody> {
         let now = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1912,8 +1939,8 @@ impl ControlPlane {
         )
     }
 
-    /// 事件增量读取（RIL-060）：缺席/未知 ID → 404 + 稳定码；limit=0
-    /// → 400 query.page.invalid。
+    /// Event incremental read (RIL-060): absence/unknown ID → 404 + stable code; limit=0 →
+    /// 400 query.page.invalid.
     async fn handle_trace_events(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let query = req.uri().query().unwrap_or("");
         let mut id: Option<String> = None;
@@ -1958,14 +1985,14 @@ impl ControlPlane {
                 rillane_core::query::CODE_QUERY_PAGE_INVALID => {
                     trace_error(StatusCode::BAD_REQUEST, err.code(), &err.context)
                 }
-                // 缺席（未知/逐出/过期/采样/取走/关闭）= 404 + 稳定码
+                // Absence (unknown/evicted/expired/sampled/taken/closed) = 404 + stable code
                 _ => trace_error(StatusCode::NOT_FOUND, err.code(), &err.context),
             },
         }
     }
 
-    /// 主动探测作业列表（RIL-061）：限额与作业快照一屏可见——网络副作用
-    /// 只经 POST /probe 发生，本端点是纯读。
+    /// Active probe job list (RIL-061): limits and job snapshots visible in one view — network
+    /// side effects only occur via POST /probe; this endpoint is read-only.
     async fn handle_probe_list(&self) -> Response<RespBody> {
         let Some(service) = self.probe.as_ref() else {
             return probe_error(
@@ -1989,9 +2016,10 @@ impl ControlPlane {
         json(StatusCode::OK, &out)
     }
 
-    /// 主动探测作业结果（RIL-061）：完成态带显式测量（RTT / 回显计数 /
-    /// 丢包率分别标记——字段全部来自执行器回报，不推断机场内部路径）；
-    /// 未知 ID → 404 + 显式缺席信封（`probe.job.unknown`）。
+    /// Active probe job result (RIL-061): the completed state carries explicit measurements (RTT
+    /// / echo count / packet loss rate separately flagged — every field comes from the executor's
+    /// report; no inference about the airport's internal paths); unknown ID → 404 + explicit
+    /// absence envelope (`probe.job.unknown`).
     async fn handle_probe_result(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let Some(service) = self.probe.as_ref() else {
             return probe_error(
@@ -2028,9 +2056,10 @@ impl ControlPlane {
         }
     }
 
-    /// 显式发起探测（RIL-061）：目标必须已在装配范围登记（`probe.target.
-    /// out_of_scope`），预算耗尽显式拒绝（`probe.limit.budget`）——拒绝
-    /// 不产生作业（服务面契约）。网络副作用只经此端点发生。
+    /// Explicit probe submission (RIL-061): the target must already be registered in the assembled
+    /// scope (`probe.target.out_of_scope`); budget exhaustion is rejected explicitly
+    /// (`probe.limit.budget`) — a rejection creates no job (service-surface contract). Network
+    /// side effects only occur via this endpoint.
     async fn handle_probe_submit(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let Some(service) = self.probe.as_ref() else {
             return probe_error(
@@ -2053,8 +2082,9 @@ impl ControlPlane {
                 &serde_json::json!({"schema_version": 1u32, "job_id": id}),
             ),
             Err(err) => {
-                // 范围外/预算耗尽 = 请求语义问题（400 + 稳定码——服务面
-                // 拒绝不产生作业，错误信封带服务面稳定码原样）
+                // Out-of-scope/budget exhausted = request semantics problem (400 + stable code —
+                // the service surface's rejection creates no job; the error envelope carries the
+                // service-surface stable code verbatim)
                 json(
                     StatusCode::BAD_REQUEST,
                     &serde_json::json!({
@@ -2066,9 +2096,10 @@ impl ControlPlane {
         }
     }
 
-    /// 取消探测作业（RIL-061）：排队中取消立即终态（verdict = cancelled）；
-    /// 运行中取消置协作令牌（verdict = probe.cancel.requested，终态由执行
-    /// 器协作退出归类）；已终态作业返回其状态原样。未知 ID → 404。
+    /// Probe job cancellation (RIL-061): canceling a queued job is immediately terminal (verdict
+    /// = cancelled); canceling a running job sets a cooperative token (verdict =
+    /// probe.cancel.requested; the terminal state is classified by the executor's cooperative
+    /// exit); an already-terminal job returns its status as-is. Unknown ID → 404.
     async fn handle_probe_cancel(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let Some(service) = self.probe.as_ref() else {
             return probe_error(
@@ -2089,11 +2120,12 @@ impl ControlPlane {
         }
     }
 
-    /// 纯路由推演（RIL-065 共享应用服务面）：生产求值器 + 调用时刻冻结
-    /// 快照（RIL-054）——无 DNS/拨号/OS 查询、零副作用。入体的不可信
-    /// 回显字段（host/generation/ingress/进程证据/注解）逐字段消毒后才
-    /// 进推演——输出由消毒后的输入构造，解释面干净出自构造。输入校验
-    /// 错误（proto 非法等）答 400 + `explain.input.invalid` 稳定码。
+    /// Pure route explanation (RIL-065 shared application service surface): production evaluator
+    /// + frozen-at-call-time snapshot (RIL-054) — no DNS/dial/OS queries, zero side effects.
+    /// Untrusted echo fields in the body (host/generation/ingress/process evidence/annotations)
+    /// are sanitized field by field before entering the evaluation — the output is constructed
+    /// from sanitized input, so the explanation surface is clean by construction. Input
+    /// validation errors (invalid proto etc.) answer 400 + `explain.input.invalid` stable code.
     async fn handle_explain(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         let input: rillane_routing::ExplainInput = match read_json(req).await {
             Ok(v) => v,
@@ -2116,9 +2148,9 @@ impl ControlPlane {
         }
     }
 
-    /// Clash 兼容 `/proxies`：只读子集——每个出口名映射到 Clash 代理对象。
-    /// `type` 取 direct/reject/其余按 egress_kind；`now`/`udp`/`history` 提供
-    /// 面板所需最小字段。metacubexd/yacd 可直连读取。
+    /// Clash-compatible `/proxies`: read-only subset — each egress name maps to a Clash proxy
+    /// object. `type` is direct/reject/otherwise from egress_kind; `now`/`udp`/`history` provide
+    /// the minimal fields a dashboard needs. metacubexd/yacd can read it directly.
     async fn handle_clash_proxies(&self) -> Response<RespBody> {
         let connectors = self.runtime.get_egress_connectors();
         let mut map: HashMap<String, ClashProxyDto> = HashMap::new();
@@ -2136,14 +2168,15 @@ impl ControlPlane {
         json(StatusCode::OK, &map)
     }
 
-    /// Clash 兼容 `/connections`：只读子集——从 flow stats 派生。
-    /// 聚合语义显式化（RIL-056）：映射细节见 [`clash_connections_view`]。
+    /// Clash-compatible `/connections`: read-only subset — derived from flow stats.
+    /// Aggregation semantics are explicit (RIL-056): see [`clash_connections_view`] for mapping
+    /// details.
     async fn handle_clash_connections(&self) -> Response<RespBody> {
         let flows = self.runtime.get_flow_stats();
         json(StatusCode::OK, &clash_connections_view(flows))
     }
 
-    /// Clash 兼容 `/traffic`：只读子集——runtime 全局流量（up/down）。
+    /// Clash-compatible `/traffic`: read-only subset — runtime global traffic (up/down).
     async fn handle_clash_traffic(&self) -> Response<RespBody> {
         let s = self.runtime.get_stats();
         let out = serde_json::json!({
@@ -2159,8 +2192,9 @@ impl ControlPlane {
         json(StatusCode::OK, &dto)
     }
 
-    /// O-slo1 观测面（slo-scoring.md §10）：组实时质量快照——成员数据源
-    /// （real/legacy/unknown）、p95/丢包、门判定与 latency 组当前确定性选点。
+    /// O-slo1 observability surface (slo-scoring.md §10): live group quality snapshot — member
+    /// data sources (real/legacy/unknown), p95/packet loss, gate decisions and the latency group's
+    /// current deterministic pick.
     async fn handle_routing_stats(&self) -> Response<RespBody> {
         let groups: Vec<RoutingGroupQualityDto> = self
             .runtime
@@ -2274,9 +2308,10 @@ impl ControlPlane {
         json(StatusCode::OK, &serde_json::json!({ "ok": true }))
     }
 
-    /// P2-1 §5：最近链路变更事件（切换/终止按因留痕，cap 100 最新保留）。
-    /// 门控随 mesh 能力存在性（§5 未启用 503 同 /nodes 先例——账本宿主链路
-    /// 管理器在 mesh 关闭的构建形态下也存在，mesh 注册表才是能力边界）。
+    /// P2-1 §5: recent link change events (switch/termination recorded by cause, cap 100 newest
+    /// retained). Gated by mesh capability presence (§5 disabled → 503, same as the /nodes
+    /// precedent — the ledger-hosting link manager exists even in mesh-off builds; the mesh
+    /// registry is the capability boundary).
     async fn handle_mesh_switches(&self) -> Response<RespBody> {
         if let Err(r) = self.mesh() {
             return r;
@@ -2503,9 +2538,9 @@ impl ControlPlane {
             Err(e) => return text(StatusCode::BAD_REQUEST, &format!("convert failed: {e}")),
         };
 
-        // RIL-016：订阅名作来源命名空间——刷新只动自己名下对象，
-        // 用户本地配置（游戏规则/监听口/系统路由/插件/凭证）与他订阅
-        // 对象永不覆盖
+        // RIL-016: the subscription name is the source namespace — refresh only touches objects
+        // under its own name; the user's local configuration (routing rules/listen ports/system
+        // routes/plugins/credentials) and other subscriptions' objects are never overwritten
         let merge_stats: SourceMergeStats = match self
             .runtime
             .merge_source_delta(trimmed, &converted.config)
@@ -2579,7 +2614,7 @@ impl ControlPlane {
             };
 
             match converter.auto_convert(&sub, &content).await {
-                // RIL-016：来源作用域合并（订阅名 = 命名空间），同上
+                // RIL-016: source-scoped merge (subscription name = namespace), as above
                 Ok(converted) => match self.runtime.merge_source_delta(&name, &converted.config).await {
                     Ok(merge_stats) => out.push(serde_json::json!({
                         "name": name,
@@ -2599,8 +2634,9 @@ impl ControlPlane {
     }
 
     /// network-route.md §3: POST /network/route/apply {dry_run?: bool}
-    // 路由面属 TUN 数据面：Linux 门控（platform-packaging.md）；非 Linux 恒
-    // 503——语义同 TUN 未装配分支，端点形状不因平台消失
+    // The route surface belongs to the TUN data plane: Linux-gated (platform-packaging.md); on
+    // non-Linux it is always 503 — same semantics as the TUN-not-assembled branch, the endpoint
+    // shape does not vanish per-platform
     #[cfg(target_os = "linux")]
     async fn handle_route_apply(&self, req: Request<impl RequestBody>) -> Response<RespBody> {
         #[derive(Deserialize)]
@@ -2618,7 +2654,7 @@ impl ControlPlane {
             None => {
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "TUN 未启用（检查 network 配置与日志）",
+                    "TUN not enabled (check network config and logs)",
                 );
             }
         };
@@ -2693,7 +2729,7 @@ impl ControlPlane {
     async fn handle_route_apply(&self, _req: Request<impl RequestBody>) -> Response<RespBody> {
         text(
             StatusCode::SERVICE_UNAVAILABLE,
-            "TUN 未启用（仅 Linux 支持）",
+            "TUN not enabled (Linux only)",
         )
     }
 
@@ -2705,7 +2741,7 @@ impl ControlPlane {
             None => {
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "TUN 未启用（检查 network 配置与日志）",
+                    "TUN not enabled (check network config and logs)",
                 );
             }
         };
@@ -2742,7 +2778,7 @@ impl ControlPlane {
             None => {
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "TUN 未启用（检查 network 配置与日志）",
+                    "TUN not enabled (check network config and logs)",
                 );
             }
         };
@@ -2788,7 +2824,7 @@ impl ControlPlane {
     async fn handle_route_clear(&self, _req: Request<impl RequestBody>) -> Response<RespBody> {
         text(
             StatusCode::SERVICE_UNAVAILABLE,
-            "TUN 未启用（仅 Linux 支持）",
+            "TUN not enabled (Linux only)",
         )
     }
 
@@ -2796,19 +2832,20 @@ impl ControlPlane {
     async fn handle_route_status(&self) -> Response<RespBody> {
         text(
             StatusCode::SERVICE_UNAVAILABLE,
-            "TUN 未启用（仅 Linux 支持）",
+            "TUN not enabled (Linux only)",
         )
     }
 }
 
-/// P0-5 §9-1 `/udp/stats` 响应体
+/// P0-5 §9-1 `/udp/stats` response body
 #[derive(Debug, Clone, Serialize)]
 struct UdpStatsDto {
     table: TableSnapshot,
     ingress: UdpIngressSnapshot,
-    /// None 序列化为 null——面未启用与零流量两态可区分（§9-1）
+    /// None serializes as null — surface-not-enabled and zero-traffic are distinguishable (§9-1)
     mesh: Option<rillane_runtime::UdpFaceSnapshot>,
-    /// 仅 chain+udp client 桥装配时出现（§2.4 收编裁决：未装配省略该键）
+    /// Only present when the chain+udp client bridge is assembled (§2.4 subsumption ruling:
+    /// omit the key when not assembled)
     #[serde(skip_serializing_if = "Option::is_none")]
     mesh_client: Option<UdpClientDroppedDto>,
 }
@@ -2816,12 +2853,14 @@ struct UdpStatsDto {
 #[derive(Debug, Clone, Serialize)]
 struct UdpClientDroppedDto {
     dropped: u64,
-    /// P2-7 M1 §3.6：下行防重放窗口拒帧（E4，与 dropped 分立）
+    /// P2-7 M1 §3.6: frames rejected by the downlink anti-replay window (E4, separate from
+    /// dropped)
     replay_dropped: u64,
 }
 
-/// P2-8 M1 dns-partition.md §6 `/dns/stats` 响应体（引擎 `DnsStatsSnapshot`
-/// 逐字段镜像 + 装配态；listen None 序列化为 null——关闭与启用两态可区分）
+/// P2-8 M1 dns-partition.md §6 `/dns/stats` response body (per-field mirror of the engine
+/// `DnsStatsSnapshot` + assembly state; listen None serializes as null — disabled and enabled
+/// are distinguishable)
 #[derive(Debug, Clone, Serialize)]
 struct DnsStatsDto {
     enabled: bool,
@@ -2836,12 +2875,14 @@ struct DnsStatsDto {
     trusted_queries: u64,
 }
 
-/// RIL-144 `/dns/resolvers` 响应体（引擎 `DnsResolverSnapshot` 逐字段
-/// 镜像 + 装配态；块缺席 = enabled:false 空形态，/dns/stats 同款）。
-/// `bootstrap_mode` 两态：`declared-exclusive`（引导排他——DoT 域名
-/// host 落地失败即查询失败）| `system-fallback`（未声明引导——连接期
-/// 系统解析器落地，具名回环/泄漏风险）。`doh_egress_marked` 恒 false：
-/// reqwest 无 socket 级打点入口，mark ≠ 0 时 DoH 不旁路——具名缺口。
+/// RIL-144 `/dns/resolvers` response body (per-field mirror of the engine
+/// `DnsResolverSnapshot` + assembly state; block absent = enabled:false empty shape, same as
+/// /dns/stats).
+/// `bootstrap_mode` has two states: `declared-exclusive` (exclusive bootstrap — a DoT hostname
+/// resolution failure fails the query) | `system-fallback` (no bootstrap declared — the system
+/// resolver is reached during connect, a named loopback/leak risk). `doh_egress_marked` is always
+/// false: reqwest has no socket-level marking hook, so DoH is not bypassed when mark != 0 — a
+/// named gap.
 #[derive(Debug, Clone, Serialize)]
 struct DnsResolversDto {
     enabled: bool,
@@ -2863,8 +2904,9 @@ struct DnsResolversDto {
     doh_egress_marked: bool,
 }
 
-/// 观测轮（plugin-loader.md §0 计数面）`/plugins/stats` 响应体。
-/// plugins 空 = obfs 未启用/无 plugins 声明（客户端以数组空判形态）。
+/// Observability round (plugin-loader.md §0 counter surface) `/plugins/stats` response body.
+/// Empty plugins = obfs not enabled/no plugins declared (clients judge the shape by an empty
+/// array).
 #[derive(Debug, Clone, Serialize)]
 struct PluginsStatsDto {
     plugins: Vec<PluginStatsDto>,
@@ -2879,7 +2921,8 @@ struct PluginStatsDto {
     fuel_exhausted: u64,
 }
 
-/// P1-5 §6.2 响应体（keys = 每键 idle 快照；leased 全局 gauge 不分键记账）
+/// P1-5 §6.2 response body (keys = per-key idle snapshot; the leased global gauge is not
+/// accounted per key)
 #[derive(Debug, Clone, Serialize)]
 struct EgressPoolStatsDto {
     enabled: bool,
@@ -2904,8 +2947,8 @@ struct EgressPoolCountersDto {
     dials_err: u64,
 }
 
-/// P0-5 §2.2 reason 封闭枚举（与 `TableSnapshot` dropped/expired 映射键同源；
-/// 渲染静态可枚举，恒渲染不依赖运行时 Map 键集）
+/// P0-5 §2.2 closed reason enum (same source as the `TableSnapshot` dropped/expired map keys;
+/// statically enumerable for rendering, always rendered regardless of the runtime Map key set)
 const UDP_DROP_REASONS: [&str; 6] = [
     "session_limit",
     "mapping_limit",
@@ -2916,7 +2959,8 @@ const UDP_DROP_REASONS: [&str; 6] = [
 ];
 const UDP_EXPIRE_REASONS: [&str; 3] = ["idle", "lifetime", "revoked"];
 
-/// P0-5 §6-2 恒渲染：UDP 关闭时的全零表快照（reason 键齐全）
+/// P0-5 §6-2 always rendered: all-zero table snapshot when UDP is disabled (all reason keys
+/// present)
 fn udp_zero_table_snapshot() -> TableSnapshot {
     TableSnapshot {
         sessions_active: 0,
@@ -2937,13 +2981,14 @@ fn udp_zero_table_snapshot() -> TableSnapshot {
     }
 }
 
-/// P2-1 §5：`GET /mesh/switches` 响应体（事件形即 chain.rs SwitchEvent 序列化）
+/// P2-1 §5: `GET /mesh/switches` response body (event shape = chain.rs SwitchEvent
+/// serialization)
 #[derive(Debug, Serialize)]
 struct MeshSwitchesDto {
     events: Vec<rillane_runtime::SwitchEvent>,
 }
 
-/// P2-7 M0 §2.2：`GET /mtls/revoked` 响应体（RevokedSnapshot 序列化形状）
+/// P2-7 M0 §2.2: `GET /mtls/revoked` response body (RevokedSnapshot serialization shape)
 #[derive(Debug, Clone, Serialize)]
 struct MtlsRevokedDto {
     static_count: usize,
@@ -2986,7 +3031,7 @@ struct MeshNodeDto {
     last_seen_seconds: u64,
 }
 
-/// Clash 兼容 `/proxies` 单代理对象（只读子集）。
+/// Clash-compatible `/proxies` single proxy object (read-only subset).
 #[derive(Debug, Clone, Serialize)]
 struct ClashProxyDto {
     r#type: String,
@@ -3001,13 +3046,15 @@ struct ClashProxyHistory {
     delay_ms: u32,
 }
 
-/// Clash 兼容 `/connections` 单连接（只读子集）。
-/// Clash 兼容 `/connections` 视图映射（RIL-056，纯函数便于契约测试）：
-/// 每条是 (ingress, egress) 流量统计对，**不是逐连接记录**。真实字段
-/// 只有字节计数与聚合键；缺失事实（开始时刻/域名/规则/链路）一律
-/// null/空不伪造；顶层 `rillane` 块显式声明聚合语义与可用性边界；
-/// totals 是表内可见项求和（不虚报全局数）。逐连接真实轨迹在内核
-/// 查询服务（RIL-055），与本聚合视图语义分立（`/flows` 同为聚合面）。
+/// Clash-compatible `/connections` single connection (read-only subset).
+/// Clash-compatible `/connections` view mapping (RIL-056, pure function for contract tests):
+/// each item is an (ingress, egress) traffic stat pair, **not a per-connection record**. The only
+/// real fields are byte counts and the aggregate key; missing facts (start time/domain/rule/chains)
+/// are always null/empty, never fabricated; the top-level `rillane` block explicitly declares
+/// aggregation semantics and availability boundaries; totals are the sum of items visible in the
+/// table (no inflated global numbers). Real per-connection traces live in the kernel query service
+/// (RIL-055), semantically separate from this aggregate view (`/flows` is also an aggregate
+/// surface).
 fn clash_connections_view(flows: Vec<FlowStatItem>) -> serde_json::Value {
     let upload_total: u64 = flows.iter().map(|f| f.upstream).sum();
     let download_total: u64 = flows.iter().map(|f| f.downstream).sum();
@@ -3038,22 +3085,22 @@ fn clash_connections_view(flows: Vec<FlowStatItem>) -> serde_json::Value {
     })
 }
 
-/// Clash 兼容 `/connections` 条目（RIL-056）：聚合语义显式化——缺失
-/// 事实序列化为 null/空（面板可辨「无记录」与「零值」的区别）。
+/// Clash-compatible `/connections` entry (RIL-056): aggregation semantics are explicit — missing facts
+/// serialize as null/empty (the dashboard can distinguish "no record" from "zero value").
 #[derive(Debug, Clone, Serialize)]
 struct ClashConnectionDto {
-    /// 聚合键（`<ingress>-<egress>`）——不是逐连接 flow ID
+    /// Aggregate key (`<ingress>-<egress>`) — not a per-connection flow ID
     id: String,
     metadata: ClashConnMeta,
-    /// 聚合统计不携带规则事实——null = 无记录，不伪造
+    /// Aggregate stats carry no rule fact — null = no record, not fabricated
     rule: Option<String>,
-    /// 聚合统计不携带规则载荷——null = 无记录，不伪造
+    /// Aggregate stats carry no rule payload — null = no record, not fabricated
     rule_payload: Option<String>,
-    /// 聚合统计不携带链路事实——空 = 无记录，不伪造
+    /// Aggregate stats carry no chains fact — empty = no record, not fabricated
     chains: Vec<String>,
-    /// 聚合统计不携带开始时刻——null = 无记录，不伪造
+    /// Aggregate stats carry no start time — null = no record, not fabricated
     start: Option<u64>,
-    /// 观测窗口内上行/下行字节（真实计数）
+    /// Up/down bytes within the observation window (real counts)
     upload: u64,
     download: u64,
     upload_total: u64,
@@ -3062,7 +3109,7 @@ struct ClashConnectionDto {
 
 #[derive(Debug, Clone, Serialize)]
 struct ClashConnMeta {
-    /// 聚合统计不携带域名事实——null = 无记录，不伪造
+    /// Aggregate stats carry no domain fact — null = no record, not fabricated
     host: Option<String>,
 }
 
@@ -3082,8 +3129,8 @@ struct RuntimeStatsDto {
     last_updated_ago_seconds: f64,
 }
 
-/// O-slo1 观测面 `/routing/stats` 响应体（rillane-routing `GroupQuality`/
-/// `MemberQuality` 逐字段镜像）
+/// O-slo1 observability surface `/routing/stats` response body (per-field mirror of
+/// rillane-routing `GroupQuality`/`MemberQuality`)
 #[derive(Debug, Clone, Serialize)]
 struct RoutingStatsDto {
     groups: Vec<RoutingGroupQualityDto>,
@@ -3303,7 +3350,7 @@ impl From<rillane_core::ChainContext> for ChainContextDto {
     }
 }
 
-// Err = 错误响应体（handler ? 早退惯例），不装箱
+// Err = error response body (early-return convention via handler ?), not boxed
 #[allow(clippy::result_large_err)]
 async fn read_json<T: for<'de> Deserialize<'de>>(
     req: Request<impl RequestBody>,
@@ -3318,12 +3365,12 @@ async fn read_json<T: for<'de> Deserialize<'de>>(
         .map_err(|e| text(StatusCode::BAD_REQUEST, &format!("invalid json: {e}")))
 }
 
-/// Trace 查询面参数非法（400 + 稳定码）
+/// Trace query surface invalid parameter (400 + stable code)
 fn trace_bad_param(context: &str) -> Response<RespBody> {
     trace_error(StatusCode::BAD_REQUEST, "query.param.invalid", context)
 }
 
-/// Trace 查询面稳定码错误（schema_version 冻结在错误信封内）
+/// Trace query surface stable-code error (schema_version frozen inside the error envelope)
 fn trace_error(status: StatusCode, code: &'static str, context: &str) -> Response<RespBody> {
     let out = serde_json::json!({
         "schema_version": 1u32,
@@ -3336,13 +3383,14 @@ fn trace_error(status: StatusCode, code: &'static str, context: &str) -> Respons
 }
 
 // ---------------------------------------------------------------------------
-// 主动探测端点辅助（RIL-061）：与 trace 面同构的稳定码信封 + 快照冻结
-// JSON 形。测量字段全部来自执行器回报——丢包率由 sent/replies 计数可算
-// 而非独立发明，失败与丢包与 RTT 三路标记互不混写，无任何路径/跳点字段
-// （不推断机场内部路径，debug-and-mcp.md §3）。
+// Active probe endpoint helpers (RIL-061): stable-code envelope isomorphic with the trace
+// surface + frozen snapshot JSON shape. All measurement fields come from the executor's report —
+// packet loss is computed from the sent/replies counts rather than invented separately; failure,
+// loss and RTT are three independent flags that are never conflated; no path/hop fields at all
+// (no inference about internal paths, debug-and-mcp.md §3).
 // ---------------------------------------------------------------------------
 
-/// probe 端点稳定码错误（信封形状同 trace_error）
+/// probe endpoint stable-code error (envelope shape same as trace_error)
 fn probe_error(status: StatusCode, code: &'static str, context: &str) -> Response<RespBody> {
     let out = serde_json::json!({
         "schema_version": 1u32,
@@ -3354,12 +3402,12 @@ fn probe_error(status: StatusCode, code: &'static str, context: &str) -> Respons
     json(status, &out)
 }
 
-/// probe 端点参数非法（400 + 稳定码）
+/// probe endpoint invalid parameter (400 + stable code)
 fn probe_bad_param(context: &str) -> Response<RespBody> {
     probe_error(StatusCode::BAD_REQUEST, "probe.param.invalid", context)
 }
 
-/// query 里的作业 ID（`?id=N`，非负整数；缺失/非数字 = None）
+/// job ID from the query (`?id=N`, non-negative integer; missing/non-numeric = None)
 fn probe_id_from_query(query: &str) -> Option<u64> {
     query.split('&').find_map(|kv| {
         let mut parts = kv.splitn(2, '=');
@@ -3371,10 +3419,12 @@ fn probe_id_from_query(query: &str) -> Option<u64> {
     })
 }
 
-/// explain 入体不可信回显字段消毒（RIL-065）：host/generation/ingress/
-/// 进程证据/注解逐字段过不可信文本闸——推演输出由消毒后输入构造，
-/// 解释面不含零宽/控制字符注入面。域名与 IP 字面量原样通过（仅不可见
-/// 字符移除与有界截断——正常目标语义不受影响）。
+/// Sanitization of untrusted echo fields in the explain request body (RIL-065):
+/// host/generation/ingress/process evidence/annotations pass through the untrusted-text gate
+/// field by field — the explanation output is constructed from sanitized input, so there is no
+/// zero-width/control-character injection surface. Domain names and IP literals pass through
+/// unchanged (only invisible characters are removed and bounded truncation applied — normal
+/// target semantics are unaffected).
 fn sanitize_explain_input(
     mut input: rillane_routing::ExplainInput,
 ) -> rillane_routing::ExplainInput {
@@ -3404,7 +3454,8 @@ fn sanitize_explain_input(
     input
 }
 
-/// 作业快照 → 冻结 JSON 形（schema_version=1：失败/测量分列，快照原样）
+/// Job snapshot → frozen JSON shape (schema_version=1: failure/measurement in separate fields,
+/// snapshot verbatim)
 fn probe_job_json(s: &JobSnapshot) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
@@ -3420,8 +3471,9 @@ fn probe_job_json(s: &JobSnapshot) -> serde_json::Value {
     })
 }
 
-/// 测量 → 冻结 JSON 形：`measurement` 字段显式标记测量类型；UDP 回显的
-/// 丢包率由 sent/replies 可算（sent=0 → null，不造数），RTT 缺席如实 null
+/// Measurement → frozen JSON shape: the `measurement` field explicitly flags the measurement
+/// type; the UDP echo loss ratio is computed from sent/replies (sent=0 → null, no fabricated
+/// numbers), a missing RTT is honestly null
 fn probe_outcome_json(o: &ProbeOutcome) -> serde_json::Value {
     match o {
         ProbeOutcome::Dns { resolved, rtt_ms } => serde_json::json!({
@@ -3461,8 +3513,8 @@ fn probe_outcome_json(o: &ProbeOutcome) -> serde_json::Value {
     }
 }
 
-/// 提交体（显式类型标签——与配置登记表同构的闭合枚举，无自由文本；
-/// addr 为 `ip:port` 文本，转换时解析校验）
+/// Submission body (explicit type tag — closed enum isomorphic with the config registry, no free
+/// text; addr is `ip:port` text, parsed and validated during conversion)
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ProbeSubmitBody {
@@ -3483,7 +3535,7 @@ fn default_probe_payload_len() -> usize {
     64
 }
 
-/// 提交体 → 内核目标（addr 解析失败 = 参数非法，400 不入队）
+/// Submission body → kernel target (addr parse failure = invalid parameter, 400, not enqueued)
 fn probe_target_from_body(body: ProbeSubmitBody) -> Result<rillane_core::ProbeTarget, String> {
     match body {
         ProbeSubmitBody::Dns { host } => Ok(rillane_core::ProbeTarget::Dns { host }),
@@ -3513,10 +3565,10 @@ fn json<T: Serialize>(status: StatusCode, value: &T) -> Response<RespBody> {
     }
 }
 
-/// MCP 信封（schema_version=1 冻结——rillane-app reply 面/工具
-/// outputSchema 契约）：flatten 保持业务字段顶层不变——既有消费者
-///（CLI/脚本）不受影响，MCP structuredContent 满足 outputSchema。
-/// 配置事务 8 端点统一走此信封（RIL-080）。
+/// MCP envelope (schema_version=1 frozen — rillane-app reply surface/tool outputSchema
+/// contract): flatten keeps business fields at the top level — existing consumers
+/// (CLI/scripts) are unaffected, and MCP structuredContent satisfies outputSchema.
+/// All 8 config-transaction endpoints use this envelope (RIL-080).
 #[derive(serde::Serialize)]
 struct SchemaEnvelope<'a, T> {
     schema_version: u32,
@@ -3542,7 +3594,7 @@ fn text(status: StatusCode, msg: &str) -> Response<RespBody> {
         .unwrap_or_else(|_| Response::new(RespBody::new(Bytes::from("internal error"))))
 }
 
-/// SVG 响应（RIL-062 路径图导出）——正文由渲染端生成端一次性转义
+/// SVG response (RIL-062 path graph export) — the body is escaped once at the rendering side
 fn svg(status: StatusCode, body: &str) -> Response<RespBody> {
     Response::builder()
         .status(status)
@@ -3565,7 +3617,8 @@ fn push_gauge(out: &mut String, name: &str, help: &str, value: f64) {
     out.push_str(&format!("{value}\n"));
 }
 
-/// 无标签 counter 序列（P0-5 §2.1 两族之外的既有 chain 段渲染式收拢为助手）
+/// Unlabeled counter series (helper consolidating the rendering of existing chain segments
+/// outside the two P0-5 §2.1 families)
 fn push_counter(out: &mut String, name: &str, help: &str, value: f64) {
     push_metric_header(out, name, help, "counter");
     out.push_str(name);
@@ -3836,8 +3889,9 @@ mod tests {
     use tokio::net::UdpSocket;
     use tokio::time::{timeout, Duration};
 
-    /// env 设置守卫：测试结束恢复原值（并行测试不互相污染）。
-    /// P2-7 M0 §4.3 用例专用（mTLS 装配仅能从 env 读取）。
+    /// Env-setting guard: restores original values at test end (parallel tests do not
+    /// contaminate each other). Specific to the P2-7 M0 §4.3 cases (mTLS assembly reads only
+    /// from env).
     struct EnvGuard(Vec<(&'static str, Option<String>)>);
 
     impl EnvGuard {
@@ -3862,8 +3916,9 @@ mod tests {
         }
     }
 
-    /// 测试用自签证书（P2-7 M0 §4.3：平面构造只 load PEM 不握手，自签即可）。
-    /// is_ca → BasicConstraints CA（rustls WebPkiClientVerifier root 解析要求）。
+    /// Self-signed test certificates (P2-7 M0 §4.3: plane construction only loads PEM, no
+    /// handshake, so self-signed is fine). is_ca → BasicConstraints CA (required by rustls
+    /// WebPkiClientVerifier root parsing).
     fn gen_test_cert(cn: &str, is_ca: bool) -> (String, String) {
         use rcgen::{
             BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
@@ -3888,10 +3943,11 @@ mod tests {
     }
 
     async fn build_runtime(mesh: bool, chain: bool) -> Arc<Runtime> {
-        // mesh+chain 构建全部与 mtls env 快照测窗口串行（MESH_MTLS_ENV_TEST_LOCK
-        // 注记）：build() 的 enable_mesh 分支在 RILLANE_MESH_MTLS=1 时无条件注入
-        // from_env_strict()（runtime_builder.rs），任何并发 build 都可能吸入他测
-        // env——锁住整个构建序列使窗口与调用者完全不相交（零差异路径不再赌时序）
+        // All mesh+chain builds are serialized with the mTLS env snapshot test window
+        // (MESH_MTLS_ENV_TEST_LOCK note): build()'s enable_mesh branch unconditionally injects
+        // from_env_strict() when RILLANE_MESH_MTLS=1 (runtime_builder.rs), so any concurrent build
+        // could absorb another test's env — locking the whole build sequence makes the window
+        // disjoint from callers (the zero-difference path no longer bets on timing)
         let _env_serial = MESH_MTLS_ENV_TEST_LOCK.lock().await;
         let cfg_path =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/rillane.yaml");
@@ -3902,9 +3958,10 @@ mod tests {
             mesh_config: if mesh {
                 Some(MeshConfig {
                     allow_plaintext_data_plane: true,
-                    // default() 的 data_plane_tls=from_env() 在并发测试窗口内
-                    // 会吸入他测的 RILLANE_MESH_MTLS_*（mtls 快照测的临时文件），
-                    // start() 读文件迟到 ENOENT——显式钉死 None 去随机性
+                    // default()'s data_plane_tls=from_env() would absorb another test's
+                    // RILLANE_MESH_MTLS_* (the mTLS snapshot test's temp files) inside a concurrent
+                    // test window; start()'s late file read ENOENTs — pin None explicitly to
+                    // remove the randomness
                     data_plane_tls: None,
                     ..MeshConfig::default()
                 })
@@ -3921,7 +3978,8 @@ mod tests {
         )
     }
 
-    /// P2-7 M0 §4.3：未装配 mesh → /mtls/revoked 503（/nodes 先例分层口径）。
+    /// P2-7 M0 §4.3: mesh not assembled → /mtls/revoked 503 (same layered policy as the
+    /// /nodes precedent).
     #[tokio::test]
     async fn mtls_revoked_503_without_mesh() {
         let runtime = build_runtime(false, false).await;
@@ -3946,15 +4004,16 @@ mod tests {
         assert!(body.contains("mesh mTLS not enabled"));
     }
 
-    /// P2-7 R3 测试收编：RILLANE_MESH_MTLS_* 是**进程级全局**——本测的 env 窗口
-    /// 会泄漏进同进程并发跑 `start()` 的 udp_stats_endpoint_shape（build() 的
-    /// data_plane_tls 注入读 env：窗口内路径存在但 cert 文件未写完 → start()
-    /// load_cert_chain ENOENT 晚炸）。两测持同一把锁串行化，确定性消歧。
+    /// P2-7 R3 test consolidation: RILLANE_MESH_MTLS_* is a **process-level global** — this test's
+    /// env window leaks into udp_stats_endpoint_shape (also running `start()` concurrently in the
+    /// same process: build()'s data_plane_tls injection reads env: the path exists inside the
+    /// window but the cert file is not finished writing → start()'s load_cert_chain ENOENTs late).
+    /// Both tests hold the same lock and serialize; the ambiguity is removed deterministically.
     static MESH_MTLS_ENV_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-    /// P2-7 M0 §4.3：env 装配 mTLS（RILLANE_MESH_MTLS=1 + 撤销 env/文件）→ 200 形状——
-    /// static_count/文件态（path/loaded/mtime_secs/count/entries/error:null）。
+    /// P2-7 M0 §4.3: env-assembled mTLS (RILLANE_MESH_MTLS=1 + revocation env/files) → 200
+    /// shape — static_count/file state (path/loaded/mtime_secs/count/entries/error:null).
     #[tokio::test]
     async fn mtls_revoked_shape_with_mesh_tls() {
         let _env_serial = MESH_MTLS_ENV_TEST_LOCK.lock().await;
@@ -3987,8 +4046,9 @@ mod tests {
             Some(revoked_path.to_str().unwrap()),
         );
 
-        // mTLS 装配 = start() 建 mesh plane（relay 角色 + UDP 面）后才回填；
-        // 参照 rillane-runtime §10-S3 装配（role=relay + listen 127.0.0.1:0 + 显式明文）
+        // mTLS assembly = only populated after start() builds the mesh plane (relay role + UDP
+        // surface); follow the rillane-runtime §10-S3 assembly (role=relay + listen 127.0.0.1:0 +
+        // explicit plaintext)
         let mut cfg = RillaneConfig::load_from_path(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/rillane.yaml"),
         )
@@ -4013,17 +4073,20 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let tasks = runtime.start().await.expect("start 应成功");
+        let tasks = runtime.start().await.expect("start should succeed");
         let cp = ControlPlane::new(runtime, None, true);
 
         let body = get_body(&cp, "/mtls/revoked").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["static_count"], 2, "静态 env 条目两条 node-a/node-b");
-        let f = v["file"].as_object().expect("文件载体已配置");
+        assert_eq!(v["static_count"], 2, "two static env entries node-a/node-b");
+        let f = v["file"].as_object().expect("file carrier configured");
         assert_eq!(f["loaded"], true);
-        assert!(f["error"].is_null(), "成功载入 error 应为 null");
-        assert!(f["mtime_secs"].as_u64().unwrap() > 0, "mtime 非零");
-        assert_eq!(f["count"], 2, "文件条目 node-b/node-c");
+        assert!(
+            f["error"].is_null(),
+            "error should be null on successful load"
+        );
+        assert!(f["mtime_secs"].as_u64().unwrap() > 0, "mtime non-zero");
+        assert_eq!(f["count"], 2, "file entries node-b/node-c");
         assert!(f["path"].as_str().unwrap().ends_with("revoked.list"));
         let entries: Vec<&str> = f["entries"]
             .as_array()
@@ -4031,7 +4094,7 @@ mod tests {
             .iter()
             .map(|e| e.as_str().unwrap())
             .collect();
-        assert_eq!(entries, vec!["node-b", "node-c"], "排序 + 去重");
+        assert_eq!(entries, vec!["node-b", "node-c"], "sorted + deduplicated");
 
         for t in tasks {
             t.abort();
@@ -4053,9 +4116,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    /// hyper 1.x serve() 冒烟（迁移新增面：显式 accept 循环 + GracefulShutdown
-    /// 排空路径——旧 hyper::Server 无直测，迁移轮补上真 socket 往返）：
-    /// /health 200 返回 + oneshot 触发后 serve 任务在时限内排空退出。
+    /// hyper 1.x serve() smoke test (new migration surface: explicit accept loop +
+    /// GracefulShutdown drain path — the old hyper::Server had no direct test; this round adds a
+    /// real socket round trip): /health returns 200, and after the oneshot trigger the serve task
+    /// drains and exits within the time limit.
     #[tokio::test]
     async fn serve_serves_health_and_shuts_down_gracefully() {
         let runtime = build_runtime(false, false).await;
@@ -4064,7 +4128,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(cp.serve(bind, rx));
 
-        // bind 在 serve() 内——轮询等监听就绪
+        // bind happens inside serve() — poll until the listener is ready
         let mut ready = false;
         for _ in 0..100 {
             if tokio::net::TcpStream::connect(bind).await.is_ok() {
@@ -4073,7 +4137,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(ready, "serve 应在端口就绪");
+        assert!(ready, "serve should be ready on the port");
 
         let mut s = tokio::net::TcpStream::connect(bind).await.unwrap();
         s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -4082,14 +4146,17 @@ mod tests {
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.unwrap();
         let head = String::from_utf8_lossy(&buf);
-        assert!(head.starts_with("HTTP/1.1 200 OK"), "health 应 200: {head}");
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "health should be 200: {head}"
+        );
 
         let _ = tx.send(());
         timeout(Duration::from_secs(5), task)
             .await
-            .expect("serve 应排空后退出")
+            .expect("serve should exit after draining")
             .expect("join")
-            .expect("serve 无错误");
+            .expect("serve has no errors");
     }
 
     #[tokio::test]
@@ -4123,7 +4190,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
-    /// O-slo1 观测面：`/routing/stats` 返回配置组的实时质量报告
+    /// O-slo1 observability surface: `/routing/stats` returns a live quality report for the
+    /// configured groups
     #[tokio::test]
     async fn routing_stats_reports_configured_groups() {
         let runtime = build_runtime(true, true).await;
@@ -4138,18 +4206,20 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let groups = v["groups"].as_array().expect("groups 应为数组");
+        let groups = v["groups"].as_array().expect("groups should be an array");
         let auto = groups
             .iter()
             .find(|g| g["name"] == "auto")
-            .expect("模板组 auto 应在报告中");
+            .expect("template group auto should be in the report");
         assert_eq!(auto["strategy"], "latency");
-        let members = auto["members"].as_array().expect("members 应为数组");
+        let members = auto["members"]
+            .as_array()
+            .expect("members should be an array");
         assert!(
             members
                 .iter()
                 .any(|m| m["name"] == "direct-main" && m["source"] == "unknown"),
-            "无质量数据成员应标 unknown: {auto}"
+            "members without quality data should be marked unknown: {auto}"
         );
     }
 
@@ -4245,11 +4315,12 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// P2-1 §7-4：控制面三族按维查询 + /mesh/switches 端点。
-    /// 驱动：注册双节点 + link-state（latency 20 入 RTT 环，D-1 上报流采样
-    /// 源）→ 建链（单边拓扑无备用路径）→ handle_chain_failure 触发
-    /// FallbackExhausted → record_link_connection/error 直写观测形丢包
-    /// （数据面流驱动在单测里过重，计数器与渲染面同源）。
+    /// P2-1 §7-4: control-plane three-family per-dimension queries + the /mesh/switches endpoint.
+    /// Driver: register two nodes + link-state (latency 20 into the RTT ring, D-1 reports the flow
+    /// sampling source) → create a chain (single-edge topology with no backup path) →
+    /// handle_chain_failure triggers FallbackExhausted → record_link_connection/error writes
+    /// observable-form packet loss directly (driving data-plane flows in a unit test is too heavy;
+    /// the counters and rendering surface share the same source).
     #[tokio::test]
     async fn mesh_switches_endpoint_and_metric_families() {
         let runtime = build_runtime(true, true).await;
@@ -4299,7 +4370,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // 无备用路径 → 首次故障即 FallbackExhausted（事件 + 计数器）
+        // No backup path → the first failure is immediately FallbackExhausted (event + counter)
         runtime
             .get_chain_manager()
             .unwrap()
@@ -4311,12 +4382,12 @@ mod tests {
             .await
             .unwrap();
 
-        // 观测形丢包：1 连接 1 错误 → ratio 1
+        // Observable-form loss: 1 connection 1 error → ratio 1
         let registry = runtime.get_mesh_registry().unwrap();
         registry.record_link_connection(&"client1".to_string(), &"exit1".to_string());
         registry.record_link_error(&"client1".to_string(), &"exit1".to_string());
 
-        // /mesh/switches：事件形断言（chain_id/reason/detail 透传）
+        // /mesh/switches: event shape assertions (chain_id/reason/detail passed through)
         let get = Request::builder()
             .method(Method::GET)
             .uri("/mesh/switches")
@@ -4327,7 +4398,11 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let events = v.get("events").and_then(|x| x.as_array()).unwrap();
-        assert_eq!(events.len(), 1, "单事件（健康巡检 30s 间隔未触发）");
+        assert_eq!(
+            events.len(),
+            1,
+            "single event (30s health-check interval not triggered)"
+        );
         assert_eq!(
             events[0].get("chain_id").and_then(|x| x.as_str()),
             Some(chain_id.as_str())
@@ -4343,10 +4418,10 @@ mod tests {
         assert_eq!(
             events[0].get("to_path"),
             Some(&serde_json::Value::Null),
-            "耗尽事件 to=None"
+            "exhaustion event has to=None"
         );
 
-        // /metrics 三族按维查询（from/to/quantile/reason 标签断言）
+        // /metrics three-family per-dimension queries (from/to/quantile/reason label assertions)
         let get = Request::builder()
             .method(Method::GET)
             .uri("/metrics")
@@ -4357,16 +4432,17 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let s = String::from_utf8(body.to_vec()).unwrap();
 
-        // RTT 分位：单样本 20ms → p50 = p95 = 20
+        // RTT quantile: single sample 20ms → p50 = p95 = 20
         assert!(s.contains(
             "rillane_mesh_link_rtt_ms{from=\"client1\",to=\"exit1\",quantile=\"p50\"} 20"
         ));
         assert!(s.contains(
             "rillane_mesh_link_rtt_ms{from=\"client1\",to=\"exit1\",quantile=\"p95\"} 20"
         ));
-        // 观测形丢包 = 1/1
+        // Observable-form loss = 1/1
         assert!(s.contains("rillane_mesh_link_loss_ratio{from=\"client1\",to=\"exit1\"} 1"));
-        // 切换计数族恒渲染：四因全在（零值也在），耗尽 = 1
+        // Switch counter family always rendered: all four reasons present (even zero-valued),
+        // exhaustion = 1
         for reason in [
             "failure_reported",
             "fallback_exhausted",
@@ -4375,15 +4451,15 @@ mod tests {
         ] {
             assert!(
                 s.contains(&format!("rillane_mesh_switch_total{{reason=\"{reason}\"}}")),
-                "恒渲染缺 {reason}"
+                "always-rendered family missing {reason}"
             );
         }
         assert!(s.contains("rillane_mesh_switch_total{reason=\"fallback_exhausted\"} 1"));
         assert!(s.contains("rillane_mesh_switch_total{reason=\"failure_reported\"} 0"));
     }
 
-    /// P2-1 §7-4/D-5：mesh 未启用 → 三族与端点均不渲染（链路观测随能力
-    /// 存在性开落，无链路无序列名可立）
+    /// P2-1 §7-4/D-5: mesh not enabled → neither the three families nor the endpoint render
+    /// (link observability follows capability presence; no links, no series names to establish)
     #[tokio::test]
     async fn mesh_observability_absent_when_disabled() {
         let runtime = build_runtime(false, false).await;
@@ -4453,14 +4529,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// 事件广播在订阅前丢弃的回归：ControlPlane::new 必须立即订阅事件，
-    /// 否则 runtime.start() 前发生的事件在 serve() 才订阅时已丢失。
+    /// Regression for event broadcasts dropped before subscription: ControlPlane::new must
+    /// subscribe to events immediately, otherwise events occurring before runtime.start() are
+    /// already lost when serve() subscribes.
     #[tokio::test]
     async fn events_before_serve_are_captured() {
         let runtime = build_runtime(false, false).await;
         let cp = ControlPlane::new(runtime.clone(), None, true);
 
-        // 模拟生产时序：new() 构造后、serve() 订阅前，runtime 已可产生事件。
+        // Simulate the production timing: after new() constructs, before serve() subscribes, the
+        // runtime may already have produced events.
         let config = runtime.get_config();
         runtime.update_config(config).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -4483,19 +4561,21 @@ mod tests {
         .unwrap();
         assert!(
             body.contains("ConfigUpdated"),
-            "事件应在 serve 前被订阅并记录，body: {body}"
+            "event should have been subscribed and recorded before serve, body: {body}"
         );
     }
 
-    // ---------- P0-5 §10-S4 控制面渲染 ----------
+    // ---------- P0-5 §10-S4 control plane rendering ----------
 
-    /// 找一个空闲端口（先绑后弃有竞态窗口，测试环境足够——与 runtime_builder 测试同法）
+    /// Find a free port (bind-then-drop has a race window, good enough for the test
+    /// environment — same method as the runtime_builder tests)
     fn free_bind() -> String {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("127.0.0.1:{}", l.local_addr().unwrap().port())
     }
 
-    /// socks5 入口 + direct 出口 + udp.enabled 的最小配置（真 socket 往返用）
+    /// Minimal config with a socks5 ingress + direct egress + udp.enabled (for real socket round
+    /// trips)
     fn s4_udp_config() -> RillaneConfig {
         RillaneConfig {
             version: rillane_config::ConfigVersion::default(),
@@ -4543,8 +4623,8 @@ mod tests {
         }
     }
 
-    /// P1-5 §6 测试配置：socks5 入口 + trojan(TLS) 出口 + egress_pool 启用块
-    ///（全缺省子字段——验证缺省面 enabled=true/tls_resumption=true）
+    /// P1-5 §6 test config: socks5 ingress + trojan(TLS) egress + enabled egress_pool block
+    /// (all subfields defaulted — verifies the default surface enabled=true/tls_resumption=true)
     fn pool_enabled_config() -> RillaneConfig {
         RillaneConfig {
             version: rillane_config::ConfigVersion::default(),
@@ -4616,7 +4696,7 @@ mod tests {
         }
     }
 
-    /// 从 /metrics 文本取指定序列（含标签）的值
+    /// Extract the value of a given series (with labels) from the /metrics text
     fn metric_value(body: &str, series: &str) -> Option<f64> {
         for line in body.lines() {
             if let Some(rest) = line.strip_prefix(series) {
@@ -4642,17 +4722,18 @@ mod tests {
         String::from_utf8(body.to_vec()).unwrap()
     }
 
-    /// RIL-083 控制面 DTO 契约（contracts/schema_v1/control_face_v1.json）：
-    /// /runtime/stats、/dns/stats、/dns/resolvers 的键集 **恰等** 钉死——
-    /// 跨语言消费者（FFI 移动端 / MCP 工具 / 脚本）按字段名消费，加键减键
-    /// 都要求显式过门（README 的 schema_v2 目录事务）。shared_stats_subset
-    /// 是与 FFI stats_json 的公共必需子集——任一面收窄子集即失败（两面非
-    /// 全等，差异键如实记录于 README）。
+    /// RIL-083 control-plane DTO contract (contracts/schema_v1/control_face_v1.json):
+    /// the key sets of /runtime/stats, /dns/stats, /dns/resolvers are pinned **exactly** —
+    /// cross-language consumers (FFI mobile / MCP tools / scripts) consume by field name, and
+    /// adding or removing a key requires an explicit gate (the README's schema_v2 catalog
+    /// transaction). shared_stats_subset is the common required subset with FFI stats_json —
+    /// either surface narrowing the subset fails (the two are not fully equal; differing keys are
+    /// honestly documented in the README).
     fn assert_exact_keys(v: &serde_json::Value, face: &serde_json::Value, face_id: &str) {
-        let declared = face["keys"].as_object().expect("keys 对象");
+        let declared = face["keys"].as_object().expect("keys object");
         let obj = v
             .as_object()
-            .unwrap_or_else(|| panic!("面 {face_id}：实际投影不是对象"));
+            .unwrap_or_else(|| panic!("surface {face_id}: actual projection is not an object"));
         let declared_keys: std::collections::BTreeSet<&str> =
             declared.keys().map(String::as_str).collect();
         let actual_keys: std::collections::BTreeSet<&str> =
@@ -4661,11 +4742,11 @@ mod tests {
         let extra: Vec<&str> = actual_keys.difference(&declared_keys).copied().collect();
         assert!(
             missing.is_empty(),
-            "控制面漂移 @ {face_id}：缺键 {missing:?}（减键=破坏兼容，须过 schema_v2 事务）"
+            "control plane drift @ {face_id}: missing keys {missing:?} (removing keys breaks compatibility, requires a schema_v2 transaction)"
         );
         assert!(
             extra.is_empty(),
-            "控制面漂移 @ {face_id}：多键 {extra:?}（加键=冻结形变更，须更新 face 并具名理由）"
+            "control plane drift @ {face_id}: extra keys {extra:?} (adding keys changes the frozen shape, requires updating the face with a named rationale)"
         );
     }
 
@@ -4675,9 +4756,9 @@ mod tests {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../contracts/schema_v1/control_face_v1.json"),
         )
-        .expect("读取 control_face_v1.json");
+        .expect("read control_face_v1.json");
         let face: serde_json::Value =
-            serde_json::from_str(&face_raw).expect("control_face_v1.json 解析");
+            serde_json::from_str(&face_raw).expect("parse control_face_v1.json");
         let cp = build_runtime(false, false).await;
         let cp = ControlPlane::new(cp, None, true);
 
@@ -4698,8 +4779,8 @@ mod tests {
         );
     }
 
-    /// G2-14 Clash API 只读兼容子集：`/proxies` 返回出口映射、
-    /// `/connections` 返回连接表、`/traffic` 返回全局 up/down。
+    /// G2-14 Clash API read-only compatibility subset: `/proxies` returns the egress map,
+    /// `/connections` returns the connection table, `/traffic` returns global up/down.
     #[tokio::test]
     async fn clash_api_readonly_endpoints_shape() {
         let runtime = build_runtime(false, false).await;
@@ -4707,20 +4788,23 @@ mod tests {
 
         let proxies = get_body(&cp, "/proxies").await;
         let v: serde_json::Value = serde_json::from_str(&proxies).unwrap();
-        assert!(v.is_object(), "proxies 应为对象");
+        assert!(v.is_object(), "proxies should be an object");
 
         let connections = get_body(&cp, "/connections").await;
         let c: serde_json::Value = serde_json::from_str(&connections).unwrap();
-        assert!(c["connections"].is_array(), "connections 应为数组");
-        assert!(c["downloadTotal"].is_u64(), "downloadTotal 应为 u64");
+        assert!(
+            c["connections"].is_array(),
+            "connections should be an array"
+        );
+        assert!(c["downloadTotal"].is_u64(), "downloadTotal should be u64");
 
         let traffic = get_body(&cp, "/traffic").await;
         let t: serde_json::Value = serde_json::from_str(&traffic).unwrap();
-        assert!(t["up"].is_u64(), "up 应为 u64");
-        assert!(t["down"].is_u64(), "down 应为 u64");
+        assert!(t["up"].is_u64(), "up should be u64");
+        assert!(t["down"].is_u64(), "down should be u64");
     }
 
-    /// 环回 UDP 回声（P0-2 集成先例同构）
+    /// Loopback UDP echo (isomorphic with the P0-2 integration precedent)
     async fn spawn_echo_server() -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
@@ -4733,7 +4817,8 @@ mod tests {
         addr
     }
 
-    /// ASSOCIATE 握手（带监听就绪重试）；控制连接随返回值存续（EOF 即吊销会话）
+    /// ASSOCIATE handshake (with listen-ready retries); the control connection lives as long as the
+    /// return value (EOF revokes the session)
     async fn associate_relay_port(bind: &str) -> (tokio::net::TcpStream, u16) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut s = None;
@@ -4743,27 +4828,27 @@ mod tests {
                 Err(_) if std::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
-                Err(e) => panic!("connect {bind} 失败: {e}"),
+                Err(e) => panic!("connect {bind} failed: {e}"),
             }
         }
         let mut s = s.unwrap();
         s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut method = [0u8; 2];
         s.read_exact(&mut method).await.unwrap();
-        // 请求帧：VER CMD(0x03) RSV ATYP=0x01 DST=0.0.0.0:0（全零 IPv4）
+        // Request frame: VER CMD(0x03) RSV ATYP=0x01 DST=0.0.0.0:0 (all-zero IPv4)
         s.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await
             .unwrap();
         let mut reply = [0u8; 10];
         s.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply[1], 0x00, "ASSOCIATE 应成功");
+        assert_eq!(reply[1], 0x00, "ASSOCIATE should succeed");
         let port = u16::from_be_bytes([reply[8], reply[9]]);
-        assert_ne!(port, 0, "BND.PORT 必须真实");
+        assert_ne!(port, 0, "BND.PORT must be real");
         (s, port)
     }
 
-    /// 测试 1：udp 关闭的默认 runtime——§2.2/§2.3/§2.4 序列名逐条命中且值为 0
-    ///（验收 #2 恒渲染：端点不因开关消失）
+    /// Test 1: default runtime with udp disabled — §2.2/§2.3/§2.4 series names each hit with
+    /// value 0 (acceptance #2 always-rendered: the endpoint does not vanish with the switch)
     #[tokio::test]
     async fn metrics_contains_full_udp_family() {
         let runtime = build_runtime(false, false).await;
@@ -4771,7 +4856,7 @@ mod tests {
         let s = get_body(&cp, "/metrics").await;
 
         let zero_series = [
-            // §2.2 会话表
+            // §2.2 session table
             "rillane_udp_sessions_active",
             "rillane_udp_sessions_total",
             "rillane_udp_mappings_active",
@@ -4797,7 +4882,7 @@ mod tests {
             "rillane_udp_frag_dropped_total",
             "rillane_udp_source_dropped_total",
             "rillane_udp_malformed_dropped_total",
-            // §2.4 mesh 面 + client 侧
+            // §2.4 mesh surface + client side
             "rillane_udp_mesh_flows_active",
             "rillane_udp_mesh_forwarded_total{direction=\"up\"}",
             "rillane_udp_mesh_forwarded_total{direction=\"down\"}",
@@ -4812,13 +4897,14 @@ mod tests {
             assert_eq!(
                 metric_value(&s, series),
                 Some(0.0),
-                "系列 {series} 应恒渲染且值为 0"
+                "series {series} should always render with value 0"
             );
         }
     }
 
-    /// tun-dataplane.md §2.8：rillane_tun_* 序列族恒渲染（未装配 TUN 时全零
-    /// ——get_tun_ingress()=None 走 default 快照），方向 up/down 双值齐全
+    /// tun-dataplane.md §2.8: rillane_tun_* series always rendered (all-zero when TUN is not
+    /// assembled — get_tun_ingress()=None takes the default snapshot), both up/down direction
+    /// values present
     #[tokio::test]
     async fn metrics_contains_full_tun_family() {
         let runtime = build_runtime(false, false).await;
@@ -4840,14 +4926,14 @@ mod tests {
             assert_eq!(
                 metric_value(&s, series),
                 Some(0.0),
-                "系列 {series} 应恒渲染且值为 0"
+                "series {series} should always render with value 0"
             );
         }
     }
 
-    /// P1-4 §5/§7.2：obfs 序列族恒渲染（关闭态全零 = §2.5 零开销旁路的
-    /// 可观测证据）；invocations 的 {name} 标签集 = 配置挂载集，测试进程
-    /// 空链 → 无条目。
+    /// P1-4 §5/§7.2: obfs series always rendered (all-zero when disabled = observable evidence of
+    /// the §2.5 zero-overhead bypass); the invocations {name} label set = the configured mount
+    /// set, and this test process has an empty chain → no entries.
     #[tokio::test]
     async fn metrics_contains_full_obfs_family() {
         let runtime = build_runtime(false, false).await;
@@ -4855,12 +4941,12 @@ mod tests {
         let s = get_body(&cp, "/metrics").await;
 
         let zero_series = [
-            // §5 帧计数（按 mode）+ 新增字节
+            // §5 frame counts (by mode) + added bytes
             "rillane_obfs_padding_frames_total{mode=\"fixed\"}",
             "rillane_obfs_padding_frames_total{mode=\"bucket\"}",
             "rillane_obfs_padding_frames_total{mode=\"range\"}",
             "rillane_obfs_padding_bytes_total{direction=\"added\"}",
-            // §5 跳过计数（按 reason；peer_version/disabled MVP 恒 0）
+            // §5 skip counts (by reason; peer_version/disabled are always 0 in the MVP)
             "rillane_obfs_padding_skipped_total{reason=\"no_frame\"}",
             "rillane_obfs_padding_skipped_total{reason=\"overhead_cap\"}",
             "rillane_obfs_padding_skipped_total{reason=\"too_large\"}",
@@ -4871,17 +4957,18 @@ mod tests {
             assert_eq!(
                 metric_value(&s, series),
                 Some(0.0),
-                "系列 {series} 应恒渲染且值为 0"
+                "series {series} should always render with value 0"
             );
         }
         assert!(
             !s.contains("rillane_obfs_middleware_invocations_total"),
-            "空链无挂载 → invocations 无条目（name 标签集 = 配置挂载集）"
+            "empty chain has no mount → invocations has no entries (name label set = configured mount set)"
         );
     }
 
-    /// P1-5 §8.2 对照关闭态（无块）：`/egress/pool/stats` 报 enabled=false
-    /// 空计数，/metrics 无 rillane_pool_* / rillane_tls_* 序列（§6.1 只随池存在渲染）。
+    /// P1-5 §8.2 control disabled state (no block): `/egress/pool/stats` reports enabled=false
+    /// with empty counters; /metrics has no rillane_pool_* / rillane_tls_* series (§6.1 renders
+    /// only when the pool exists).
     #[tokio::test]
     async fn pool_disabled_renders_no_pool_series() {
         let runtime = build_runtime(false, false).await;
@@ -4890,23 +4977,26 @@ mod tests {
         let s = get_body(&cp, "/egress/pool/stats").await;
         assert!(
             s.contains("\"enabled\":false") && s.contains("\"reuse_ratio\":0"),
-            "关闭态 stats 应报 enabled=false 零复用：{s}"
+            "disabled stats should report enabled=false with zero reuse: {s}"
         );
-        assert!(s.contains("\"hit\":0"), "关闭态计数应恒零：{s}");
+        assert!(
+            s.contains("\"hit\":0"),
+            "disabled counters should be always-zero: {s}"
+        );
 
         let m = get_body(&cp, "/metrics").await;
         assert!(
             !m.contains("rillane_pool_"),
-            "无块 → 无 rillane_pool_* 序列（§8.2 对照关闭态）"
+            "no block → no rillane_pool_* series (§8.2 disabled-state control)"
         );
         assert!(
             !m.contains("rillane_tls_handshakes"),
-            "无块 → 无 rillane_tls_* 序列"
+            "no block → no rillane_tls_* series"
         );
     }
 
-    /// P2-8 M1 dns-partition.md §6：network.dns 缺席 → `/dns/stats` 报
-    /// enabled:false 零值形（形态稳定，脚本好消费）。
+    /// P2-8 M1 dns-partition.md §6: network.dns absent → `/dns/stats` reports
+    /// enabled:false zero-valued shape (stable shape, script-friendly).
     #[tokio::test]
     async fn dns_stats_absent_block_renders_disabled_zero_shape() {
         let runtime = build_runtime(false, false).await;
@@ -4915,16 +5005,17 @@ mod tests {
         let s = get_body(&cp, "/dns/stats").await;
         assert!(
             s.contains("\"enabled\":false") && s.contains("\"listen\":null"),
-            "缺席态应报 enabled:false / listen null：{s}"
+            "absent state should report enabled:false / listen null: {s}"
         );
         assert!(
             s.contains("\"total_queries\":0") && s.contains("\"cache_hit_rate\":0"),
-            "零值计数应齐备：{s}"
+            "zero counters should all be present: {s}"
         );
     }
 
-    /// P2-8 M1 §6：块启用 → enabled:true + listen 承接配置 + 七计数键齐备
-    /// （装配期零流量 → 全零；命中率口径由引擎单测钉，此处钉暴露面）。
+    /// P2-8 M1 §6: block enabled → enabled:true + listen carries the config + all seven counter
+    /// keys present (zero traffic at assembly → all zero; the hit-rate policy is pinned by engine
+    /// unit tests; this test pins the exposed surface).
     #[tokio::test]
     async fn dns_stats_present_block_renders_enabled_shape() {
         let mut cfg = {
@@ -4974,7 +5065,7 @@ mod tests {
         let s = get_body(&cp, "/dns/stats").await;
         assert!(
             s.contains("\"enabled\":true") && s.contains("\"listen\":\"127.0.0.1:15353\""),
-            "启用态应报 enabled:true 与配置监听：{s}"
+            "enabled state should report enabled:true with the configured listen: {s}"
         );
         for key in [
             "\"total_queries\":0",
@@ -4985,30 +5076,31 @@ mod tests {
             "\"domestic_queries\":0",
             "\"trusted_queries\":0",
         ] {
-            assert!(s.contains(key), "应含 {key}：{s}");
+            assert!(s.contains(key), "should contain {key}: {s}");
         }
     }
 
-    /// RIL-144：`GET /dns/resolvers` 形态（验收「诊断展示实际解析器/查询
-    /// 出站」）——缺席块 enabled:false 空形态；启用块 enabled:true +
-    /// bootstrap_mode 具名（declared-exclusive / system-fallback 两态）+
-    /// DoH 缺口恒具名 false（不冒充零泄漏）。
+    /// RIL-144: `GET /dns/resolvers` shape (acceptance: "diagnostics show the actual resolver/query
+    /// egress") — absent block: enabled:false empty shape; enabled block: enabled:true +
+    /// bootstrap_mode named (declared-exclusive / system-fallback two states) + DoH gap always
+    /// named false (not passed off as zero leakage).
     #[tokio::test]
     async fn dns_resolvers_render_shape_and_named_gaps() {
-        // 缺席块：空形态稳定响应（/dns/stats 先例同款）
+        // Absent block: stable empty-shape response (same as the /dns/stats precedent)
         let runtime = build_runtime(false, false).await;
         let cp = ControlPlane::new(runtime, None, true);
         let s = get_body(&cp, "/dns/resolvers").await;
         assert!(
             s.contains("\"enabled\":false") && s.contains("\"listen\":null"),
-            "缺席态应报 enabled:false / listen null：{s}"
+            "absent state should report enabled:false / listen null: {s}"
         );
         assert!(
             s.contains("\"bootstrap\":[]") && s.contains("\"doh_egress_marked\":false"),
-            "空组与缺口键应齐备：{s}"
+            "empty groups and gap keys should all be present: {s}"
         );
 
-        // 启用块（带 IP 字面量引导组）：排他模式具名 + 组展示 + 旁路态
+        // Enabled block (with an IP-literal bootstrap group): exclusive mode named + group display +
+        // bypass state
         let mut cfg = {
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../config/rillane.yaml");
@@ -5055,47 +5147,52 @@ mod tests {
         let s = get_body(&cp, "/dns/resolvers").await;
         assert!(
             s.contains("\"enabled\":true") && s.contains("\"listen\":\"127.0.0.1:15353\""),
-            "启用态应报 enabled:true 与配置监听：{s}"
+            "enabled state should report enabled:true with the configured listen: {s}"
         );
         assert!(
             s.contains("\"bootstrap_mode\":\"declared-exclusive\""),
-            "声明引导 = 排他模式具名：{s}"
+            "declared bootstrap = exclusive mode named: {s}"
         );
         assert!(
             s.contains("\"bootstrap\":[\"udp:223.5.5.5:53\"]"),
-            "引导组应按 Display 形式展示：{s}"
+            "bootstrap group should display in Display form: {s}"
         );
         assert!(
             s.contains("\"trusted\":[\"tls://9.9.9.9:853\"]"),
-            "上游组应按 Display 形式展示：{s}"
+            "upstream group should display in Display form: {s}"
         );
         assert!(
             s.contains("\"udp_egress_marked\":false")
                 && s.contains("\"dot_egress_marked\":false")
                 && s.contains("\"doh_egress_marked\":false"),
-            "旁路三键齐备（测试进程无 fwmark，DoH 恒 false）：{s}"
+            "bypass triple keys present (no fwmark in the test process, DoH always false): {s}"
         );
     }
 
-    /// 观测轮（plugin-loader.md §0 计数面）：无 obfs → `/plugins/stats` 报
-    /// 空表形（恒 200，数组空判形态稳定）。
+    /// Observability round (plugin-loader.md §0 counter surface): no obfs → `/plugins/stats`
+    /// reports an empty-table shape (always 200, empty array indicates a stable shape).
     #[tokio::test]
     async fn plugins_stats_absent_renders_empty_shape() {
         let runtime = build_runtime(false, false).await;
         let cp = ControlPlane::new(runtime, None, true);
 
         let s = get_body(&cp, "/plugins/stats").await;
-        assert!(s.contains("\"plugins\":[]"), "缺席态应报空插件表：{s}");
+        assert!(
+            s.contains("\"plugins\":[]"),
+            "absent state should report an empty plugin table: {s}"
+        );
     }
 
-    /// 观测轮：plugins 声明 → 名字与四计数键齐备（装配期零流量 → 全零；
-    /// 计数语义由 rillane-plugins 单测钉，此处钉控制面暴露面与 runtime 旁路
-    /// 同实例性——getter 名字与 wasm plugin_name 固化名一致）。
-    /// RIL-040：small 档无 WASM 面，本测试仅 full 档。
+    /// Observability round: plugins declared → name and four counter keys present (zero traffic at
+    /// assembly → all zero; counter semantics are pinned by rillane-plugins unit tests, this test
+    /// pins the control plane's exposed surface and same-instance-ness with the runtime bypass —
+    /// the getter name matches the wasm plugin_name fixed name).
+    /// RIL-040: the small profile has no WASM surface; this test is full-profile only.
     #[cfg(feature = "full")]
     #[tokio::test]
     async fn plugins_stats_present_renders_counts_shape() {
-        // 最小 wasm 插件（内联 WAT 落盘，同 obfs_config §4.3 测试法）
+        // Minimal wasm plugin (inline WAT written to disk, same method as the obfs_config §4.3
+        // test)
         let wat = r#"(module
             (memory (export "memory") 1)
             (global $heap (mut i32) (i32.const 1024))
@@ -5142,26 +5239,30 @@ mod tests {
         );
         let cp = ControlPlane::new(runtime.clone(), None, true);
 
-        // getter 旁路与端点同源：名字一致、初始计数零
+        // getter bypass and endpoint share the same source: identical name, initial counters zero
         let stats = runtime.get_plugin_stats();
-        assert_eq!(stats.len(), 1, "应恰一插件");
+        assert_eq!(stats.len(), 1, "should be exactly one plugin");
         assert_eq!(stats[0].0, "observed-plugin");
         assert_eq!(stats[0].1.calls, 0);
 
         let s = get_body(&cp, "/plugins/stats").await;
-        assert!(s.contains("\"observed-plugin\""), "应含插件名：{s}");
+        assert!(
+            s.contains("\"observed-plugin\""),
+            "should contain the plugin name: {s}"
+        );
         for key in [
             "\"calls\":0",
             "\"denied\":0",
             "\"traps\":0",
             "\"fuel_exhausted\":0",
         ] {
-            assert!(s.contains(key), "应含 {key}：{s}");
+            assert!(s.contains(key), "should contain {key}: {s}");
         }
     }
 
-    /// P1-5 §6.1/§6.2：块启用 → 池/工厂句柄在位，stats 报 enabled=true 且
-    /// 计数恒零初值，metrics 渲染完整 rillane_pool_* / rillane_tls_* 族（0 值）。
+    /// P1-5 §6.1/§6.2: block enabled → pool/factory handles in place, stats reports enabled=true
+    /// with always-zero initial counters, and metrics renders the complete rillane_pool_* /
+    /// rillane_tls_* family (0 values).
     #[tokio::test]
     async fn pool_enabled_renders_stats_and_metric_family() {
         let cfg = pool_enabled_config();
@@ -5177,17 +5278,23 @@ mod tests {
         let cp = ControlPlane::new(runtime, None, true);
 
         let s = get_body(&cp, "/egress/pool/stats").await;
-        assert!(s.contains("\"enabled\":true"), "启用态：{s}");
-        assert!(s.contains("\"tls_resumption\":true"), "缺省恢复开启：{s}");
+        assert!(s.contains("\"enabled\":true"), "enabled state: {s}");
+        assert!(
+            s.contains("\"tls_resumption\":true"),
+            "resumption on by default: {s}"
+        );
         assert!(
             s.contains("\"hit\":0")
                 && s.contains("\"miss\":0")
                 && s.contains("\"stale_redial\":0")
                 && s.contains("\"dials_ok\":0")
                 && s.contains("\"dials_err\":0"),
-            "启动即查无流量 → 计数恒零：{s}"
+            "queried immediately at startup with no traffic → counters always zero: {s}"
         );
-        assert!(s.contains("\"keys\":[]"), "未预热未借出 → 空 keys：{s}");
+        assert!(
+            s.contains("\"keys\":[]"),
+            "not warmed, not leased → empty keys: {s}"
+        );
 
         let m = get_body(&cp, "/metrics").await;
         let zero_series = [
@@ -5205,18 +5312,22 @@ mod tests {
             assert_eq!(
                 metric_value(&m, series),
                 Some(0.0),
-                "系列 {series} 应渲染且初值 0"
+                "series {series} should render with initial value 0"
             );
         }
         for gauge in [
             "rillane_pool_idle_connections",
             "rillane_pool_leased_connections",
         ] {
-            assert_eq!(metric_value(&m, gauge), Some(0.0), "{gauge} 初值 0");
+            assert_eq!(
+                metric_value(&m, gauge),
+                Some(0.0),
+                "{gauge} initial value 0"
+            );
         }
         assert!(
             metric_value(&m, "rillane_pool_reuse_ratio").is_some(),
-            "reuse_ratio gauge 应渲染"
+            "reuse_ratio gauge should render"
         );
         for kind in ["full", "resumed", "full_hrr"] {
             assert_eq!(
@@ -5225,12 +5336,13 @@ mod tests {
                     &format!("rillane_tls_handshakes_total{{type=\"{kind}\"}}")
                 ),
                 Some(0.0),
-                "rillane_tls_handshakes_total{{type={kind}}} 应渲染且初值 0"
+                "rillane_tls_handshakes_total{{type={kind}}} should render with initial value 0"
             );
         }
     }
 
-    /// 测试 2：真 socket ASSOCIATE + 环回 echo 往返后 packets/bytes 序列非零
+    /// Test 2: after a real socket ASSOCIATE + loopback echo round trip, the packets/bytes series
+    /// are non-zero
     #[tokio::test]
     async fn metrics_udp_counters_after_traffic() {
         let cfg = s4_udp_config();
@@ -5251,7 +5363,8 @@ mod tests {
         let cp = ControlPlane::new(runtime, None, true);
         let echo_addr = spawn_echo_server().await;
 
-        // 客户端 UDP socket（数据报源 = 粘滞键 client；strict 源校验同为 127.0.0.1）
+        // Client UDP socket (datagram source = sticky-key client; strict source validation is also
+        // 127.0.0.1)
         let (control, relay_port) = associate_relay_port(&socks_bind).await;
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut frame = vec![0, 0, 0, 1]; // RSV(2) FRAG ATYP=IPv4
@@ -5269,11 +5382,12 @@ mod tests {
             .await
             .unwrap();
 
-        // 下行：SOCKS5 帧封装的回声应答（收到即上行/下行两计数均已发生）
+        // Downlink: echo reply wrapped in a SOCKS5 frame (receiving it means both up/down counters
+        // have happened)
         let mut rxbuf = [0u8; 2048];
         let (n, _) = timeout(Duration::from_secs(2), client_udp.recv_from(&mut rxbuf))
             .await
-            .expect("应在超时内收到下行回声")
+            .expect("should receive the downlink echo within the timeout")
             .unwrap();
         let (parsed, hlen) = rillane_core::udp::parse_udp_header(&rxbuf[..n]).unwrap();
         assert_eq!(parsed.host, echo_addr.ip().to_string());
@@ -5283,19 +5397,19 @@ mod tests {
         let s = get_body(&cp, "/metrics").await;
         assert!(
             metric_value(&s, "rillane_udp_relay_packets_total{direction=\"up\"}").unwrap() >= 1.0,
-            "上行包计数应 ≥1"
+            "up packet count should be >=1"
         );
         assert!(
             metric_value(&s, "rillane_udp_relay_packets_total{direction=\"down\"}").unwrap() >= 1.0,
-            "下行包计数应 ≥1"
+            "down packet count should be >=1"
         );
         assert!(
             metric_value(&s, "rillane_udp_relay_bytes_total{direction=\"up\"}").unwrap() > 0.0,
-            "上行字节应非零"
+            "up bytes should be non-zero"
         );
         assert!(
             metric_value(&s, "rillane_udp_relay_bytes_total{direction=\"down\"}").unwrap() > 0.0,
-            "下行字节应非零"
+            "down bytes should be non-zero"
         );
 
         drop(control);
@@ -5304,18 +5418,22 @@ mod tests {
         }
     }
 
-    /// 测试 3：/udp/stats 结构对齐 §9-1——mesh 两态（未启用 null / 启用对象）+
-    /// mesh_client 条件键 + table/ingress 恒在
+    /// Test 3: /udp/stats structure aligned with §9-1 — mesh two states (disabled null / enabled
+    /// object) + conditional mesh_client key + table/ingress always present
     #[tokio::test]
     async fn udp_stats_endpoint_shape() {
-        // —— 态一：mesh 面未启用（sample 配置 udp 关）→ 全零恒在、mesh null、
-        //    mesh_client 键省略 ——
+        // — State 1: mesh surface not enabled (sample config has udp off) → all-zero values always
+        //   present, mesh null, mesh_client key omitted —
         let runtime = build_runtime(false, false).await;
         let cp = ControlPlane::new(runtime, None, true);
         let s = get_body(&cp, "/udp/stats").await;
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
 
-        let table = v.get("table").expect("table 段恒在").as_object().unwrap();
+        let table = v
+            .get("table")
+            .expect("table section always present")
+            .as_object()
+            .unwrap();
         for f in [
             "sessions_active",
             "sessions_total",
@@ -5324,15 +5442,15 @@ mod tests {
             "bytes_up",
             "bytes_down",
         ] {
-            assert_eq!(table[f], serde_json::json!(0), "table.{f} 应为 0");
+            assert_eq!(table[f], serde_json::json!(0), "table.{f} should be 0");
         }
         let dropped = table.get("dropped").unwrap().as_object().unwrap();
-        assert_eq!(dropped.len(), 6, "dropped 六 reason 键齐全");
+        assert_eq!(dropped.len(), 6, "all six dropped reason keys present");
         for val in dropped.values() {
             assert_eq!(*val, serde_json::json!(0));
         }
         let expired = table.get("expired").unwrap().as_object().unwrap();
-        assert_eq!(expired.len(), 3, "expired 三 reason 键齐全");
+        assert_eq!(expired.len(), 3, "all three expired reason keys present");
         assert!(table
             .get("sessions")
             .unwrap()
@@ -5342,7 +5460,7 @@ mod tests {
 
         let ingress = v
             .get("ingress")
-            .expect("ingress 段恒在")
+            .expect("ingress section always present")
             .as_object()
             .unwrap();
         for f in [
@@ -5356,21 +5474,22 @@ mod tests {
             "source_dropped",
             "malformed_dropped",
         ] {
-            assert_eq!(ingress[f], serde_json::json!(0), "ingress.{f} 应为 0");
+            assert_eq!(ingress[f], serde_json::json!(0), "ingress.{f} should be 0");
         }
 
         assert!(
             v.get("mesh").is_some_and(|m| m.is_null()),
-            "面未启用 mesh 应为 null（与零流量对象两态可区分）"
+            "mesh should be null when the surface is not enabled (distinguishable from a zero-traffic object)"
         );
         assert!(
             v.get("mesh_client").is_none(),
-            "未装配 client 桥应省略 mesh_client 键"
+            "the mesh_client key should be omitted when no client bridge is assembled"
         );
 
-        // —— 态二：relay 角色 + chain+udp + start() → mesh 对象（零流量全零）、
-        //    mesh_client 出现（chain+udp 桥 build 期装配）——
-        // 与 mtls env 快照测串行（MESH_MTLS_ENV_TEST_LOCK 注记：进程级 env 泄漏）
+        // — State 2: relay role + chain+udp + start() → mesh object (all-zero with no traffic),
+        //   mesh_client present (chain+udp bridge assembled at build time) —
+        // Serialized with the mTLS env snapshot test (MESH_MTLS_ENV_TEST_LOCK note: process-level
+        // env leakage)
         let _env_serial = MESH_MTLS_ENV_TEST_LOCK.lock().await;
         let runtime2 = Arc::new(
             RuntimeBuilder::new(s4_udp_config())
@@ -5384,7 +5503,8 @@ mod tests {
                         listen_address: "127.0.0.1:0".parse().unwrap(),
                         allow_plaintext_data_plane: true,
                         udp_allow_plaintext_data_plane: true,
-                        // 同 build_runtime 注记：钉死 None 防并发 env 吸入（ENOENT 晚炸）
+                        // Same note as build_runtime: pin None to prevent concurrent env absorption
+                        // (late ENOENT)
                         data_plane_tls: None,
                         ..MeshConfig::default()
                     }),
@@ -5401,7 +5521,7 @@ mod tests {
         let mesh = v2
             .get("mesh")
             .and_then(|m| m.as_object())
-            .expect("面启用后 mesh 应为对象");
+            .expect("mesh should be an object after the surface is enabled");
         for f in [
             "forwarded_up",
             "forwarded_down",
@@ -5411,17 +5531,21 @@ mod tests {
             "evicted",
             "flows_active",
         ] {
-            assert_eq!(mesh[f], serde_json::json!(0), "mesh.{f} 零流量应为 0");
+            assert_eq!(
+                mesh[f],
+                serde_json::json!(0),
+                "mesh.{f} should be 0 with no traffic"
+            );
         }
         let mc = v2
             .get("mesh_client")
             .and_then(|m| m.as_object())
-            .expect("chain+udp 桥装配应出现 mesh_client");
+            .expect("mesh_client should appear when the chain+udp bridge is assembled");
         assert_eq!(mc.get("dropped"), Some(&serde_json::json!(0)));
         assert_eq!(
             mc.get("replay_dropped"),
             Some(&serde_json::json!(0)),
-            "mesh_client.replay_dropped 零流量应为 0"
+            "mesh_client.replay_dropped should be 0 with no traffic"
         );
 
         for t in tasks {
@@ -5429,11 +5553,12 @@ mod tests {
         }
     }
 
-    // ---------- network-route.md §7.1：route 三端点 ----------
-    // （Linux 门控——路由面属 TUN 数据面，platform-packaging.md）
+    // ---------- network-route.md §7.1: the three route endpoints ----------
+    // (Linux-gated — the route surface belongs to the TUN data plane, platform-packaging.md)
 
-    /// network-route.md §7.1 端点测试基座：Tun 模式 runtime（build 不 start——
-    /// 设备未创建、接口名由测试注入，设备 I/O 面零触达）
+    /// network-route.md §7.1 endpoint test base: Tun-mode runtime (build without start — the
+    /// device is not created, the interface name is injected by the test, the device I/O surface
+    /// is never touched)
     #[cfg(target_os = "linux")]
     async fn build_tun_runtime() -> Arc<Runtime> {
         let rc = RuntimeConfig {
@@ -5472,7 +5597,7 @@ mod tests {
         )
     }
 
-    /// POST JSON → Response（route 端点测试用）
+    /// POST JSON → Response (for route endpoint tests)
     async fn post_json(cp: &ControlPlane, path: &str, body: &str) -> Response<RespBody> {
         let req = Request::builder()
             .method(Method::POST)
@@ -5483,15 +5608,15 @@ mod tests {
         cp.handle(req).await
     }
 
-    /// 2xx 响应体 → JSON（调用方先断言状态码）
-    // 仅 route 端点测试消费（Linux 门控面，platform-packaging.md）
+    /// 2xx response body → JSON (the caller asserts the status code first)
+    // Consumed only by route endpoint tests (Linux-gated surface, platform-packaging.md)
     #[cfg(target_os = "linux")]
     async fn resp_json(resp: Response<RespBody>) -> serde_json::Value {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&body).unwrap()
     }
 
-    /// step JSON → argv 字符串表
+    /// step JSON → argv string table
     #[cfg(target_os = "linux")]
     fn step_argv(step: &serde_json::Value) -> Vec<String> {
         step["argv"]
@@ -5502,8 +5627,8 @@ mod tests {
             .collect()
     }
 
-    /// §6 E10：无 TUN 的 runtime 上 apply/clear/status 三端点均 503
-    ///（TunIngress 未装配——/nodes 的 SERVICE_UNAVAILABLE 先例口径）
+    /// §6 E10: on a runtime without TUN, all three endpoints apply/clear/status return 503
+    /// (TunIngress not assembled — same SERVICE_UNAVAILABLE policy as the /nodes precedent)
     #[tokio::test]
     async fn route_endpoints_503_without_tun() {
         let runtime = build_runtime(false, false).await;
@@ -5525,14 +5650,15 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let s = String::from_utf8(body.to_vec()).unwrap();
         assert!(
-            s.contains("TUN 未启用"),
-            "status 503 应携 E10 口径文本：{s}"
+            s.contains("TUN not enabled"),
+            "status 503 should carry the E10 wording: {s}"
         );
     }
 
-    /// §3/§7.1 端点形状：dry-run planned（argv 精确 + at）与 executed/rolled_back
-    /// 两态 + E7 失败形（真 ip 对不存在设备非零退出——无特权可跑、零系统
-    /// 变更）+ clear E8 空表 + status 对账（mode/device/mtu/up/applied）
+    /// §3/§7.1 endpoint shapes: dry-run planned (exact argv + at) and executed/rolled_back
+    /// states + E7 failure shape (real `ip` exits non-zero for a nonexistent device — runnable
+    /// without privileges, zero system changes) + clear E8 empty table + status reconciliation
+    /// (mode/device/mtu/up/applied)
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn route_endpoints_shapes_on_unstarted_tun() {
@@ -5540,18 +5666,18 @@ mod tests {
         {
             let tun = runtime
                 .get_tun_ingress()
-                .expect("Tun 模式应装配 TunIngress");
+                .expect("Tun mode should assemble TunIngress");
             let rm = tun.route_manager();
             rm.lock().await.set_interface_name("rillaneR2ep".into());
         }
         let cp = ControlPlane::new(runtime, None, true);
 
-        // dry-run：planned = addr + include 路由、executed/rolled_back 空
+        // dry-run: planned = addr + include routes, executed/rolled_back empty
         let resp = post_json(&cp, "/network/route/apply", r#"{"dry_run":true}"#).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = resp_json(resp).await;
-        let planned = v["planned"].as_array().expect("planned 数组");
-        assert_eq!(planned.len(), 2, "addr + 1 条 include：{v}");
+        let planned = v["planned"].as_array().expect("planned array");
+        assert_eq!(planned.len(), 2, "addr + 1 include: {v}");
         assert_eq!(
             step_argv(&planned[0]),
             [
@@ -5576,27 +5702,28 @@ mod tests {
                 "0"
             ]
         );
-        assert!(planned[0]["at"].as_u64().is_some(), "step 携 at");
+        assert!(planned[0]["at"].as_u64().is_some(), "step carries at");
         assert!(v["executed"].as_array().unwrap().is_empty());
         assert!(v["rolled_back"].as_array().unwrap().is_empty());
 
-        // 真执行：设备不存在 → 首 ip 非零退出 → E7 形状 500 {error, rolled_back}
+        // Real execution: device does not exist → first `ip` exits non-zero → E7 shape 500
+        // {error, rolled_back}
         let resp = post_json(&cp, "/network/route/apply", r#"{"dry_run":false}"#).await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let v = resp_json(resp).await;
         assert!(
             v["error"].as_str().unwrap_or_default().contains("E7"),
-            "error 应含 E7 口径：{v}"
+            "error should contain the E7 wording: {v}"
         );
         assert!(v["rolled_back"].as_array().unwrap().is_empty());
 
-        // clear：账本空 → Ok 空表（E8 幂等）
+        // clear: empty ledger → Ok with empty table (E8 idempotent)
         let resp = post_json(&cp, "/network/route/clear", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = resp_json(resp).await;
         assert!(v["undone"].as_array().unwrap().is_empty());
 
-        // status：mode/device/mtu/up + applied 空表（未 start → up=false）
+        // status: mode/device/mtu/up + empty applied table (not started → up=false)
         let s = get_body(&cp, "/network/route/status").await;
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["mode"], serde_json::json!("tun"));
@@ -5606,9 +5733,10 @@ mod tests {
         assert!(v["applied"].as_array().unwrap().is_empty());
     }
 
-    /// RIL-056：兼容 `/connections` 视图——真实字段映射与可用性说明。
-    /// 缺失时间/域名/规则/链路不伪造（null/空）；id 是聚合键；顶层
-    /// `rillane` 块声明聚合语义；totals 是表内求和；字节计数如实映射。
+    /// RIL-056: the compatible `/connections` view — real field mapping and availability notes.
+    /// Missing time/domain/rule/chains are not fabricated (null/empty); id is the aggregate key;
+    /// the top-level `rillane` block declares aggregation semantics; totals are sums within the
+    /// table; byte counts map faithfully.
     #[test]
     fn clash_connections_view_maps_fields_honestly() {
         let flows = vec![
@@ -5629,11 +5757,12 @@ mod tests {
         ];
         let view = clash_connections_view(flows);
 
-        // totals 是表内可见项求和（不虚报全局数）
+        // totals are the sum of visible items in the table (no inflated global numbers)
         assert_eq!(view["uploadTotal"], serde_json::json!(110));
         assert_eq!(view["downloadTotal"], serde_json::json!(900));
 
-        // 视图语义显式声明：聚合面、聚合键口径、缺失即 null 的说明
+        // View semantics explicitly declared: aggregate surface, aggregate-key meaning, and the
+        // note that missing values are null
         assert_eq!(view["rillane"]["view"], serde_json::json!("aggregate"));
         assert!(view["rillane"]["id_semantics"]
             .as_str()
@@ -5644,28 +5773,42 @@ mod tests {
         let items = view["connections"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         let first = &items[0];
-        // 真实字段：聚合键 id + 字节计数如实映射
+        // Real fields: aggregate key id + byte counts mapped faithfully
         assert_eq!(first["id"], serde_json::json!("mixed-in-proxy-a"));
         assert_eq!(first["upload"], serde_json::json!(100));
         assert_eq!(first["download"], serde_json::json!(900));
         assert_eq!(first["upload_total"], serde_json::json!(100));
         assert_eq!(first["download_total"], serde_json::json!(900));
-        // 缺失事实不伪造：时间/域名/规则/链路 = null/空
-        assert!(first["start"].is_null(), "缺失时间不伪造为 0");
-        assert!(first["metadata"]["host"].is_null(), "缺失域名不伪造为空串");
-        assert!(first["rule"].is_null(), "聚合统计无规则事实");
+        // Missing facts are not fabricated: time/domain/rule/chains = null/empty
+        assert!(
+            first["start"].is_null(),
+            "missing time is not fabricated as 0"
+        );
+        assert!(
+            first["metadata"]["host"].is_null(),
+            "missing domain is not fabricated as an empty string"
+        );
+        assert!(
+            first["rule"].is_null(),
+            "aggregate stats carry no rule fact"
+        );
         assert!(first["rule_payload"].is_null());
         assert!(
             first["chains"].as_array().unwrap().is_empty(),
-            "聚合统计无链路事实，不拿出口标签冒充链路"
+            "aggregate stats carry no chains fact; do not pass the egress label off as chains"
         );
-        // 旧聚合 API 语义独立：ingress/egress 不再被塞进 rule/chains
+        // The old aggregate API's semantics are separate: ingress/egress are no longer stuffed
+        // into rule/chains
         let second = &items[1];
         assert_eq!(second["id"], serde_json::json!("tun-in-DIRECT"));
-        assert_eq!(second["download"], serde_json::json!(0), "零值与缺失可辨");
+        assert_eq!(
+            second["download"],
+            serde_json::json!(0),
+            "zero value and absence are distinguishable"
+        );
     }
 
-    /// 非法参数请求（400/404 等）：与 get_body 同构但不断言 200
+    /// Invalid-parameter requests (400/404 etc.): isomorphic with get_body but does not assert 200
     async fn get_status_and_body(cp: &ControlPlane, path: &str) -> (StatusCode, String) {
         let req = Request::builder()
             .method(Method::GET)
@@ -5678,9 +5821,10 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    /// RIL-060：/trace/flows 空态诚实——schema_version=1 + total_matching=0
-    /// + 空 items（无流量 → 无迹可报，不造数；TCP 入口流接线后凡有流量
-    /// 即非空，活面取证归 ffi contract_query_face）
+    /// RIL-060: /trace/flows empty state is honest — schema_version=1 + total_matching=0
+    /// + empty items (no traffic → no traces to report, no fabricated numbers; once the TCP ingress
+    /// flows are wired, any traffic makes it non-empty; live-surface forensics belong to the ffi
+    /// contract_query_face)
     #[tokio::test]
     async fn trace_flows_empty_state_is_versioned_and_honest() {
         let runtime = build_runtime(false, false).await;
@@ -5695,8 +5839,8 @@ mod tests {
         assert!(v["items"].as_array().unwrap().is_empty());
     }
 
-    /// RIL-060：/trace/flow 未知 ID = 200 + found:false + 稳定缺席码
-    /// query.flow.unknown + 采集计数快照（显式缺席不是 404）
+    /// RIL-060: /trace/flow unknown ID = 200 + found:false + stable absence code
+    /// query.flow.unknown + collector count snapshot (explicit absence is not a 404)
     #[tokio::test]
     async fn trace_flow_unknown_id_answers_explicit_absence() {
         let runtime = build_runtime(false, false).await;
@@ -5715,14 +5859,14 @@ mod tests {
             v["absence"]["note"],
             serde_json::json!("no record is not evidence of no traffic")
         );
-        // 采集计数可见（缺席可对账）
+        // Collector counts visible (absence can be reconciled)
         assert!(v["absence"]["collector"]["traces_admitted"]
             .as_u64()
             .is_some());
     }
 
-    /// RIL-060：/trace/events 未知 ID = 404 + 稳定码信封（与 flow 的
-    /// 200 found:false 有意不同——增量读取没有"部分答案"可给）
+    /// RIL-060: /trace/events unknown ID = 404 + stable-code envelope (intentionally different
+    /// from flow's 200 found:false — incremental reads have no "partial answer" to give)
     #[tokio::test]
     async fn trace_events_unknown_id_is_404_with_stable_code() {
         let runtime = build_runtime(false, false).await;
@@ -5735,20 +5879,21 @@ mod tests {
         assert_eq!(v["error"]["code"], serde_json::json!("query.flow.unknown"));
     }
 
-    /// RIL-062：/trace/flow.svg 参数面与 JSON 面同门——缺 id /
-    /// 非法 id 逐项稳定码（400），未知 ID 缺席 = 404 信封不拿图糊弄
+    /// RIL-062: /trace/flow.svg parameter surface gated the same as the JSON surface — missing id
+    /// / invalid id yield stable codes individually (400); an unknown ID's absence = 404 envelope,
+    /// never fob off an empty graph
     #[tokio::test]
     async fn trace_flow_svg_param_and_absence_are_explicit() {
         let runtime = build_runtime(false, false).await;
         let cp = ControlPlane::new(runtime, None, true);
 
-        // 缺 id
+        // Missing id
         let (status, body) = get_status_and_body(&cp, "/trace/flow.svg").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["error"]["code"], serde_json::json!("query.param.invalid"));
 
-        // 空白 id → 内核 trace.flow_id.invalid
+        // Blank id → kernel trace.flow_id.invalid
         let (status, body) = get_status_and_body(&cp, "/trace/flow.svg?id=").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -5757,7 +5902,8 @@ mod tests {
             serde_json::json!("trace.flow_id.invalid")
         );
 
-        // 未知 ID = 404 显式缺席（SVG 端点不答 200 空图）
+        // Unknown ID = 404 explicit absence (the SVG endpoint never answers 200 with an empty
+        // graph)
         let (status, body) = get_status_and_body(&cp, "/trace/flow.svg?id=never-seen").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -5768,9 +5914,10 @@ mod tests {
         );
     }
 
-    /// 指标标签卫生检查（RIL-064）：标签键须在登记名单内（新增键必须
-    /// 改本名单过审）；值不得是 ip:port / 裸地址形态（逐连接高基数身份
-    /// 不得进标签）。返回首个违规（None = 干净）。
+    /// Metric label hygiene check (RIL-064): label keys must be in the registered allowlist (a new
+    /// key must revise this list for review); values must not be ip:port / bare-address forms
+    /// (per-connection high-cardinality identity must not enter labels). Returns the first
+    /// violation (None = clean).
     fn metrics_label_hygiene_violation(body: &str) -> Option<String> {
         const ALLOWED: [&str; 14] = [
             "direction",
@@ -5795,27 +5942,28 @@ mod tests {
             let labels = rest.split('}').next().unwrap_or("");
             for pair in labels.split(',') {
                 let Some((key, value)) = pair.split_once('=') else {
-                    return Some(format!("标签形态非法: {line}"));
+                    return Some(format!("invalid label form: {line}"));
                 };
                 let key = key.trim();
                 if !ALLOWED.contains(&key) {
-                    return Some(format!("未登记标签键 {key}（{metric}）"));
+                    return Some(format!("unregistered label key {key} ({metric})"));
                 }
                 let value = value.trim().trim_matches('"');
                 if value.parse::<std::net::SocketAddr>().is_ok()
                     || value.parse::<std::net::IpAddr>().is_ok()
                 {
-                    return Some(format!("标签值携带地址形态（高基数身份）: {key}={value}"));
+                    return Some(format!("label value carries an address form (high-cardinality identity): {key}={value}"));
                 }
             }
         }
         None
     }
 
-    /// RIL-064：指标标签卫生 + 清除端点走鉴权门。admin token 绝不出现
-    /// 在指标输出；标签键全集有界登记、值无地址形态（解析器自检：带
-    /// 地址标签的伪造行必须被抓——扫描面不是摆设）；DELETE 历史是
-    /// mutating：无 token 401、带 token 放行。
+    /// RIL-064: metric label hygiene + the purge endpoint behind the auth gate. The admin token
+    /// never appears in metric output; the label key set is bounded and registered, values have
+    /// no address form (parser self-check: a forged line with an address label must be caught —
+    /// the scan surface is not decorative); DELETE history is mutating: 401 without a token,
+    /// allowed with one.
     #[tokio::test]
     async fn metrics_labels_are_bounded_and_purge_endpoint_requires_auth() {
         let runtime = build_runtime(false, false).await;
@@ -5824,20 +5972,20 @@ mod tests {
         let body = get_body(&cp, "/metrics").await;
         assert!(
             !body.contains("sekrit-token-1"),
-            "admin token 绝不进指标输出"
+            "admin token must never enter metric output"
         );
         assert_eq!(
             metrics_label_hygiene_violation(&body),
             None,
-            "指标标签卫生不过关"
+            "metric label hygiene failed"
         );
         let bogus = "rillane_test_metric{remote=\"10.0.0.1:443\"} 1\n";
         assert!(
             metrics_label_hygiene_violation(bogus).is_some(),
-            "带地址标签的行必须被抓（解析器自检）"
+            "a line with an address label must be caught (parser self-check)"
         );
 
-        // 清除端点是 mutating：无 token 401
+        // The purge endpoint is mutating: 401 without a token
         let req = Request::builder()
             .method(Method::DELETE)
             .uri("/trace/history")
@@ -5846,7 +5994,7 @@ mod tests {
         let resp = cp.handle(req).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // 带 token 放行（空采集器答 0）
+        // Allowed with a token (empty collector answers 0)
         let req = Request::builder()
             .method(Method::DELETE)
             .uri("/trace/history")
@@ -5857,8 +6005,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// RIL-064：DELETE /trace/history 显式清历史——空采集器答 0（不造数），
-    /// 信封版本化
+    /// RIL-064: DELETE /trace/history explicit purge — empty collector answers 0 (no fabricated
+    /// numbers), envelope versioned
     #[tokio::test]
     async fn trace_history_delete_answers_versioned_purge_count() {
         let runtime = build_runtime(false, false).await;
@@ -5882,12 +6030,17 @@ mod tests {
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["schema_version"], serde_json::json!(1));
-        assert_eq!(v["purged"], serde_json::json!(0), "空采集器不造清除数");
+        assert_eq!(
+            v["purged"],
+            serde_json::json!(0),
+            "empty collector does not fabricate a purge count"
+        );
     }
 
-    /// RIL-065：POST /explain 纯推演——生产求值器 + 冻结快照，答复带
-    /// 输入摘要（重放锚）与确定性级别；不可信回显字段（host 控制字符）
-    /// 在入口消毒——解释面不含注入面
+    /// RIL-065: POST /explain pure evaluation — production evaluator + frozen snapshot; the answer
+    /// carries the input digest (replay anchor) and the certainty level; untrusted echo fields
+    /// (host control characters) are sanitized at the entrance — the explanation surface contains
+    /// no injection surface
     #[tokio::test]
     async fn explain_answers_frozen_snapshot_explanation_with_sanitized_echo() {
         let runtime = build_runtime(false, false).await;
@@ -5906,19 +6059,22 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["schema_version"], serde_json::json!(1));
         let explanation = &v["explanation"];
-        // 输入摘要 = 64 hex 重放锚
+        // Input digest = 64-hex replay anchor
         let digest = explanation["input_digest"].as_str().expect("digest");
-        assert_eq!(digest.len(), 64, "SHA-256 摘要 {digest}");
+        assert_eq!(digest.len(), 64, "SHA-256 digest {digest}");
         assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
-        // 确定性级别显式（default 面 = Definitive——确定性策略 + 证据齐）
+        // Certainty level explicit (default surface = Definitive — deterministic policy + complete
+        // evidence)
         assert!(explanation["certainty"].is_string());
-        // 回显面消毒：host 控制字符/零宽不可见于解释
+        // Echo surface sanitized: host control characters/zero-width characters are invisible in
+        // the explanation
         let echoed_host = explanation["target"]["host"].as_str().expect("host");
         assert!(!echoed_host.contains('\u{1}'));
         assert!(!echoed_host.contains('\u{200b}'));
     }
 
-    /// RIL-065：proto 非法 → 400 + `explain.input.invalid`（推演面不猜）
+    /// RIL-065: invalid proto → 400 + `explain.input.invalid` (the evaluation surface does not
+    /// guess)
     #[tokio::test]
     async fn explain_rejects_invalid_proto_with_stable_code() {
         let runtime = build_runtime(false, false).await;
@@ -5944,8 +6100,8 @@ mod tests {
             .contains("proto"));
     }
 
-    /// RIL-065：POST 属 mutating——配置 admin_token 后推演同样走鉴权门
-    /// （模型侧无法无凭据触发推演）
+    /// RIL-065: POST is mutating — with admin_token configured, evaluation goes through the auth
+    /// gate too (the model side cannot trigger an evaluation without credentials)
     #[tokio::test]
     async fn explain_requires_admin_token_when_configured() {
         let runtime = build_runtime(false, false).await;
@@ -5984,9 +6140,10 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// RIL-063：trace 读面携带详细身份（域名/进程/地址）——配置
-    /// admin_token 后与 mutating 同门（无凭据 401；带凭据照常应答；
-    /// 未配置 token 的本机部署照常开放）
+    /// RIL-063: the trace read surface carries detailed identity (domain/process/address) — with
+    /// admin_token configured it is behind the same gate as mutating endpoints (401 without
+    /// credentials; answered normally with them; local deployments without a token are open as
+    /// before)
     #[tokio::test]
     async fn trace_reads_require_admin_token_when_configured() {
         let runtime = build_runtime(false, false).await;
@@ -6005,19 +6162,19 @@ mod tests {
             let resp = cp.handle(make(uri, Some("sekrit-token-2"))).await;
             assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "uri {uri}");
         }
-        // SVG 导出面同门
+        // The SVG export surface is behind the same gate
         let resp = cp.handle(make("/trace/flow.svg?id=f-1", None)).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // 未配置 token：读面照常开放（本机部署）
+        // No token configured: read surface stays open (local deployment)
         let runtime2 = build_runtime(false, false).await;
         let cp2 = ControlPlane::new(runtime2, None, true);
         let resp = cp2.handle(make("/trace/flows", None)).await;
         assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// RIL-060：参数非法逐项显式拒绝——limit=0（内核 query.page.invalid）、
-    /// 非法 origin/state/缺 id（控制面 query.param.invalid）
+    /// RIL-060: invalid parameters are explicitly rejected one by one — limit=0 (kernel
+    /// query.page.invalid), invalid origin/state/missing id (control plane query.param.invalid)
     #[tokio::test]
     async fn trace_param_validation_is_explicit_per_param() {
         let runtime = build_runtime(false, false).await;
@@ -6043,7 +6200,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["error"]["code"], serde_json::json!("query.param.invalid"));
 
-        // limit=0 校验发生在 id 解析之后——带 id 才能触达内核分页校验
+        // The limit=0 validation happens after id parsing — an id is needed to reach the kernel
+        // pagination validation
         let (status, body) = get_status_and_body(&cp, "/trace/events?id=x&limit=0").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -6051,7 +6209,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // 主动探测端点（RIL-061）
+    // Active probe endpoints (RIL-061)
     // -------------------------------------------------------------------
 
     use rillane_core::{
@@ -6059,7 +6217,8 @@ mod tests {
         CODE_PROBE_EXEC_FAILED, CODE_PROBE_JOB_UNKNOWN,
     };
 
-    /// 固定测量桩：UDP 回显 sent=3 / replies=1 / rtt=9——丢包率标记断言用
+    /// Fixed measurement stub: UDP echo sent=3 / replies=1 / rtt=9 — used to assert the loss-ratio
+    /// flag
     struct FixedEcho;
 
     #[async_trait::async_trait]
@@ -6128,15 +6287,15 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("作业 {id} 未进入 {want_state}");
+        panic!("job {id} did not reach {want_state}");
     }
 
-    /// 未装配探测服务 → 四端点全部 503 + `probe.disabled`（/nodes 先例
-    /// 分层口径：端点形状不因能力缺席消失）
+    /// Probe service not assembled → all four endpoints 503 + `probe.disabled` (same layered
+    /// policy as the /nodes precedent: endpoint shapes do not vanish with a capability's absence)
     #[tokio::test]
     async fn probe_endpoints_503_without_service() {
         let runtime = build_runtime(false, false).await;
-        let cp = ControlPlane::new(runtime, None, true); // 无 with_probe_service
+        let cp = ControlPlane::new(runtime, None, true); // no with_probe_service
 
         for (method, path) in [
             (Method::GET, "/probe"),
@@ -6165,8 +6324,9 @@ mod tests {
         }
     }
 
-    /// 显式发起 → 完成 → 结果可见：测量类型/RTT/失败三路分别标记；
-    /// 目标必须在装配范围登记（真实回环建连）。
+    /// Explicit submit → completion → visible result: measurement type/RTT/failure flagged on three
+    /// separate paths; the target must be registered in the assembled scope (real loopback
+    /// connection).
     #[tokio::test]
     async fn probe_submit_connect_completes_with_explicit_measurement() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6203,17 +6363,18 @@ mod tests {
         );
         assert!(
             v["job"]["outcome"]["rtt_ms"].is_u64(),
-            "回环建连必有实测 RTT"
+            "a loopback connection must have a measured RTT"
         );
         assert_eq!(v["job"]["failure"], serde_json::Value::Null);
     }
 
-    /// 范围外目标显式拒绝（400 + 稳定码）且不产生作业；未知作业 ID
-    /// 结果/取消均 404 显式缺席（`probe.job.unknown`）。
+    /// Out-of-scope targets are explicitly rejected (400 + stable code) and produce no job; an
+    /// unknown job ID gives 404 explicit absence for both result and cancel
+    /// (`probe.job.unknown`).
     #[tokio::test]
     async fn probe_out_of_scope_and_unknown_id_are_explicit() {
         let runtime = build_runtime(false, false).await;
-        // 范围登记 127.0.0.1:9——提交目标不在其中
+        // Scope registers 127.0.0.1:9 — the submitted target is not among them
         let registered: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let cp = ControlPlane::new(runtime, None, true)
             .with_probe_service(Some(probe_service_for(&[registered], Arc::new(FixedEcho))));
@@ -6231,12 +6392,12 @@ mod tests {
             serde_json::json!("probe.target.out_of_scope")
         );
 
-        // 拒绝不产生作业
+        // The rejection produced no job
         let (_, body) = get_status_and_body(&cp, "/probe").await;
         let list: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(list["jobs"].as_array().map(Vec::len), Some(0));
 
-        // 未知 ID：结果 = 404 显式缺席信封；取消 = 404 稳定码
+        // Unknown ID: result = 404 explicit-absence envelope; cancel = 404 stable code
         let (status, body) = get_status_and_body(&cp, "/probe/result?id=999").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -6255,7 +6416,7 @@ mod tests {
         );
     }
 
-    /// 非法提交体：坏 JSON / 未知 kind / addr 非法 → 400（不入队）
+    /// Malformed submission body: bad JSON / unknown kind / invalid addr → 400 (not enqueued)
     #[tokio::test]
     async fn probe_malformed_submit_is_400() {
         let runtime = build_runtime(false, false).await;
@@ -6281,14 +6442,14 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert!(text.contains(needle), "{body} → {text}");
         }
-        // 参数非法不产生作业
+        // Invalid parameters produce no job
         let (_, body) = get_status_and_body(&cp, "/probe").await;
         let list: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(list["jobs"].as_array().map(Vec::len), Some(0));
     }
 
-    /// 终态作业再取消：verdict 返回状态原样（服务面契约）；列表带限额
-    /// 与快照（只读面）。
+    /// Canceling a terminal job: the verdict returns the state as-is (service-surface contract); the
+    /// list carries limits and a snapshot (read-only surface).
     #[tokio::test]
     async fn probe_cancel_terminal_returns_state_and_list_shows_limits() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6325,8 +6486,9 @@ mod tests {
         assert_eq!(list["jobs"][0]["state"], serde_json::json!("completed"));
     }
 
-    /// UDP 回显测量三路标记：丢包率由计数可算（3 发 1 回 → 0.6667）、
-    /// RTT 独立、failure 独立 null——逐字段来自执行器回报。
+    /// UDP echo measurement three-way flags: loss ratio computed from counts (3 sent 1 reply →
+    /// 0.6667), RTT independent, failure independently null — every field from the executor's
+    /// report.
     #[tokio::test]
     async fn probe_udp_echo_marks_loss_rtt_failure_separately() {
         let runtime = build_runtime(false, false).await;
@@ -6355,8 +6517,8 @@ mod tests {
         assert_eq!(v["job"]["failure"], serde_json::Value::Null);
     }
 
-    /// 提交/取消是 mutating 面：admin_token 在场时无凭证 401（读面
-    /// /probe 与 /probe/result 不要求）。
+    /// Submit/cancel are mutating surfaces: with admin_token present, no credentials → 401 (the
+    /// read surfaces /probe and /probe/result do not require it).
     #[tokio::test]
     async fn probe_mutating_endpoints_require_token() {
         let runtime = build_runtime(false, false).await;
@@ -6375,12 +6537,12 @@ mod tests {
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
-            "读面无 token 可达（未知 ID 显式缺席）"
+            "read surface reachable without a token (unknown ID gives explicit absence)"
         );
     }
 
-    /// 执行器失败归类：稳定码 + detail 进 failure 对象（state=failed、
-    /// outcome null——失败无测量）。
+    /// Executor failure classification: stable code + detail go into the failure object
+    /// (state=failed, outcome null — a failure has no measurement).
     #[tokio::test]
     async fn probe_failure_carries_stable_code() {
         struct Failing;
@@ -6414,10 +6576,10 @@ mod tests {
         assert_eq!(v["job"]["outcome"], serde_json::Value::Null);
     }
 
-    // —— RIL-079 配置事务面（HTTP 契约）——
+    // — RIL-079 config transaction surface (HTTP contract) —
 
-    /// 装配带配置事务服务的控制面（config 与 build_runtime 同源——
-    /// 同一份 config/rillane.yaml；admin_token 可选）。
+    /// Assemble a control plane with the config transaction service (config shares the same source
+    /// as build_runtime — the same config/rillane.yaml; admin_token optional).
     async fn cp_with_config_tx(admin_token: Option<&str>) -> ControlPlane {
         let runtime = build_runtime(false, false).await;
         let cfg_path =
@@ -6470,11 +6632,12 @@ mod tests {
         (status, v)
     }
 
-    /// 未装配配置事务服务 → 全部 /config 端点 503（探测面同分层口径）。
+    /// Config transaction service not assembled → all /config endpoints 503 (same layered policy
+    /// as the probe surface).
     #[tokio::test]
     async fn config_endpoints_503_without_service() {
         let runtime = build_runtime(false, false).await;
-        let cp = ControlPlane::new(runtime, None, true); // 无 with_config_service
+        let cp = ControlPlane::new(runtime, None, true); // no with_config_service
         for (method, path) in [
             (Method::GET, "/config/state"),
             (Method::GET, "/config/receipts"),
@@ -6495,15 +6658,16 @@ mod tests {
         }
     }
 
-    /// 授权与版本检查不能被 CLI/HTTP 绕过：admin_token 配置时写端点
-    /// 无 token 401（门在装配面之前）；正确 token 进门后无凭证仍被
-    /// 纯面拒（403 approval.required 稳定码信封）。
+    /// Authorization and version checks cannot be bypassed via CLI/HTTP: with admin_token
+    /// configured, write endpoints without a token give 401 (the gate sits in front of the
+    /// assembly surface); with the correct token past the gate, the pure surface still rejects a
+    /// request without a credential (403 approval.required stable-code envelope).
     #[tokio::test]
     async fn config_write_requires_admin_token_and_approval() {
         let cp = cp_with_config_tx(Some("secret")).await;
         let body = r#"{"idempotency_key":"k","proposal_id":"p","approval_id":null,"owner":"cli"}"#;
 
-        // 无 token → 401
+        // No token → 401
         let req = Request::builder()
             .method(Method::POST)
             .uri("/config/apply")
@@ -6512,7 +6676,8 @@ mod tests {
         let resp = cp.handle(req).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // 正确 token → 进门；无凭证 → 纯面 approval.required（403 信封）
+        // Correct token → past the gate; no credential → pure surface approval.required (403
+        // envelope)
         let req = Request::builder()
             .method(Method::POST)
             .uri("/config/apply")
@@ -6526,8 +6691,9 @@ mod tests {
         assert_eq!(v["error"]["code"], serde_json::json!("approval.required"));
     }
 
-    /// e2e 闭环：提案（daemon 自填 base）→ preview → 批准 → 应用 →
-    /// 现役翻新 → 回执审计闭合；同键重试领回执（replayed）不再翻新。
+    /// e2e closed loop: proposal (daemon fills base itself) → preview → approval → apply →
+    /// live generation renewal → receipt audit closure; retrying with the same key gets the receipt
+    /// (replayed, no renewal).
     #[tokio::test]
     async fn config_lifecycle_end_to_end() {
         let cp = cp_with_config_tx(None).await;
@@ -6536,7 +6702,7 @@ mod tests {
         assert_eq!(g1, StatusCode::OK);
         let base_gen = state["live_generation"].as_str().unwrap().to_string();
 
-        // preview（只读——不落提案）
+        // preview (read-only — no proposal registered)
         let (s, v) = post_config(
             &cp,
             "/config/preview",
@@ -6548,10 +6714,11 @@ mod tests {
         assert_eq!(
             v["schema_version"],
             serde_json::json!(1),
-            "配置面答复带 MCP 信封（RIL-080）"
+            "config surface answer carries the MCP envelope (RIL-080)"
         );
 
-        // 提案（daemon 自填 base）：带提案期预检投影、不回显补丁
+        // Proposal (daemon fills base itself): carries a proposal-time precheck projection, no patch
+        // echoed back
         let (s, v) = post_config(
             &cp,
             "/config/proposals",
@@ -6564,16 +6731,19 @@ mod tests {
         assert_eq!(
             v["schema_version"],
             serde_json::json!(1),
-            "登记答复带 MCP 信封"
+            "registration answer carries the MCP envelope"
         );
         assert_eq!(
             v["preview"]["applicable"],
             serde_json::json!(true),
-            "登记答复带提案期预检（RIL-080）"
+            "registration answer carries the proposal-time precheck (RIL-080)"
         );
-        assert!(v.get("patch").is_none(), "登记答复不回显补丁——缩小答复面");
+        assert!(
+            v.get("patch").is_none(),
+            "registration answer does not echo the patch — a smaller answer surface"
+        );
 
-        // 批准
+        // Approval
         let (s, v) = post_config(
             &cp,
             "/config/approve",
@@ -6583,7 +6753,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let approval_id = v["approval_id"].as_str().unwrap().to_string();
 
-        // 应用
+        // Apply
         let apply_body = format!(
             r#"{{"idempotency_key":"e2e-1","proposal_id":"{proposal_id}","approval_id":"{approval_id}","owner":"cli"}}"#
         );
@@ -6592,13 +6762,16 @@ mod tests {
         assert_eq!(v["phase"], serde_json::json!("executed"));
         assert_eq!(v["receipt"]["status"], serde_json::json!("apply.applied"));
 
-        // 现役翻新
+        // Live generation renewed
         let (_, state) = get_config(&cp, "/config/state").await;
         let new_gen = state["live_generation"].as_str().unwrap().to_string();
-        assert_ne!(new_gen, base_gen, "现役已翻新");
+        assert_ne!(
+            new_gen, base_gen,
+            "live generation should have been renewed"
+        );
         assert_eq!(state["history"], serde_json::json!(1));
 
-        // 回执审计闭合
+        // Receipt audit loop closed
         let (_, audit) = get_config(&cp, "/config/receipts").await;
         assert_eq!(audit["reconcile"]["agrees"], serde_json::json!(true));
         assert_eq!(audit["receipts"].as_array().unwrap().len(), 1);
@@ -6607,7 +6780,7 @@ mod tests {
             serde_json::json!("e2e-1")
         );
 
-        // 幂等重试：同键领回执，现役不动
+        // Idempotent retry: same key picks up the receipt, live stays untouched
         let (s, v) = post_config(&cp, "/config/apply", &apply_body).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["phase"], serde_json::json!("replayed"));
@@ -6615,12 +6788,12 @@ mod tests {
         assert_eq!(state["live_generation"], serde_json::json!(new_gen));
     }
 
-    // —— RIL-153 AI 分流模板面（HTTP 契约）——
+    // —— RIL-153 AI routing template surface (HTTP contract) ——
 
-    /// `ai on` → `approve` → `apply` 一条龙：201 + 提案身份（规则名全部
-    /// `ai-` 前缀、removed=0/added=4）；现役翻新；同目标 re-on = 200
-    /// 显式 no-op（proposal null、代际不动——幂等重入）；off 摘除（201，
-    /// removed=4）后再 off = 200 no-op。
+    /// `ai on` → `approve` → `apply` end to end: 201 + proposal identity (every rule name
+    /// carries the `ai-` prefix, removed=0/added=4); live generation renewed; re-on with the
+    /// same target = 200 explicit no-op (proposal null, generation unchanged — idempotent
+    /// reentry); off removes (201, removed=4), a second off = 200 no-op.
     #[tokio::test]
     async fn routing_ai_on_lifecycle_reon_noop_and_off() {
         let cp = cp_with_config_tx(None).await;
@@ -6633,9 +6806,9 @@ mod tests {
             r#"{"owner":"cli:ai","target":"auto","ttl_ms":60000}"#,
         )
         .await;
-        assert_eq!(s, StatusCode::CREATED, "合入登记提案 → 201");
+        assert_eq!(s, StatusCode::CREATED, "registration proposal -> 201");
         let rules = v["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 4, "模板四条规则");
+        assert_eq!(rules.len(), 4, "template carries four rules");
         assert!(rules.iter().all(|r| r.as_str().unwrap().starts_with("ai-")));
         assert_eq!(v["removed"], serde_json::json!(0));
         assert_eq!(v["added"], serde_json::json!(4));
@@ -6657,21 +6830,28 @@ mod tests {
         assert_eq!(v["phase"], serde_json::json!("executed"));
         let (_, state) = get_config(&cp, "/config/state").await;
         let gen_on = state["live_generation"].as_str().unwrap().to_string();
-        assert_ne!(gen_on, base_gen, "模板合入翻新现役");
+        assert_ne!(
+            gen_on, base_gen,
+            "template merge should renew the live generation"
+        );
 
-        // 同目标 re-on：规则面零差异 → 200 显式 no-op，代际不动
+        // Re-on with the same target: zero rule diff -> 200 explicit no-op, generation unchanged
         let (s, v) = post_config(
             &cp,
             "/routing/ai",
             r#"{"owner":"cli:ai","target":"auto","ttl_ms":60000}"#,
         )
         .await;
-        assert_eq!(s, StatusCode::OK, "no-op 非创建 → 200");
-        assert_eq!(v["proposal"], serde_json::Value::Null, "no-op 无提案");
+        assert_eq!(s, StatusCode::OK, "no-op is not a creation -> 200");
+        assert_eq!(
+            v["proposal"],
+            serde_json::Value::Null,
+            "no-op carries no proposal"
+        );
         let (_, state) = get_config(&cp, "/config/state").await;
         assert_eq!(state["live_generation"], serde_json::json!(gen_on));
 
-        // off：摘除全部模板 → 201 + apply → 现役翻新
+        // off: remove the whole template -> 201 + apply -> live generation renewed
         let (s, v) = send_config(
             &cp,
             Method::DELETE,
@@ -6702,7 +6882,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["phase"], serde_json::json!("executed"));
 
-        // 再 off：无在场模板 → 200 no-op
+        // off again: no template present -> 200 no-op
         let (s, v) = send_config(
             &cp,
             Method::DELETE,
@@ -6710,19 +6890,24 @@ mod tests {
             r#"{"owner":"cli:ai","ttl_ms":60000}"#,
         )
         .await;
-        assert_eq!(s, StatusCode::OK, "无模板摘除 = 显式 no-op");
+        assert_eq!(
+            s,
+            StatusCode::OK,
+            "removal with no template present = explicit no-op"
+        );
         assert_eq!(v["proposal"], serde_json::Value::Null);
     }
 
-    /// 目标切换：模板在场时 on 新目标 → removed=4/added=4（摘旧插新），
-    /// apply 后现役翻新——模板四条整体换指向，用户规则不在摘除面。
+    /// Target switch: with the template present, on a new target -> removed=4/added=4
+    /// (old removed, new inserted); after apply the live generation renews — the four
+    /// template rules are repointed wholesale, user rules are never in the removal set.
     #[tokio::test]
     async fn routing_ai_target_switch_replaces_template() {
         let cp = cp_with_config_tx(None).await;
         let on_body =
             |target: &str| format!(r#"{{"owner":"cli:ai","target":"{target}","ttl_ms":60000}}"#);
 
-        // 首次合入（target=auto）并应用
+        // First merge (target=auto) and apply
         let (s, v) = post_config(&cp, "/routing/ai", &on_body("auto")).await;
         assert_eq!(s, StatusCode::CREATED);
         let id1 = v["proposal"]["id"].as_str().unwrap().to_string();
@@ -6745,11 +6930,19 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["phase"], serde_json::json!("executed"));
 
-        // 切换目标：摘旧插新（removed=4 added=4）
+        // Switch target: old removed, new inserted (removed=4 added=4)
         let (s, v) = post_config(&cp, "/routing/ai", &on_body("direct-main")).await;
         assert_eq!(s, StatusCode::CREATED);
-        assert_eq!(v["removed"], serde_json::json!(4), "旧模板四条被摘除");
-        assert_eq!(v["added"], serde_json::json!(4), "新模板四条插入");
+        assert_eq!(
+            v["removed"],
+            serde_json::json!(4),
+            "old template's four rules removed"
+        );
+        assert_eq!(
+            v["added"],
+            serde_json::json!(4),
+            "new template's four rules inserted"
+        );
         let id2 = v["proposal"]["id"].as_str().unwrap().to_string();
         let (s, v) = post_config(
             &cp,
@@ -6770,7 +6963,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["phase"], serde_json::json!("executed"));
 
-        // 摘除后归零
+        // Back to zero after removal
         let (s, v) = send_config(
             &cp,
             Method::DELETE,
@@ -6782,8 +6975,9 @@ mod tests {
         assert_eq!(v["removed"], serde_json::json!(4));
     }
 
-    /// 目标校验稳定码：未声明目标 `ai.target.unknown`、空目标
-    /// `ai.target.empty`（引用图口径点名拒绝——不登记提案不烧编号）。
+    /// Stable codes for target validation: undeclared target `ai.target.unknown`, empty target
+    /// `ai.target.empty` (rejected by name in the reference-graph pass — no proposal is
+    /// registered, no sequence number is burned).
     #[tokio::test]
     async fn routing_ai_target_validation_stable_codes() {
         let cp = cp_with_config_tx(None).await;
@@ -6806,8 +7000,9 @@ mod tests {
         assert_eq!(v["error"]["code"], serde_json::json!("ai.target.empty"));
     }
 
-    /// AI 面是 mutating 端点：admin_token 配置时无 token 401（门在
-    /// handle() 通用层，与 /config 写面同分层）。
+    /// The AI surface is a mutating endpoint: without a token it returns 401 once admin_token
+    /// is configured (the gate sits in the generic handle() layer, same tier as the /config
+    /// write surface).
     #[tokio::test]
     async fn routing_ai_requires_admin_token_when_configured() {
         let cp = cp_with_config_tx(Some("t")).await;
@@ -6832,14 +7027,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// 版本检查不可绕过（HTTP 面）：旧提案（base = 翻新前）在新现役上
-    /// 应用 → 409 apply.base.conflict 稳定码信封——live 身份 daemon
-    /// 自填，客户端无法谎报基准。
+    /// The version check cannot be bypassed (HTTP surface): applying a stale proposal
+    /// (base = pre-renewal) onto the renewed live -> 409 apply.base.conflict stable-code
+    /// envelope — the live identity is filled in by the daemon, a client cannot lie
+    /// about its base.
     #[tokio::test]
     async fn config_apply_base_conflict_envelope() {
         let cp = cp_with_config_tx(None).await;
 
-        // 旧提案（trace）先登记（base = g1）
+        // Stale proposal (trace) registered first (base = g1)
         let (_, v) = post_config(
             &cp,
             "/config/proposals",
@@ -6855,7 +7051,7 @@ mod tests {
         .await;
         let stale_approval = v["approval_id"].as_str().unwrap().to_string();
 
-        // 另一提案（debug）翻新内容（g1 → g2）
+        // A second proposal (debug) renews the content (g1 -> g2)
         let (_, v) = post_config(
             &cp,
             "/config/proposals",
@@ -6878,9 +7074,9 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(s, StatusCode::OK, "内容翻新应成功: {v}");
+        assert_eq!(s, StatusCode::OK, "content renewal should succeed: {v}");
 
-        // 旧提案对翻新后现役 → 409 信封
+        // Stale proposal against the renewed live -> 409 envelope
         let (s, v) = post_config(
             &cp,
             "/config/apply",
@@ -6893,43 +7089,47 @@ mod tests {
         assert_eq!(
             v["error"]["code"],
             serde_json::json!("apply.base.conflict"),
-            "旧提案必须撞版本门"
+            "stale proposal must hit the version gate"
         );
     }
-    /// RIL-083 第五段：破坏兼容自证——面保持冻结，动真实投影。
-    /// 实现丢一个已声明键（减键=破坏兼容）必须被以「缺键」点名。
+    /// RIL-083 fifth segment: self-proof of compatibility breaking — the face stays frozen; the
+    /// real projection is mutated. If the implementation drops a declared key (removing keys =
+    /// breaking compatibility), it must be called out by "missing keys".
     #[tokio::test]
-    #[should_panic(expected = "控制面漂移 @ runtime_stats：缺键 [\"total_connections\"]")]
+    #[should_panic(
+        expected = "control plane drift @ runtime_stats: missing keys [\"total_connections\"]"
+    )]
     async fn comparator_bites_on_dropped_key() {
         let face_raw = std::fs::read_to_string(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../contracts/schema_v1/control_face_v1.json"),
         )
-        .expect("读取 control_face_v1.json");
+        .expect("read control_face_v1.json");
         let face: serde_json::Value =
-            serde_json::from_str(&face_raw).expect("control_face_v1.json 解析");
+            serde_json::from_str(&face_raw).expect("parse control_face_v1.json");
         let cp = build_runtime(false, false).await;
         let cp = ControlPlane::new(cp, None, true);
         let stats = get_body(&cp, "/runtime/stats").await;
         let mut stats: serde_json::Value = serde_json::from_str(&stats).expect("JSON");
         stats
             .as_object_mut()
-            .expect("runtime/stats 投影应为对象")
+            .expect("runtime/stats projection should be an object")
             .remove("total_connections");
         assert_exact_keys(&stats, &face["faces"]["runtime_stats"], "runtime_stats");
     }
 
-    /// 实现多出一个面外键（加键=冻结形变更）必须被以「多键」点名。
+    /// If the implementation adds a key outside the face (adding keys = frozen-shape change), it
+    /// must be called out by "extra keys".
     #[tokio::test]
-    #[should_panic(expected = "控制面漂移 @ runtime_stats：多键 [\"phantom\"]")]
+    #[should_panic(expected = "control plane drift @ runtime_stats: extra keys [\"phantom\"]")]
     async fn comparator_bites_on_extra_key() {
         let face_raw = std::fs::read_to_string(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../contracts/schema_v1/control_face_v1.json"),
         )
-        .expect("读取 control_face_v1.json");
+        .expect("read control_face_v1.json");
         let face: serde_json::Value =
-            serde_json::from_str(&face_raw).expect("control_face_v1.json 解析");
+            serde_json::from_str(&face_raw).expect("parse control_face_v1.json");
         let cp = build_runtime(false, false).await;
         let cp = ControlPlane::new(cp, None, true);
         let stats = get_body(&cp, "/runtime/stats").await;

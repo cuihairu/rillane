@@ -129,7 +129,7 @@ fn global_mode_refuses_undeclared_target() {
         panic!("全局出口未声明须装配期拒绝");
     };
     assert!(
-        err.to_string().contains("未声明"),
+        err.to_string().contains("is undeclared"),
         "拒绝须点名未声明出口: {err}"
     );
 }
@@ -160,7 +160,7 @@ fn direct_mode_refuses_proxy_egress() {
         panic!("直连出口指向代理出口须装配期拒绝");
     };
     assert!(
-        err.to_string().contains("Direct 类型"),
+        err.to_string().contains("Direct-type"),
         "拒绝须点名 Direct 类型面: {err}"
     );
 }

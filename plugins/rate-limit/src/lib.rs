@@ -1,17 +1,18 @@
-//! P3-2 示例插件：令牌桶限速（docs/design/plugin-loader.md §1.2 ABI）。
+//! P3-2 example plugin: token-bucket rate limiter (docs/design/plugin-loader.md §1.2 ABI).
 //!
-//! 导出面：`memory` / `alloc` / `plugin_name` / `wants_payload`(=0) / `on_flow`。
-//! 状态面：桶状态存活于插件实例全局（宿主侧 Store Mutex 串行化保证跨流共享，
-//! §2.1/§9 偏差 4）；时钟由宿主 ctx 注入 `now_ms`（wasm32-unknown-unknown 无钟，
-//! §0 载具裁决）。纯计算零 WASI、零宿主 import。
+//! Export surface: `memory` / `alloc` / `plugin_name` / `wants_payload`(=0) / `on_flow`.
+//! State surface: bucket state lives in the plugin instance's globals (the host-side Store Mutex
+//! serializes calls, guaranteeing cross-flow sharing, §2.1/§9 deviation 4); the clock is injected
+//! by the host ctx as `now_ms` (wasm32-unknown-unknown has no clock, §0 carrier ruling).
+//! Pure computation, zero WASI, zero host imports.
 
 use std::sync::Mutex;
 
 use serde::Deserialize;
 
-/// 桶容量（并发突发上限）——示例取值，按需改后重编
+/// Bucket capacity (concurrent burst ceiling) — example value, edit and rebuild as needed
 const CAPACITY: i64 = 3;
-/// 回补周期（ms）——每周期回 1 token
+/// Refill interval (ms) — refills 1 token per interval
 const REFILL_INTERVAL_MS: i64 = 1_000;
 
 struct Bucket {
@@ -19,13 +20,14 @@ struct Bucket {
     last_ms: i64,
 }
 
-// wasm32 单线程：std Mutex 即轻量锁；Host 侧 Store Mutex 已串行化全部调用
+// wasm32 is single-threaded: a std Mutex is a lightweight lock; the host-side Store Mutex
+// already serializes every call
 static BUCKET: Mutex<Bucket> = Mutex::new(Bucket {
     tokens: CAPACITY,
     last_ms: 0,
 });
 
-/// 取一个 token（宿主注入 now_ms 推进回补）。纯逻辑、可宿主单测。
+/// Take one token (host-injected now_ms drives refill). Pure logic, host-unit-testable.
 fn take_token(now_ms: i64) -> bool {
     let mut b = BUCKET.lock().unwrap();
     let elapsed = now_ms - b.last_ms;
@@ -47,10 +49,10 @@ struct Ctx {
     now_ms: i64,
 }
 
-// ---- ABI 导出（plugin-loader.md §1.2）----
+// ---- ABI exports (plugin-loader.md §1.2) ----
 
-/// 线性内存内 bump 分配器基址：静态数据区之上（页大小起步，growth 由本函数
-/// 按需 memory_grow）
+/// Bump allocator base within linear memory: above the static data area (starts at one page;
+/// growth is performed on demand via memory_grow in this function)
 static HEAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(65_536);
 
 #[no_mangle]
@@ -59,13 +61,14 @@ pub extern "C" fn alloc(size: u32) -> u32 {
     let align = 8u32;
     let size = size.div_ceil(align) * align;
     let old = HEAP.fetch_add(size, Ordering::SeqCst);
-    // 扩容面 wasm 专属（宿主 cargo test 只走纯逻辑面，不触 alloc）
+    // Growth path is wasm-only (host cargo test only exercises pure logic, never touches alloc)
     #[cfg(target_arch = "wasm32")]
     {
         let needed = (old + size) as usize;
         let cur_pages = core::arch::wasm32::memory_size(0);
         if needed > cur_pages * 65_536 {
-            // 示例插件：扩容失败（OOM）即弃——宿主侧 write 会越界报错并计 traps
+            // Example plugin: on growth failure (OOM) just give up — the host-side write faults
+            // out of bounds and the call is counted as a trap
             let delta_pages = (needed - cur_pages * 65_536).div_ceil(65_536);
             core::arch::wasm32::memory_grow(0, delta_pages);
         }
@@ -81,13 +84,15 @@ pub extern "C" fn plugin_name() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn wants_payload() -> u32 {
-    0 // 限速不看载荷：宿主免首块探测（§2.2 零干扰路径）
+    0 // rate limiting does not inspect the payload: the host skips first-chunk probing
+      // (§2.2 zero-interference path)
 }
 
-/// 裁决入口：桶空 → deny（note 可见），否则 allow。返回负码 = 插件内错误。
+/// Decision entry point: empty bucket -> deny (note visible), otherwise allow.
+/// A negative return means an in-plugin error.
 #[no_mangle]
 pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32) -> i32 {
-    // SAFETY：宿主契约（§1.2）——ctx_ptr 指向宿主刚写入的 ctx_len 字节
+    // SAFETY: host contract (§1.2) — ctx_ptr points at ctx_len bytes just written by the host
     let ctx_bytes = unsafe {
         core::slice::from_raw_parts(ctx_ptr as *const u8, ctx_len as usize)
     };
@@ -103,7 +108,8 @@ pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32
     if decision.len() > out_cap as usize {
         return -2;
     }
-    // SAFETY：宿主契约——out_ptr/out_cap 由宿主 alloc 分配且容量足够（上方已查）
+    // SAFETY: host contract — out_ptr/out_cap are allocated by the host alloc with sufficient
+    // capacity (checked above)
     unsafe {
         core::ptr::copy_nonoverlapping(
             decision.as_ptr(),
@@ -114,7 +120,7 @@ pub extern "C" fn on_flow(ctx_ptr: u32, ctx_len: u32, out_ptr: u32, out_cap: u32
     decision.len() as i32
 }
 
-// ---- 宿主侧纯逻辑单测（cargo test 在 host 跑，§4.2）----
+// ---- Host-side pure-logic unit tests (cargo test runs on host, §4.2) ----
 
 #[cfg(test)]
 mod tests {
@@ -128,26 +134,26 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        // 容量内放行
+        // Within capacity: passes
         for i in 0..CAPACITY {
-            assert!(take_token(base + i), "第 {} token 应放行", i + 1);
+            assert!(take_token(base + i), "token {} should pass", i + 1);
         }
-        // 桶空即拒
-        assert!(!take_token(base + CAPACITY), "桶空应拒绝");
-        assert!(!take_token(base + CAPACITY + 100), "未到回补周期仍拒绝");
-        // 一个周期后回补 1 token
+        // Empty bucket: denied
+        assert!(!take_token(base + CAPACITY), "empty bucket should deny");
+        assert!(!take_token(base + CAPACITY + 100), "still denied before the refill interval elapses");
+        // One interval later: 1 token refilled
         assert!(
             take_token(base + CAPACITY + REFILL_INTERVAL_MS),
-            "回补后应放行"
+            "should pass after refill"
         );
-        // 长时间空闲回补封顶：恰 CAPACITY 次放行，第 CAPACITY+1 次拒
+        // Long idle refills cap at capacity: exactly CAPACITY passes, pass CAPACITY+1 denied
         let far = base + 10_000_000;
         for i in 0..CAPACITY {
-            assert!(take_token(far + i), "空闲回补后 token {} 应放行", i + 1);
+            assert!(take_token(far + i), "token {} should pass after idle refill", i + 1);
         }
         assert!(
             !take_token(far + CAPACITY),
-            "第 {} 次应拒（回补封顶于容量）",
+            "pass {} should be denied (refill caps at capacity)",
             CAPACITY + 1
         );
     }

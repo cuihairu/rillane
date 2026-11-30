@@ -1,85 +1,113 @@
-//! 管理通路看门狗（RIL-078）：可能断开管理连接的变更预警、宿主侧
-//! 定时确认和事务化恢复。
+//! Management-path watchdog (RIL-078): early warning for changes that may
+//! sever the management connection, host-side timed confirmation, and
+//! transactional recovery.
 //!
-//! **为什么需要看门狗**：管理通路（HTTP 控制面 / MCP admin）是唯一
-//! 能改配置的通道——一次改坏 listen 地址 / admin 凭证 / 管理开关的
-//! apply 会把这条通道自己切断，之后任何客户端都无法再修正。看门狗
-//! 是**宿主侧**的安全网（本面纯逻辑，定时器归宿主）：变更前预警，
-//! 变更后开确认窗口，窗口内宿主定时探测管理通路仍应答才算数，窗口
-//! 到点未确认 → 按事务（RIL-077 回滚）恢复。
+//! **Why a watchdog is needed**: the management path (HTTP control plane /
+//! MCP admin) is the only channel that can change configuration -- a bad
+//! apply of the listen address / admin credentials / management toggle cuts
+//! off that very channel, after which no client can fix it. The watchdog is a
+//! **host-side** safety net (this module is pure logic; timers belong to the
+//! host): warn before a change, open a confirmation window after it, and only
+//! count it confirmed if the host's periodic probes show the management path
+//! still responding within the window. No confirmation when the window expires
+//! -> recover per the transaction (RIL-077 rollback).
 //!
-//! 三个子面的结构化对应：
+//! Structured mapping of the three sub-facets:
 //!
-//! 1. **变更预警** [`assess_management_risk`]：对 preview diff 路径做
-//!    管理通路关键段分类（listen / 凭证 / 开关）——命中即 `may_sever`
-//!    真值与逐条建议；宿主可注入额外关键段前缀（宿主知道自己拓扑，
-//!    例如管理通路骑在 DNS 监听上时把 `dns.listen` 也列为关键）。
-//! 2. **定时确认** [`Watchdog::arm`] / [`Watchdog::confirm`] / [`Watchdog::miss`]
-//!    / [`Watchdog::evaluate`]：arm 以**目标回执**寻址（回执产物代际
-//!    即受试代际——不信任调用方转述），confirm 必须逐字应答受试代际
-//!    （探错代际不算确认），miss 记缺失不计失败，窗口由宿主供。
-//! 3. **事务化恢复** [`Watchdog::take_recovery`]：窗口到点 → 产出
-//!    `RecoveryPlan`（候选身份 = 目标回执 base_*——按回执恢复，走
-//!    RIL-077 `rollback_apply` 执行；本面不触碰 IO 与会话台账）→
-//!    [`Watchdog::verify_recovery`] 验证恢复回执 Applied 且产物代际 =
-//!    候选。恢复失败（`RollbackError`）→ [`repair_guidance`] 给出按
-//!    稳定码分类的**具体修复步骤**（验收「恢复失败给出具体修复信息」）。
+//! 1. **Change warning** [`assess_management_risk`]: classify critical
+//!    management-path segments (listen / credentials / toggle) for preview
+//!    diff paths -- a hit sets `may_sever` and produces per-item advice; the
+//!    host can inject extra critical prefixes (the host knows its topology,
+//!    e.g. list `dns.listen` as critical when the management path rides on a
+//!    DNS listener).
+//! 2. **Timed confirmation** [`Watchdog::arm`] / [`Watchdog::confirm`] /
+//!    [`Watchdog::miss`] / [`Watchdog::evaluate`]: arm addresses by **target
+//!    receipt** (the receipt's artifact generation is the one under test -- do
+//!    not trust caller-reported values); confirm must answer verbatim with the
+//!    generation under test (probing the wrong one does not count); miss
+//!    records an absence, not a failure; the window is supplied by the host.
+//! 3. **Transactional recovery** [`Watchdog::take_recovery`]: when the window
+//!    expires -> produce a `RecoveryPlan` (candidate identity = target receipt
+//!    base_* -- restore per receipt, executed via RIL-077 `rollback_apply`;
+//!    this module touches no IO or session ledger) ->
+//!    [`Watchdog::verify_recovery`] verifies the recovery receipt is Applied
+//!    and its artifact generation = candidate. Recovery failure
+//!    (`RollbackError`) -> [`repair_guidance`] gives **concrete repair steps**
+//!    classified by stable code (acceptance: "recovery failure gives concrete
+//!    repair information").
 //!
-//! **验收「客户端断开/daemon 重启时仍按事务恢复并验证」**：
-//! - 客户端断开：确认窗口是 daemon 侧状态，与客户端连接无关——窗口
-//!   不重置、miss 不清零（测试钉住断开后窗口语义原样）。
-//! - daemon 重启：[`WatchdogSnapshot`] 落盘归宿主；`resume` **不信快照
-//!   单方面之言**——快照须与回执账对得上（目标回执仍在册、仍
-//!   Applied、产物代际逐字一致）才重立窗口，账本才是权威（对账纪律
-//!   与 RIL-019 journal 同源）。
+//! **Acceptance "transactional recovery and verification still work on client
+//! disconnect / daemon restart"**:
+//! - Client disconnect: the confirmation window is daemon-side state,
+//!   independent of the client connection -- the window is not reset and
+//!   misses are not cleared (tests pin down window semantics after a
+//!   disconnect).
+//! - Daemon restart: [`WatchdogSnapshot`] persistence belongs to the host;
+//!   `resume` **does not trust the snapshot's word alone** -- the snapshot must
+//!   reconcile with the receipt ledger (target receipt still on the books,
+//!   still Applied, artifact generation verbatim identical) before the window
+//!   is reinstated; the ledger is authoritative (same reconciliation discipline
+//!   as the RIL-019 journal).
 //!
-//! **边界**：定时器、管理通路探测（HTTP/路由存活检查）、快照落盘、
-//! 回滚执行全部归宿主与控制面（RIL-079/081 接线）；盲覆盖防线与
-//! RIL-077 同款——恢复计划产出前核实现役未前进（`watchdog.live.moved`）。
+//! **Boundary**: timers, management-path probes (HTTP / route liveness checks),
+//! snapshot persistence, and rollback execution all belong to the host and
+//! control plane (RIL-079/081 wiring); the blind-overwrite guard is the same
+//! as RIL-077 -- verify live has not moved before producing a recovery plan
+//! (`watchdog.live.moved`).
 
 use serde::{Deserialize, Serialize};
 
 use crate::apply::{ApplyLedger, ApplyStatus};
 
-/// 稳定原因码：输入标签非法。
+/// Stable reason code: invalid input label.
 pub const CODE_WATCHDOG_INPUT_INVALID: &str = "watchdog.input.invalid";
-/// 稳定原因码：确认窗口非法（0 或超上限）。
+/// Stable reason code: invalid confirmation window (zero or above the limit).
 pub const CODE_WATCHDOG_WINDOW_INVALID: &str = "watchdog.window.invalid";
-/// 稳定原因码：确认代际与受试代际不符（探错对象不算确认）。
+/// Stable reason code: confirmation generation differs from the one under
+/// test (probing the wrong object does not count as confirmation).
 pub const CODE_WATCHDOG_GENERATION_MISMATCH: &str = "watchdog.generation.mismatch";
-/// 稳定原因码：窗口已过——迟到确认不清窗（恢复已到期）。
+/// Stable reason code: window already expired -- a late confirmation does not
+/// clear the window (recovery is due).
 pub const CODE_WATCHDOG_WINDOW_EXPIRED: &str = "watchdog.window.expired";
-/// 稳定原因码：确认窗口未到期——看门狗不早退。
+/// Stable reason code: confirmation window not yet due -- the watchdog does
+/// not exit early.
 pub const CODE_WATCHDOG_NOT_DUE: &str = "watchdog.not.due";
-/// 稳定原因码：目标回执不在册（被 prune）。
+/// Stable reason code: target receipt not on the books (pruned).
 pub const CODE_WATCHDOG_TARGET_UNKNOWN: &str = "watchdog.target.unknown";
-/// 稳定原因码：目标回执已非受试时的 Applied/产物（事务面已变）。
+/// Stable reason code: target receipt is no longer the Applied/artifact from
+/// when it was under test (transactional state has changed).
 pub const CODE_WATCHDOG_TARGET_GONE: &str = "watchdog.target.gone";
-/// 稳定原因码：现役已前进——恢复到受试前状态会盲覆盖带外变更。
+/// Stable reason code: live has moved -- restoring the pre-test state would
+/// blindly overwrite out-of-band changes.
 pub const CODE_WATCHDOG_LIVE_MOVED: &str = "watchdog.live.moved";
-/// 稳定原因码：恢复验证失配（回执未登记/未 Applied/产物代际不符）。
+/// Stable reason code: recovery verification mismatch (receipt not registered /
+/// not Applied / artifact generation differs).
 pub const CODE_WATCHDOG_VERIFY_MISMATCH: &str = "watchdog.verify.mismatch";
 
-/// 默认确认窗口（宿主可自定；只是建议值——窗口本身由宿主供）。
+/// Default confirmation window (the host may override; advisory only -- the
+/// window itself is supplied by the host).
 pub const WATCHDOG_DEFAULT_WINDOW_MS: u64 = 30_000;
-/// 确认窗口上限（超限拒绝——看门狗不是常驻挂起态）。
+/// Confirmation window ceiling (above it, reject -- the watchdog is not a
+/// permanently pending state).
 pub const WATCHDOG_MAX_WINDOW_MS: u64 = 3_600_000;
 
-// —— 1 变更预警（交付一：可能断开管理连接的变更预警）——
+// -- 1 Change warning (deliverable 1: warning for changes that may sever the
+//    management connection) --
 
-/// 管理通路风险类别。
+/// Management-path risk category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagementRiskKind {
-    /// 监听面（地址 / 端口 / 绑定）——改错即通路消失
+    /// Listener surface (address / port / bind) -- a bad change removes the path
     Listen,
-    /// 凭证面（admin token / 密码 / 认证）——改错即拒绝应答
+    /// Credential surface (admin token / password / auth) -- a bad change makes
+    /// the path refuse to respond
     Auth,
-    /// 开关面（enable / disable）——关掉即通路下线
+    /// Toggle surface (enable / disable) -- turning it off takes the path down
     Toggle,
 }
 
 impl ManagementRiskKind {
-    /// 稳定类别码（机器口径）
+    /// Stable category code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             ManagementRiskKind::Listen => "watchdog.risk.listen",
@@ -89,39 +117,42 @@ impl ManagementRiskKind {
     }
 }
 
-/// 单条管理通路风险。
+/// A single management-path risk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagementRisk {
-    /// 触发路径（diff 路径或宿主注入的额外关键段）
+    /// Triggering path (diff path or extra critical segment injected by the host)
     pub path: String,
-    /// 风险类别
+    /// Risk category
     pub kind: ManagementRiskKind,
-    /// 逐条建议
+    /// Per-item advice
     pub advice: &'static str,
 }
 
-/// 管理通路风险评估（apply 前调——与 RIL-074 preview 的 diff 路径对接）。
+/// Management-path risk assessment (called before apply -- wired to RIL-074
+/// preview diff paths).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ManagementAssessment {
-    /// 是否可能切断管理通路（任一风险命中即真）
+    /// Whether the management path may be severed (true if any risk hits)
     pub may_sever: bool,
-    /// 命中的关键路径（宿主侧据此决定是否 arm 确认窗口）
+    /// Matched critical paths (the host uses these to decide whether to arm a
+    /// confirmation window)
     pub critical_paths: Vec<String>,
-    /// 逐条风险明细
+    /// Per-risk details
     pub risks: Vec<ManagementRisk>,
-    /// 总结建议（固定文案）
+    /// Summary advice (fixed text)
     pub advice: &'static str,
 }
 
 const ASSESSMENT_ADVICE: &str =
-    "此变更可能切断管理通路——apply 后立即以产物回执开确认窗口（Watchdog::arm），窗口内宿主定时探测管理通路应答";
+    "This change may sever the management path -- after apply, immediately arm a confirmation window using the artifact receipt (Watchdog::arm); within the window the host periodically probes that the management path still responds";
 
-/// 变更预警：对 diff 路径做管理通路关键段分类。`extra_critical` 是宿主
-/// 注入的额外关键段前缀（宿主拓扑自知——例如管理通路骑在 DNS 监听上
-/// 时把 `"dns.listen"` 也列为关键）。命中路径按下表分类：
-/// listen/host/port/bind → Listen；token/password/auth/secret/credential →
-/// Auth；enable/disable → Toggle（前缀命中按宿主注入段处理，类别
-/// Listen——宿主注入即监听拓扑关切）。
+/// Change warning: classify critical management-path segments in diff paths.
+/// `extra_critical` is a list of extra critical segment prefixes injected by
+/// the host (the host knows its topology, e.g. list `"dns.listen"` as critical
+/// when the management path rides on a DNS listener). Hits are classified as
+/// follows: listen/host/port/bind -> Listen; token/password/auth/secret/credential
+/// -> Auth; enable/disable -> Toggle (a prefix hit is treated as a host-injected
+/// segment, category Listen -- injected segments indicate listener topology).
 pub fn assess_management_risk(
     diff_paths: &[&str],
     extra_critical: &[&str],
@@ -162,7 +193,8 @@ pub fn assess_management_risk(
     assessment
 }
 
-/// 关键段分类（management 块内按子段关键词；其余路径不命中）。
+/// Critical segment classification (by sub-segment keyword within the
+/// `management` block; no match for other paths).
 fn classify_management_path(path: &str) -> Option<ManagementRiskKind> {
     let top = path.split(['.', '/']).next()?;
     if top != "management" {
@@ -190,149 +222,158 @@ fn classify_management_path(path: &str) -> Option<ManagementRiskKind> {
 fn risk_advice(kind: ManagementRiskKind) -> &'static str {
     match kind {
         ManagementRiskKind::Listen => {
-            "监听面变更——确认新地址可达后再 arm 窗口；旧地址仅在回滚候选中保留"
+            "Listener surface change -- confirm the new address is reachable before arming the window; the old address is kept only in the rollback candidate"
         }
         ManagementRiskKind::Auth => {
-            "凭证面变更——新凭证须先在宿主侧验证可用；旧凭证不保留在报告面（脱敏纪律）"
+            "Credential surface change -- verify the new credential is usable on the host side first; the old credential is not kept in the reporting surface (redaction discipline)"
         }
         ManagementRiskKind::Toggle => {
-            "开关面变更——关闭管理通路前先准备带外恢复路径（宿主侧定时探测 + 回滚候选）"
+            "Toggle surface change -- before disabling the management path, prepare an out-of-band recovery path (host-side periodic probing + rollback candidate)"
         }
     }
 }
 
-// —— 2/3 定时确认与事务化恢复（交付二/三）——
+// -- 2/3 Timed confirmation and transactional recovery (deliverables 2/3) --
 
-/// 确认中状态（daemon 侧——与客户端连接无关）。
+/// Confirming state (daemon-side -- unrelated to the client connection).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchdogSnapshot {
-    /// 受试 apply 的幂等键（回执寻址）
+    /// Idempotency key of the apply under test (receipt addressing)
     pub receipt_key: String,
-    /// 受试产物代际（自回执取得——不信任转述）
+    /// Artifact generation under test (taken from the receipt -- caller
+    /// reports are not trusted)
     pub generation: String,
-    /// arm 时刻（epoch 毫秒）
+    /// Arm time (epoch milliseconds)
     pub armed_ms: u64,
-    /// 确认时限（epoch 毫秒——重启后不重置）
+    /// Confirmation deadline (epoch milliseconds -- not reset on restart)
     pub deadline_ms: u64,
-    /// 窗口内缺失计数
+    /// Miss count within the window
     pub misses: u32,
 }
 
-/// 确认中的内部状态（与快照同形——快照即其持久化面）。
+/// Internal confirming state (same shape as the snapshot -- the snapshot is its
+/// persistence face).
 type ConfirmingState = WatchdogSnapshot;
 
-/// 看门狗裁决（宿主定时器的读数口）。
+/// Watchdog verdict (the read side of the host's timer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchdogVerdict {
-    /// 无确认窗口
+    /// No confirmation window
     Idle,
-    /// 确认中——窗口未到期
+    /// Confirming -- window not yet due
     Confirming {
-        /// 受试回执键
+        /// Receipt key under test
         receipt_key: String,
-        /// 受试代际
+        /// Generation under test
         generation: String,
-        /// 剩余窗口（毫秒）
+        /// Window remaining (milliseconds)
         remaining_ms: u64,
-        /// 缺失计数
+        /// Miss count
         misses: u32,
     },
-    /// 窗口到点未确认——恢复到期
+    /// Window expired without confirmation -- recovery is due
     Due {
-        /// 受试回执键
+        /// Receipt key under test
         receipt_key: String,
-        /// 受试代际
+        /// Generation under test
         generation: String,
-        /// 逾期毫秒
+        /// Milliseconds overdue
         overdue_ms: u64,
-        /// 缺失计数
+        /// Miss count
         misses: u32,
     },
 }
 
-/// 事务化恢复计划（按回执恢复——执行归 RIL-077 `rollback_apply`）。
+/// Transactional recovery plan (restore per receipt -- execution belongs to
+/// RIL-077 `rollback_apply`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryPlan {
-    /// 受试 apply 的幂等键
+    /// Idempotency key of the apply under test
     pub receipt_key: String,
-    /// 恢复候选代际（= 目标回执 base_generation——按回执恢复）
+    /// Recovery candidate generation (= target receipt base_generation --
+    /// restore per receipt)
     pub candidate_generation: String,
-    /// 恢复候选摘要（= 目标回执 base_hash）
+    /// Recovery candidate digest (= target receipt base_hash)
     pub candidate_hash: String,
-    /// 被回退的代际（= 目标回执产物——存量会话钉在其上，恢复同样
-    /// 不恢复连接：见
+    /// Retired generation (= target receipt artifact -- existing sessions are
+    /// pinned to it, and recovery likewise does not restore connections: see
     /// [`crate::rollback::CONNECTION_TRUTH_STATEMENT`])
     pub retired_generation: String,
-    /// 窗口内缺失计数（恢复决策的观测面）
+    /// Miss count within the window (observation surface for the recovery
+    /// decision)
     pub misses: u32,
-    /// 执行前提示（固定步骤）
+    /// Pre-execution guidance (fixed steps)
     pub guidance: Vec<&'static str>,
 }
 
-/// 恢复结果裁决（daemon 重启半边的验收面）。
+/// Resume outcome verdict (acceptance surface for the daemon-restart half).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeOutcome {
-    /// 无快照——空闲
+    /// No snapshot -- idle
     Idle,
-    /// 快照与账本对上——窗口照旧重立（deadline 不重置）
+    /// Snapshot agrees with the ledger -- window reinstated as-is (deadline
+    /// not reset)
     Reinstated {
-        /// 受试回执键
+        /// Receipt key under test
         receipt_key: String,
-        /// 受试代际
+        /// Generation under test
         generation: String,
-        /// 原时限（不重置）
+        /// Original deadline (not reset)
         deadline_ms: u64,
     },
-    /// 快照与账本对不上（回执被 prune / 非 Applied / 产物代际不符）
-    /// ——事务面已变，确认失效直接解除（不信快照单方面之言）
+    /// Snapshot disagrees with the ledger (receipt pruned / not Applied /
+    /// artifact generation differs)
+    /// -- the transactional state has changed, so confirmation is voided and
+    /// the window is dropped (the snapshot's word alone is not trusted)
     TargetGone {
-        /// 受试回执键
+        /// Receipt key under test
         receipt_key: String,
-        /// 失配稳定码（`watchdog.target.unknown` / `watchdog.target.gone`）
+        /// Stable mismatch code (`watchdog.target.unknown` /
+        /// `watchdog.target.gone`)
         code: &'static str,
     },
 }
 
-/// 看门狗错误（文案可演进，`code()` 恒定）。
+/// Watchdog error (wording may evolve, `code()` stays constant).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WatchdogError {
-    /// 输入标签非法
-    #[error("{CODE_WATCHDOG_INPUT_INVALID}: 输入字段非法: {field}")]
+    /// Invalid input label
+    #[error("{CODE_WATCHDOG_INPUT_INVALID}: invalid input field: {field}")]
     InputInvalid {
-        /// 人读字段名（稳定字面量）
+        /// Human-readable field name (stable literal)
         field: &'static str,
     },
-    /// 确认窗口非法
-    #[error("{CODE_WATCHDOG_WINDOW_INVALID}: 确认窗口须在 (0, {WATCHDOG_MAX_WINDOW_MS}] 毫秒")]
+    /// Invalid confirmation window
+    #[error("{CODE_WATCHDOG_WINDOW_INVALID}: confirmation window must be in (0, {WATCHDOG_MAX_WINDOW_MS}] milliseconds")]
     WindowInvalid,
-    /// 确认代际不符
-    #[error("{CODE_WATCHDOG_GENERATION_MISMATCH}: 确认代际与受试代际不符——探错对象不算确认")]
+    /// Confirmation generation mismatch
+    #[error("{CODE_WATCHDOG_GENERATION_MISMATCH}: confirmation generation differs from the generation under test -- probing the wrong object does not count")]
     GenerationMismatch,
-    /// 窗口已过
-    #[error("{CODE_WATCHDOG_WINDOW_EXPIRED}: 确认窗口已到点——迟到的确认不清窗，恢复已到期")]
+    /// Window already expired
+    #[error("{CODE_WATCHDOG_WINDOW_EXPIRED}: confirmation window already due -- a late confirmation does not clear the window, recovery is due")]
     WindowExpired,
-    /// 未到期
-    #[error("{CODE_WATCHDOG_NOT_DUE}: 确认窗口未到期——看门狗不早退")]
+    /// Not yet due
+    #[error("{CODE_WATCHDOG_NOT_DUE}: confirmation window not yet due -- the watchdog does not exit early")]
     NotDue,
-    /// 目标回执不在册
-    #[error("{CODE_WATCHDOG_TARGET_UNKNOWN}: 目标回执键在账无记录")]
+    /// Target receipt not on the books
+    #[error("{CODE_WATCHDOG_TARGET_UNKNOWN}: target receipt key has no ledger record")]
     TargetUnknown,
-    /// 目标回执事务面已变
-    #[error("{CODE_WATCHDOG_TARGET_GONE}: 目标回执已非受试时的 Applied/产物——事务面已变")]
+    /// Target receipt transactional state has changed
+    #[error("{CODE_WATCHDOG_TARGET_GONE}: target receipt is no longer the Applied/artifact from when it was under test -- the transactional state has changed")]
     TargetGone,
-    /// 现役已前进（盲覆盖防线）
-    #[error("{CODE_WATCHDOG_LIVE_MOVED}: 现役代际已前进——恢复会盲覆盖带外变更，先核实再决策")]
+    /// Live has moved (blind-overwrite guard)
+    #[error("{CODE_WATCHDOG_LIVE_MOVED}: live generation has moved -- recovery would blindly overwrite out-of-band changes; verify before deciding")]
     LiveMoved,
-    /// 恢复验证失配
-    #[error("{CODE_WATCHDOG_VERIFY_MISMATCH}: 恢复验证失配: {detail}")]
+    /// Recovery verification mismatch
+    #[error("{CODE_WATCHDOG_VERIFY_MISMATCH}: recovery verification mismatch: {detail}")]
     VerifyMismatch {
-        /// 人读细节（稳定码组合，不含敏感值）
+        /// Human-readable detail (stable code combination, no sensitive values)
         detail: String,
     },
 }
 
 impl WatchdogError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             WatchdogError::InputInvalid { .. } => CODE_WATCHDOG_INPUT_INVALID,
@@ -348,10 +389,11 @@ impl WatchdogError {
     }
 }
 
-/// 管理通路看门狗（纯状态机——定时器与探测归宿主）。
+/// Management-path watchdog (pure state machine -- timers and probes belong to
+/// the host).
 #[derive(Debug, Default, Clone)]
 pub struct Watchdog {
-    /// 确认中状态（None = 空闲）
+    /// Confirming state (None = idle)
     confirming: Option<ConfirmingState>,
 }
 
@@ -360,15 +402,19 @@ impl Watchdog {
         Self::default()
     }
 
-    /// 当前是否在确认窗口内（快照读数口——宿主落盘用）。
+    /// Whether currently in a confirmation window (snapshot read side -- for
+    /// host persistence).
     pub fn snapshot(&self) -> Option<WatchdogSnapshot> {
         self.confirming.clone()
     }
 
-    /// 开确认窗口（交付二）：以目标回执寻址——受试代际自回执取得，
-    /// 不信任调用方转述。回执须在册且 Applied；窗口须在 (0,
-    /// [`WATCHDOG_MAX_WINDOW_MS`]]。后到 arm 覆盖先前窗口（与 RIL-023
-    /// 「后到事件覆盖先前态」同纪律——窗口随最近一次可能断通路的变更）。
+    /// Open a confirmation window (deliverable 2): address by target receipt --
+    /// the generation under test is taken from the receipt, caller reports are
+    /// not trusted. The receipt must be on the books and Applied; the window
+    /// must be in (0, [`WATCHDOG_MAX_WINDOW_MS`]]. A later arm overrides the
+    /// previous window (same discipline as RIL-023 "later event overrides
+    /// earlier state" -- the window follows the most recent change that might
+    /// sever the path).
     pub fn arm(
         &mut self,
         ledger: &ApplyLedger,
@@ -403,8 +449,10 @@ impl Watchdog {
         Ok(state)
     }
 
-    /// 宿主探测成功——确认应答（交付二）：代际须逐字 = 受试代际（探错
-    /// 代际不算确认）；迟到的确认不清窗（恢复已到期）。
+    /// Host probe succeeded -- confirm the response (deliverable 2): the
+    /// generation must match the one under test verbatim (probing the wrong
+    /// generation does not count); a late confirmation does not clear the
+    /// window (recovery is due).
     pub fn confirm(&mut self, generation: &str, now_ms: u64) -> Result<(), WatchdogError> {
         let Some(state) = self.confirming.as_ref() else {
             return Err(WatchdogError::NotDue);
@@ -422,8 +470,9 @@ impl Watchdog {
         Ok(())
     }
 
-    /// 宿主探测失败——记缺失（交付二）：不立即判死（瞬时抖动容忍），
-    /// 到点由 [`Watchdog::evaluate`] 裁决。
+    /// Host probe failed -- record a miss (deliverable 2): do not declare
+    /// failure immediately (transient blips are tolerated); the verdict is
+    /// rendered at the deadline by [`Watchdog::evaluate`].
     pub fn miss(&mut self, reason: &str, now_ms: u64) -> Result<(), WatchdogError> {
         let Some(state) = self.confirming.as_mut() else {
             return Err(WatchdogError::NotDue);
@@ -436,7 +485,7 @@ impl Watchdog {
         Ok(())
     }
 
-    /// 宿主定时器读数（交付二）。
+    /// Host timer reading (deliverable 2).
     pub fn evaluate(&self, now_ms: u64) -> WatchdogVerdict {
         let Some(state) = self.confirming.as_ref() else {
             return WatchdogVerdict::Idle;
@@ -458,10 +507,12 @@ impl Watchdog {
         }
     }
 
-    /// 窗口到点 → 事务化恢复计划（交付三）：候选身份 = 目标回执
-    /// base_*（按回执恢复）；核实现役未前进（盲覆盖防线）；目标回执
-    /// 复核仍 Applied 且产物一致（事务面未变）。产出即解除窗口（一次性
-    /// 移交——重复索取 `watchdog.not.due`）。
+    /// Window expired -> transactional recovery plan (deliverable 3):
+    /// candidate identity = target receipt base_* (restore per receipt);
+    /// verify live has not moved (blind-overwrite guard); recheck that the
+    /// target receipt is still Applied with an identical artifact (the
+    /// transactional state has not changed). Producing the plan clears the
+    /// window (one-shot handoff -- repeated requests get `watchdog.not.due`).
     pub fn take_recovery(
         &mut self,
         ledger: &ApplyLedger,
@@ -500,8 +551,9 @@ impl Watchdog {
         Ok(plan)
     }
 
-    /// 恢复验证（验收「恢复并验证」）：宿主执行回滚后调用——恢复回执
-    /// 须在册、Applied、产物代际 = 候选。
+    /// Recovery verification (acceptance "recover and verify"): called after
+    /// the host executes the rollback -- the recovery receipt must be on the
+    /// books, Applied, with artifact generation = candidate.
     pub fn verify_recovery(
         &self,
         ledger: &ApplyLedger,
@@ -516,18 +568,22 @@ impl Watchdog {
         })?;
         let Some(receipt) = ledger.receipt(recovery_key) else {
             return Err(WatchdogError::VerifyMismatch {
-                detail: "恢复回执未在账（回滚未执行或键不符）".to_string(),
+                detail: "recovery receipt not on the books (rollback not executed or key mismatch)"
+                    .to_string(),
             });
         };
         if receipt.status != ApplyStatus::Applied {
             return Err(WatchdogError::VerifyMismatch {
-                detail: format!("恢复回执非 Applied（status {}）", receipt.status.code()),
+                detail: format!(
+                    "recovery receipt is not Applied (status {})",
+                    receipt.status.code()
+                ),
             });
         }
         if receipt.generation.as_deref() != Some(expected_generation) {
             return Err(WatchdogError::VerifyMismatch {
                 detail: format!(
-                    "恢复产物代际不符（期望 {expected_generation}，实际 {}）",
+                    "recovery artifact generation mismatch (expected {expected_generation}, actual {})",
                     receipt.generation_or_empty()
                 ),
             });
@@ -535,10 +591,13 @@ impl Watchdog {
         Ok(())
     }
 
-    /// daemon 重启恢复（验收「daemon 重启时仍按事务恢复并验证」）：
-    /// 快照须与回执账对账——目标回执在册、Applied、产物代际逐字一致
-    /// 才重立窗口（deadline 不重置）；对不上直接解除（账本是权威，
-    /// 不信快照单方面之言）。
+    /// Daemon-restart recovery (acceptance "transactional recovery and
+    /// verification still work on daemon restart"): the snapshot must
+    /// reconcile with the receipt ledger -- the target receipt must be on the
+    /// books, Applied, with a verbatim identical artifact generation before
+    /// the window is reinstated (deadline not reset); on mismatch, drop the
+    /// window outright (the ledger is authoritative; the snapshot's word
+    /// alone is not trusted).
     pub fn resume(
         &mut self,
         snapshot: Option<WatchdogSnapshot>,
@@ -573,55 +632,57 @@ impl Watchdog {
 }
 
 const RECOVERY_GUIDANCE: &[&str] = &[
-    "从发布 journal 暂存/保留目录恢复候选内容（<state_dir>/generations/<generation_id>）",
-    "以现役面为基重新提案并批准（原 apply 凭证已核销）",
-    "以新幂等键执行 rollback_apply——候选身份将逐字校验",
-    "恢复同样不恢复连接——既有会话迁移由排空时限决定（RIL-023）",
+    "Restore candidate content from the publish journal staging/retention directory (<state_dir>/generations/<generation_id>)",
+    "Re-propose based on the live surface and obtain approval (the original apply credential has been consumed)",
+    "Execute rollback_apply with a new idempotency key -- candidate identity is verified verbatim",
+    "Recovery likewise does not restore connections -- existing session migration is governed by the drain deadline (RIL-023)",
 ];
 
-/// 恢复失败修复指引（验收「恢复失败给出具体修复信息」）：按稳定码
-/// 分类的具体步骤——未知码走默认三方核对（现役 / 磁盘 / 回执）。
+/// Recovery-failure repair guidance (acceptance "recovery failure gives
+/// concrete repair information"): concrete steps classified by stable code --
+/// unknown codes follow the default three-way reconciliation (live / disk /
+/// receipt).
 pub fn repair_guidance(code: &str) -> Vec<&'static str> {
     match code {
         "rollback.live.moved" | "watchdog.live.moved" => vec![
-            "核实现役来源（人工修改 / 订阅刷新 / 更晚 apply）——不要强制回滚",
-            "以新现役为基重新提案并决策（带外变更须显式重定基）",
-            "对账：ApplyLedger::reconcile(live_generation) 查回执尾与现役分歧",
+            "Verify the source of the live state (manual edit / subscription refresh / later apply) -- do not force a rollback",
+            "Re-propose based on the new live state and re-decide (out-of-band changes require an explicit rebase)",
+            "Reconcile: ApplyLedger::reconcile(live_generation) to find divergence between the receipt trail and live",
         ],
         "rollback.candidate.mismatch" => vec![
-            "重新从发布 journal 暂存/保留目录恢复候选（<state_dir>/generations/<generation_id>）",
-            "校验候选摘要与目标回执 base_hash 逐字一致后重试（换新回滚键）",
+            "Restore the candidate again from the publish journal staging/retention directory (<state_dir>/generations/<generation_id>)",
+            "Verify the candidate digest matches the target receipt base_hash verbatim, then retry with a new rollback key",
         ],
         "rollback.target.not_applied" | "rollback.target.unknown" | "rollback.target.foreign" => vec![
-            "目标回执不可回滚（非 Applied / 不在册 / 他人）——先核对手上的回执键",
-            "对账 PublishCoordinator::reconcile() 解释磁盘目录与现役代际",
+            "Target receipt cannot be rolled back (not Applied / not on the books / belongs to another) -- first check the receipt key you have",
+            "Reconcile with PublishCoordinator::reconcile() to explain the disk directory vs. live generation",
         ],
         "apply.execute.failed" => vec![
-            "检查 side_effects 所有权登记与逆序撤销状态（OS 面补偿归执行侧）",
-            "手动恢复：从保留代际目录恢复候选内容后按候选重提案",
-            "对账 publish journal（publish 是提交点——未提交即不作数）",
+            "Check side_effects ownership registration and reverse-undo status (OS-side compensation belongs to the executor)",
+            "Manual recovery: restore candidate content from the retained generation directory, then re-propose against the candidate",
+            "Reconcile the publish journal (publish is the commit point -- uncommitted means void)",
         ],
         "apply.capacity" => vec![
-            "先 ApplyLedger::prune_older_than 回收窗口外回执，再以新幂等键重试",
+            "First run ApplyLedger::prune_older_than to reclaim receipts outside the window, then retry with a new idempotency key",
         ],
         "apply.base.conflict" | "apply.hash.conflict" => vec![
-            "现役面已前进 / 内容漂移——旧提案失效，以当前现役为基重新提案",
+            "Live has moved / content drifted -- the old proposal is void; re-propose based on the current live state",
         ],
         code if code.starts_with("approval.") => vec![
-            "回滚须新授权：以现役面为基重新提案并批准（原凭证已核销或失配）",
-            "有界自动化可用 PreauthorizedGrant 档内自批（次数与期限有界）",
+            "Rollback needs fresh authorization: re-propose based on the live state and obtain approval (the old credential is consumed or mismatched)",
+            "Bounded automation may self-approve within a PreauthorizedGrant (bounded by uses and deadline)",
         ],
         code if code.starts_with("proposal.") => vec![
-            "提案已失效 / 越权 / 不存在——重新 create 提案（TTL 上限 24h）再走批准",
+            "Proposal is stale / out of scope / missing -- create a new proposal (TTL cap 24h) and then seek approval",
         ],
         _ => vec![
-            "默认三方核对：现役（ApplyLedger::reconcile）/ 磁盘（PublishCoordinator::reconcile）/ 回执（ApplyLedger::receipt）",
-            "三方一致后按候选重提案；仍失败则带外修复管理通路后人工对账",
+            "Default three-way reconciliation: live (ApplyLedger::reconcile) / disk (PublishCoordinator::reconcile) / receipt (ApplyLedger::receipt)",
+            "Once all three agree, re-propose against the candidate; if still failing, repair the management path out of band and reconcile manually",
         ],
     }
 }
 
-/// 标签纪律（与 apply / rollback / proposal / approval 面同款）。
+/// Label discipline (same as the apply / rollback / proposal / approval faces).
 fn validate_label(field: &str) -> Result<(), &'static str> {
     if field.is_empty() || field.chars().count() > 128 {
         return Err(CODE_WATCHDOG_INPUT_INVALID);
@@ -658,7 +719,8 @@ mod watchdog_tests {
         }
     }
 
-    /// apply gen-A → gen-B 并返回受试回执键（幂等键 "k-sev"）。
+    /// Apply gen-A -> gen-B and return the receipt key under test (idempotency
+    /// key "k-sev").
     fn seed_severing_apply(
         ledger: &mut ApplyLedger,
         proposals: &mut ProposalStore,
@@ -666,8 +728,8 @@ mod watchdog_tests {
     ) -> String {
         let p = proposals
             .create(new_proposal_id(), input_on(GEN_A, HASH_A), 0)
-            .expect("登记提案");
-        let a: ProposalApproval = approvals.approve(&p, None, 0, 600_000).expect("批准");
+            .expect("register proposal");
+        let a: ProposalApproval = approvals.approve(&p, None, 0, 600_000).expect("approve");
         let req = ApplyRequest {
             idempotency_key: "k-sev".to_string(),
             proposal_id: p.id,
@@ -683,14 +745,15 @@ mod watchdog_tests {
                     os_applied: true,
                 })
             })
-            .expect("变更 apply 成功")
+            .expect("severing apply succeeds")
         {
             ApplyResult::Executed(_) => "k-sev".to_string(),
-            _ => panic!("应是 Executed"),
+            _ => panic!("expected Executed"),
         }
     }
 
-    /// 交付一：管理通路关键段分类（listen/凭证/开关/宿主注入前缀）。
+    /// Deliverable 1: critical management-path segment classification
+    /// (listen/credentials/toggle/host-injected prefixes).
     #[test]
     fn risk_assessment_flags_management_paths() {
         let assessment = assess_management_risk(
@@ -721,19 +784,24 @@ mod watchdog_tests {
             ]
         );
         assert!(
-            assessment.advice.contains("确认窗口"),
-            "总结建议点名确认窗口"
+            assessment.advice.contains("confirmation window"),
+            "summary advice names the confirmation window"
         );
 
-        // 无管理通路变更：不预警；宿主注入段命中 diff 才预警
+        // No management-path change: no warning; an injected segment warns only
+        // when it hits a diff path
         let plain = assess_management_risk(&["routing.default_node"], &[]);
         assert!(!plain.may_sever);
-        assert!(plain.advice.is_empty(), "无风险不预警");
+        assert!(plain.advice.is_empty(), "no risk means no warning");
         let injected_miss = assess_management_risk(&["udp.ipv6"], &["dns.listen"]);
-        assert!(!injected_miss.may_sever, "注入段未命中 diff 不预警");
+        assert!(
+            !injected_miss.may_sever,
+            "injected segment not in diff means no warning"
+        );
     }
 
-    /// 交付二：arm → Confirming → confirm 逐字应答清窗 → Idle。
+    /// Deliverable 2: arm -> Confirming -> verbatim confirm clears window ->
+    /// Idle.
     #[test]
     fn arm_and_confirm_roundtrip() {
         let mut ledger = ApplyLedger::new();
@@ -744,8 +812,11 @@ mod watchdog_tests {
         let mut watchdog = Watchdog::new();
         let state = watchdog
             .arm(&ledger, &key, WATCHDOG_DEFAULT_WINDOW_MS, 100)
-            .expect("开窗");
-        assert_eq!(state.generation, GEN_B, "受试代际自回执取得");
+            .expect("arm window");
+        assert_eq!(
+            state.generation, GEN_B,
+            "generation under test comes from the receipt"
+        );
         assert_eq!(state.deadline_ms, 100 + WATCHDOG_DEFAULT_WINDOW_MS);
 
         match watchdog.evaluate(200) {
@@ -760,19 +831,20 @@ mod watchdog_tests {
                 assert!(remaining_ms > 0);
                 assert_eq!(misses, 0);
             }
-            other => panic!("应是 Confirming: {other:?}"),
+            other => panic!("expected Confirming: {other:?}"),
         }
 
-        // 探错代际不算确认
+        // Probing the wrong generation does not count as confirmation
         let err = watchdog.confirm(GEN_A, 200).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_GENERATION_MISMATCH);
 
-        watchdog.confirm(GEN_B, 200).expect("确认");
+        watchdog.confirm(GEN_B, 200).expect("confirm");
         assert!(matches!(watchdog.evaluate(300), WatchdogVerdict::Idle));
         assert!(watchdog.snapshot().is_none());
     }
 
-    /// 迟到确认不清窗（恢复已到期）；窗口非法（0/超上限）拒绝。
+    /// A late confirmation does not clear the window (recovery is due);
+    /// invalid windows (zero/above ceiling) are rejected.
     #[test]
     fn late_confirm_and_invalid_window_rejected() {
         let mut ledger = ApplyLedger::new();
@@ -788,16 +860,17 @@ mod watchdog_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_WINDOW_INVALID);
 
-        watchdog.arm(&ledger, &key, 1_000, 100).expect("开窗");
+        watchdog.arm(&ledger, &key, 1_000, 100).expect("arm window");
         let err = watchdog.confirm(GEN_B, 1_100).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_WINDOW_EXPIRED);
         assert!(
             matches!(watchdog.evaluate(1_100), WatchdogVerdict::Due { .. }),
-            "迟到的确认不清窗——恢复已到期"
+            "late confirmation does not clear the window -- recovery is due"
         );
     }
 
-    /// miss 累计与到点裁决；take_recovery 产出事务化计划并清窗（一次性）。
+    /// Misses accrue and are judged at the deadline; take_recovery produces a
+    /// transactional plan and clears the window (one-shot).
     #[test]
     fn misses_accrue_and_recovery_plan_is_transactional() {
         let mut ledger = ApplyLedger::new();
@@ -806,37 +879,41 @@ mod watchdog_tests {
         let key = seed_severing_apply(&mut ledger, &mut proposals, &mut approvals);
 
         let mut watchdog = Watchdog::new();
-        watchdog.arm(&ledger, &key, 1_000, 100).expect("开窗");
-        watchdog.miss("connection refused", 300).expect("记缺失");
-        watchdog.miss("timeout", 500).expect("记缺失");
+        watchdog.arm(&ledger, &key, 1_000, 100).expect("arm window");
+        watchdog
+            .miss("connection refused", 300)
+            .expect("record miss");
+        watchdog.miss("timeout", 500).expect("record miss");
         assert!(matches!(
             watchdog.evaluate(600),
             WatchdogVerdict::Confirming { misses: 2, .. }
         ));
 
-        // 未到期索取恢复：看门狗不早退
+        // Recovery requested before due: the watchdog does not exit early
         let err = watchdog.take_recovery(&ledger, GEN_B, 600).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_NOT_DUE);
 
-        // 到点：计划候选 = 回执 base_*（按回执恢复），一次清窗
+        // At the deadline: plan candidate = receipt base_* (restore per
+        // receipt), clearing the window once
         let plan = watchdog
             .take_recovery(&ledger, GEN_B, 1_200)
-            .expect("到期产出恢复计划");
+            .expect("produce recovery plan at deadline");
         assert_eq!(plan.receipt_key, "k-sev");
         assert_eq!(plan.candidate_generation, GEN_A);
         assert_eq!(plan.candidate_hash, HASH_A);
         assert_eq!(plan.retired_generation, GEN_B);
         assert_eq!(plan.misses, 2);
-        assert!(!plan.guidance.is_empty(), "执行前提示在场");
+        assert!(!plan.guidance.is_empty(), "pre-execution guidance present");
         assert!(
             matches!(watchdog.evaluate(1_300), WatchdogVerdict::Idle),
-            "计划移交即清窗"
+            "handing off the plan clears the window"
         );
         let err = watchdog.take_recovery(&ledger, GEN_B, 1_300).unwrap_err();
-        assert_eq!(err.code(), CODE_WATCHDOG_NOT_DUE, "一次性移交");
+        assert_eq!(err.code(), CODE_WATCHDOG_NOT_DUE, "one-shot handoff");
     }
 
-    /// 盲覆盖防线同样适用于恢复：现役前进后不产出计划。
+    /// The blind-overwrite guard also applies to recovery: no plan is produced
+    /// after live has moved.
     #[test]
     fn recovery_refuses_when_live_moved() {
         let mut ledger = ApplyLedger::new();
@@ -845,13 +922,15 @@ mod watchdog_tests {
         let key = seed_severing_apply(&mut ledger, &mut proposals, &mut approvals);
 
         let mut watchdog = Watchdog::new();
-        watchdog.arm(&ledger, &key, 1_000, 100).expect("开窗");
+        watchdog.arm(&ledger, &key, 1_000, 100).expect("arm window");
         let err = watchdog.take_recovery(&ledger, "gen-x", 1_200).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_LIVE_MOVED);
     }
 
-    /// 验收「客户端断开时仍按事务恢复并验证」：窗口是 daemon 侧状态
-    /// ——断开不影响窗口语义（不重置不清零），miss 后照常可确认。
+    /// Acceptance "transactional recovery and verification still work on client
+    /// disconnect": the window is daemon-side state -- disconnect does not
+    /// affect window semantics (not reset, not zeroed), and after a miss the
+    /// window can still confirm.
     #[test]
     fn client_disconnect_does_not_reset_window() {
         let mut ledger = ApplyLedger::new();
@@ -860,18 +939,24 @@ mod watchdog_tests {
         let key = seed_severing_apply(&mut ledger, &mut proposals, &mut approvals);
 
         let mut watchdog = Watchdog::new();
-        watchdog.arm(&ledger, &key, 1_000, 100).expect("开窗");
+        watchdog.arm(&ledger, &key, 1_000, 100).expect("arm window");
 
-        // 客户端断开（纯面无动作可做——窗口不受任何客户端事件影响）
-        watchdog.miss("client gone", 400).expect("记缺失");
-        // 客户端重连后探测成功：窗口保持原 deadline，确认有效
-        watchdog.confirm(GEN_B, 900).expect("原窗口内确认");
+        // Client disconnect (the pure module has nothing to do -- the window
+        // is unaffected by any client event)
+        watchdog.miss("client gone", 400).expect("record miss");
+        // Probe succeeds after reconnection: the window keeps its original
+        // deadline and the confirmation is valid
+        watchdog
+            .confirm(GEN_B, 900)
+            .expect("confirm within original window");
         assert!(matches!(watchdog.evaluate(1_000), WatchdogVerdict::Idle));
     }
 
-    /// 验收「daemon 重启时仍按事务恢复并验证」：快照与账本对账——
-    /// 对上重立窗口（deadline 不重置）；对不上解除（账本是权威，
-    /// 不信快照单方面之言——快照被篡改代际 / 回执被 prune 都 TargetGone）。
+    /// Acceptance "transactional recovery and verification still work on daemon
+    /// restart": snapshot reconciles with the ledger -- on agreement the window
+    /// is reinstated (deadline not reset); on mismatch it is dropped (the ledger
+    /// is authoritative; the snapshot's word alone is not trusted -- a tampered
+    /// generation or a pruned receipt both yield TargetGone).
     #[test]
     fn restart_resumes_only_when_snapshot_agrees_with_ledger() {
         let mut ledger = ApplyLedger::new();
@@ -880,9 +965,12 @@ mod watchdog_tests {
         let key = seed_severing_apply(&mut ledger, &mut proposals, &mut approvals);
 
         let mut watchdog = Watchdog::new();
-        let armed = watchdog.arm(&ledger, &key, 10_000, 100).expect("开窗");
+        let armed = watchdog
+            .arm(&ledger, &key, 10_000, 100)
+            .expect("arm window");
 
-        // —— daemon 重启：新进程新 watchdog，快照落盘面回来 ——
+        // -- daemon restart: new process, new watchdog, snapshot read back from
+        //    persistence --
         let mut restarted = Watchdog::new();
         match restarted.resume(Some(armed.clone()), &ledger) {
             ResumeOutcome::Reinstated {
@@ -892,50 +980,53 @@ mod watchdog_tests {
             } => {
                 assert_eq!(receipt_key, "k-sev");
                 assert_eq!(generation, GEN_B);
-                assert_eq!(deadline_ms, armed.deadline_ms, "时限不重置");
+                assert_eq!(deadline_ms, armed.deadline_ms, "deadline not reset");
             }
-            other => panic!("应 Reinstated: {other:?}"),
+            other => panic!("expected Reinstated: {other:?}"),
         }
-        // 重立后到点照常产出恢复计划
+        // After reinstatement, a recovery plan is produced at the deadline as
+        // usual
         let plan = restarted
             .take_recovery(&ledger, GEN_B, 10_200)
-            .expect("到期恢复");
+            .expect("recover at deadline");
         assert_eq!(plan.candidate_generation, GEN_A);
 
-        // —— 快照代际被篡改：与账本对不上，解除 ——
+        // -- Snapshot generation tampered with: disagrees with the ledger,
+        //    drop the window --
         let mut tampered = armed.clone();
         tampered.generation = "gen-fake".to_string();
         let mut w2 = Watchdog::new();
         match w2.resume(Some(tampered), &ledger) {
             ResumeOutcome::TargetGone { code, .. } => assert_eq!(code, CODE_WATCHDOG_TARGET_GONE),
-            other => panic!("应 TargetGone: {other:?}"),
+            other => panic!("expected TargetGone: {other:?}"),
         }
-        assert!(w2.snapshot().is_none(), "解除后无窗口");
+        assert!(w2.snapshot().is_none(), "no window after dropping");
 
-        // —— 回执被 prune：TargetUnknown ——
+        // -- Receipt pruned: TargetUnknown --
         let mut prunable = ApplyLedger::new();
         let mut props = ProposalStore::new();
         let mut appr = ApprovalAuthority::new();
         let key2 = seed_severing_apply_named(&mut prunable, &mut props, &mut appr, "k-prune");
         let mut w3 = Watchdog::new();
-        let armed3 = w3.arm(&prunable, &key2, 10_000, 100).expect("开窗");
+        let armed3 = w3.arm(&prunable, &key2, 10_000, 100).expect("arm window");
         prunable.prune_older_than(10_000, 100);
         match w3.resume(Some(armed3), &prunable) {
             ResumeOutcome::TargetGone { code, .. } => {
                 assert_eq!(code, CODE_WATCHDOG_TARGET_UNKNOWN)
             }
-            other => panic!("应 TargetUnknown: {other:?}"),
+            other => panic!("expected TargetUnknown: {other:?}"),
         }
 
-        // 无快照：Idle
+        // No snapshot: Idle
         assert!(matches!(
             Watchdog::new().resume(None, &ledger),
             ResumeOutcome::Idle
         ));
     }
 
-    /// 验收「恢复并验证」全环：计划 → rollback_apply 执行 → verify_recovery
-    /// 校验恢复回执 Applied 且产物 = 候选；失败回执验证失配。
+    /// Acceptance "recover and verify" full cycle: plan -> rollback_apply
+    /// execution -> verify_recovery checks the recovery receipt is Applied with
+    /// artifact = candidate; failing receipts yield a verification mismatch.
     #[test]
     fn recovery_executes_via_rollback_and_verifies() {
         let mut ledger = ApplyLedger::new();
@@ -944,16 +1035,19 @@ mod watchdog_tests {
         let key = seed_severing_apply(&mut ledger, &mut proposals, &mut approvals);
 
         let mut watchdog = Watchdog::new();
-        watchdog.arm(&ledger, &key, 1_000, 100).expect("开窗");
+        watchdog.arm(&ledger, &key, 1_000, 100).expect("arm window");
         let plan = watchdog
             .take_recovery(&ledger, GEN_B, 1_200)
-            .expect("到期恢复");
+            .expect("recover at deadline");
 
-        // 按计划走 RIL-077 回滚（新提案 + 新凭证，以现役 gen-B 为基）
+        // Follow the plan through the RIL-077 rollback (new proposal + new
+        // credential, based on live gen-B)
         let p = proposals
             .create(new_proposal_id(), input_on(GEN_B, HASH_B), 2)
-            .expect("登记回滚提案");
-        let a = approvals.approve(&p, None, 2, 600_000).expect("批准回滚");
+            .expect("register rollback proposal");
+        let a = approvals
+            .approve(&p, None, 2, 600_000)
+            .expect("approve rollback");
         let report = crate::rollback::rollback_apply(
             &mut ledger,
             &mut proposals,
@@ -979,15 +1073,16 @@ mod watchdog_tests {
                 })
             },
         )
-        .expect("恢复回滚成功");
+        .expect("recovery rollback succeeds");
 
-        // 验证：恢复回执 Applied 且产物 = 候选
+        // Verify: recovery receipt Applied with artifact = candidate
         watchdog
             .verify_recovery(&ledger, "k-recover", &plan.candidate_generation)
-            .expect("恢复验证通过");
+            .expect("recovery verification passes");
         assert_eq!(report.receipt.generation_or_empty(), GEN_A);
 
-        // 失败的恢复验证失配（键不符 / 代际不符）
+        // Failing recovery verification mismatches (wrong key / wrong
+        // generation)
         let err = watchdog
             .verify_recovery(&ledger, "k-missing", GEN_A)
             .unwrap_err();
@@ -998,12 +1093,13 @@ mod watchdog_tests {
         assert_eq!(err.code(), CODE_WATCHDOG_VERIFY_MISMATCH);
     }
 
-    /// 验收「恢复失败给出具体修复信息」：按稳定码分类的具体步骤，
-    /// 未知码走默认三方核对。
+    /// Acceptance "recovery failure gives concrete repair information":
+    /// concrete steps classified by stable code, with unknown codes falling
+    /// back to the default three-way reconciliation.
     #[test]
     fn repair_guidance_maps_failure_codes_concretely() {
         let cases: Vec<(&str, &str)> = vec![
-            ("rollback.live.moved", "重定基"),
+            ("rollback.live.moved", "rebase"),
             ("rollback.candidate.mismatch", "journal"),
             (
                 "rollback.target.not_applied",
@@ -1011,25 +1107,26 @@ mod watchdog_tests {
             ),
             ("apply.execute.failed", "side_effects"),
             ("apply.capacity", "prune_older_than"),
-            ("apply.base.conflict", "重新提案"),
-            ("approval.stale", "新授权"),
-            ("proposal.expired", "重新 create 提案"),
+            ("apply.base.conflict", "re-propose"),
+            ("approval.stale", "fresh authorization"),
+            ("proposal.expired", "create a new proposal"),
         ];
         for (code, keyword) in cases {
             let steps = repair_guidance(code);
-            assert!(!steps.is_empty(), "{code} 须有具体步骤");
+            assert!(!steps.is_empty(), "{code} must have concrete steps");
             let joined = steps.join(" | ");
             assert!(
                 joined.contains(keyword),
-                "{code} 步骤须点名 {keyword}: {joined}"
+                "{code} steps must name {keyword}: {joined}"
             );
         }
-        // 未知码：默认三方核对
+        // Unknown code: default three-way reconciliation
         let fallback = repair_guidance("some.unknown.code");
         assert!(fallback[0].contains("PublishCoordinator::reconcile"));
     }
 
-    /// 输入面：arm 非法回执键 / confirm 非法代际 / miss 非法理由。
+    /// Input surface: arm with invalid receipt key / confirm with invalid
+    /// generation / miss with invalid reason.
     #[test]
     fn input_labels_validated() {
         let mut ledger = ApplyLedger::new();
@@ -1045,18 +1142,19 @@ mod watchdog_tests {
             .unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_INPUT_INVALID);
 
-        watchdog.arm(&ledger, &key, 1_000, 100).expect("开窗");
+        watchdog.arm(&ledger, &key, 1_000, 100).expect("arm window");
         let err = watchdog.confirm("bad\u{7}gen", 200).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_INPUT_INVALID);
         let err = watchdog.miss("", 200).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_INPUT_INVALID);
 
-        // 目标不在册 / 非 Applied
+        // Target not on the books / not Applied
         let err = watchdog.arm(&ledger, "k-missing", 1_000, 200).unwrap_err();
         assert_eq!(err.code(), CODE_WATCHDOG_TARGET_UNKNOWN);
     }
 
-    /// 以指定幂等键登记一条可能断通路的 apply（restart 用例复用）。
+    /// Register a path-severing apply under a given idempotency key (reused by
+    /// the restart case).
     fn seed_severing_apply_named(
         ledger: &mut ApplyLedger,
         proposals: &mut ProposalStore,
@@ -1065,8 +1163,8 @@ mod watchdog_tests {
     ) -> String {
         let p = proposals
             .create(new_proposal_id(), input_on(GEN_A, HASH_A), 0)
-            .expect("登记提案");
-        let a = approvals.approve(&p, None, 0, 600_000).expect("批准");
+            .expect("register proposal");
+        let a = approvals.approve(&p, None, 0, 600_000).expect("approve");
         let req = ApplyRequest {
             idempotency_key: key.to_string(),
             proposal_id: p.id,
@@ -1082,7 +1180,7 @@ mod watchdog_tests {
                     os_applied: true,
                 })
             })
-            .expect("apply 成功");
+            .expect("apply succeeds");
         assert!(matches!(result, ApplyResult::Executed(_)));
         key.to_string()
     }

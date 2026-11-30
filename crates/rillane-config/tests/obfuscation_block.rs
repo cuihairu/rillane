@@ -180,7 +180,7 @@ fn obfuscation_validate_matrix() {
     );
     cfg.padding = Some(inline());
     let err = cfg.validate().expect_err("并存应报互斥");
-    assert!(err.to_string().contains("互斥"), "{err}");
+    assert!(err.to_string().contains("mutually exclusive"), "{err}");
 
     // §3.3-2：皆缺 = E1
     let mut cfg = ObfuscationConfig {
@@ -265,7 +265,7 @@ fn obfuscation_validate_matrix() {
                 buckets: vec![],
                 ..Default::default()
             },
-            "buckets 非空",
+            "non-empty buckets",
         ),
         (
             PaddingBlockConfig {
@@ -273,7 +273,7 @@ fn obfuscation_validate_matrix() {
                 buckets: vec![512, 256],
                 ..Default::default()
             },
-            "严格升序",
+            "strictly ascending",
         ),
         (
             PaddingBlockConfig {
@@ -282,7 +282,7 @@ fn obfuscation_validate_matrix() {
                 max: 512,
                 ..Default::default()
             },
-            "min ≤ max",
+            "min <= max",
         ),
         (
             PaddingBlockConfig {
@@ -291,7 +291,7 @@ fn obfuscation_validate_matrix() {
                 max_overhead_ratio: -0.1,
                 ..Default::default()
             },
-            "≥ 0",
+            ">= 0",
         ),
     ] {
         let err = block.validate().unwrap_err();
@@ -460,7 +460,11 @@ profiles:
         "enabled: true\ndefault_timing: g\nprofiles:\n  g:\n    timing:\n      mode: fixed\n      fixed_ms: 1\n      max_delay_ms: 1\ntiming:\n  mode: fixed\n  fixed_ms: 1\n  max_delay_ms: 1\n",
     )
     .unwrap();
-    assert!(cfg.validate().unwrap_err().to_string().contains("互斥"));
+    assert!(cfg
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("mutually exclusive"));
 
     // E1 扩展面：仅 timing 即可单独成策略
     let cfg: ObfuscationConfig = serde_yaml::from_str(

@@ -28,23 +28,27 @@ use rillane_core::IoStream;
 use rillane_mesh::{MeshRegistry, NodeId, NodeRole};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// exit 首包 target DNS 解析上界：serve 单任务循环无 per-packet spawn（§13-5），
-/// 一个线上可控的不可解析 host 若无限阻塞会头阻塞整面所有流。加超时把
-/// 无限阻塞收为有界丢弃（UDP 语义容忍丢包，FULL 重传自动重建）。
+/// Upper bound for target DNS resolution of the exit first packet: the serve loop is
+/// single-task with no per-packet spawn (§13-5), so an attacker-controlled unresolvable
+/// host that blocks indefinitely would head-of-line block every flow on the face. A
+/// timeout turns unbounded blocking into a bounded drop (UDP tolerates loss; FULL
+/// retransmission rebuilds state automatically).
 const EXIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// UDP serve 循环 `recv_from` 瞬时错误分类：EINTR（信号打断）/ EAGAIN
-/// （暂缓，ShouldNotHappen）/ ENOBUFS（内核缓冲耗尽）都是瞬时故障——
-/// 不应终止整面 serve 任务（否则一个瞬时故障即停摆全节点 UDP）。
+/// Transient error classification for UDP serve `recv_from`: EINTR (signal interrupt),
+/// EAGAIN (would block, ShouldNotHappen), and ENOBUFS (kernel buffer exhausted) are
+/// transient failures -- they must not terminate the whole serve task (otherwise one
+/// transient failure stalls UDP for the entire node).
 fn is_transient_recv_error(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Interrupted
         || e.kind() == std::io::ErrorKind::WouldBlock
         || e.raw_os_error() == Some(libc::ENOBUFS)
 }
 
-/// TCP mesh `accept` 瞬时错误分类：ECONNABORTED（客户端握手后立即断开）/
-/// EINTR（信号打断）/ EMFILE/ENFILE/ENOBUFS（内核资源耗尽）不应终止
-/// 整面监听任务——配短暂 sleep 避免 EMFILE 热循环。
+/// Transient error classification for TCP mesh `accept`: ECONNABORTED (client
+/// disconnected right after handshake), EINTR (signal interrupt), and
+/// EMFILE/ENFILE/ENOBUFS (kernel resources exhausted) must not terminate the whole
+/// listen task -- pair with a short sleep to avoid an EMFILE hot loop.
 fn is_transient_accept_error(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Interrupted
         || e.kind() == std::io::ErrorKind::WouldBlock
@@ -202,10 +206,12 @@ pub struct MeshEnvelope {
     pub target_port: u16,
     /// Remaining path including the current node id as the first element.
     pub path: Vec<NodeId>,
-    /// P1-4 §2.4：尾部填充字节数（0 = 无填充，不序列化——未填充帧与
-    /// 旧行为字节一致，§7.1 关闭对照口径）。旧端 serde 忽略未知字段，
-    /// 但尾部填充字节会污染其 JSON 解析，故打填充的帧同时升 version=2
-    /// （接收端见下），旧端在版本检查处显式拒绝而非解析错乱。
+    /// P1-4 §2.4: number of trailing padding bytes (0 = no padding, not serialized
+    /// so unpadded frames stay byte-identical to legacy behavior, §7.1 disabled
+    /// baseline). Legacy serde ignores unknown fields, but trailing padding would
+    /// corrupt its JSON parsing; padded frames therefore also bump version=2 (see
+    /// receiver below), so legacy peers reject explicitly at the version check
+    /// instead of misparsing.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub pad_len: u32,
 }
@@ -227,21 +233,27 @@ impl MeshEnvelope {
     }
 }
 
-// ── P1-4 §2.4/§4.2：MeshEnvelope 帧填充执行侧（TCP 面 chain 帧）──
+// ── P1-4 §2.4/§4.2: MeshEnvelope frame padding, execution side (TCP face chain frames) ──
 
-/// P1-4 §2.4 版本门：MESH_ENVELOPE_VERSION=1 为既有帧形；本条目起打填充的
-/// 帧升 version=2（携带 `pad_len` + 尾部 0x00）。发送端仅打填充时升版本
-/// （未填充帧维持 1，与旧行为字节一致）；接收端 1|2 皆收、仅 2 可能携带
-/// 填充。MVP 假定同版本部署（§2.4/§10 R-obfs2：无法确认对端版本时不填充
-/// 的完整判定归后续版本协商；混布升级窗口退化为不填充，fail-open）。
+/// P1-4 §2.4 version gate: MESH_ENVELOPE_VERSION=1 is the existing frame format;
+/// starting here, padded frames bump to version=2 (carrying `pad_len` + trailing
+/// 0x00). The sender bumps the version only when padding (unpadded frames stay 1,
+/// byte-identical to legacy); the receiver accepts 1|2, only 2 may carry padding.
+/// MVP assumes same-version deployment (§2.4/§10 R-obfs2: the full decision to
+/// withhold padding when the peer version cannot be confirmed is deferred to
+/// later version negotiation; mixed-version upgrade windows degrade to no padding,
+/// fail-open).
 pub const MESH_ENVELOPE_VERSION: u32 = 1;
 pub const PAD_ENVELOPE_VERSION: u32 = 2;
 
-/// P1-4 §5 `rillane_obfs_padding_*` 快照（进程级计数，`/metrics` 渲染数据源）：
-/// frames 按模式分桶（{mode} 封闭三值）、bytes 累计新增填充字节、skipped
-/// 封闭五因——no_frame（单跳无帧载体 §4.3）/overhead_cap（E10 策略层）/
-/// too_large（E4 执行层）生产自增；peer_version（E6）/disabled（E11）MVP
-/// 恒 0 恒渲染（R-obfs2 同版本部署假定下无生产增量点，留标签保封闭集）。
+/// P1-4 §5 `rillane_obfs_padding_*` snapshot (process-level counters, `/metrics`
+/// render source): frames bucketed by mode ({mode} closed set of three), bytes
+/// accumulates added padding bytes, skipped has five closed reasons --
+/// no_frame (single hop has no frame carrier §4.3) / overhead_cap (E10 policy
+/// layer) / too_large (E4 execution layer) increment in production;
+/// peer_version (E6) / disabled (E11) stay at 0 in MVP and are always rendered
+/// (no production increment point under the R-obfs2 same-version deployment
+/// assumption; labels retained to keep the set closed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ObfsPadSnapshot {
     pub frames_fixed: u64,
@@ -255,7 +267,7 @@ pub struct ObfsPadSnapshot {
     pub skipped_disabled: u64,
 }
 
-// 进程级 statics（`MeshDataPlane` 每次 forward 现建，实例计数无法聚合）
+// Process-level statics (`MeshDataPlane` is created per forward, instance counters cannot aggregate)
 static PAD_FRAMES_FIXED: AtomicU64 = AtomicU64::new(0);
 static PAD_FRAMES_BUCKET: AtomicU64 = AtomicU64::new(0);
 static PAD_FRAMES_RANGE: AtomicU64 = AtomicU64::new(0);
@@ -264,7 +276,7 @@ static PAD_SKIPPED_NO_FRAME: AtomicU64 = AtomicU64::new(0);
 static PAD_SKIPPED_TOO_LARGE: AtomicU64 = AtomicU64::new(0);
 static PAD_SKIPPED_OVERHEAD: AtomicU64 = AtomicU64::new(0);
 
-/// 填充计数快照（`/metrics` 渲染与测试用）。
+/// Padding counter snapshot (for `/metrics` rendering and tests).
 pub fn obfs_pad_snapshot() -> ObfsPadSnapshot {
     ObfsPadSnapshot {
         frames_fixed: PAD_FRAMES_FIXED.load(Ordering::Relaxed),
@@ -274,26 +286,32 @@ pub fn obfs_pad_snapshot() -> ObfsPadSnapshot {
         skipped_no_frame: PAD_SKIPPED_NO_FRAME.load(Ordering::Relaxed),
         skipped_overhead_cap: PAD_SKIPPED_OVERHEAD.load(Ordering::Relaxed),
         skipped_too_large: PAD_SKIPPED_TOO_LARGE.load(Ordering::Relaxed),
-        // E6/E11：MVP 无生产增量点，恒 0（标签恒渲染保封闭集）
+        // E6/E11: no production increment point in MVP, always 0 (labels always rendered to keep set closed)
         skipped_peer_version: 0,
         skipped_disabled: 0,
     }
 }
 
-/// P1-4 §4.3/§5：单跳（MVP 无帧载体）持 spec 记 `skipped{no_frame}`——
-/// `FlowOutputRouter::forward` 单跳分支在注解含 spec 时调用。
+/// P1-4 §4.3/§5: record `skipped{no_frame}` when a single hop (no frame carrier in
+/// MVP) holds a spec -- called from the `FlowOutputRouter::forward` single-hop branch
+/// when the annotation contains a spec.
 pub fn obfs_pad_note_no_frame() {
     PAD_SKIPPED_NO_FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
-/// P1-4 §4.2 执行侧：按 spec 对 envelope 帧求填充决策并产填充帧 payload。
+/// P1-4 §4.2 execution side: compute the padding decision for an envelope frame per
+/// spec and produce a padded frame payload.
 ///
-/// - 决策 = M2 策略引擎 `decide_padding`（overhead cap 在策略层，§2.6；
-///   envelope 为每流一帧，frame_seq 恒 0——多样性来自 flow_id，§2.2）；
-/// - 帧总长精确命中目标形态：`pad_len` 字段自身占字节，固定点迭代使
-///   `json' + K == padded_len`（未收敛=字段开销吃尽填充 → 不填充）；
-/// - E4：payload 超既有头部上限（`MAX_HEADER_BYTES`）→ 不填充 + 计数；
-/// - InPlace/Skip/超限/未收敛 → `None`（不填充，连通性优先，§6 E4/E10）。
+/// - Decision = M2 policy engine `decide_padding` (overhead cap lives in the policy
+///   layer, §2.6; the envelope is one frame per flow with frame_seq always 0 --
+///   diversity comes from flow_id, §2.2);
+/// - Total frame length hits the target shape exactly: the `pad_len` field itself
+///   occupies bytes, so fixed-point iteration makes `json' + K == padded_len`
+///   (no convergence = field overhead ate all the padding -> no padding);
+/// - E4: payload exceeds the existing header limit (`MAX_HEADER_BYTES`) ->
+///   no padding + counter;
+/// - InPlace/Skip/over-limit/no convergence -> `None` (no padding, connectivity
+///   first, §6 E4/E10).
 fn pad_envelope_frame(
     env: &MeshEnvelope,
     spec: &rillane_core::PaddingSpec,
@@ -321,7 +339,7 @@ fn pad_envelope_frame(
         PAD_SKIPPED_TOO_LARGE.fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     }
-    // 固定点：声明 K 使 json'(含 pad_len 字段) + K == target
+    // Fixed point: declare K so json' (including pad_len field) + K == target
     let mut declared = target.saturating_sub(base.len());
     for _ in 0..3 {
         let mut env2 = env.clone();
@@ -332,7 +350,7 @@ fn pad_envelope_frame(
             Some(k) if k == declared => {
                 let mut payload = bin;
                 payload.resize(target, 0);
-                // §5 {mode} 封闭标签：帧计数按决策所用 spec 模式分桶
+                // §5 {mode} closed labels: bucket frame counters by the spec mode used for the decision
                 let frames = match spec.mode {
                     rillane_core::PaddingMode::Fixed => &PAD_FRAMES_FIXED,
                     rillane_core::PaddingMode::Bucket => &PAD_FRAMES_BUCKET,
@@ -349,23 +367,25 @@ fn pad_envelope_frame(
     Ok(None)
 }
 
-/// P1-4 §2.4 / P2-6：帧载荷解码——按首字节嗅探双格式（§9-1 假设：JSON
-/// 帧恒以 `{` 开头、二进制帧恒以 `'S'` 开头，两者不相交）：
-/// - `{` → 旧 JSON 路径（接收侧兼容；剥尾部 0x00 后 JSON 解析，E7 两门）；
-/// - 否则 → 二进制路径（P2-6 `decode_mesh_envelope_binary`，E5/E6 在内）。
+/// P1-4 §2.4 / P2-6: frame payload decoding -- sniff the format by first byte
+/// (§9-1 assumption: JSON frames always start with `{`, binary frames always start
+/// with `'S'`, disjoint):
+/// - `{` -> legacy JSON path (receive-side compatibility; strip trailing 0x00 then
+///   parse JSON, E7 has two gates);
+/// - otherwise -> binary path (P2-6 `decode_mesh_envelope_binary`, E5/E6 inside).
 fn decode_envelope_payload(buf: &[u8]) -> Result<MeshEnvelope> {
     if buf.first() == Some(&b'{') {
         let zeros = buf.iter().rev().take_while(|&&b| b == 0).count();
         let env: MeshEnvelope = serde_json::from_slice(&buf[..buf.len() - zeros])?;
         if env.pad_len as usize != zeros {
             anyhow::bail!(
-                "mesh envelope pad_len {} 与帧尾 {zeros} 字节 0x00 不一致（E7，丢弃帧）",
+                "mesh envelope pad_len {} inconsistent with {zeros} trailing 0x00 bytes (E7, drop frame)",
                 env.pad_len
             );
         }
         if zeros > 0 && env.version < PAD_ENVELOPE_VERSION {
             anyhow::bail!(
-                "mesh envelope version {} 携带填充（E7，须 ≥ {PAD_ENVELOPE_VERSION}）",
+                "mesh envelope version {} carries padding (E7, requires >= {PAD_ENVELOPE_VERSION})",
                 env.version
             );
         }
@@ -374,32 +394,33 @@ fn decode_envelope_payload(buf: &[u8]) -> Result<MeshEnvelope> {
     decode_mesh_envelope_binary(buf)
 }
 
-/// P2-6 §2：TCP 面二进制 envelope 头版本（结构 ver；与 `env.version`
-/// 填充能力门正交）。
+/// P2-6 §2: TCP-face binary envelope header version (structural ver; orthogonal to
+/// the `env.version` padding capability gate).
 pub const MESH_ENVELOPE_BIN_VERSION: u8 = 2;
 
-/// P2-6 §2：`MeshEnvelope` 二进制编码（大端，与 UDP `UdpEnvelope` 同风格布局）。
-/// 校验失败一律 Err（截断/保留位/长度字段越界）；尾部 pad 一致性由
-/// `decode_mesh_envelope_binary` 的 pad 校验兜底（E5/E6，§3）。
+/// P2-6 §2: `MeshEnvelope` binary encoding (big-endian, same style layout as UDP
+/// `UdpEnvelope`). Any validation failure is an Err (truncation/reserved bits/length
+/// field out of bounds); trailing pad consistency is backed by the pad check in
+/// `decode_mesh_envelope_binary` (E5/E6, §3).
 pub fn encode_mesh_envelope_binary(env: &MeshEnvelope) -> Result<Vec<u8>> {
     if env.path.len() > u8::MAX as usize {
-        anyhow::bail!("mesh envelope: 路径节点数超上界 255");
+        anyhow::bail!("mesh envelope: path node count exceeds upper bound 255");
     }
     if env.flow_id.is_empty() || env.flow_id.len() > u8::MAX as usize {
-        anyhow::bail!("mesh envelope: flow_id 长度非法（空或 >255）");
+        anyhow::bail!("mesh envelope: flow_id length invalid (empty or >255)");
     }
     if env.target_host.is_empty() || env.target_host.len() > u8::MAX as usize {
-        anyhow::bail!("mesh envelope: target_host 长度非法（空或 >255）");
+        anyhow::bail!("mesh envelope: target_host length invalid (empty or >255)");
     }
     for id in &env.path {
         if id.is_empty() || id.len() > u8::MAX as usize {
-            anyhow::bail!("mesh envelope: node_id 长度非法（空或 >255）");
+            anyhow::bail!("mesh envelope: node_id length invalid (empty or >255)");
         }
     }
     let mut out = Vec::new();
     out.extend_from_slice(b"SU");
     out.push(MESH_ENVELOPE_BIN_VERSION);
-    out.push(0u8); // flags 保留位恒 0
+    out.push(0u8); // flags reserved bits always 0
     out.extend_from_slice(&env.version.to_be_bytes());
     out.push(env.flow_id.len() as u8);
     out.extend_from_slice(env.flow_id.as_bytes());
@@ -415,89 +436,91 @@ pub fn encode_mesh_envelope_binary(env: &MeshEnvelope) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// P2-6 §2/§3：二进制 envelope 解码——头部二进制解析 + 尾部 pad 一致性
-///（E5：pad_len == 帧尾 0x00 数；E6 = P1-4 §2.4 版门：pad_len > 0 须
-/// version ≥ PAD_ENVELOPE_VERSION）。`buf` 为完整帧体（含尾部 pad）。
+/// P2-6 §2/§3: binary envelope decoding -- binary header parse + trailing pad
+/// consistency (E5: pad_len == number of trailing 0x00 bytes; E6 = P1-4 §2.4 version
+/// gate: pad_len > 0 requires version >= PAD_ENVELOPE_VERSION). `buf` is the full
+/// frame body (including trailing pad).
 pub fn decode_mesh_envelope_binary(buf: &[u8]) -> Result<MeshEnvelope> {
     if buf.len() < 2 + 1 + 1 + 4 + 1 + 1 + 1 + 2 + 1 + 4 {
-        anyhow::bail!("mesh envelope: 截断（固定头）");
+        anyhow::bail!("mesh envelope: truncated (fixed header)");
     }
     if &buf[0..2] != b"SU" {
-        anyhow::bail!("mesh envelope: magic 不符");
+        anyhow::bail!("mesh envelope: magic mismatch");
     }
     let ver = buf[2];
     if ver != MESH_ENVELOPE_BIN_VERSION {
         anyhow::bail!(
-            "mesh envelope: 不支持的二进制版本 {ver}（仅支持 {MESH_ENVELOPE_BIN_VERSION}）"
+            "mesh envelope: unsupported binary version {ver} (only {MESH_ENVELOPE_BIN_VERSION} supported)"
         );
     }
     let flags = buf[3];
     if flags != 0 {
-        anyhow::bail!("mesh envelope: 保留位非 0（flags=0x{flags:02x}）");
+        anyhow::bail!("mesh envelope: reserved bits nonzero (flags=0x{flags:02x})");
     }
     let version = u32::from_be_bytes(buf[4..8].try_into().unwrap());
     let mut pos = 8usize;
 
     fn read_len_bytes<'a>(buf: &'a [u8], pos: &mut usize, what: &str) -> Result<&'a [u8]> {
-        let len =
-            *buf.get(*pos)
-                .ok_or_else(|| anyhow!("mesh envelope: 截断（{what} len）"))? as usize;
+        let len = *buf
+            .get(*pos)
+            .ok_or_else(|| anyhow!("mesh envelope: truncated ({what} len)"))?
+            as usize;
         *pos += 1;
         let end = pos
             .checked_add(len)
-            .ok_or_else(|| anyhow!("mesh envelope: 长度溢出（{what}）"))?;
+            .ok_or_else(|| anyhow!("mesh envelope: length overflow ({what})"))?;
         let s = buf
             .get(*pos..end)
-            .ok_or_else(|| anyhow!("mesh envelope: 截断（{what}）"))?;
+            .ok_or_else(|| anyhow!("mesh envelope: truncated ({what})"))?;
         *pos = end;
         Ok(s)
     }
 
     let flow_id = String::from_utf8(read_len_bytes(buf, &mut pos, "flow_id")?.to_vec())
-        .map_err(|_| anyhow!("mesh envelope: flow_id 非 UTF-8"))?;
+        .map_err(|_| anyhow!("mesh envelope: flow_id not UTF-8"))?;
     let target_host = String::from_utf8(read_len_bytes(buf, &mut pos, "target_host")?.to_vec())
-        .map_err(|_| anyhow!("mesh envelope: target_host 非 UTF-8"))?;
+        .map_err(|_| anyhow!("mesh envelope: target_host not UTF-8"))?;
     if target_host.is_empty() {
-        anyhow::bail!("mesh envelope: target_host 为空");
+        anyhow::bail!("mesh envelope: target_host is empty");
     }
     let port_end = pos + 2;
     let target_port = u16::from_be_bytes(
         buf.get(pos..port_end)
-            .ok_or_else(|| anyhow!("mesh envelope: 截断（port）"))?
+            .ok_or_else(|| anyhow!("mesh envelope: truncated (port)"))?
             .try_into()
             .unwrap(),
     );
     pos = port_end;
-    let hop_count = *buf
-        .get(pos)
-        .ok_or_else(|| anyhow!("mesh envelope: 截断（hop_count）"))? as usize;
+    let hop_count =
+        *buf.get(pos)
+            .ok_or_else(|| anyhow!("mesh envelope: truncated (hop_count)"))? as usize;
     pos += 1;
     let mut path = Vec::with_capacity(hop_count);
     for _ in 0..hop_count {
         let id = String::from_utf8(read_len_bytes(buf, &mut pos, "node_id")?.to_vec())
-            .map_err(|_| anyhow!("mesh envelope: node_id 非 UTF-8"))?;
+            .map_err(|_| anyhow!("mesh envelope: node_id not UTF-8"))?;
         path.push(id);
     }
     let pad_len = u32::from_be_bytes(
         buf.get(pos..pos + 4)
-            .ok_or_else(|| anyhow!("mesh envelope: 截断（pad_len）"))?
+            .ok_or_else(|| anyhow!("mesh envelope: truncated (pad_len)"))?
             .try_into()
             .unwrap(),
     ) as usize;
     pos += 4;
     let trailing = &buf[pos..];
     if trailing.iter().any(|&b| b != 0) {
-        anyhow::bail!("mesh envelope: 头后存在非 0x00 字节（填充区污染）");
+        anyhow::bail!("mesh envelope: non-0x00 byte after header (padding region corrupted)");
     }
     if trailing.len() != pad_len {
         anyhow::bail!(
-            "mesh envelope pad_len {pad_len} 与帧尾 {} 字节 0x00 不一致（E7，丢弃帧）",
+            "mesh envelope pad_len {pad_len} inconsistent with {} trailing 0x00 bytes (E7, drop frame)",
             trailing.len()
         );
     }
     if pad_len > 0 && version < PAD_ENVELOPE_VERSION {
         anyhow::bail!(
-            "mesh envelope version {version} 携带填充（E7，须 ≥ {PAD_ENVELOPE_VERSION}）"
+            "mesh envelope version {version} carries padding (E7, requires >= {PAD_ENVELOPE_VERSION})"
         );
     }
     Ok(MeshEnvelope {
@@ -510,79 +533,88 @@ pub fn decode_mesh_envelope_binary(buf: &[u8]) -> Result<MeshEnvelope> {
     })
 }
 
-// ── P0-4 §2：UDP 面二进制 envelope（与 TCP 面 JSON MeshEnvelope 同文件；纯函数，单测钉住）──
+// ── P0-4 §2: UDP face binary envelope (same file as the TCP-face JSON MeshEnvelope;
+// pure functions, pinned by unit tests) ──
 //
-// 布局（§2）：
-//   0  magic(2)='S''U'  2 ver(1)=1  3 flags(1) bit0=dir、bit1..7 保留必须为 0
+// Layout (§2):
+//   0  magic(2)='S''U'  2 ver(1)=1  3 flags(1) bit0=dir, bit1..7 reserved must be 0
 //   4  flow_id(16)  20 atyp(1): 1=v4 4=v6 3=domain  21 addr: 4/16/len(1)+bytes
-//   … port(2,BE)  … path_mode(1): 0=FULL 1=CACHED  … hop_index(1)
-//   [FULL] hop_count(1) + node_id × hop_count（每项 len(1)+bytes）  … payload(...)
+//   ... port(2,BE)  ... path_mode(1): 0=FULL 1=CACHED  ... hop_index(1)
+//   [FULL] hop_count(1) + node_id x hop_count (each len(1)+bytes)  ... payload(...)
 //
-// 结构不变式：FULL 带非空路径；CACHED 恒空（线格式 CACHED 无 path 字段——"CACHED 携带
-// 路径拒绝"由编码侧强制，解码侧结构上不可能出现）。
+// Structural invariants: FULL carries a nonempty path; CACHED is always empty (the
+// wire format has no path field for CACHED -- rejecting "CACHED with path" is
+// enforced on encode; it cannot occur structurally on decode).
 
 pub const UDP_ENVELOPE_VERSION: u8 = 1;
-/// P2-7 M1 §3.2：带流序号版本（恒置 HAS_SEQ）；seq_present=false 时按 v1 编码。
+/// P2-7 M1 §3.2: version with flow sequence number (HAS_SEQ always set); encodes as
+/// v1 when seq_present=false.
 pub const UDP_ENVELOPE_VERSION_V2: u8 = 2;
-/// P2-7 M1 §3.2：flags bit1 = HAS_SEQ（帧携带 4 字节 BE 序号）
+/// P2-7 M1 §3.2: flags bit1 = HAS_SEQ (frame carries a 4-byte BE sequence number)
 pub const UDP_FLAG_HAS_SEQ: u8 = 0x02;
-/// IPv4 UDP 载荷理论上界（§13-3）：encode 总长超此值拒绝，调用方丢弃 + `malformed` 计数。
+/// IPv4 UDP payload theoretical upper bound (§13-3): encode rejects a total length
+/// beyond this; the caller drops and counts `malformed`.
 pub const UDP_ENVELOPE_MAX: usize = 65507;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpDir {
-    /// 上行（client → relay → exit）
+    /// Uplink (client -> relay -> exit)
     Up,
-    /// 下行（exit → relay → client）
+    /// Downlink (exit -> relay -> client)
     Down,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpPathMode {
-    /// 首包携带完整路径
+    /// First packet carries the full path
     Full,
-    /// 后续包按各跳本地缓存转发（无路径字段）
+    /// Subsequent packets forwarded via per-hop local cache (no path field)
     Cached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpEnvelope {
-    /// 恒 1（或 P2-7 M1 起恒 2），其他值解码拒绝
+    /// Always 1 (or always 2 from P2-7 M1); other values are rejected on decode
     pub version: u8,
     pub dir: UdpDir,
-    /// UUID 原始字节（非字符串化——缓存键与线上格式同源，§11-3）
+    /// Raw UUID bytes (not stringified -- cache keys share the same source as the
+    /// wire format, §11-3)
     pub flow_id: [u8; 16],
-    /// domain / v4 / v6 字符串化（exit 使用）
+    /// domain / v4 / v6 stringified (used by exit)
     pub target_host: String,
     pub target_port: u16,
     pub path_mode: UdpPathMode,
-    /// 已穿越跳数（§14-1：发送端置 0，每经一个 relay +1，上下行对称）
+    /// Number of hops traversed (§14-1: sender sets 0, +1 per relay, symmetric for
+    /// uplink and downlink)
     pub hop_index: u8,
-    /// P2-7 M1 §3.2：流序号（seq_present=true 时入帧；发送侧单调递增，
-    /// relay 转发原样保留——端到端语义）。v1 帧恒 0。
+    /// P2-7 M1 §3.2: flow sequence number (in frame when seq_present=true;
+    /// monotonically increasing at the sender, preserved verbatim by relays --
+    /// end-to-end semantics). Always 0 in v1 frames.
     pub seq: u32,
-    /// P2-7 M1 §3.2：本帧是否携带 seq（序列 = version=2 + HAS_SEQ；解码 v1 → false）
+    /// P2-7 M1 §3.2: whether this frame carries seq (sequence = version=2 +
+    /// HAS_SEQ; decoding v1 -> false)
     pub seq_present: bool,
-    /// Full 时非空；Cached 恒空（编解码双向强制）
+    /// Nonempty for Full; always empty for Cached (enforced in both encode and decode)
     pub path: Vec<NodeId>,
     pub payload: Vec<u8>,
 }
 
-/// 从 `buf[pos..]` 取 `n` 字节并推进游标；越界 = 截断错误。
+/// Take `n` bytes from `buf[pos..]` and advance the cursor; out of bounds = truncation error.
 fn udp_take<'a>(buf: &'a [u8], pos: &mut usize, n: usize, what: &str) -> Result<&'a [u8]> {
     let end = pos
         .checked_add(n)
-        .ok_or_else(|| anyhow!("udp envelope: 长度溢出（{what}）"))?;
+        .ok_or_else(|| anyhow!("udp envelope: length overflow ({what})"))?;
     let s = buf
         .get(*pos..end)
-        .ok_or_else(|| anyhow!("udp envelope: 截断（{what}）"))?;
+        .ok_or_else(|| anyhow!("udp envelope: truncated ({what})"))?;
     *pos = end;
     Ok(s)
 }
 
 pub fn encode_udp_envelope(env: &UdpEnvelope) -> Result<Vec<u8>> {
-    // P2-7 M1 §3.2：版本由 seq_present 推导（v1 无 seq / v2 恒带 seq），
-    // env.version 只做一致性校验（§3.7 E1：构造器缺陷可观测）。
+    // P2-7 M1 §3.2: version derived from seq_present (v1 no seq / v2 always carries
+    // seq); env.version is only checked for consistency (§3.7 E1: constructor defects
+    // are observable).
     let wire_version = if env.seq_present {
         UDP_ENVELOPE_VERSION_V2
     } else {
@@ -590,26 +622,26 @@ pub fn encode_udp_envelope(env: &UdpEnvelope) -> Result<Vec<u8>> {
     };
     if env.version != wire_version {
         anyhow::bail!(
-            "udp envelope: version({}) 与 seq_present({}) 不一致（期望 {wire_version}）",
+            "udp envelope: version({}) inconsistent with seq_present({}) (expected {wire_version})",
             env.version,
             env.seq_present
         );
     }
     match env.path_mode {
         UdpPathMode::Full if env.path.is_empty() => {
-            anyhow::bail!("udp envelope: FULL 模式 path 不能为空");
+            anyhow::bail!("udp envelope: FULL mode path must not be empty");
         }
         UdpPathMode::Cached if !env.path.is_empty() => {
-            anyhow::bail!("udp envelope: CACHED 模式 path 必须为空");
+            anyhow::bail!("udp envelope: CACHED mode path must be empty");
         }
         _ => {}
     }
     if env.path.len() > u8::MAX as usize {
-        anyhow::bail!("udp envelope: path 节点数超上界 255");
+        anyhow::bail!("udp envelope: path node count exceeds upper bound 255");
     }
     for id in &env.path {
         if id.len() > u8::MAX as usize {
-            anyhow::bail!("udp envelope: node_id 超长（{id}）");
+            anyhow::bail!("udp envelope: node_id too long ({id})");
         }
     }
     let (atyp, addr): (u8, Vec<u8>) = if let Ok(v4) = env.target_host.parse::<Ipv4Addr>() {
@@ -619,7 +651,7 @@ pub fn encode_udp_envelope(env: &UdpEnvelope) -> Result<Vec<u8>> {
     } else {
         let b = env.target_host.as_bytes();
         if b.is_empty() || b.len() > u8::MAX as usize {
-            anyhow::bail!("udp envelope: 目标主机名长度非法（空或 >255）");
+            anyhow::bail!("udp envelope: target hostname length invalid (empty or >255)");
         }
         (3, b.to_vec())
     };
@@ -660,7 +692,7 @@ pub fn encode_udp_envelope(env: &UdpEnvelope) -> Result<Vec<u8>> {
     out.extend_from_slice(&env.payload);
     if out.len() > UDP_ENVELOPE_MAX {
         anyhow::bail!(
-            "udp envelope: 编码后 {} 字节超上界 {}（§13-3）",
+            "udp envelope: encoded {} bytes exceeds upper bound {} (§13-3)",
             out.len(),
             UDP_ENVELOPE_MAX
         );
@@ -670,39 +702,41 @@ pub fn encode_udp_envelope(env: &UdpEnvelope) -> Result<Vec<u8>> {
 
 pub fn decode_udp_envelope(buf: &[u8]) -> Result<UdpEnvelope> {
     if buf.len() < 21 {
-        anyhow::bail!("udp envelope: 截断（固定头 <21 字节）");
+        anyhow::bail!("udp envelope: truncated (fixed header <21 bytes)");
     }
     if &buf[0..2] != b"SU" {
-        anyhow::bail!("udp envelope: magic 不符");
+        anyhow::bail!("udp envelope: magic mismatch");
     }
     let version = buf[2];
     let flags = buf[3];
-    // P2-7 M1 §3.2 §3.7 E2/E5：v1 维持旧保留位矩阵；v2 仅新增 HAS_SEQ 位
-    //（恒置——v2 无 seq 帧不存在）。
+    // P2-7 M1 §3.2 §3.7 E2/E5: v1 keeps the legacy reserved-bit matrix; v2 adds only
+    // the HAS_SEQ bit (always set -- no seq-less v2 frame exists).
     let seq_present = match version {
         UDP_ENVELOPE_VERSION => {
             if flags & 0xFE != 0 {
-                anyhow::bail!("udp envelope: 保留位非 0（flags=0x{flags:02x}）");
+                anyhow::bail!("udp envelope: reserved bits nonzero (flags=0x{flags:02x})");
             }
             false
         }
         UDP_ENVELOPE_VERSION_V2 => {
             if flags & !0x03 != 0 {
-                anyhow::bail!("udp envelope: v2 保留位非 0（flags=0x{flags:02x}）");
+                anyhow::bail!("udp envelope: v2 reserved bits nonzero (flags=0x{flags:02x})");
             }
             if flags & UDP_FLAG_HAS_SEQ == 0 {
-                anyhow::bail!("udp envelope: v2 必须带 HAS_SEQ（flags=0x{flags:02x}）");
+                anyhow::bail!("udp envelope: v2 must set HAS_SEQ (flags=0x{flags:02x})");
             }
             true
         }
-        other => anyhow::bail!("udp envelope: 不支持的版本 {other}"),
+        other => anyhow::bail!("udp envelope: unsupported version {other}"),
     };
     let dir = if flags & 1 == 0 {
         UdpDir::Up
     } else {
         UdpDir::Down
     };
-    let flow_id: [u8; 16] = buf[4..20].try_into().expect("长度已由固定头校验保证");
+    let flow_id: [u8; 16] = buf[4..20]
+        .try_into()
+        .expect("length guaranteed by fixed-header check");
     let atyp = buf[20];
     let mut pos = 21usize;
     let target_host = match atyp {
@@ -718,27 +752,28 @@ pub fn decode_udp_envelope(buf: &[u8]) -> Result<UdpEnvelope> {
             let len = udp_take(buf, &mut pos, 1, "domain len")?[0] as usize;
             let b = udp_take(buf, &mut pos, len, "domain")?;
             if len == 0 {
-                anyhow::bail!("udp envelope: domain 长度为 0");
+                anyhow::bail!("udp envelope: domain length is 0");
             }
-            String::from_utf8(b.to_vec()).map_err(|_| anyhow!("udp envelope: domain 非 UTF-8"))?
+            String::from_utf8(b.to_vec()).map_err(|_| anyhow!("udp envelope: domain not UTF-8"))?
         }
-        other => anyhow::bail!("udp envelope: 未知 atyp {other}"),
+        other => anyhow::bail!("udp envelope: unknown atyp {other}"),
     };
     let port = u16::from_be_bytes(udp_take(buf, &mut pos, 2, "port")?.try_into().unwrap());
     let pm = udp_take(buf, &mut pos, 1, "path_mode")?[0];
     let path_mode = match pm {
         0 => UdpPathMode::Full,
         1 => UdpPathMode::Cached,
-        _ => anyhow::bail!("udp envelope: 非法 path_mode {pm}"),
+        _ => anyhow::bail!("udp envelope: invalid path_mode {pm}"),
     };
     let hop_index = udp_take(buf, &mut pos, 1, "hop_index")?[0];
-    // P2-7 M1 §3.2：seq 段在 hop_index 之后（v2 恒 4 字节 BE；§3.7 E3 截断走 udp_take）
+    // P2-7 M1 §3.2: the seq segment follows hop_index (v2 is always 4-byte BE;
+    // §3.7 E3 truncation goes through udp_take)
     let (seq, seq_present) = if seq_present {
         (
             u32::from_be_bytes(
                 udp_take(buf, &mut pos, 4, "seq")?
                     .try_into()
-                    .expect("长度由 udp_take 保证"),
+                    .expect("length guaranteed by udp_take"),
             ),
             true,
         )
@@ -753,7 +788,7 @@ pub fn decode_udp_envelope(buf: &[u8]) -> Result<UdpEnvelope> {
             let b = udp_take(buf, &mut pos, len, &format!("node_id #{i}"))?;
             path.push(
                 String::from_utf8(b.to_vec())
-                    .map_err(|_| anyhow!("udp envelope: node_id 非 UTF-8"))?,
+                    .map_err(|_| anyhow!("udp envelope: node_id not UTF-8"))?,
             );
         }
         path
@@ -776,19 +811,23 @@ pub fn decode_udp_envelope(buf: &[u8]) -> Result<UdpEnvelope> {
     })
 }
 
-// ── P2-7 M1 §3.4：RFC 4303 风格 64 位滑窗（防重放判定纯函数）──
+// ── P2-7 M1 §3.4: RFC 4303-style 64-bit sliding window (pure anti-replay decision) ──
 //
-// 键 = (flow_id, dir)——流 + 方向各自窗口。wrapping 差语义：diff = seq - last
-// (wrapping) 为“前进量”；diff==0 重放、1..=63 前进接受（旧 last 入历史，
-// 窗口前移）、d ≥ 64 且 < 2^31 视作前进跳变（接受并滑窗——标准防重放
-// 语义，旧历史全部滑出 63 位窗口，重置 bits=0），其余视作“回退”（回退
-// ≤63 位内查历史位，超窗拒）。2^32 空间半空间单调假设见 §6 偏差 4。
-// 初始态（首包）无条件接受——窗口条目惰性创建（§7 R-replay2：仅校验
-// 通过的流才入表）。
+// Key = (flow_id, dir) -- one window per flow + direction. Wrapping difference
+// semantics: diff = seq - last (wrapping) is the "forward amount"; diff==0 is a
+// replay, 1..=63 is forward-accept (old last enters history, window advances),
+// d >= 64 and < 2^31 is treated as a forward jump (accept and slide -- standard
+// anti-replay semantics: old history all slides out of the 63-bit window, reset
+// bits=0), everything else is treated as "backward" (check history bit within
+// 63 back, reject beyond window). The half-space monotonicity assumption over the
+// 2^32 space is in §6 deviation 4. The initial state (first packet) is accepted
+// unconditionally -- window entries are created lazily (§7 R-replay2: only
+// streams passing validation enter the table).
 
-/// P2-7 M1 §3.4：单 (flow_id, dir) 窗口。bits bit i = 已收 seq == last-1-i；last
-/// 本身不入 bits（相等即重放）；前进 d 时旧 last 落位 `bits |= 1 << (d-1)`——
-/// 被超越的 last 成为历史（跳过的中间 seq 不置位）。
+/// P2-7 M1 §3.4: single (flow_id, dir) window. bit i in bits = received seq ==
+/// last-1-i; last itself is not in bits (equality means replay); on forward d the
+/// old last lands at `bits |= 1 << (d-1)` -- the overtaken last becomes history
+/// (skipped intermediate seq values are not set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ReplayWindow {
     last: Option<u32>,
@@ -803,7 +842,8 @@ impl ReplayWindow {
         }
     }
 
-    /// 判定并前进：接受返回 true；重放/超窗返回 false 且状态不变。
+    /// Decide and advance: returns true on accept; replay/out-of-window returns
+    /// false with state unchanged.
     pub fn check_and_advance(&mut self, seq: u32) -> bool {
         let Some(last) = self.last else {
             self.last = Some(seq);
@@ -812,25 +852,27 @@ impl ReplayWindow {
         let diff = seq.wrapping_sub(last) as u64;
         match diff {
             0 => false,
-            // 前进窗口内（last+1 ..= last+63）：旧 last 入历史，窗口前移
+            // Forward within window (last+1 ..= last+63): old last enters history, window advances
             d @ 1..=63 => {
                 self.bits = (self.bits << d) | (1u64 << (d - 1));
                 self.last = Some(seq);
                 true
             }
-            // 前进超窗（d ≥ 64，半空间内即视为前进）：接受并滑动窗口。
-            // 标准防重放语义（DTLS/IPsec）：前向跳变不可能是重放，须接受且
-            // 窗口整体前移；旧历史全部滑出 63 位窗口，重置为仅新 last。
-            // 反例：旧实现把 d ≥ 65 一律当「回退/跳变」拒掉且 last 不动——
-            // seq 单调递增下窗口永不前进，一次丢 65+ 连续包即让该 flow 下行
-            // 全拒直到 flow 消亡（TTL 回收）恢复，属真实可用性缺陷。
+            // Forward past window (d >= 64, within half-space = forward): accept and slide.
+            // Standard anti-replay semantics (DTLS/IPsec): a forward jump cannot be a
+            // replay, must be accepted with the entire window advancing; all old history
+            // slides out of the 63-bit window, reset to only the new last.
+            // Counter-example: the old implementation treated d >= 65 as "backward/jump"
+            // and rejected without moving last -- under monotonically increasing seq the
+            // window never advances, dropping 65+ consecutive packets blocks the flow's
+            // downlink entirely until the flow dies (TTL reclaim), a real usability defect.
             d if d < (1u64 << 31) => {
                 self.bits = 0;
                 self.last = Some(seq);
                 true
             }
-            // 回退（wrapping 差落入后 2^31 半空间者）：last-63 ..= last-1
-            // 内查历史位；更旧/跳变拒
+            // Backward (wrapping diff in the latter 2^31 half-space): check the history
+            // bit within last-63 ..= last-1; reject older/jumps
             _ => {
                 let back = last.wrapping_sub(seq) as u64;
                 if (1..=63).contains(&back) {
@@ -848,22 +890,26 @@ impl ReplayWindow {
     }
 }
 
-/// P2-7 M1 §3.5：防重放窗口键（flow_id + dir：上行 0 / 下行 1，与 flags 位一致）
+/// P2-7 M1 §3.5: anti-replay window key (flow_id + dir: uplink 0 / downlink 1,
+/// matching the flags bit)
 pub(crate) type ReplayKey = ([u8; 16], u8);
 
-// ── P0-4 §3：跳缓存 UdpFlowCache（relay/exit 的 flow_id → {next, prev, expiry} 本地状态）──
+// ── P0-4 §3: hop cache UdpFlowCache (relay/exit flow_id -> {next, prev, expiry} local state) ──
 //
-// FULL 首包 insert（已有同 flow_id = 重关联，刷新 prev/next/expiry）；CACHED touch 触碰
-// expiry（惰性过期：过期条目判 miss 并移除）；上界驱逐 = 满时先扫过期、仍满逐最早
-// expiry（同 TTL 下即最久未触，语义 LRU，§11-6，O(n) 无新依赖）；过期清扫由 serve
-// 循环调用 sweep_expired（非独立任务）。expiry 字段允许测试就地改写（同文件
-// #[cfg(test)] 可达私有字段），不引入时钟抽象。
+// FULL first packet inserts (existing same flow_id = re-association, refreshing
+// prev/next/expiry); CACHED touch refreshes expiry (lazy expiration: expired entries
+// count as miss and are removed); upper-bound eviction = sweep expired first when
+// full, then evict earliest expiry if still full (with equal TTL this is the least
+// recently touched, LRU semantics, §11-6, O(n) with no new dependency); expired
+// sweeping is called by the serve loop via sweep_expired (not a separate task).
+// The expiry field may be rewritten in place by tests (private fields reachable in
+// the same file under #[cfg(test)]); no clock abstraction introduced.
 
 #[derive(Debug, Clone)]
 struct FlowCacheEntry {
-    /// None = 本机为 exit
+    /// None = this node is the exit
     next_hop: Option<(NodeId, SocketAddr)>,
-    /// 上行来源（下行回送地址）
+    /// Uplink source (downlink reply address)
     prev: SocketAddr,
     /// last_touch + ttl
     expiry: Instant,
@@ -874,9 +920,10 @@ struct UdpFlowCache {
     map: DashMap<[u8; 16], FlowCacheEntry>,
     ttl: Duration,
     max: usize,
-    /// 上界驱逐计数（R10；过期清扫不计入）
+    /// Upper-bound eviction counter (R10; expired sweeping not counted)
     evicted: AtomicU64,
-    /// CACHED/下行未命中计数（含"在表但已过期"的惰性过期 miss）
+    /// CACHED/downlink miss counter (includes lazy-expiration misses for entries
+    /// still in the table but expired)
     unknown_flow: AtomicU64,
 }
 
@@ -891,12 +938,15 @@ impl UdpFlowCache {
         }
     }
 
-    /// FULL 首包插入 / 重关联刷新。满时先扫过期，仍满逐最早 expiry（§11-6）。
+    /// FULL first packet insert / re-association refresh. When full, sweep expired
+    /// first; if still full, evict earliest expiry (§11-6).
     fn insert(&self, flow_id: [u8; 16], entry: FlowCacheEntry) {
         if !self.map.contains_key(&flow_id) && self.map.len() >= self.max {
-            // 单遍驱逐：找最早 expiry（= 同 TTL 下最久未触，LRU §11-6）；
-            // 顺带清扫已过期（过期条目不计驱逐，§13-2）。旧实现先全表扫
-            // 过期、再全表 min_by_key，满时每插两次 O(n) 扫——合并为一遍。
+            // Single-pass eviction: find the earliest expiry (= least recently touched
+            // under equal TTL, LRU §11-6); sweep expired entries along the way (expired
+            // entries are not counted as evictions, §13-2). The old implementation did a
+            // full-table expired sweep then a full-table min_by_key, two O(n) scans
+            // per insert when full -- merged into one pass.
             let now = Instant::now();
             let mut victim: Option<[u8; 16]> = None;
             let mut victim_expiry = None;
@@ -925,8 +975,8 @@ impl UdpFlowCache {
         self.map.insert(flow_id, entry);
     }
 
-    /// CACHED/下行查找：命中触碰 expiry 并返回条目克隆；未命中或已过期（惰性）
-    /// 计 unknown_flow 并清除，返回 None。
+    /// CACHED/downlink lookup: on hit, refresh expiry and return a clone of the
+    /// entry; on miss or expired (lazy), count unknown_flow and remove, return None.
     fn touch(&self, flow_id: &[u8; 16]) -> Option<FlowCacheEntry> {
         let now = Instant::now();
         let hit = if let Some(mut e) = self.map.get_mut(flow_id) {
@@ -934,7 +984,7 @@ impl UdpFlowCache {
                 e.expiry = now + self.ttl;
                 Some(e.clone())
             } else {
-                None // 在表但已过期
+                None // in table but expired
             }
         } else {
             None
@@ -946,12 +996,13 @@ impl UdpFlowCache {
         hit
     }
 
-    /// 移除条目（retire_flow 单点用，§13-1）。
+    /// Remove entry (single-point use by retire_flow, §13-1).
     fn remove(&self, flow_id: &[u8; 16]) -> Option<FlowCacheEntry> {
         self.map.remove(flow_id).map(|(_, e)| e)
     }
 
-    /// 过期清扫（serve 循环周期调用；时间由调用方传入，测试可显式控制）。
+    /// Expired sweep (called periodically by the serve loop; time is passed in by
+    /// the caller so tests can control it explicitly).
     fn sweep_expired(&self, now: Instant) {
         let expired: Vec<[u8; 16]> = self
             .map
@@ -968,27 +1019,30 @@ impl UdpFlowCache {
         self.map.len()
     }
 
-    #[allow(dead_code)] // 观测读取点 = P0-5 get()/get_gauge() 装配（§13-2），S3 阶段仅测试消费
+    #[allow(dead_code)] // observation read point = P0-5 get()/get_gauge() wiring (§13-2); consumed only by tests in S3
     fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 
-    /// P0-5 §2.4 快照读取点（`UdpFace::snapshot` 收编——计数归缓存所有，防双计）
+    /// P0-5 §2.4 snapshot read point (folded into `UdpFace::snapshot` -- counters
+    /// owned by the cache to prevent double counting)
     fn evicted_count(&self) -> u64 {
         self.evicted.load(Ordering::Relaxed)
     }
 
-    /// P0-5 §2.4 快照读取点（同上）
+    /// P0-5 §2.4 snapshot read point (same as above)
     fn unknown_flow_count(&self) -> u64 {
         self.unknown_flow.load(Ordering::Relaxed)
     }
 }
 
-// ── P0-4 §6：明文门（构建期拦截；env 只在读取层出现——§11-5/D-8）──
+// ── P0-4 §6: plaintext gate (blocked at build time; env only appears at the read layer -- §11-5/D-8) ──
 
-/// mesh UDP 面明文门。`ensure_usable` 只做显式参数检查；进程 env 的读取只发生在
-/// `from_env`（调用方 = `RuntimeBuilder::build`，§13-6 合流点：cfg ∪ env 求值一次）。
-/// Clone：§13-6 折叠值语义——client 桥（build）与非 client 面（start）消费同一合流结果的两个副本。
+/// mesh UDP-face plaintext gate. `ensure_usable` only does explicit parameter checks;
+/// process env reads happen only in `from_env` (caller = `RuntimeBuilder::build`,
+/// §13-6 merge point: cfg ∪ env evaluated once).
+/// Clone: §13-6 folds value semantics -- the client bridge (build) and the non-client
+/// face (start) consume two copies of the same merged result.
 #[derive(Clone)]
 pub struct MeshUdpGate {
     pub allow_plaintext: bool,
@@ -999,48 +1053,58 @@ impl MeshUdpGate {
         Self { allow_plaintext }
     }
 
-    /// env 读取层（唯一读 `RILLANE_MESH_UDP_ALLOW_PLAINTEXT` 的地方；测试走 `new` 不碰 env）。
+    /// env read layer (the only place reading `RILLANE_MESH_UDP_ALLOW_PLAINTEXT`; tests
+    /// go through `new` and don't touch env).
     pub fn from_env() -> Self {
         Self {
             allow_plaintext: env_flag("RILLANE_MESH_UDP_ALLOW_PLAINTEXT", false),
         }
     }
 
-    /// tls 缺失且未显式允许明文 → 拒绝启动（§6 / §10 T6）。
+    /// tls missing and plaintext not explicitly allowed -> refuse to start (§6 / §10 T6).
     pub fn ensure_usable(&self, tls: Option<&MeshTlsConfig>) -> Result<()> {
         if tls.is_none() && !self.allow_plaintext {
             anyhow::bail!(
-                "mesh UDP 面未配置加密且未显式允许明文（RILLANE_MESH_UDP_ALLOW_PLAINTEXT=1）；chain+udp 组合拒绝启动（udp-mesh-dataplane.md §4.4/V2）"
+                "mesh UDP face has no encryption configured and plaintext is not explicitly allowed (RILLANE_MESH_UDP_ALLOW_PLAINTEXT=1); refusing to start with chain+udp combo (udp-mesh-dataplane.md §4.4/V2)"
             );
         }
         Ok(())
     }
 }
 
-// ── P0-4 §13-2：UdpFaceMetrics（P0-5 §2.4 `rillane_udp_mesh_*` 数据源）──
+// ── P0-4 §13-2: UdpFaceMetrics (P0-5 §2.4 `rillane_udp_mesh_*` data source) ──
 //
-// 字段口径与 §13-2 六字段一致；偏差一处（循 S2 既有裁决）：`unknown_flow`/`evicted`
-// 不在本结构复制——归 `UdpFlowCache` 所有（S2 注记：读取时经缓存取，防双计），本结构
-// 只持有面自身计数。快照读取点 = P0-5 S3 `UdpFace::snapshot()`。
+// Field semantics align with the six fields in §13-2; one deviation (following an
+// existing S2 ruling): `unknown_flow`/`evicted` are not duplicated here -- they are
+// owned by `UdpFlowCache` (S2 note: read via the cache to prevent double counting),
+// this struct holds only the face's own counters. Snapshot read point = P0-5 S3
+// `UdpFace::snapshot()`.
 
-/// 缓存 TTL 默认 = `udp.mapping_idle_secs`（§3，60s；S5 接配置走 `with_udp_limits`）。
+/// Cache TTL default = `udp.mapping_idle_secs` (§3, 60s; S5 wires config via
+/// `with_udp_limits`).
 const UDP_FACE_DEFAULT_TTL: Duration = Duration::from_secs(60);
-/// 缓存上界默认 = R10 的 65536（§3）。pub = runtime 接线点传参（ttl 走配置、上界走本默认）。
+/// Cache upper bound default = 65536 from R10 (§3). pub = runtime wiring passes it
+/// in (ttl from config, upper bound from this default).
 pub const UDP_FACE_DEFAULT_MAX: usize = 65536;
-/// §14-1 hop_index 熔断上界：CACHED 成环的唯一断路器（FULL 靠 path 严格递减防环）。
+/// §14-1 hop_index circuit-breaker bound: the only breaker for CACHED loops (FULL
+/// prevents loops via strictly decreasing path).
 const MAX_UDP_HOPS: u8 = 16;
 
 struct UdpFaceMetrics {
-    /// 上行方向成功发出的数据报（relay 重编码发出 / exit 发往 target）
+    /// Datagrams successfully sent uplink (relay re-encodes and sends / exit sends
+    /// to target)
     forwarded_up: AtomicU64,
-    /// 下行方向成功发出的数据报（exit 下行封装发出 / relay 发往 prev）
+    /// Datagrams successfully sent downlink (exit encapsulates downlink / relay sends
+    /// to prev)
     forwarded_down: AtomicU64,
-    /// 解码拒绝（§2 校验失败）+ §13-3 超界 + §14-1 hop 溢出
+    /// Decode rejections (§2 validation failure) + §13-3 oversize + §14-1 hop overflow
     malformed: AtomicU64,
-    /// P2-7 M1 §3.6：防重放窗口拒帧（E4 静默丢弃——不混 malformed/unknown_flow，
-    /// 新语义新计数；拒绝即计数，与快照/渲染不变式一致）
+    /// P2-7 M1 §3.6: frames rejected by the anti-replay window (E4 silent drop --
+    /// not mixed with malformed/unknown_flow; new semantics get a new counter;
+    /// every rejection counts, consistent with the snapshot/render invariant)
     replay_dropped: AtomicU64,
-    /// 缓存条目数 gauge（插/逐/清扫后同步——净额即 len；§13-2 允许 sweep 时点偏差）
+    /// Cache entry count gauge (synced after insert/evict/sweep -- net equals len;
+    /// §13-2 allows sweep timing skew)
     flows_active: AtomicI64,
 }
 
@@ -1056,43 +1120,49 @@ impl UdpFaceMetrics {
     }
 }
 
-/// P0-5 §2.4：mesh UDP 面快照（`rillane_udp_mesh_*` 数据源 / `/udp/stats` mesh 段）。
-/// 六字段 = `UdpFaceMetrics` 四值 + `UdpFlowCache` 收编两计数（`unknown_flow`/
-/// `evicted` 归缓存所有——防双计口径不变，§13-2 偏差注记）；`flows_active` 为
-/// gauge（缓存条目净额），其余 counter。
+/// P0-5 §2.4: mesh UDP-face snapshot (`rillane_udp_mesh_*` data source / `/udp/stats`
+/// mesh section). Six fields = four values from `UdpFaceMetrics` plus two counters
+/// folded in from `UdpFlowCache` (`unknown_flow`/`evicted` owned by the cache --
+/// no double counting, §13-2 deviation note); `flows_active` is a gauge (net cache
+/// entries), the rest are counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct UdpFaceSnapshot {
     pub forwarded_up: u64,
     pub forwarded_down: u64,
     pub malformed: u64,
-    /// P2-7 M1 §3.6：防重放窗口拒帧（E4），counter
+    /// P2-7 M1 §3.6: frames rejected by the anti-replay window (E4), counter
     pub replay_dropped: u64,
     pub flows_active: i64,
     pub unknown_flow: u64,
     pub evicted: u64,
 }
 
-/// exit 每 flow 独立 connected socket + 下行 task（§4 / §13-1）。
+/// exit: one connected socket + downlink task per flow (§4 / §13-1).
 struct ExitFlow {
     sock: Arc<UdpSocket>,
     task: JoinHandle<()>,
-    /// (host, port)——§13-4 FULL 重关联的 target 变化判据；下行封装回填该 target
+    /// (host, port) -- §13-4 target change criterion for FULL re-association; the
+    /// downlink encapsulation fills this target back in
     target: (String, u16),
-    /// P2-7 M1 §3.3：exit 下行单调序号源（fetch_add 即单调）。§13-4 重关联
-    /// 重建时保留旧值续接——客户端防重放窗口仍在（last>63），归零会触发
-    /// 序号 0..36 判回退拒、≥37 才自愈的瞬态丢包；续接则无断层。
+    /// P2-7 M1 §3.3: exit downlink monotonic sequence source (fetch_add is
+    /// monotonic). On §13-4 re-association rebuild the old value is kept to
+    /// continue -- the client's anti-replay window is still present (last>63);
+    /// resetting to zero would trigger transient drops where seq 0..36 is judged
+    /// backward-rejected and only >= 37 self-heals; continuing has no gap.
     down_seq: Arc<AtomicU32>,
 }
 
-/// P0-4 UDP 面状态：跳缓存（§3）+ exit flow 表（§13-1）+ 计数（§13-2）。
+/// P0-4 UDP-face state: hop cache (§3) + exit flow table (§13-1) + counters (§13-2).
 ///
-/// 设计 §4 草图为 `MeshDataPlane.udp: Option<UdpFace>`；落地为 `Option<Arc<UdpFace>>`
-/// ——exit 下行 task 需 `'static` 共享同一份状态（功能等价，task 所有权使然）。
+/// The §4 design sketch had `MeshDataPlane.udp: Option<UdpFace>`; the landed form is
+/// `Option<Arc<UdpFace>>` -- the exit downlink task needs `'static` sharing of the
+/// same state (functionally equivalent, dictated by task ownership).
 struct UdpFace {
     cache: UdpFlowCache,
     flows: DashMap<[u8; 16], ExitFlow>,
-    /// P2-7 M1 §3.5：防重放窗口表（(flow_id, dir) 键；条目惰性创建、随
-    /// 缓存/flow 表消亡点回收——见 sweep/retire_flow/forget_flow 接缝）
+    /// P2-7 M1 §3.5: anti-replay window table ((flow_id, dir) key; entries created
+    /// lazily, reclaimed at cache/flow table death points -- see the
+    /// sweep/retire_flow/forget_flow seams)
     replay: DashMap<ReplayKey, ReplayWindow>,
     metrics: UdpFaceMetrics,
 }
@@ -1111,8 +1181,9 @@ impl UdpFace {
         }
     }
 
-    /// P2-7 M1 §3.4/§3.5：窗口判定（seq_present=false 的 v1 帧 fail-open 跳过）。
-    /// 命中即返回——调用方丢弃报文（E4 静默，不计 malformed）。
+    /// P2-7 M1 §3.4/§3.5: window check (v1 frames with seq_present=false fail-open,
+    /// skipped). Returns on hit -- the caller drops the datagram (E4 silent, not
+    /// counted as malformed).
     fn replay_check(&self, flow_id: [u8; 16], dir: UdpDir, seq: u32, seq_present: bool) -> bool {
         if !seq_present {
             return true;
@@ -1123,8 +1194,10 @@ impl UdpFace {
         };
         match self.replay.get_mut(&(flow_id, dir_bit)) {
             Some(mut w) => w.check_and_advance(seq),
-            // 惰性创建：首包无条件接受并建条目（§7 R-replay2——重放帧必先
-            // 被真实首包拉出窗口；不存在流的伪造帧不建表污染）
+            // Lazy creation: first packet accepted unconditionally and entry created
+            // (§7 R-replay2 -- a replay frame must first be drawn out of the window
+            // by a real first packet; forged frames of nonexistent flows must not
+            // create entries and pollute the table)
             None => {
                 let mut w = ReplayWindow::new();
                 let ok = w.check_and_advance(seq);
@@ -1134,7 +1207,8 @@ impl UdpFace {
         }
     }
 
-    /// FULL 首包插入 / 重关联刷新（§3/§13-4）；gauge 随缓存条目数同步。
+    /// FULL first packet insert / re-association refresh (§3/§13-4); gauge synced
+    /// with the cache entry count.
     fn associate(
         &self,
         flow_id: [u8; 16],
@@ -1157,28 +1231,32 @@ impl UdpFace {
         self.cache.map.contains_key(flow_id)
     }
 
-    /// 无副作用读取（下行 task 现读 `prev`——FULL 重关联刷新后下行随之改向，§4）。
-    /// 不触碰 expiry、不计 `unknown_flow`（那两个语义留给 CACHED/下行数据报的 touch）。
+    /// Side-effect-free read (the downlink task reads `prev` fresh -- after a FULL
+    /// re-association refresh the downlink follows the new prev, §4). Does not touch
+    /// expiry nor count `unknown_flow` (those two semantics are left to the touch of
+    /// CACHED/downlink datagrams).
     fn peek_entry(&self, flow_id: &[u8; 16]) -> Option<FlowCacheEntry> {
         self.cache.map.get(flow_id).map(|r| r.value().clone())
     }
 
-    /// §13-1 回收单点：abort task → flows.remove → cache.remove（三步顺序固定，
-    /// 先停 task 再拆两表，杜绝下行 task 向已删 prev 发包）。
+    /// §13-1 single reclamation point: abort task -> flows.remove -> cache.remove
+    /// (fixed three-step order: stop the task first, then tear down both tables, so
+    /// the downlink task can never send to an already-deleted prev).
     fn retire_flow(&self, flow_id: &[u8; 16]) {
         if let Some(r) = self.flows.get(flow_id) {
             r.task.abort();
         }
         self.flows.remove(flow_id);
         self.cache.remove(flow_id);
-        // P2-7 M1 §3.5：窗口条目随 flow 消亡回收（上行/下行键同流同删）
+        // P2-7 M1 §3.5: window entries reclaimed with the flow (both uplink/downlink keys deleted together)
         self.replay.remove(&(*flow_id, 0));
         self.replay.remove(&(*flow_id, 1));
         self.sync_gauge();
     }
 
-    /// 下行 task 自身退出路径（§13-1：task 自清理时不 abort 自己——取 retire_flow
-    /// 的后两步，顺序保持 flows 先于 cache）。
+    /// Downlink task self-exit path (§13-1: does not abort itself when the task
+    /// self-cleans -- takes the last two steps of retire_flow, keeping the order
+    /// flows before cache).
     fn forget_flow(&self, flow_id: &[u8; 16]) {
         self.flows.remove(flow_id);
         self.cache.remove(flow_id);
@@ -1187,8 +1265,9 @@ impl UdpFace {
         self.sync_gauge();
     }
 
-    /// need_create=false 时按表内 per-flow socket 直发。并发 forget_flow 拆除
-    /// → miss 静默丢弃且不计转发成功（UDP 容忍丢包，客户端重发 FULL 重建）。
+    /// When need_create=false, send directly via the per-flow socket in the table.
+    /// A concurrent forget_flow teardown -> miss is silently dropped and not counted
+    /// as forwarded (UDP tolerates loss; the client resends FULL to rebuild).
     async fn send_existing_flow(&self, flow_id: &[u8; 16], payload: &[u8]) -> Result<bool> {
         let Some(flow_sock) = self.flows.get(flow_id).map(|e| Arc::clone(&e.sock)) else {
             return Ok(false);
@@ -1198,8 +1277,9 @@ impl UdpFace {
         Ok(true)
     }
 
-    /// serve 循环懒清扫（§3 每秒；§13-1 触发点①）：过期条目出缓存后，exit flow 表
-    /// 中不再有缓存条目者连带回收。
+    /// Serve-loop lazy sweep (§3 once per second; §13-1 trigger point 1): after
+    /// expired entries leave the cache, exit flow table entries with no cache entry
+    /// are reclaimed as well.
     fn sweep(&self) {
         self.cache.sweep_expired(Instant::now());
         let orphans: Vec<[u8; 16]> = self
@@ -1211,8 +1291,9 @@ impl UdpFace {
         for id in orphans {
             self.retire_flow(&id);
         }
-        // P2-7 M1 §3.5：窗口条目随缓存生命周期——纯 relay/exit 转发流（无
-        // ExitFlow）由 sweep 扫除：flow_id 已不在缓存/flow 两表的窗口键全删。
+        // P2-7 M1 §3.5: window entries follow the cache lifecycle -- pure relay/exit
+        // forwarding flows (no ExitFlow) are cleaned by sweep: delete all window keys
+        // whose flow_id is no longer in either the cache or flow table.
         let stale: Vec<ReplayKey> = self
             .replay
             .iter()
@@ -1233,7 +1314,8 @@ impl UdpFace {
             .store(self.cache.len() as i64, Ordering::Relaxed);
     }
 
-    /// P0-5 §2.4：面快照（metrics 四值 + 缓存两计数合并，relaxed 读——监控口径）。
+    /// P0-5 §2.4: face snapshot (four metric values + two cache counters merged,
+    /// relaxed reads -- monitoring semantics).
     fn snapshot(&self) -> UdpFaceSnapshot {
         UdpFaceSnapshot {
             forwarded_up: self.metrics.forwarded_up.load(Ordering::Relaxed),
@@ -1247,11 +1329,13 @@ impl UdpFace {
     }
 }
 
-/// exit 下行 task（§4 / §13-1，与 P0-1 forwarder 同构）：target 回包 → 封
-/// `UdpEnvelope{dir:Down, Cached, hop_index:0, version:2, seq: 递增}` → 面 socket
-/// 发往 `cache.prev`（每次现读 prev——FULL 重关联刷新后下行随之改向）。
-/// P2-7 M1 §3.3：`down_seq` 序号源随建流新建（§13-1 生命周期随 ExitFlow——重关联
-/// retire 重建后序号归零，与接收侧窗口移除同步）。
+/// exit downlink task (§4 / §13-1, isomorphic to the P0-1 forwarder): target reply
+/// -> wrap in `UdpEnvelope{dir:Down, Cached, hop_index:0, version:2, seq: incrementing}`
+/// -> send via the face socket to `cache.prev` (prev read fresh each time -- after a
+/// FULL re-association refresh the downlink follows the new prev).
+/// P2-7 M1 §3.3: the `down_seq` source is created with the flow (§13-1 lifecycle
+/// follows ExitFlow -- after re-association retire+rebuild the sequence resets to
+/// zero, synchronized with the receive-side window removal).
 async fn exit_downlink_loop(
     face: Arc<UdpFace>,
     flow: Arc<UdpSocket>,
@@ -1265,13 +1349,13 @@ async fn exit_downlink_loop(
         let n = match flow.recv(&mut buf).await {
             Ok(n) => n,
             Err(_) => {
-                // §13-1 触发点②：target 不可达/复位 → 清 flow socket + 缓存条目
+                // §13-1 trigger point 2: target unreachable/reset -> clean up the flow socket + cache entry
                 face.forget_flow(&flow_id);
                 return;
             }
         };
         let Some(prev) = face.peek_entry(&flow_id).map(|e| e.prev) else {
-            // 条目已被清扫/回收（触发点①先于本 task 退出）→ 自清理
+            // Entry already swept/reclaimed (trigger point 1 preceded this task's exit) -> self-clean
             face.forget_flow(&flow_id);
             return;
         };
@@ -1282,8 +1366,8 @@ async fn exit_downlink_loop(
             target_host: target.0.clone(),
             target_port: target.1,
             path_mode: UdpPathMode::Cached,
-            hop_index: 0, // §14-1：下行发送端（exit）置 0
-            // P2-7 M1 §3.3：exit 下行单调序号（建流时新建，fetch_add 即单调）
+            hop_index: 0, // §14-1: downlink sender (exit) sets 0
+            // P2-7 M1 §3.3: exit downlink monotonic sequence (created with the flow, fetch_add is monotonic)
             seq: down_seq.fetch_add(1, Ordering::Relaxed),
             seq_present: true,
             path: Vec::new(),
@@ -1294,10 +1378,10 @@ async fn exit_downlink_loop(
                 if face_sock.send_to(&wire, &prev).await.is_ok() {
                     face.metrics.forwarded_down.fetch_add(1, Ordering::Relaxed);
                 }
-                // send 失败（对端不可达）= 单包丢失；连接层错误由 recv 侧统一回收
+                // send failure (peer unreachable) = single packet loss; connection-level errors are reclaimed on the recv side
             }
             Err(_) => {
-                // §13-3：封包超 65507 上界 → 丢该包计 malformed
+                // §13-3: encapsulated packet exceeds the 65507 bound -> drop, count malformed
                 face.metrics.malformed.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1309,9 +1393,11 @@ pub struct MeshDataPlane {
     local_role: NodeRole,
     registry: Arc<MeshRegistry>,
     tls: Option<Arc<MeshTls>>,
-    /// P0-4 §4 UDP 面（S3 挂载；None = 纯 TCP 面）。Arc 供下行 task `'static` 共享。
+    /// P0-4 §4 UDP face (mounted in S3; None = pure TCP face). Arc shares with the
+    /// downlink task's `'static`.
     udp: Option<Arc<UdpFace>>,
-    /// exit 首包 target DNS 解析上界（§13-5 单任务循环防头阻塞；测试可调小）。
+    /// Upper bound for exit first packet target DNS resolution (§13-5 single-task
+    /// loop head-of-line blocking prevention; tests can lower it).
     dns_lookup_timeout: Duration,
 }
 
@@ -1331,7 +1417,8 @@ impl MeshDataPlane {
         }
     }
 
-    /// 覆写 exit 首包 DNS 解析上界（测试用；生产走默认 `EXIT_LOOKUP_TIMEOUT`）。
+    /// Override the exit first packet DNS resolution bound (for tests; production
+    /// uses the default `EXIT_LOOKUP_TIMEOUT`).
     pub fn with_dns_lookup_timeout(mut self, timeout: Duration) -> Self {
         self.dns_lookup_timeout = timeout;
         self
@@ -1349,8 +1436,9 @@ impl MeshDataPlane {
         Ok(self)
     }
 
-    /// P0-4 §6/§9.1.1 S3：挂载 UDP 面。gate 先对既有 tls 配置过 `ensure_usable`——
-    /// 检查点在拉起面之前（serve/associate 层不再重复检查，§6）。
+    /// P0-4 §6/§9.1.1 S3: mount the UDP face. The gate first runs `ensure_usable`
+    /// against the existing tls config -- the check point is before bringing up the
+    /// face (serve/associate layers do not re-check, §6).
     pub fn with_udp(self, gate: MeshUdpGate) -> Result<Self> {
         gate.ensure_usable(self.tls.as_ref().map(|t| t.cfg()))?;
         let mut me = self;
@@ -1358,7 +1446,8 @@ impl MeshDataPlane {
         Ok(me)
     }
 
-    /// 同 `with_udp`，TTL/上界走参数（S5 接 `udp.mapping_idle_secs` 等配置；测试传小值）。
+    /// Same as `with_udp`, with TTL/upper bound passed in (S5 wires config such as
+    /// `udp.mapping_idle_secs`; tests pass small values).
     pub fn with_udp_limits(self, gate: MeshUdpGate, ttl: Duration, max: usize) -> Result<Self> {
         gate.ensure_usable(self.tls.as_ref().map(|t| t.cfg()))?;
         let mut me = self;
@@ -1366,13 +1455,14 @@ impl MeshDataPlane {
         Ok(me)
     }
 
-    /// P0-5 §2.4：UDP 面快照（None = 纯 TCP 面——未挂 UDP 的 plane）。
+    /// P0-5 §2.4: UDP-face snapshot (None = pure TCP face, plane without UDP mounted).
     pub fn udp_snapshot(&self) -> Option<UdpFaceSnapshot> {
         self.udp.as_ref().map(|f| f.snapshot())
     }
 
-    /// P2-7 M0 §2.1：撤销生效面快照（None = 未以 mTLS 装配——纯明文 TCP 面）。
-    /// `GET /mtls/revoked` 数据源，经 runtime 观测接缝暴露（runtime_builder.rs）。
+    /// P2-7 M0 §2.1: effective revocation snapshot (None = not assembled with mTLS
+    /// -- pure plaintext TCP face). `GET /mtls/revoked` data source, exposed via the
+    /// runtime observation seam (runtime_builder.rs).
     pub async fn revoked_snapshot(&self) -> Option<RevokedSnapshot> {
         match &self.tls {
             Some(tls) => Some(tls.revoked_snapshot().await),
@@ -1380,8 +1470,8 @@ impl MeshDataPlane {
         }
     }
 
-    /// TCP 面 serve（S5 起 `self: Arc<Self>`——与 `spawn_udp` 并列共享同一 plane 实例，
-    /// 同端口双栈；§9.2）。
+    /// TCP-face serve (from S5 `self: Arc<Self>` -- alongside `spawn_udp`, sharing the same
+    /// plane instance, same-port dual stack; §9.2).
     pub fn spawn(self: Arc<Self>, bind: SocketAddr) -> JoinHandle<Result<()>> {
         tokio::spawn(async move { self.serve(bind).await })
     }
@@ -1393,13 +1483,14 @@ impl MeshDataPlane {
             let (stream, _peer) = match listener.accept().await {
                 Ok(v) => v,
                 Err(e) => {
-                    // 瞬时 accept 错误（客户端握手后断开/信号打断/资源耗尽）
-                    // 不终止监听任务；短暂退避防 EMFILE 热循环。
+                    // Transient accept error (client disconnected after handshake /
+                    // signal interrupt / resources exhausted) -- do not terminate the
+                    // listen task; brief backoff prevents an EMFILE hot loop.
                     if is_transient_accept_error(&e) {
                         tracing::debug!(
                             target: "rillane::mesh::transport",
                             error = %e,
-                            "mesh TCP accept 瞬时错误，短暂退避后继续"
+                            "mesh TCP accept transient error, backing off briefly before continuing"
                         );
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
@@ -1455,8 +1546,9 @@ impl MeshDataPlane {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let env = read_envelope(&mut inbound).await?;
-        // P1-4 §2.4 版本门：1 = 既有帧形，2 = 填充能力版本（PAD_ENVELOPE_VERSION）；
-        // 中继转发帧不追加填充（对齐 UDP 面 D-16 裁决），下游重编码为 version=1
+        // P1-4 §2.4 version gate: 1 = existing frame format, 2 = padding-capable
+        // version (PAD_ENVELOPE_VERSION); relayed frames get no added padding
+        // (aligned with UDP-face D-16 ruling), downstream re-encodes as version=1
         if env.version != MESH_ENVELOPE_VERSION && env.version != PAD_ENVELOPE_VERSION {
             return Err(anyhow!("unsupported mesh envelope version {}", env.version));
         }
@@ -1604,7 +1696,7 @@ impl MeshDataPlane {
     }
 
     async fn connect_next(&self, addr: SocketAddr) -> Result<Box<dyn MeshStream>> {
-        // net_mark 统一拨号（SO_MARK 逃逸面，networking.md §2；缺省 0 零差异）
+        // net_mark unified dialing (SO_MARK escape face, networking.md §2; default 0 is a no-op)
         let stream = rillane_core::net_mark::connect_tcp(addr).await?;
         if let Some(tls) = &self.tls {
             let s = tls.connect(stream).await?;
@@ -1636,8 +1728,9 @@ impl MeshDataPlane {
                 return Err(e);
             }
         };
-        // P1-4 §4.2：执行点=序列化后、写 wire 前——spec 缺席（未选中/解析失败
-        // E9）即旧行为 write_envelope；命中则写填充帧（帧长命中目标形态）
+        // P1-4 §4.2: execution point = after serialization, before writing to the
+        // wire -- absent spec (unselected/parse failure E9) means legacy write_envelope;
+        // on hit, write a padded frame (length hitting the target shape)
         let payload = match pad_spec {
             Some(spec) => pad_envelope_frame(envelope, spec, flow_id)?,
             None => None,
@@ -1670,10 +1763,12 @@ impl MeshDataPlane {
         Ok(())
     }
 
-    // ── P0-4 §4：UDP 面数据报处理（serve_udp 调用；测试直调）──
+    // ── P0-4 §4: UDP-face datagram handling (called by serve_udp; direct in tests) ──
 
-    /// 单数据报处理（§4 状态机）：解码 → 上行 FULL/CACHED 或下行回流分派。
-    /// 转发与回包共用节点级共享面 socket `sock`（§1/D-2：相邻跳来源地址稳定）。
+    /// Single datagram handling (§4 state machine): decode -> dispatch to uplink
+    /// FULL/CACHED or downlink return flow. Forwarding and replies share the
+    /// node-level shared face socket `sock` (§1/D-2: neighbor-hop source addresses
+    /// are stable).
     pub async fn handle_udp_datagram(
         &self,
         sock: &Arc<UdpSocket>,
@@ -1683,12 +1778,12 @@ impl MeshDataPlane {
         let face = self
             .udp
             .as_ref()
-            .ok_or_else(|| anyhow!("mesh UDP 面未启用（先 with_udp）"))?;
-        // §4 步骤 1 + §13-3：解码拒绝/超上界 → malformed 丢弃
+            .ok_or_else(|| anyhow!("mesh UDP face not enabled (call with_udp first)"))?;
+        // §4 step 1 + §13-3: decode rejection/oversize -> malformed drop
         if buf.len() > UDP_ENVELOPE_MAX {
             face.metrics.malformed.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!(
-                "udp envelope: 数据报 {} 字节超上界 {}（§13-3）",
+                "udp envelope: datagram of {} bytes exceeds upper bound {} (§13-3)",
                 buf.len(),
                 UDP_ENVELOPE_MAX
             );
@@ -1700,9 +1795,10 @@ impl MeshDataPlane {
                 return Err(e);
             }
         };
-        // P2-7 M1 §3.4/§3.7 E4：防重放窗口（decode 后、分派前；v1 帧
-        // seq_present=false fail-open）；重放/超窗静默丢弃即计数——§3.6
-        // 拒绝即计数不变式（不混 malformed/unknown_flow）
+        // P2-7 M1 §3.4/§3.7 E4: anti-replay window (after decode, before dispatch;
+        // v1 frames with seq_present=false fail-open); replay/out-of-window silently
+        // dropped and counted -- §3.6 reject-and-count invariant (not mixed with
+        // malformed/unknown_flow)
         if !face.replay_check(env.flow_id, env.dir, env.seq, env.seq_present) {
             face.metrics.replay_dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -1713,7 +1809,7 @@ impl MeshDataPlane {
         }
     }
 
-    /// 上行（dir=Up）状态机（§4 步骤 2-4）。
+    /// Uplink (dir=Up) state machine (§4 steps 2-4).
     async fn udp_uplink(
         &self,
         face: &Arc<UdpFace>,
@@ -1723,10 +1819,12 @@ impl MeshDataPlane {
     ) -> Result<()> {
         match env.path_mode {
             UdpPathMode::Full => {
-                // §4 步骤 2 的 path 校验只对 FULL 生效：CACHED 结构上恒无 path 字段
-                //（§4 步骤 2 列于分支前，但按步 4 的 CACHED 语义，非空/对位校验仅 FULL 可判）。
+                // The §4 step 2 path check applies only to FULL: CACHED structurally
+                // never has a path field (§4 step 2 lists it before the branch, but per
+                // step 4's CACHED semantics the nonempty/alignment checks are only
+                // decidable for FULL).
                 if env.path.is_empty() {
-                    anyhow::bail!("udp: FULL 路径为空（编码侧已禁，防御）");
+                    anyhow::bail!("udp: FULL path empty (already forbidden on encode, defensive)");
                 }
                 if env.path[0] != self.local_node_id {
                     anyhow::bail!(
@@ -1750,9 +1848,10 @@ impl MeshDataPlane {
                     }
                     self.exit_uplink(face, sock, from, env, true).await
                 } else {
-                    // 中继转发（§4 步骤 3 / D-4）：剥自身重编码，不降级 CACHED。
-                    // 角色 ∈ {Relay, Hybrid}——§4 未逐字写本检查，与 TCP 面 forward hop
-                    // 同语义（handle_stream 同点位）：exit-only 节点不当中继。
+                    // Relay forwarding (§4 step 3 / D-4): strip self and re-encode,
+                    // do not downgrade to CACHED. Role in {Relay, Hybrid} -- §4 does not
+                    // spell out this check, but it matches the TCP-face forward hop
+                    // semantics (same point in handle_stream): exit-only nodes do not relay.
                     if !matches!(self.local_role, NodeRole::Relay | NodeRole::Hybrid) {
                         anyhow::bail!(
                             "node role {} cannot act as relay (forward hop)",
@@ -1778,8 +1877,9 @@ impl MeshDataPlane {
                         target_host: env.target_host,
                         target_port: env.target_port,
                         path_mode: UdpPathMode::Full,
-                        hop_index: env.hop_index.saturating_add(1), // §14-1 每经一跳 +1
-                        // P2-7 M1 §3.3：转发保留入帧 seq（端到端语义，非逐跳重编号）
+                        hop_index: env.hop_index.saturating_add(1), // §14-1 +1 per hop
+                        // P2-7 M1 §3.3: forwarding preserves the inbound seq (end-to-end
+                        // semantics, not per-hop renumbering)
                         seq: env.seq,
                         seq_present: env.seq_present,
                         path: env.path[1..].to_vec(),
@@ -1797,7 +1897,7 @@ impl MeshDataPlane {
                         return Err(e.into());
                     }
                     if first {
-                        // §7：record_link_connection 仅 FULL 首包记一次
+                        // §7: record_link_connection is recorded once only for the FULL first packet
                         self.registry
                             .record_link_connection(&self.local_node_id, &next);
                     }
@@ -1808,7 +1908,8 @@ impl MeshDataPlane {
                 }
             }
             UdpPathMode::Cached => {
-                // §4 步骤 4：查缓存；未命中 = unknown_flow 丢弃（touch 已计数，§10 T4）
+                // §4 step 4: look up the cache; miss = unknown_flow drop (touch already
+                // counted, §10 T4)
                 let Some(entry) = face.cache.touch(&env.flow_id) else {
                     return Ok(());
                 };
@@ -1816,10 +1917,10 @@ impl MeshDataPlane {
                     None => self.exit_uplink(face, sock, from, env, false).await,
                     Some((next, next_addr)) => {
                         if env.hop_index >= MAX_UDP_HOPS {
-                            // §14-1：CACHED 成环熔断
+                            // §14-1: circuit breaker for CACHED loops
                             face.metrics.malformed.fetch_add(1, Ordering::Relaxed);
                             anyhow::bail!(
-                                "udp: hop_index {} 超上限 {MAX_UDP_HOPS}（§14-1 环熔断）",
+                                "udp: hop_index {} exceeds bound {MAX_UDP_HOPS} (§14-1 loop breaker)",
                                 env.hop_index
                             );
                         }
@@ -1830,10 +1931,10 @@ impl MeshDataPlane {
                             target_host: env.target_host,
                             target_port: env.target_port,
                             path_mode: UdpPathMode::Cached,
-                            hop_index: env.hop_index + 1, // 已过上界检查
+                            hop_index: env.hop_index + 1, // already passed the bound check
                             seq: env.seq,
-                            seq_present: env.seq_present, // §3.3 转发保留 seq
-                            path: env.path,               // CACHED 恒空
+                            seq_present: env.seq_present, // §3.3 forwarding preserves seq
+                            path: env.path,               // CACHED always empty
                             payload: env.payload,
                         };
                         let wire = match encode_udp_envelope(&fwd) {
@@ -1860,8 +1961,9 @@ impl MeshDataPlane {
         }
     }
 
-    /// 下行（dir=Down，relay 收到）（§4 下行）：查缓存 → `send_to(cache.prev)`，
-    /// 重编码只 +1 hop_index（CACHED 无 path 字段，不动路径）；未命中 → unknown_flow 丢弃。
+    /// Downlink (dir=Down, received by relay) (§4 downlink): look up cache ->
+    /// `send_to(cache.prev)`; re-encoding only +1 hop_index (CACHED has no path field,
+    /// path untouched); miss -> unknown_flow drop.
     async fn udp_downlink(
         &self,
         face: &Arc<UdpFace>,
@@ -1874,7 +1976,7 @@ impl MeshDataPlane {
         if env.hop_index >= MAX_UDP_HOPS {
             face.metrics.malformed.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!(
-                "udp: hop_index {} 超上限 {MAX_UDP_HOPS}（§14-1 环熔断）",
+                "udp: hop_index {} exceeds bound {MAX_UDP_HOPS} (§14-1 loop breaker)",
                 env.hop_index
             );
         }
@@ -1885,9 +1987,9 @@ impl MeshDataPlane {
             target_host: env.target_host,
             target_port: env.target_port,
             path_mode: env.path_mode,
-            hop_index: env.hop_index.saturating_add(1), // §14-1：每经一 relay +1（上下行对称）
+            hop_index: env.hop_index.saturating_add(1), // §14-1: +1 per relay (symmetric uplink/downlink)
             seq: env.seq,
-            seq_present: env.seq_present, // §3.3 转发保留 seq
+            seq_present: env.seq_present, // §3.3 forwarding preserves seq
             path: env.path,
             payload: env.payload,
         };
@@ -1898,16 +2000,20 @@ impl MeshDataPlane {
                 return Err(e);
             }
         };
-        // 从共享面 socket 回送（§1/D-2：对上一跳来源地址稳定）。registry 无 addr→node
-        // 反查，下行方向不记 record_link_bytes——与 TCP 面「仅已知节点 id 方向记账」一致。
+        // Reply via the shared face socket (§1/D-2: stable source address toward the
+        // previous hop). The registry has no addr->node reverse lookup, so the downlink
+        // direction does not record record_link_bytes -- consistent with the TCP face's
+        // "only account for known node id directions" policy.
         sock.send_to(&wire, &entry.prev).await?;
         face.metrics.forwarded_down.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// exit 分支（§4）：每 flow 独立 connected socket 发往真实 target（复用 P0-3
-    /// LocalRelay 语义），下行 task 从共享面 socket 回封（§13-1 生命周期）。
-    /// `is_full` = FULL 重关联（插/刷缓存）；CACHED 的 touch 已在上层完成。
+    /// Exit branch (§4): one connected socket per flow toward the real target
+    /// (reusing P0-3 LocalRelay semantics); the downlink task encapsulates replies
+    /// from the shared face socket (§13-1 lifecycle).
+    /// `is_full` = FULL re-association (insert/refresh cache); the CACHED touch has
+    /// already been done upstream.
     async fn exit_uplink(
         &self,
         face: &Arc<UdpFace>,
@@ -1920,8 +2026,10 @@ impl MeshDataPlane {
         let existing_target = face.flows.get(&env.flow_id).map(|f| f.target.clone());
         let need_create = existing_target.as_ref() != Some(&target);
         if need_create {
-            // §13-4：FULL 重关联到新 target → 先回收旧 socket/task 再按新 target 建流
-            // 重关联保留旧 down_seq 续接（防重放窗口不归零；见 ExitFlow.down_seq）
+            // §13-4: FULL re-association to a new target -> retire the old socket/task
+            // first, then rebuild the flow for the new target. Re-association keeps the
+            // old down_seq to continue (anti-replay window must not reset to zero; see
+            // ExitFlow.down_seq)
             let resumed_down_seq = existing_target
                 .as_ref()
                 .and_then(|_| face.flows.get(&env.flow_id))
@@ -1930,12 +2038,15 @@ impl MeshDataPlane {
             if existing_target.is_some() {
                 face.retire_flow(&env.flow_id);
             }
-            // §7：exit 出向对 flow 首次出向字节走配额；Err → 丢弃（不拆链）。
-            // 计数字段 §13-2 未列，P0-5 观测轮再定，不混入 malformed。
+            // §7: the flow's first outbound bytes from exit go through quota; Err -> drop
+            // (do not tear down the chain). The counter field is not in §13-2, to be
+            // decided in the P0-5 observation round; not mixed into malformed.
             self.registry
                 .check_quota(&self.local_node_id, env.payload.len() as u64)?;
-            // §13-5 单任务循环：lookup_host 加有界超时（见 EXIT_LOOKUP_TIMEOUT），
-            // 不可解析 host 不再无限头阻塞整面，超时/无址按丢包收口（FULL 重传重建）。
+            // §13-5 single-task loop: lookup_host gets a bounded timeout (see
+            // EXIT_LOOKUP_TIMEOUT); unresolvable hosts no longer block the whole face
+            // indefinitely -- timeout/no-address is treated as a drop (FULL retransmit
+            // rebuilds).
             let addr = match tokio::time::timeout(
                 self.dns_lookup_timeout,
                 lookup_host((env.target_host.as_str(), env.target_port)),
@@ -1972,14 +2083,16 @@ impl MeshDataPlane {
             let flow_sock = Arc::new(UdpSocket::bind(bind_addr).await?);
             flow_sock.connect(addr).await?;
             if let Err(e) = flow_sock.send(&env.payload).await {
-                // 目标不可达：表项尚未建立，socket 直接丢弃（无需 §13-1 回收）
+                // Target unreachable: the table entry is not yet established, drop the socket directly (no §13-1 reclaim needed)
                 return Err(e.into());
             }
             if is_full {
                 face.associate(env.flow_id, None, from);
             }
-            // P2-7 M1 §3.3：下行序号源随建流新建；重关联保留旧值续接——
-            // 客户端窗口未移除时归零会判回退拒（瞬态丢包），续接无断层。
+            // P2-7 M1 §3.3: the downlink sequence source is created with the flow;
+            // re-association keeps the old value to continue -- resetting to zero while
+            // the client window is not yet removed would be judged backward-rejected
+            // (transient drops); continuing has no gap.
             let down_seq = resumed_down_seq;
             let task = tokio::spawn(exit_downlink_loop(
                 Arc::clone(face),
@@ -1999,16 +2112,19 @@ impl MeshDataPlane {
                 },
             );
         } else if is_full {
-            // 重关联：同 flow 同 target → 只刷 prev/expiry（§3/§13-4）
+            // Re-association: same flow, same target -> only refresh prev/expiry (§3/§13-4)
             face.associate(env.flow_id, None, from);
         }
         if !need_create {
-            // 拿出 Arc 再 await——避免持 DashMap Ref 跨 await（下行 task 可能并发 remove）
-            // P1 修复：need_create=false 只保证读取瞬间条目存在；独立 worker 上的
-            // 下行 task 可能在两次 get 间并发 forget_flow（§13-1 触发点②）。此前
-            // .expect 在此 panic 会杀掉整条 serve_udp 任务——全节点 UDP 面停摆。
-            // 命中即直发；miss = 条目被并发拆除 → 丢弃本包（客户端 ≤30s/64 包
-            // 重发 FULL 自动重建，§5；UDP 语义容忍丢包），绝不 panic。
+            // Take the Arc before awaiting -- avoid holding a DashMap Ref across await
+            // (the downlink task may concurrently remove).
+            // P1 fix: need_create=false only guarantees the entry exists at read time;
+            // the downlink task on a separate worker may concurrently forget_flow
+            // between two gets (§13-1 trigger point 2). Previously an .expect panic here
+            // would kill the whole serve_udp task -- UDP face down for the entire node.
+            // Hit -> send directly; miss = entry concurrently torn down -> drop this
+            // packet (the client resends FULL within <=30s/64 packets to rebuild, §5;
+            // UDP semantics tolerate loss), never panic.
             face.send_existing_flow(&env.flow_id, &env.payload).await?;
             return Ok(());
         }
@@ -2016,10 +2132,11 @@ impl MeshDataPlane {
         Ok(())
     }
 
-    // ── P0-4 §4/§13-5：同端口双栈 UDP serve（与 TCP spawn 共用 listen_address）──
+    // ── P0-4 §4/§13-5: same-port dual-stack UDP serve (shares listen_address with TCP spawn) ──
 
-    /// 单任务循环 serve：`recv_from → handle_udp_datagram` 顺序处理，不 per-packet
-    /// spawn（§13-5/D-11）；每秒懒清扫并入本循环（§3：非独立任务）。
+    /// Single-task serve loop: `recv_from -> handle_udp_datagram` sequential
+    /// processing, no per-packet spawn (§13-5/D-11); the once-per-second lazy sweep is
+    /// folded into this loop (§3: not a separate task).
     pub fn spawn_udp(self: &Arc<Self>, bind: SocketAddr) -> JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         tokio::spawn(async move { this.serve_udp(bind).await })
@@ -2030,19 +2147,21 @@ impl MeshDataPlane {
         let face = self
             .udp
             .as_ref()
-            .ok_or_else(|| anyhow!("mesh UDP 面未启用（先 with_udp 再 spawn_udp）"))?;
+            .ok_or_else(|| anyhow!("mesh UDP face not enabled (call with_udp before spawn_udp)"))?;
         let mut buf = vec![0u8; 65535];
         let mut last_sweep = Instant::now();
         loop {
-            // timeout 先 poll recv（有包必取），仅在无包满 1s 时触发懒清扫——
-            // 连续流量下按 last_sweep 补扫，保证"每秒"上界不因负载漂移。
+            // timeout polls recv first (a packet is always taken); the lazy sweep only
+            // triggers after a full second with no packet -- under continuous traffic the
+            // last_sweep catch-up sweep keeps the "once per second" bound from drifting
+            // under load.
             match tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, from))) => {
                     if let Err(e) = self.handle_udp_datagram(&sock, from, &buf[..n]).await {
                         tracing::debug!(
                             target: "rillane::mesh::transport",
                             error = %e,
-                            "mesh UDP 数据报丢弃"
+                            "mesh UDP datagram dropped"
                         );
                     }
                     if last_sweep.elapsed() >= Duration::from_secs(1) {
@@ -2051,13 +2170,14 @@ impl MeshDataPlane {
                     }
                 }
                 Ok(Err(e)) => {
-                    // 瞬时错误（EINTR 信号打断 / ENOBUFS 缓冲耗尽 / EAGAIN 暂缓）
-                    // 不终止 serve 任务——否则一个瞬时故障就停摆整面 UDP。
+                    // Transient errors (EINTR signal interrupt / ENOBUFS buffer
+                    // exhausted / EAGAIN would-block) do not terminate the serve task
+                    // -- otherwise one transient failure stalls UDP for the whole face.
                     if is_transient_recv_error(&e) {
                         tracing::debug!(
                             target: "rillane::mesh::transport",
                             error = %e,
-                            "mesh UDP recv_from 瞬时错误，跳过该包"
+                            "mesh UDP recv_from transient error, skipping this packet"
                         );
                         continue;
                     }
@@ -2078,8 +2198,8 @@ async fn connect_target(host: &str, port: u16) -> Result<TcpStream> {
     let addr = addrs
         .next()
         .ok_or_else(|| anyhow!("no resolved address for {host}:{port}"))?;
-    // 解析面保持 lookup_host 首址语义；连接面走 net_mark 统一拨号
-    // （SO_MARK 逃逸面，networking.md §2；缺省 0 零差异）
+    // Resolution keeps lookup_host first-address semantics; the connect side uses
+    // net_mark unified dialing (SO_MARK escape face, networking.md §2; default 0 is a no-op)
     Ok(rillane_core::net_mark::connect_tcp(addr).await?)
 }
 
@@ -2093,7 +2213,7 @@ where
     }
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
-    // P1-4 §2.4：接收侧解填充（未填充帧走纯 JSON 解析，与旧行为一致）
+    // P1-4 §2.4: receive-side padding removal (unpadded frames use pure JSON parsing, consistent with legacy behavior)
     decode_envelope_payload(&buf)
 }
 
@@ -2105,11 +2225,12 @@ where
     write_frame(stream, &buf).await
 }
 
-/// P1-4 §2.4：`[len: u32][payload]` 帧写入（envelope 与填充帧共用）。
-/// P3-5 performance-io.md §2-D2：两段 `write_vectored` 提交 + 短写推进——
-/// 明文 TcpStream 段一次 syscall；rustls `TlsStream` 无 vectored 实现
-/// （`is_write_vectored()=false`），tokio 默认实现回落单段写，行为等价
-/// 现状两段 `write_all`。0 字节短写按连接关闭报错。
+/// P1-4 §2.4: `[len: u32][payload]` frame write (shared by envelopes and padded frames).
+/// P3-5 performance-io.md §2-D2: two-segment `write_vectored` submission + short-write
+/// advancement -- plaintext TcpStream commits in one syscall; rustls `TlsStream` has no
+/// vectored implementation (`is_write_vectored()=false`), tokio's default falls back
+/// to single-segment writes, behaviorally equivalent to the current two `write_all`
+/// calls. A zero-byte short write is reported as connection closed.
 async fn write_frame<W>(stream: &mut W, payload: &[u8]) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -2126,7 +2247,9 @@ where
         let bufs = [std::io::IoSlice::new(cur), std::io::IoSlice::new(next)];
         let n = stream.write_vectored(&bufs).await?;
         if n == 0 {
-            return Err(anyhow!("mesh 帧写：写入 0 字节（连接已关闭）"));
+            return Err(anyhow!(
+                "mesh frame write: wrote 0 bytes (connection closed)"
+            ));
         }
         let mut rem = n;
         while rem > 0 && si < parts.len() {
@@ -2169,9 +2292,11 @@ fn peer_node_id_from_server_tls_stream(
 struct MeshTls {
     cfg: MeshTlsConfig,
     inner: tokio::sync::RwLock<MeshTlsInner>,
-    /// 串行门：同一时刻只允许一个任务做昂贵的磁盘载入，避免 N 个并发握手
-    /// 全部各自读盘（stampede）。持此门期间**不**持 `inner` 写锁，磁盘 IO
-    /// 不阻塞握手快路径；写锁仅覆盖内存交换（见 maybe_reload）。
+    /// Serialization gate: only one task at a time performs the expensive disk load,
+    /// avoiding N concurrent handshakes all reading the disk themselves (stampede).
+    /// While holding this gate the `inner` write lock is **not** held, so disk IO does
+    /// not block the handshake fast path; the write lock covers only the in-memory
+    /// swap (see maybe_reload).
     reload_lock: tokio::sync::Mutex<()>,
 }
 
@@ -2192,25 +2317,28 @@ struct MeshTlsFingerprint {
     revoked_mtime: Option<SystemTime>,
 }
 
-/// P2-7 M0 §2.1：撤销生效面运行期快照（`GET /mtls/revoked` 数据源）。
-/// 调用前先 maybe_reload（与 is_revoked 同口径——快照即当前生效面）；
-/// reload 失败沿用 fail-closed（连接面报错），快照呈现最近成功载入态并
-/// 把失败详情放 `RevokedFileState::error` 供诊断。
+/// P2-7 M0 §2.1: runtime snapshot of the effective revocation set (`GET /mtls/revoked`
+/// data source). Call maybe_reload first (same semantics as is_revoked -- the snapshot
+/// is the current effective set); on reload failure, fail-closed continues (the
+/// connection side errors) while the snapshot shows the last successfully loaded
+/// state and places the failure detail in `RevokedFileState::error` for diagnosis.
 #[derive(Debug, Clone)]
 pub struct RevokedSnapshot {
-    /// 静态 env 条目（RILLANE_MESH_MTLS_REVOKED_NODES，CSV 解析后原样）
+    /// Static env entries (RILLANE_MESH_MTLS_REVOKED_NODES, verbatim after CSV parse)
     pub static_entries: Vec<NodeId>,
-    /// 文件载体（None = 未配置 RILLANE_MESH_MTLS_REVOKED_NODES_FILE）
+    /// File carrier (None = RILLANE_MESH_MTLS_REVOKED_NODES_FILE not configured)
     pub file: Option<RevokedFileState>,
 }
 
 #[derive(Debug, Clone)]
 pub struct RevokedFileState {
     pub path: String,
-    /// 最近一次载入尝试是否成功（false = error 有值；entries 为最近成功态）
+    /// Whether the latest load attempt succeeded (false = error has a value; entries
+    /// are the last successful state)
     pub loaded: bool,
     pub error: Option<String>,
-    /// 最后成功载入版本的文件 mtime（epoch 秒；载入时刻指纹，非当前文件）
+    /// File mtime of the last successful load version (epoch seconds; a fingerprint
+    /// at load time, not the current file)
     pub mtime_secs: u64,
     pub entries: Vec<NodeId>,
 }
@@ -2223,9 +2351,10 @@ fn mtime_epoch_secs(t: Option<SystemTime>) -> u64 {
 
 impl MeshTls {
     fn from_config(cfg: &MeshTlsConfig) -> Result<Self> {
-        // rustls 在依赖图里同持 ring/aws-lc-rs 双特征（rillane-protocols tls.rs
-        // 同注）：`ClientConfig::builder()` 在多提供方歧义下直接 panic——
-        // mesh 面构造处安装进程默认提供方（已装者生效，冲突忽略）。
+        // rustls holds both ring/aws-lc-rs features in the dependency graph (same note
+        // in rillane-protocols tls.rs): `ClientConfig::builder()` panics under provider
+        // ambiguity -- install the process default provider at mesh-face construction
+        // (an already-installed one wins, conflicts ignored).
         static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALL.get_or_init(|| {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -2272,7 +2401,8 @@ impl MeshTls {
         if !needs_reload {
             return Ok(());
         }
-        // 串行化重载：先取串行门（非 inner 写锁），再双检。
+        // Serialize reloads: take the serialization gate (not the inner write lock)
+        // first, then double-check.
         let _reload_guard = self.reload_lock.lock().await;
         let current2 = fingerprint_paths(&self.cfg);
         let still_needs = {
@@ -2282,16 +2412,18 @@ impl MeshTls {
         if !still_needs {
             return Ok(());
         }
-        // 磁盘载入放在所有锁外（仅持串行门），并经 spawn_blocking 不阻塞
-        // tokio 执行线程——慢盘只延缓本重载，不串行化全部 mesh 握手快路径。
+        // The disk load happens outside all locks (holding only the serialization
+        // gate), via spawn_blocking so it does not block tokio worker threads -- a slow
+        // disk only delays this reload, not every mesh handshake fast path.
         let cfg = self.cfg.clone();
         let loaded = tokio::task::spawn_blocking(move || MeshTlsInner::load(&cfg))
             .await
             .map_err(|e| anyhow!("mesh tls reload task failed: {e}"))??;
-        // 写锁只覆盖内存交换（短临界），不跨磁盘 IO。
+        // The write lock covers only the in-memory swap (short critical section), no disk IO.
         let mut guard = self.inner.write().await;
-        // 再次双检：等待 reload_lock / spawn_blocking 期间若有其它任务已换新
-        // 生效面，则丢弃本次载入（不覆盖更新的指纹）。
+        // Double-check again: if some other task already swapped in a new effective set
+        // while waiting on reload_lock / spawn_blocking, discard this load (do not
+        // overwrite a newer fingerprint).
         let current3 = fingerprint_paths(&self.cfg);
         if guard.fingerprint == current3 {
             return Ok(());
@@ -2309,7 +2441,7 @@ impl MeshTls {
         Ok(guard.revoked_node_ids.iter().any(|n| n == node_id))
     }
 
-    /// P2-7 M0 §2.1：撤销生效面快照（见 RevokedSnapshot 注释）。
+    /// P2-7 M0 §2.1: effective revocation snapshot (see RevokedSnapshot comment).
     async fn revoked_snapshot(&self) -> RevokedSnapshot {
         let reload_err = self.maybe_reload().await.err().map(|e| format!("{:#}", e));
         let guard = self.inner.read().await;
@@ -2498,15 +2630,17 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// P2 深审回归（2026-11-03）：mesh mTLS 重载把磁盘载入移出 `inner` 写锁。
-    /// 构造真实证书夹具，验证：
-    /// 1) 指纹未变 → maybe_reload 不读盘（fingerprint 保持）；
-    /// 2) 触摸证书文件（mtime 变化）→ maybe_reload 载入新生效面（fingerprint
-    ///    更新），且重载期间写锁不被跨磁盘 IO 持有（由实现结构保证，此处以
-    ///    并发 maybe_reload 不挂起/不报错作为行为回归）。
+    /// P2 deep-review regression (2026-11-03): mesh mTLS reload moves the disk load
+    /// out of the `inner` write lock. Builds a real certificate fixture to verify:
+    /// 1) fingerprint unchanged -> maybe_reload does not read disk (fingerprint kept);
+    /// 2) touch the cert file (mtime changes) -> maybe_reload loads a new effective set
+    ///    (fingerprint updated), and the write lock is not held across disk IO during
+    ///    reload (guaranteed by the implementation structure; here regression-tested
+    ///    as concurrent maybe_reload calls not hanging/erroring).
     #[tokio::test]
     async fn maybe_reload_reloards_only_on_fingerprint_change() {
-        // 临时目录 + 自签证书（server_name 与 SAN 对齐，client 侧需同 CA）。
+        // Temp directory + self-signed cert (server_name aligned with SAN, client side
+        // needs the same CA).
         let dir = std::env::temp_dir().join(format!(
             "rillane_mesh_tls_reload_{}",
             std::time::SystemTime::now()
@@ -2519,8 +2653,8 @@ mod tests {
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
 
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["rillane".to_string()]).expect("rcgen 自签");
+        let certified = rcgen::generate_simple_self_signed(vec!["rillane".to_string()])
+            .expect("rcgen self-sign");
         std::fs::write(&ca_path, certified.cert.pem()).unwrap();
         std::fs::write(&cert_path, certified.cert.pem()).unwrap();
         std::fs::write(&key_path, certified.key_pair.serialize_pem()).unwrap();
@@ -2542,21 +2676,25 @@ mod tests {
             g.fingerprint
         };
 
-        // 1) 无变化：不重载。
+        // 1) No change: no reload.
         tls.maybe_reload().await.unwrap();
         {
             let g = tls.inner.read().await;
-            assert_eq!(g.fingerprint, initial_fp, "未变更不应重载");
+            assert_eq!(g.fingerprint, initial_fp, "unchanged should not reload");
         }
 
-        // 2) 触摸证书文件 → mtime 变化 → 重载生效面。
-        // 确保 mtime 前进（一些文件系统秒级精度，先睡 1.1s 再写同内容）。
+        // 2) Touch the cert file -> mtime changes -> reload effective set.
+        // Ensure mtime advances (some filesystems have second-level precision, sleep
+        // 1.1s before writing identical content).
         tokio::time::sleep(Duration::from_millis(1100)).await;
         std::fs::write(&cert_path, certified.cert.pem()).unwrap();
         tls.maybe_reload().await.unwrap();
         {
             let g = tls.inner.read().await;
-            assert_ne!(g.fingerprint, initial_fp, "mtime 变化应触发重载");
+            assert_ne!(
+                g.fingerprint, initial_fp,
+                "mtime change should trigger reload"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2641,7 +2779,7 @@ mod tests {
         drop(relay_plane);
     }
 
-    // ── P1-4 §2.4/§4.2：MeshEnvelope 帧 pad/strip（§7.1 golden + §7.2 全链路）──
+    // ── P1-4 §2.4/§4.2: MeshEnvelope frame pad/strip (§7.1 golden + §7.2 full chain) ──
 
     fn pad_env_fixture() -> MeshEnvelope {
         MeshEnvelope::new(
@@ -2663,34 +2801,44 @@ mod tests {
         }
     }
 
-    /// §7.1 golden：fixed 模式填充帧总长精确命中 target（pad_len 字段自身
-    /// 占字节，固定点迭代收敛）；尾部 K×0x00 与 pad_len 声明一致；decode
-    /// 还原全部字段（envelope 即 payload，strip 后语义相等）；版本升 2。
+    /// §7.1 golden: fixed-mode padded frame length hits target exactly (the pad_len
+    /// field itself occupies bytes, so fixed-point iteration converges); trailing
+    /// K x 0x00 matches the pad_len declaration; decode restores all fields (the
+    /// envelope is the payload, semantically equal after strip); version bumped to 2.
     #[test]
     fn envelope_pad_strip_golden_fixed() {
         let env = pad_env_fixture();
         let base = encode_mesh_envelope_binary(&env).unwrap();
-        assert_eq!(&base[0..2], b"SU", "P2-6 帧形：magic 开头");
-        // ratio 放开隔离固定点逻辑（+120B 超 0.5 cap——cap 路径归 skip 测钉）
+        assert_eq!(&base[0..2], b"SU", "P2-6 frame format: starts with magic");
+        // Loosen ratio to isolate fixed-point logic (+120B exceeds 0.5 cap -- cap path
+        // is pinned by the skip test)
         let mut spec = fixed_spec(base.len() + 120);
         spec.max_overhead_ratio = 100.0;
         let pre = obfs_pad_snapshot();
         let payload = pad_envelope_frame(&env, &spec, &rillane_core::FlowId::new())
             .unwrap()
-            .expect("应产生填充帧");
-        assert_eq!(payload.len(), base.len() + 120, "帧总长精确命中 target");
+            .expect("should produce a padded frame");
+        assert_eq!(
+            payload.len(),
+            base.len() + 120,
+            "frame length hits target exactly"
+        );
         let zeros = payload.iter().rev().take_while(|&&b| b == 0).count();
         assert_eq!(
             zeros, 120,
-            "二进制头恒含 pad_len 字段——无字段开销抖动，zeros == 声明量"
+            "binary header always contains pad_len field -- no field-overhead jitter, zeros == declared"
         );
-        // §5：{mode=fixed} 帧计数与新增字节计数联动（进程级 statics 与同
-        // 二进制并行测试共享——本帧贡献恰 +1/+zeros，他测只增不减，故断下界）
+        // §5: {mode=fixed} frame counter increments with the added-bytes counter
+        // (process-level statics shared with the parallel binary test -- this frame
+        // contributes exactly +1/+zeros, others only add, so assert a lower bound)
         let post = obfs_pad_snapshot();
-        assert!(post.frames_fixed > pre.frames_fixed, "fixed 帧计数递增");
+        assert!(
+            post.frames_fixed > pre.frames_fixed,
+            "fixed frame counter increments"
+        );
         assert!(
             post.bytes_added >= pre.bytes_added + zeros as u64,
-            "新增字节计数 ≥ 本帧填充量"
+            "added-bytes counter >= this frame's padding"
         );
 
         let decoded = decode_envelope_payload(&payload).unwrap();
@@ -2707,23 +2855,24 @@ mod tests {
         let env = pad_env_fixture();
         let bin = encode_mesh_envelope_binary(&env).unwrap();
         assert_eq!(env.version, MESH_ENVELOPE_VERSION);
-        assert_eq!(bin[2], MESH_ENVELOPE_BIN_VERSION, "结构 ver=2");
+        assert_eq!(bin[2], MESH_ENVELOPE_BIN_VERSION, "structural ver=2");
 
-        // wire 字节级：长度前缀 = 二进制帧字节数，帧体逐字节等于 golden
+        // Wire byte level: length prefix = binary frame byte count, frame body equals
+        // the golden byte-for-byte
         let (mut client, mut server) = tokio::io::duplex(4096);
         write_envelope(&mut client, &env).await.unwrap();
         let len = server.read_u32().await.unwrap() as usize;
         assert_eq!(len, bin.len());
         let mut buf = vec![0u8; len];
         server.read_exact(&mut buf).await.unwrap();
-        assert_eq!(buf, bin, "wire 字节与二进制 golden 逐字节一致");
+        assert_eq!(buf, bin, "wire bytes match binary golden byte-for-byte");
 
-        // P2-6 §0-2：旧 JSON 帧仍可解码（接收侧嗅探分支）
+        // P2-6 §0-2: legacy JSON frames still decode (receive-side sniff branch)
         let legacy = serde_json::to_vec(&env).unwrap();
         let decoded_legacy = decode_envelope_payload(&legacy).unwrap();
-        assert_eq!(decoded_legacy, env, "旧 JSON 帧接收兼容");
+        assert_eq!(decoded_legacy, env, "legacy JSON frame receive compatible");
 
-        // strip 路径往返（read_envelope 内走 decode_envelope_payload）
+        // Strip-path roundtrip (read_envelope goes through decode_envelope_payload)
         let (mut c2, mut s2) = tokio::io::duplex(4096);
         write_envelope(&mut c2, &env).await.unwrap();
         let decoded = read_envelope(&mut s2).await.unwrap();
@@ -2731,7 +2880,8 @@ mod tests {
         assert_eq!(decoded.pad_len, 0);
     }
 
-    /// §6 E7：pad_len 声明与帧尾 0x00 数不符 / version=1 携带填充 → 丢帧。
+    /// §6 E7: pad_len declaration inconsistent with trailing 0x00 count / version=1
+    /// carrying padding -> frame dropped.
     #[test]
     fn envelope_pad_e7_mismatch_rejected() {
         let env = pad_env_fixture();
@@ -2739,7 +2889,7 @@ mod tests {
         env2.version = PAD_ENVELOPE_VERSION;
         env2.pad_len = 99;
         let mut frame = serde_json::to_vec(&env2).unwrap();
-        frame.resize(frame.len() + 3, 0); // 实际 3 字节 ≠ 声明 99
+        frame.resize(frame.len() + 3, 0); // actually 3 bytes != declared 99
         let err = decode_envelope_payload(&frame).unwrap_err();
         assert!(err.to_string().contains("E7"), "{err}");
 
@@ -2747,15 +2897,16 @@ mod tests {
         env3.version = MESH_ENVELOPE_VERSION;
         env3.pad_len = 3;
         let mut frame3 = serde_json::to_vec(&env3).unwrap();
-        frame3.resize(frame3.len() + 3, 0); // version=1 携带填充
+        frame3.resize(frame3.len() + 3, 0); // version=1 carrying padding
         let err = decode_envelope_payload(&frame3).unwrap_err();
         assert!(err.to_string().contains("E7"), "{err}");
 
-        // P2-6 §3 E5/E6 二进制帧形同门：声明 ≠ 实长 / version<2 携带填充
+        // P2-6 §3 E5/E6 same gates for the binary frame format: declaration != actual
+        // length / version<2 carrying padding
         let mut b2 = env.clone();
         b2.version = PAD_ENVELOPE_VERSION;
         b2.pad_len = 99;
-        let frame_b = encode_mesh_envelope_binary(&b2).unwrap(); // 未附 99 字节 0x00
+        let frame_b = encode_mesh_envelope_binary(&b2).unwrap(); // no 99 bytes of 0x00 appended
         let err = decode_envelope_payload(&frame_b).unwrap_err();
         assert!(err.to_string().contains("E7"), "{err}");
 
@@ -2768,44 +2919,48 @@ mod tests {
         assert!(err.to_string().contains("E7"), "{err}");
     }
 
-    /// §2.6/E10 + §6 E4：InPlace（恰为 target）→ None；overhead cap（策略层
-    /// 放弃）与帧上限（执行层放弃）→ None 且对应计数递增。
+    /// §2.6/E10 + §6 E4: InPlace (exactly target) -> None; overhead cap (policy layer
+    /// gives up) and frame limit (execution layer gives up) -> None with the
+    /// corresponding counter incrementing.
     #[test]
     fn envelope_pad_skip_paths_and_counters() {
         let env = pad_env_fixture();
         let base = encode_mesh_envelope_binary(&env).unwrap();
         let id = rillane_core::FlowId::new();
 
-        // 恰为 target → InPlace → None
+        // Exactly target -> InPlace -> None
         let spec = fixed_spec(base.len());
         assert!(pad_envelope_frame(&env, &spec, &id).unwrap().is_none());
 
-        // E10：r=0、min=0 → cap=len < target → 策略层放弃 + overhead 计数
+        // E10: r=0, min=0 -> cap=len < target -> policy layer gives up + overhead counter
         let mut spec = fixed_spec(base.len() + 10);
         spec.max_overhead_ratio = 0.0;
         let o0 = obfs_pad_snapshot().skipped_overhead_cap;
         assert!(pad_envelope_frame(&env, &spec, &id).unwrap().is_none());
         assert!(
             obfs_pad_snapshot().skipped_overhead_cap > o0,
-            "overhead 计数递增"
+            "overhead counter increments"
         );
 
-        // E4：target 超 MAX_HEADER_BYTES → 执行层放弃 + too_large 计数
-        //（ratio 放开让策略层放行——cap 是比例上界，65636/96≈684 倍开销，
-        // 100 仍不够；overhead cap 归策略层，帧上限归执行层，两层各自拦截）
+        // E4: target > MAX_HEADER_BYTES -> execution layer gives up + too_large counter
+        // (ratio loosened so the policy layer passes -- cap is a proportional upper
+        // bound, 65636/96 ~= 684x overhead, 100 is still not enough; overhead cap is
+        // the policy layer's job, frame limit is the execution layer's, each layer
+        // intercepts its own)
         let mut spec = fixed_spec(MAX_HEADER_BYTES + 100);
         spec.max_overhead_ratio = 10000.0;
         let t0 = obfs_pad_snapshot().skipped_too_large;
         assert!(pad_envelope_frame(&env, &spec, &id).unwrap().is_none());
         assert!(
             obfs_pad_snapshot().skipped_too_large > t0,
-            "too_large 计数递增"
+            "too_large counter increments"
         );
     }
 
-    /// §7.2/§0 分布口径：range 模式多流帧长取值分散（未开启时帧长恒
-    /// base.len() 单点——分布偏离默认的可测形）；各帧长均落 [min, max]，
-    /// 且 {mode=range} 帧计数联动。
+    /// §7.2/§0 distribution criterion: range mode spreads frame lengths across flows
+    /// (when disabled, lengths sit at the single point base.len() -- a measurable
+    /// deviation from default); each length falls in [min, max], and the {mode=range}
+    /// frame counter tracks along.
     #[test]
     fn envelope_pad_range_mode_distribution_shifts() {
         let env = pad_env_fixture();
@@ -2815,7 +2970,8 @@ mod tests {
             buckets: vec![],
             min: 300,
             max: 600,
-            // ~100B 基底掷 [300,600] 需放开比例上限（cap 是相对 len 的比例）
+            // A ~100B base rolling [300,600] needs the ratio cap loosened (cap is a
+            // proportion relative to len)
             max_overhead_ratio: 10000.0,
         };
         let r0 = obfs_pad_snapshot().frames_range;
@@ -2823,22 +2979,27 @@ mod tests {
         for _ in 0..40 {
             let payload = pad_envelope_frame(&env, &spec, &rillane_core::FlowId::new())
                 .unwrap()
-                .expect("range 掷点 ≥ min(300) > len 应产生填充帧");
+                .expect("range roll >= min(300) > len should produce a padded frame");
             lengths.insert(payload.len());
         }
-        assert!(lengths.len() >= 5, "40 流的帧长应分散（分布偏离单点默认）");
+        assert!(lengths.len() >= 5, "frame lengths across 40 flows should spread (distribution deviates from single-point default)");
         for len in &lengths {
             assert!(
                 (300..=600).contains(len),
-                "帧长 {len} 应落 [min, max] = [300, 600]"
+                "frame length {len} should fall in [min, max] = [300, 600]"
             );
         }
-        assert_eq!(obfs_pad_snapshot().frames_range, r0 + 40, "range 帧计数");
+        assert_eq!(
+            obfs_pad_snapshot().frames_range,
+            r0 + 40,
+            "range frame counter"
+        );
     }
 
-    /// §7.2 chain 填充全链路：client 经真实 `dial_and_tunnel` 打填充帧 →
-    /// 对端读 wire：帧长 ∈ buckets（bucket 对齐 512）、尾部 0x00 ==
-    /// pad_len、strip 还原字段；随后载荷回显，证明链路未被填充破坏。
+    /// §7.2 chain padding full path: client sends a padded frame via a real
+    /// `dial_and_tunnel` -> peer reads the wire: frame length in buckets (bucket
+    /// aligned to 512), trailing 0x00 == pad_len, strip restores fields; then the
+    /// payload is echoed, proving padding did not break the link.
     #[tokio::test]
     async fn padded_dial_wire_frame_hits_bucket_and_roundtrips() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2850,7 +3011,7 @@ mod tests {
             let mut frame = vec![0u8; len];
             s.read_exact(&mut frame).await.unwrap();
             frame_tx.send((len, frame)).await.unwrap();
-            // 充当 exit：回显后续载荷
+            // Act as exit: echo subsequent payload
             let mut buf = [0u8; 4];
             s.read_exact(&mut buf).await.unwrap();
             s.write_all(&buf).await.unwrap();
@@ -2875,7 +3036,7 @@ mod tests {
             buckets: vec![512, 1024],
             min: 0,
             max: 0,
-            // 放宽上限：帧长 ~120B 对齐 512 桶需 r ≥ ~3.3
+            // Loosen the upper bound: aligning a ~120B frame to a 512 bucket needs r >= ~3.3
             max_overhead_ratio: 100.0,
         };
 
@@ -2890,13 +3051,16 @@ mod tests {
         };
 
         let (wire_len, frame) = frame_rx.recv().await.unwrap();
-        assert_eq!(wire_len, 512, "bucket 对齐：wire 帧长命中 512 桶");
+        assert_eq!(
+            wire_len, 512,
+            "bucket alignment: wire frame length hits the 512 bucket"
+        );
         let decoded = decode_envelope_payload(&frame).unwrap();
         assert_eq!(decoded.version, PAD_ENVELOPE_VERSION);
         assert_eq!(
             decoded.pad_len as usize,
             frame.iter().rev().take_while(|&&b| b == 0).count(),
-            "尾部填充与声明一致"
+            "trailing padding matches the declaration"
         );
         assert_eq!(decoded.target_host, "127.0.0.1");
         assert_eq!(decoded.path, vec!["exit1".to_string()]);
@@ -2904,12 +3068,16 @@ mod tests {
         io_peer.write_all(&[1, 2, 3, 4]).await.unwrap();
         let mut echo = [0u8; 4];
         io_peer.read_exact(&mut echo).await.unwrap();
-        assert_eq!(echo, [1, 2, 3, 4], "填充帧后链路载荷回显不受影响");
+        assert_eq!(
+            echo,
+            [1, 2, 3, 4],
+            "link payload echo unaffected by the padded frame"
+        );
         dial.abort();
     }
 
-    /// §7.2 关闭对照：无 spec（enabled=false / 未选中 / E9）→ wire 帧长与
-    /// 旧序列化形完全一致（零字节差异，§2.5）。
+    /// §7.2 disabled baseline: no spec (enabled=false / unselected / E9) -> wire frame
+    /// length fully identical to the legacy serialization shape (zero byte difference, §2.5).
     #[tokio::test]
     async fn unpadded_dial_wire_frame_byte_identical_baseline() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2950,7 +3118,7 @@ mod tests {
 
         let (wire_len, frame) = frame_rx.recv().await.unwrap();
         assert_eq!(wire_len, bin.len());
-        assert_eq!(frame, bin, "wire 帧 = P2-6 二进制 golden");
+        assert_eq!(frame, bin, "wire frame = P2-6 binary golden");
 
         io_peer.write_all(&[5, 6, 7, 8]).await.unwrap();
         let mut echo = [0u8; 4];
@@ -3036,7 +3204,7 @@ mod tests {
         assert_eq!(decoded.path, env.path);
     }
 
-    /// P2-6 §6-1：二进制 golden——encode→decode 全字段往返 + 逐字节形状钉。
+    /// P2-6 §6-1: binary golden -- encode->decode full-field roundtrip + byte-shape pin.
     #[test]
     fn mesh_envelope_binary_roundtrip_golden() {
         let env = MeshEnvelope::new(
@@ -3047,10 +3215,10 @@ mod tests {
         );
 
         let bin = encode_mesh_envelope_binary(&env).unwrap();
-        // 逐字节形状钉：magic/ver/flags/version/flow_id/host/port/hop_count/path/pad_len
+        // Byte-shape pin: magic/ver/flags/version/flow_id/host/port/hop_count/path/pad_len
         assert_eq!(&bin[0..2], b"SU", "magic");
         assert_eq!(bin[2], MESH_ENVELOPE_BIN_VERSION, "ver=2");
-        assert_eq!(bin[3], 0u8, "flags 保留位=0");
+        assert_eq!(bin[3], 0u8, "flags reserved bits=0");
         assert_eq!(
             u32::from_be_bytes(bin[4..8].try_into().unwrap()),
             1,
@@ -3074,7 +3242,7 @@ mod tests {
         );
         // hop_count
         let hop_start = port_start + 2;
-        assert_eq!(bin[hop_start], 2u8, "path 两跳");
+        assert_eq!(bin[hop_start], 2u8, "path two hops");
         // path[0]
         let id0_start = hop_start + 1;
         assert_eq!(bin[id0_start], b"relay-1".len() as u8);
@@ -3096,7 +3264,7 @@ mod tests {
             0
         );
 
-        // decode 全字段往返
+        // decode full-field roundtrip
         let back = decode_mesh_envelope_binary(&bin).unwrap();
         assert_eq!(back.flow_id, env.flow_id);
         assert_eq!(back.target_host, env.target_host);
@@ -3106,7 +3274,8 @@ mod tests {
         assert_eq!(back.pad_len, env.pad_len);
     }
 
-    /// P2-6 §6-2：旧 JSON 接收——serde_json 旧字节进 decode_envelope_payload 字段还原。
+    /// P2-6 §6-2: legacy JSON receive -- serde_json legacy bytes into
+    /// decode_envelope_payload restore fields.
     #[test]
     fn mesh_envelope_legacy_json_receive() {
         let env = MeshEnvelope {
@@ -3128,7 +3297,7 @@ mod tests {
         assert_eq!(decoded.version, env.version);
         assert_eq!(decoded.pad_len, env.pad_len);
 
-        // 带填充的旧 JSON（version=2 + pad_len>0 + 尾部 0x00）
+        // Legacy JSON with padding (version=2 + pad_len>0 + trailing 0x00)
         let env_padded = MeshEnvelope {
             version: 2,
             flow_id: "legacy-padded".into(),
@@ -3145,37 +3314,37 @@ mod tests {
         assert_eq!(decoded.pad_len, 4);
     }
 
-    /// P2-6 §6-4：E5/E6 拒帧（构造旧 JSON 与新二进制两形）。
+    /// P2-6 §6-4: E5/E6 frame rejection (constructed in both legacy JSON and new binary shapes).
     #[test]
     fn mesh_envelope_reject_bad_frames() {
-        // E1: magic 不符（二进制路径）
+        // E1: magic mismatch (binary path)
         let mut bad_magic = b"XX".to_vec();
-        bad_magic.extend_from_slice(&[2u8, 0u8, 0, 0, 0, 1]); // 补最小头
+        bad_magic.extend_from_slice(&[2u8, 0u8, 0, 0, 0, 1]); // pad minimal header
         assert!(decode_mesh_envelope_binary(&bad_magic).is_err());
 
-        // E2: ver != 2 且首字节非 {
+        // E2: ver != 2 and first byte not {
         let mut bad_ver = b"SU".to_vec();
         bad_ver.push(1u8); // ver=1
-        bad_ver.extend_from_slice(&[0u8, 0, 0, 0, 1]); // 补最小头
+        bad_ver.extend_from_slice(&[0u8, 0, 0, 0, 1]); // pad minimal header
         assert!(decode_mesh_envelope_binary(&bad_ver).is_err());
 
-        // E3: flags 保留位非 0
+        // E3: flags reserved bits nonzero
         let mut bad_flags = b"SU".to_vec();
         bad_flags.extend_from_slice(&[2u8, 1u8, 0, 0, 0, 1]); // flags=1
         assert!(decode_mesh_envelope_binary(&bad_flags).is_err());
 
-        // E4: 截断（固定头不足）
+        // E4: truncated (insufficient fixed header)
         let truncated = b"SU".to_vec();
         assert!(decode_mesh_envelope_binary(&truncated).is_err());
 
-        // E5: pad_len 与帧尾 0x00 数不一致
+        // E5: pad_len inconsistent with trailing 0x00 byte count
         let mut env = MeshEnvelope::new("f".into(), "h".into(), 443, vec!["n".into()]);
         env.pad_len = 4;
         let mut bin = encode_mesh_envelope_binary(&env).unwrap();
-        bin.extend_from_slice(&[0u8; 2]); // 只有 2 个零，pad_len=4
+        bin.extend_from_slice(&[0u8; 2]); // only 2 zeros, pad_len=4
         assert!(decode_mesh_envelope_binary(&bin).is_err());
 
-        // E6: version < 2 但携带填充
+        // E6: version < 2 but carries padding
         let mut env2 = MeshEnvelope::new("f".into(), "h".into(), 443, vec!["n".into()]);
         env2.version = 1;
         env2.pad_len = 4;
@@ -3192,7 +3361,7 @@ mod tests {
         assert_eq!(plane.local_node_id, "test-node");
     }
 
-    // ── P0-4 §2 UdpEnvelope 编解码（S1 / §10 T1）──
+    // ── P0-4 §2 UdpEnvelope codec (S1 / §10 T1) ──
 
     fn udp_env_sample(host: &str, mode: UdpPathMode, dir: UdpDir) -> UdpEnvelope {
         UdpEnvelope {
@@ -3213,7 +3382,7 @@ mod tests {
         }
     }
 
-    /// T1：FULL/CACHED × v4/v6/domain × dir 两位全组合往返。
+    /// T1: FULL/CACHED × v4/v6/domain × both dir bits, full-combination roundtrip.
     #[test]
     fn udp_envelope_roundtrip_matrix() {
         for host in ["127.0.0.1", "2001:db8::1", "example.com"] {
@@ -3224,16 +3393,16 @@ mod tests {
                     assert_eq!(&wire[0..2], b"SU");
                     assert_eq!(wire[2], UDP_ENVELOPE_VERSION);
                     let back = decode_udp_envelope(&wire).unwrap();
-                    assert_eq!(back, env, "roundtrip 失败: {host} {mode:?} {dir:?}");
+                    assert_eq!(back, env, "roundtrip failed: {host} {mode:?} {dir:?}");
                 }
             }
         }
     }
 
-    // ── P2-7 M1 §3.2/§4.1：v2 序号帧编解码 + 滑窗判定 ──
+    // ── P2-7 M1 §3.2/§4.1: v2 sequence frame codec + sliding window verdict ──
 
-    /// v2 往返 + 字节级 golden（Cached/v4/Up 布局：pm=27, hop=28, seq=29..33）；
-    /// v1 字节不变回归（seq_present=false → 老路径逐字节一致）。
+    /// v2 roundtrip + byte-level golden (Cached/v4/Up layout: pm=27, hop=28, seq=29..33);
+    /// v1 byte-invariance regression (seq_present=false → old path byte-for-byte identical).
     #[test]
     fn udp_envelope_v2_seq_golden_and_v1_regression() {
         let mut env = udp_env_sample("10.0.0.1", UdpPathMode::Cached, UdpDir::Up);
@@ -3242,39 +3411,39 @@ mod tests {
         env.seq_present = true;
 
         let wire = encode_udp_envelope(&env).unwrap();
-        assert_eq!(&wire[0..2], b"SU", "magic 不变");
+        assert_eq!(&wire[0..2], b"SU", "magic unchanged");
         assert_eq!(wire[2], UDP_ENVELOPE_VERSION_V2, "version=2");
-        assert_eq!(
-            wire[3] & UDP_FLAG_HAS_SEQ,
-            UDP_FLAG_HAS_SEQ,
-            "HAS_SEQ 位置位"
-        );
-        assert_eq!(wire[3] & 1, 0, "dir=Up 的 bit0 保持 0");
-        assert_eq!(wire[28], 3, "hop_index 原样");
+        assert_eq!(wire[3] & UDP_FLAG_HAS_SEQ, UDP_FLAG_HAS_SEQ, "HAS_SEQ set");
+        assert_eq!(wire[3] & 1, 0, "dir=Up bit0 stays 0");
+        assert_eq!(wire[28], 3, "hop_index preserved");
         assert_eq!(
             &wire[29..33],
             &0xDEAD_BEEFu32.to_be_bytes(),
-            "seq 大端黄金位"
+            "seq big-endian golden byte"
         );
-        assert_eq!(wire[33..], env.payload[..], "payload 原样");
+        assert_eq!(wire[33..], env.payload[..], "payload preserved");
         let back = decode_udp_envelope(&wire).unwrap();
         assert_eq!(back.seq, 0xDEAD_BEEF);
         assert!(back.seq_present);
         assert_eq!(back.version, UDP_ENVELOPE_VERSION_V2);
 
-        // v1 回归：不带 HAS_SEQ、长度短 4、解码 seq_present=false/seq=0
+        // v1 regression: no HAS_SEQ, 4 bytes shorter, decodes seq_present=false/seq=0
         let v1 = udp_env_sample("10.0.0.1", UdpPathMode::Cached, UdpDir::Up);
         let wire_v1 = encode_udp_envelope(&v1).unwrap();
         assert_eq!(wire_v1[2], UDP_ENVELOPE_VERSION);
-        assert_eq!(wire_v1[3] & UDP_FLAG_HAS_SEQ, 0, "v1 不带 HAS_SEQ");
-        assert_eq!(wire_v1.len(), wire.len() - 4, "v2 比 v1 多 4 字节 seq");
+        assert_eq!(wire_v1[3] & UDP_FLAG_HAS_SEQ, 0, "v1 has no HAS_SEQ");
+        assert_eq!(
+            wire_v1.len(),
+            wire.len() - 4,
+            "v2 has 4 more seq bytes than v1"
+        );
         let back1 = decode_udp_envelope(&wire_v1).unwrap();
         assert!(!back1.seq_present);
         assert_eq!(back1.seq, 0);
     }
 
-    /// §3.7 E2/E3/E5 矩阵：v2 保留位非 0 → 拒；v2 缺 HAS_SEQ → 拒；seq 截断 → 拒；
-    /// v1 旧保留位矩阵回归（既有拒绝保持）。
+    /// §3.7 E2/E3/E5 matrix: v2 reserved bits nonzero → reject; v2 missing HAS_SEQ → reject;
+    /// seq truncated → reject; v1 legacy reserved-bit matrix regression (existing rejections preserved).
     #[test]
     fn udp_envelope_v2_flags_matrix() {
         let mut env = udp_env_sample("10.0.0.1", UdpPathMode::Cached, UdpDir::Up);
@@ -3284,77 +3453,87 @@ mod tests {
         env.payload = vec![];
         let wire = encode_udp_envelope(&env).unwrap();
 
-        // E2：v2 保留位（bit2+）非 0
+        // E2: v2 reserved bits (bit2+) nonzero
         let mut bad = wire.clone();
         bad[3] |= 0x04;
-        assert!(decode_udp_envelope(&bad).is_err(), "v2 保留位应拒绝");
+        assert!(
+            decode_udp_envelope(&bad).is_err(),
+            "v2 reserved bits should reject"
+        );
 
-        // v1 保留位旧矩阵回归
+        // v1 reserved bits legacy matrix regression
         let v1 = encode_udp_envelope(&udp_env_sample("10.0.0.1", UdpPathMode::Cached, UdpDir::Up))
             .unwrap();
         let mut badv1 = v1;
         badv1[3] |= 0x04;
-        assert!(decode_udp_envelope(&badv1).is_err(), "v1 保留位应拒绝");
+        assert!(
+            decode_udp_envelope(&badv1).is_err(),
+            "v1 reserved bits should reject"
+        );
 
-        // E5-变体：v2 缺 HAS_SEQ（dir=Up 且无 bit1）
+        // E5-variant: v2 missing HAS_SEQ (dir=Up and no bit1)
         let mut no_seq = wire.clone();
         no_seq[3] &= !UDP_FLAG_HAS_SEQ;
         assert!(
             decode_udp_envelope(&no_seq).is_err(),
-            "v2 必须带 HAS_SEQ（恒带 seq 语义）"
+            "v2 must carry HAS_SEQ (always-seq semantics)"
         );
 
-        // E3：seq 截断（payload 空 → 尾部即 seq 区，切 2 字节）
+        // E3: seq truncated (payload empty -> tail is seq region, cut 2 bytes)
         let cut = &wire[..wire.len() - 2];
-        assert!(decode_udp_envelope(cut).is_err(), "seq 截断应拒绝");
+        assert!(
+            decode_udp_envelope(cut).is_err(),
+            "seq truncation should reject"
+        );
     }
 
-    /// §3.4 §4.1 表驱动：首包任意起点 / 升序 / 乱序 / 重放 / 回退窗口位 / 超窗
-    /// （前向与过旧两向）/ 移位语义 / u32 wrap（wrapping 差判先后）。
+    /// §3.4 §4.1 table-driven: first packet any start / ascending / out-of-order / replay /
+    /// rewind window bits / out-of-window (both forward and too-old directions) /
+    /// shift semantics / u32 wrap (wrapping diff decides order).
     #[test]
     fn replay_window_matrix() {
         let cases: &[(&[u32], &[bool], &str)] = &[
-            (&[100], &[true], "首包任意起点接受"),
-            (&[5, 6, 7], &[true, true, true], "升序"),
-            (&[10, 12, 11], &[true, true, true], "乱序窗口内"),
-            (&[10, 12, 11, 12], &[true, true, true, false], "重放拒"),
-            (&[50, 50], &[true, false], "last 恒拒"),
-            (&[5, 6, 5], &[true, true, false], "回退 1 已收拒"),
-            (&[5, 6, 4], &[true, true, true], "回退 2 未收接受"),
-            (&[50, 60, 59], &[true, true, true], "回退 1 未收接受"),
-            (&[50, 100, 35], &[true, true, false], "回退 65 超窗拒"),
-            (&[50, 100, 110], &[true, true, true], "前进 10 接受滑窗"),
-            (&[10, 100], &[true, true], "前进超窗（diff=90）接受滑窗"),
+            (&[100], &[true], "first packet accepts any start"),
+            (&[5, 6, 7], &[true, true, true], "ascending"),
+            (&[10, 12, 11], &[true, true, true], "out-of-order within window"),
+            (&[10, 12, 11, 12], &[true, true, true, false], "replay rejected"),
+            (&[50, 50], &[true, false], "last always rejected"),
+            (&[5, 6, 5], &[true, true, false], "rewind 1 already received rejected"),
+            (&[5, 6, 4], &[true, true, true], "rewind 2 unreceived accepted"),
+            (&[50, 60, 59], &[true, true, true], "rewind 1 unreceived accepted"),
+            (&[50, 100, 35], &[true, true, false], "rewind 65 out of window rejected"),
+            (&[50, 100, 110], &[true, true, true], "advance 10 accepted, window slides"),
+            (&[10, 100], &[true, true], "advance out of window (diff=90) accepted, window slides"),
             (
                 &[10, 100, 101, 102],
                 &[true, true, true, true],
-                "前进超窗后连续前进不卡死（旧实现窗口停滞缺陷回归）",
+                "consecutive advance after out-of-window jump does not stall (old window-stall defect regression)",
             ),
             (
                 &[10, 100, 20],
                 &[true, true, false],
-                "超窗滑到 100 后回退 80 仍拒（过旧）",
+                "after window slides to 100, rewind 80 still rejected (too old)",
             ),
             (
                 &[10, 12, 12, 11],
                 &[true, true, false, true],
-                "拒帧不前进窗口，后续窗口内可续",
+                "rejected frame does not advance window; later in-window frames continue",
             ),
             (
                 &[10, 9, 70, 9],
                 &[true, true, true, false],
-                "跳窗移位：9 的历史随 bits 右移后仍命中",
+                "window-jump shift: history of 9 still hits after bits shift right",
             ),
             (
                 &[10, 9, 70, 8],
                 &[true, true, true, true],
-                "跳窗后更旧未收可接受",
+                "even older unreceived accepted after window jump",
             ),
-            (&[u32::MAX, 0], &[true, true], "u32 wrap：wrapping diff=1"),
+            (&[u32::MAX, 0], &[true, true], "u32 wrap: wrapping diff=1"),
             (
                 &[u32::MAX, 4294967295 - 1],
                 &[true, true],
-                "wrap 前回退窗口内未收接受",
+                "pre-wrap rewind within window, unreceived accepted",
             ),
         ];
         for (seqs, expected, name) in cases {
@@ -3382,7 +3561,7 @@ mod tests {
         assert_eq!(d[21], b"example.com".len() as u8);
     }
 
-    /// T1 拒绝类 1-3：坏 magic / ver / 保留位。
+    /// T1 rejection classes 1-3: bad magic / ver / reserved bits.
     #[test]
     fn udp_envelope_rejects_bad_magic_version_reserved() {
         let wire = encode_udp_envelope(&udp_env_sample(
@@ -3393,18 +3572,30 @@ mod tests {
         .unwrap();
         let mut bad = wire.clone();
         bad[0] = b'X';
-        assert!(decode_udp_envelope(&bad).is_err(), "magic 应拒绝");
+        assert!(
+            decode_udp_envelope(&bad).is_err(),
+            "bad magic should reject"
+        );
         let mut bad = wire.clone();
         bad[2] = 2;
-        assert!(decode_udp_envelope(&bad).is_err(), "version 应拒绝");
+        assert!(
+            decode_udp_envelope(&bad).is_err(),
+            "bad version should reject"
+        );
         let mut bad = wire;
         bad[3] |= 0x02;
-        assert!(decode_udp_envelope(&bad).is_err(), "保留位应拒绝");
+        assert!(
+            decode_udp_envelope(&bad).is_err(),
+            "reserved bit should reject"
+        );
     }
 
-    /// T1 拒绝类 4：结构性截断（固定头/地址/路径区）一律错误——逐字节前缀全扫结构区。
-    /// 注：payload 无长度字段（剩余字节即载荷），载荷区截断与合法空载荷不可区分；
-    /// UDP 数据报边界由 recv_from 保证，线上无"半包"，恶意构造等同空载荷交上层语义丢弃。
+    /// T1 rejection class 4: structural truncation (fixed header/address/path region) is always an error —
+    /// sweep every byte prefix across the structural region.
+    /// Note: payload has no length field (remaining bytes are the payload), so payload truncation is
+    /// indistinguishable from a valid empty payload; UDP datagram boundaries are guaranteed by recv_from,
+    /// there are no "half packets" on the wire, and a malicious construction is handed to the upper layer
+    /// as an empty payload for semantic discard.
     #[test]
     fn udp_envelope_rejects_truncation_everywhere() {
         let payload_len = 4usize;
@@ -3415,34 +3606,37 @@ mod tests {
             for cut in 1..structural_len {
                 assert!(
                     decode_udp_envelope(&wire[..cut]).is_err(),
-                    "{mode:?} 截断至 {cut} 字节应拒绝（结构区长 {structural_len}）"
+                    "{mode:?} truncated to {cut} bytes should reject (structural region is {structural_len})"
                 );
             }
         }
     }
 
-    /// T1 拒绝类 5：CACHED 携带路径 / FULL 空路径（编码侧强制，结构不变式）。
+    /// T1 rejection class 5: CACHED with path / FULL without path (encoder-enforced, structural invariant).
     #[test]
     fn udp_envelope_rejects_cached_with_path_and_full_without_path() {
         let mut env = udp_env_sample("example.com", UdpPathMode::Cached, UdpDir::Up);
         env.path = vec!["relay-1".into()];
         assert!(
             encode_udp_envelope(&env).is_err(),
-            "CACHED 携带路径应拒绝（线格式无 path 字段，编码侧强制）"
+            "CACHED with path should reject (wire format has no path field; encoder-enforced)"
         );
         let mut env = udp_env_sample("example.com", UdpPathMode::Full, UdpDir::Up);
         env.path = vec![];
-        assert!(encode_udp_envelope(&env).is_err(), "FULL 空路径应拒绝");
+        assert!(
+            encode_udp_envelope(&env).is_err(),
+            "FULL with empty path should reject"
+        );
     }
 
-    /// §13-3：编码后总长超 65507 上界拒绝。
+    /// §13-3: encoded total length beyond the 65507 upper bound is rejected.
     #[test]
     fn udp_envelope_rejects_oversize() {
         let mut env = udp_env_sample("example.com", UdpPathMode::Cached, UdpDir::Up);
         env.payload = vec![0u8; UDP_ENVELOPE_MAX];
         assert!(
             encode_udp_envelope(&env).is_err(),
-            "编码后超 65507 上界应拒绝（§13-3）"
+            "encoded size beyond 65507 upper bound should reject (§13-3)"
         );
     }
 
@@ -3455,7 +3649,7 @@ mod tests {
         assert!(back.payload.is_empty());
     }
 
-    // ── P0-4 §3 UdpFlowCache 跳缓存（S2 / §10 T4/T5/T8）──
+    // ── P0-4 §3 UdpFlowCache hop cache (S2 / §10 T4/T5/T8) ──
 
     fn udp_flow_id(seed: u8) -> [u8; 16] {
         [seed; 16]
@@ -3474,37 +3668,42 @@ mod tests {
         let cache = UdpFlowCache::new(Duration::from_secs(60), 64);
         cache.insert(udp_flow_id(1), udp_cache_entry(1111));
         assert_eq!(cache.len(), 1);
-        let hit = cache.touch(&udp_flow_id(1)).expect("应命中");
+        let hit = cache.touch(&udp_flow_id(1)).expect("should hit");
         assert_eq!(hit.prev.port(), 1111);
-        // FULL 重关联：同 flow_id 再 insert 刷新 prev（§3）
+        // FULL re-association: inserting the same flow_id again refreshes prev (§3)
         cache.insert(udp_flow_id(1), udp_cache_entry(2222));
-        let hit = cache.touch(&udp_flow_id(1)).expect("重关联后应命中");
-        assert_eq!(hit.prev.port(), 2222, "重关联应刷新 prev");
-        assert_eq!(cache.len(), 1, "重关联不新增条目");
+        let hit = cache
+            .touch(&udp_flow_id(1))
+            .expect("should hit after re-association");
+        assert_eq!(hit.prev.port(), 2222, "re-association should refresh prev");
+        assert_eq!(cache.len(), 1, "re-association must not add an entry");
         assert_eq!(cache.unknown_flow_count(), 0);
     }
 
-    /// T4：过期条目判 miss + unknown_flow 计数（惰性过期，就地改写 expiry）。
+    /// T4: expired entry counts as miss + unknown_flow counter (lazy expiry, expiry rewritten in place).
     #[test]
     fn udp_flow_cache_expired_touch_is_unknown() {
         let cache = UdpFlowCache::new(Duration::from_secs(10), 64);
         cache.insert(udp_flow_id(7), udp_cache_entry(1111));
-        // 就地改写 expiry 至过去（设计 §3：不引入时钟抽象，测试直接改私有字段）
+        // rewrite expiry into the past in place (design §3: no clock abstraction; test edits the private field directly)
         if let Some(mut e) = cache.map.get_mut(&udp_flow_id(7)) {
             e.expiry = Instant::now() - Duration::from_secs(1);
         }
-        assert!(cache.touch(&udp_flow_id(7)).is_none(), "过期应判 miss");
+        assert!(
+            cache.touch(&udp_flow_id(7)).is_none(),
+            "expired should count as miss"
+        );
         assert_eq!(cache.unknown_flow_count(), 1);
-        assert_eq!(cache.len(), 0, "过期条目应被惰性清除");
+        assert_eq!(cache.len(), 0, "expired entry should be lazily removed");
     }
 
-    /// T5：max=2 插 3 → 最早 expiry 被逐 + 驱逐计数（R10/§11-6）。
+    /// T5: max=2, insert 3 → earliest expiry evicted + eviction counter (R10/§11-6).
     #[test]
     fn udp_flow_cache_capacity_evicts_earliest_expiry() {
         let cache = UdpFlowCache::new(Duration::from_secs(60), 2);
         cache.insert(udp_flow_id(1), udp_cache_entry(1111));
         cache.insert(udp_flow_id(2), udp_cache_entry(2222));
-        // 控制驱逐顺序：flow 1 的 expiry 最早（最久未触）
+        // control eviction order: flow 1 has the earliest expiry (least recently touched)
         if let Some(mut e) = cache.map.get_mut(&udp_flow_id(1)) {
             e.expiry = Instant::now() + Duration::from_secs(1);
         }
@@ -3512,14 +3711,17 @@ mod tests {
             e.expiry = Instant::now() + Duration::from_secs(3600);
         }
         cache.insert(udp_flow_id(3), udp_cache_entry(3333));
-        assert_eq!(cache.len(), 2, "容量守恒");
-        assert_eq!(cache.evicted_count(), 1, "最早 expiry 被逐");
-        assert!(cache.touch(&udp_flow_id(1)).is_none(), "被逐条目判 miss");
+        assert_eq!(cache.len(), 2, "capacity conserved");
+        assert_eq!(cache.evicted_count(), 1, "earliest expiry evicted");
+        assert!(
+            cache.touch(&udp_flow_id(1)).is_none(),
+            "evicted entry counts as miss"
+        );
         assert!(cache.touch(&udp_flow_id(2)).is_some());
         assert!(cache.touch(&udp_flow_id(3)).is_some());
     }
 
-    /// 满时插入优先扫过期腾位（不产生驱逐计数）。
+    /// Insert into a full cache sweeps expired entries first to free room (no eviction counter).
     #[test]
     fn udp_flow_cache_full_insert_sweeps_expired_first() {
         let cache = UdpFlowCache::new(Duration::from_secs(60), 2);
@@ -3531,23 +3733,31 @@ mod tests {
             }
         }
         cache.insert(udp_flow_id(3), udp_cache_entry(3333));
-        assert_eq!(cache.len(), 1, "过期两条已被扫除，仅剩新插入");
-        assert_eq!(cache.evicted_count(), 0, "过期清扫不计驱逐（§13-2）");
+        assert_eq!(
+            cache.len(),
+            1,
+            "both expired entries swept, only the new insert remains"
+        );
+        assert_eq!(
+            cache.evicted_count(),
+            0,
+            "expired sweep does not count as eviction (§13-2)"
+        );
     }
 
-    /// 满时插入混有过期+未过期：过期条目清扫（不计驱逐）+ 最早未过期被逐
-    /// （计入驱逐）——旧实现两次全表扫（sweep + min_by_key），单遍驱逐
-    /// 合并为一遍，语义不变。
+    /// Insert into a full cache with a mix of expired + live entries: expired entries swept (not counted
+    /// as eviction) + earliest live entry evicted (counted as eviction) — the old implementation did two
+    /// full-table scans (sweep + min_by_key); the single-pass eviction merges them into one, semantics unchanged.
     #[test]
     fn udp_flow_cache_full_insert_mixed_expired_and_live_evicts_earliest_live() {
-        // 先以 max=3 建满 3 条，再把 max 收到 2（同文件测试直改私有字段）：
-        // 扫除 1 条过期后仍满（2>=2），须再逐最早未过期。
+        // first fill 3 entries with max=3, then shrink max to 2 (same-file test edits the private field directly):
+        // after sweeping 1 expired entry the cache is still full (2>=2), so the earliest live entry must also be evicted.
         let mut cache = UdpFlowCache::new(Duration::from_secs(60), 2);
         cache.max = 3;
         cache.insert(udp_flow_id(1), udp_cache_entry(1111));
         cache.insert(udp_flow_id(2), udp_cache_entry(2222));
         cache.insert(udp_flow_id(3), udp_cache_entry(3333));
-        // flow1 已过期；flow2 未过期但最早；flow3 未过期且最晚。
+        // flow1 expired; flow2 live but earliest; flow3 live and latest.
         if let Some(mut e) = cache.map.get_mut(&udp_flow_id(1)) {
             e.expiry = Instant::now() - Duration::from_secs(1);
         }
@@ -3559,22 +3769,31 @@ mod tests {
         }
         cache.max = 2;
         cache.insert(udp_flow_id(4), udp_cache_entry(4444));
-        assert!(!cache.map.contains_key(&udp_flow_id(1)), "过期条目应被清扫");
+        assert!(
+            !cache.map.contains_key(&udp_flow_id(1)),
+            "expired entry should be swept"
+        );
         assert!(
             !cache.map.contains_key(&udp_flow_id(2)),
-            "最早未过期条目应被逐"
+            "earliest live entry should be evicted"
         );
-        assert!(cache.map.contains_key(&udp_flow_id(3)), "最晚条目应保留");
-        assert!(cache.map.contains_key(&udp_flow_id(4)), "新条目应插入");
-        assert_eq!(cache.len(), 2, "容量守恒");
+        assert!(
+            cache.map.contains_key(&udp_flow_id(3)),
+            "latest entry should remain"
+        );
+        assert!(
+            cache.map.contains_key(&udp_flow_id(4)),
+            "new entry should be inserted"
+        );
+        assert_eq!(cache.len(), 2, "capacity conserved");
         assert_eq!(
             cache.evicted_count(),
             1,
-            "仅未过期驱逐计入（过期清扫不计，§13-2）"
+            "only live eviction counts (expired sweep does not, §13-2)"
         );
     }
 
-    /// T8：过期清扫后 len == 0；未过期不清。
+    /// T8: after expired sweep len == 0; unexpired entries untouched.
     #[test]
     fn udp_flow_cache_sweep_expired_empties() {
         let cache = UdpFlowCache::new(Duration::from_secs(60), 64);
@@ -3588,27 +3807,30 @@ mod tests {
         }
         let now = Instant::now();
         cache.sweep_expired(now);
-        assert_eq!(cache.len(), 0, "全部过期应清空（T8）");
-        // 未到期不受影响
+        assert_eq!(cache.len(), 0, "all-expired should be emptied (T8)");
+        // unexpired entries unaffected
         cache.insert(udp_flow_id(9), udp_cache_entry(1999));
         cache.sweep_expired(now);
         assert_eq!(cache.len(), 1);
         assert!(!cache.is_empty());
     }
 
-    /// retire_flow 单点的 remove 语义（§13-1）。
+    /// retire_flow single-point remove semantics (§13-1).
     #[test]
     fn udp_flow_cache_remove() {
         let cache = UdpFlowCache::new(Duration::from_secs(60), 64);
         cache.insert(udp_flow_id(5), udp_cache_entry(1551));
         assert!(cache.remove(&udp_flow_id(5)).is_some());
-        assert!(cache.remove(&udp_flow_id(5)).is_none(), "重复 remove 无害");
+        assert!(
+            cache.remove(&udp_flow_id(5)).is_none(),
+            "repeated remove is harmless"
+        );
         assert_eq!(cache.len(), 0);
     }
 
-    // ── P0-4 §4/§6 UDP 面（S3 / §10 T3/T4/T6 + exit 单跳真 socket 往返）──
+    // ── P0-4 §4/§6 UDP face (S3 / §10 T3/T4/T6 + exit single-hop real socket roundtrip) ──
 
-    /// §10 T6：tls=None 且 !allow_plaintext → Err 且信息含开关名；显式允许则通过。
+    /// §10 T6: tls=None and !allow_plaintext → Err with the flag name in the message; explicit allow passes.
     #[test]
     fn udp_gate_requires_tls_or_plaintext_flag() {
         let registry = Arc::new(MeshRegistry::new());
@@ -3616,21 +3838,21 @@ mod tests {
         let err = plane
             .with_udp(MeshUdpGate::new(false))
             .err()
-            .expect("tls=None 且 !allow_plaintext 应拒绝");
+            .expect("tls=None with !allow_plaintext should reject");
         assert!(
             format!("{err:#}").contains("RILLANE_MESH_UDP_ALLOW_PLAINTEXT"),
-            "错误信息应含开关名: {err:#}"
+            "error message should name the flag: {err:#}"
         );
 
         let registry = Arc::new(MeshRegistry::new());
         let plane = MeshDataPlane::new("gate-node".into(), registry)
             .with_udp(MeshUdpGate::new(true))
-            .expect("显式允许明文应通过");
+            .expect("explicitly allowed plaintext should pass");
         assert!(plane.udp.is_some());
     }
 
-    /// relay 测试脚手架：注册 relay1(Relay) + exit1(Exit→next_addr)，返回挂了明文
-    /// UDP 面的 relay plane（直接 handle 的测试共用）。
+    /// relay test scaffold: registers relay1(Relay) + exit1(Exit→next_addr), returns the relay
+    /// plane with a plaintext UDP face attached (shared by the direct-handle tests).
     fn udp_relay_plane(next_addr: SocketAddr) -> MeshDataPlane {
         let registry = Arc::new(MeshRegistry::new());
         registry
@@ -3648,8 +3870,8 @@ mod tests {
             .unwrap()
     }
 
-    /// §10 T3：relay 直调 handle_udp_datagram——第 1 包 FULL 剥自身重编码
-    /// （path=[exit1]），第 2 包 CACHED 原样转发且 path 恒空。
+    /// §10 T3: relay calls handle_udp_datagram directly — first FULL packet strips itself and
+    /// re-encodes (path=[exit1]); second CACHED packet forwards as-is with path always empty.
     #[tokio::test]
     async fn udp_relay_strips_full_then_forwards_cached() {
         let next_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3667,7 +3889,7 @@ mod tests {
             target_host: "127.0.0.1".into(),
             target_port: 4433,
             path_mode: UdpPathMode::Full,
-            hop_index: 0, // §14-1：发送端置 0
+            hop_index: 0, // §14-1: sender sets 0
             seq: 0,
             seq_present: false,
             path: vec!["relay1".into(), "exit1".into()],
@@ -3681,12 +3903,20 @@ mod tests {
         let mut buf = [0u8; 2048];
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), next_sock.recv_from(&mut buf))
             .await
-            .expect("FULL 应被转发到下一跳")
+            .expect("FULL should be forwarded to next hop")
             .unwrap();
         let fwd = decode_udp_envelope(&buf[..n]).unwrap();
-        assert_eq!(fwd.path, vec!["exit1".to_string()], "FULL 应剥自身");
-        assert_eq!(fwd.path_mode, UdpPathMode::Full, "每跳不降级 CACHED（D-4）");
-        assert_eq!(fwd.hop_index, 1, "每经一个 relay hop_index +1（§14-1）");
+        assert_eq!(
+            fwd.path,
+            vec!["exit1".to_string()],
+            "FULL should strip self"
+        );
+        assert_eq!(
+            fwd.path_mode,
+            UdpPathMode::Full,
+            "no per-hop downgrade to CACHED (D-4)"
+        );
+        assert_eq!(fwd.hop_index, 1, "per relay hop hop_index +1 (§14-1)");
         assert_eq!(fwd.payload, vec![1, 2, 3]);
 
         let cached = UdpEnvelope {
@@ -3709,24 +3939,29 @@ mod tests {
 
         let (n, _) = tokio::time::timeout(Duration::from_secs(2), next_sock.recv_from(&mut buf))
             .await
-            .expect("CACHED 应按缓存转发")
+            .expect("CACHED should forward via cache")
             .unwrap();
         let fwd2 = decode_udp_envelope(&buf[..n]).unwrap();
         assert_eq!(fwd2.path_mode, UdpPathMode::Cached);
-        assert!(fwd2.path.is_empty(), "第 2 个包起不携带路径字段（T3）");
+        assert!(
+            fwd2.path.is_empty(),
+            "from the 2nd packet on, no path field (T3)"
+        );
         assert_eq!(fwd2.dir, UdpDir::Up);
         assert_eq!(fwd2.hop_index, 1);
         assert_eq!(fwd2.payload, vec![4, 5]);
 
         let face = plane.udp.as_ref().unwrap();
-        let entry = face.peek_entry(&flow).expect("relay 应有跳缓存条目");
+        let entry = face
+            .peek_entry(&flow)
+            .expect("relay should have a hop cache entry");
         assert_eq!(entry.next_hop.as_ref().unwrap().0, "exit1");
-        assert_eq!(entry.prev, from, "prev = 上行来源（§11-2）");
+        assert_eq!(entry.prev, from, "prev = uplink source (§11-2)");
         assert_eq!(face.metrics.forwarded_up.load(Ordering::Relaxed), 2);
         assert_eq!(face.cache.unknown_flow_count(), 0);
     }
 
-    /// §10 T4：缓存条目过期后 CACHED → unknown_flow 丢弃 + 计数；未知 flow 同路径。
+    /// §10 T4: after a cache entry expires, CACHED → unknown_flow drop + counter; unknown flow takes the same path.
     #[tokio::test]
     async fn udp_cached_unknown_flow_drops_and_counts() {
         let next_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3736,7 +3971,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let from = client.local_addr().unwrap();
 
-        // 先 FULL 建条目（同时被转发——后续只应有这一包）
+        // first FULL creates the entry (and is forwarded — only this one packet should arrive later)
         let flow = [0x44u8; 16];
         let full = UdpEnvelope {
             version: UDP_ENVELOPE_VERSION,
@@ -3756,7 +3991,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 就地改写 expiry 至过去（S2 同款：测试可达私有字段，不引入时钟抽象）
+        // rewrite expiry into the past in place (same as S2: test reaches the private field, no clock abstraction)
         {
             let face = plane.udp.as_ref().unwrap();
             if let Some(mut e) = face.cache.map.get_mut(&flow) {
@@ -3764,7 +3999,7 @@ mod tests {
             }
         }
 
-        // 过期条目上的 CACHED → 惰性 miss：丢弃 + unknown_flow=1 + 条目清除
+        // CACHED on the expired entry → lazy miss: drop + unknown_flow=1 + entry removed
         let expired = UdpEnvelope {
             version: UDP_ENVELOPE_VERSION,
             dir: UdpDir::Up,
@@ -3781,9 +4016,9 @@ mod tests {
         plane
             .handle_udp_datagram(&face_sock, from, &encode_udp_envelope(&expired).unwrap())
             .await
-            .expect("unknown_flow 是丢弃不是错误");
+            .expect("unknown_flow is a drop, not an error");
 
-        // 全新 flow 的 CACHED → 同路径 miss
+        // CACHED for a brand-new flow → same-path miss
         let unknown = UdpEnvelope {
             flow_id: [0x55u8; 16],
             ..expired
@@ -3791,23 +4026,30 @@ mod tests {
         plane
             .handle_udp_datagram(&face_sock, from, &encode_udp_envelope(&unknown).unwrap())
             .await
-            .expect("unknown_flow 是丢弃不是错误");
+            .expect("unknown_flow is a drop, not an error");
 
         let face = plane.udp.as_ref().unwrap();
-        assert_eq!(face.cache.unknown_flow_count(), 2, "过期 miss + 未知 miss");
-        assert!(!face.contains(&flow), "过期条目应被惰性清除");
+        assert_eq!(
+            face.cache.unknown_flow_count(),
+            2,
+            "expired miss + unknown miss"
+        );
+        assert!(
+            !face.contains(&flow),
+            "expired entry should be lazily removed"
+        );
         assert_eq!(
             face.metrics.forwarded_up.load(Ordering::Relaxed),
             1,
-            "仅 FULL 被转发"
+            "only FULL was forwarded"
         );
         assert_eq!(face.metrics.malformed.load(Ordering::Relaxed), 0);
 
-        // 下一跳只收到首包 FULL
+        // next hop receives only the first FULL packet
         let mut buf = [0u8; 2048];
         let (n, _) = tokio::time::timeout(Duration::from_secs(1), next_sock.recv_from(&mut buf))
             .await
-            .expect("首包 FULL 已转发")
+            .expect("first FULL packet was forwarded")
             .unwrap();
         assert_eq!(
             decode_udp_envelope(&buf[..n]).unwrap().path_mode,
@@ -3817,16 +4059,16 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(200), next_sock.recv_from(&mut buf))
                 .await
                 .is_err(),
-            "unknown_flow 两包均被丢弃，不应有第二包到达下一跳"
+            "both unknown_flow packets dropped, no second packet should reach next hop"
         );
     }
 
-    /// 单跳（client→exit）真 socket 往返：spawn_udp 收 FULL → exit 建 per-flow socket
-    /// 发 echo → 下行 task 封 dir=Down/CACHED/hop_index=0 → 面 socket 回送 prev；
-    /// 第 2 包 CACHED 复用既有 flow socket。
+    /// Single-hop (client→exit) real socket roundtrip: spawn_udp receives FULL → exit creates a per-flow socket
+    /// and sends echo → downlink task wraps dir=Down/CACHED/hop_index=0 → face socket sends back to prev;
+    /// the 2nd CACHED packet reuses the existing flow socket.
     #[tokio::test]
     async fn udp_exit_single_hop_roundtrip() {
-        // 环回 echo server
+        // loopback echo server
         let echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let echo_addr = echo.local_addr().unwrap();
         tokio::spawn(async move {
@@ -3851,7 +4093,7 @@ mod tests {
                 .with_udp(MeshUdpGate::new(true))
                 .unwrap(),
         );
-        // 探一个空闲端口（spawn_udp 内部 bind；同机竞争窗口可忽略）
+        // probe a free port (spawn_udp binds internally; same-host race window is negligible)
         let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let face_addr = probe.local_addr().unwrap();
         drop(probe);
@@ -3882,18 +4124,18 @@ mod tests {
         let mut buf = [0u8; 4096];
         let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
             .await
-            .expect("exit 下行回包超时")
+            .expect("exit downlink reply timed out")
             .unwrap();
         let down = decode_udp_envelope(&buf[..n]).unwrap();
-        assert_eq!(down.dir, UdpDir::Down, "下行 dir（§11-1）");
+        assert_eq!(down.dir, UdpDir::Down, "downlink dir (§11-1)");
         assert_eq!(down.path_mode, UdpPathMode::Cached);
         assert!(down.path.is_empty());
         assert_eq!(down.flow_id, flow);
-        assert_eq!(down.payload, vec![7, 7, 7], "echo 载荷原样回送");
-        assert_eq!(down.hop_index, 0, "exit 下行 task 置 0（§14-1）");
+        assert_eq!(down.payload, vec![7, 7, 7], "echo payload returned as-is");
+        assert_eq!(down.hop_index, 0, "exit downlink task sets 0 (§14-1)");
         assert_eq!(down.target_port, echo_addr.port());
 
-        // 第 2 包 CACHED：命中缓存 → 复用 per-flow socket
+        // 2nd CACHED packet: cache hit → reuse per-flow socket
         let cached = UdpEnvelope {
             version: UDP_ENVELOPE_VERSION,
             dir: UdpDir::Up,
@@ -3913,25 +4155,35 @@ mod tests {
             .unwrap();
         let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
             .await
-            .expect("CACHED 第二包下行超时")
+            .expect("CACHED second packet downlink timed out")
             .unwrap();
         let down2 = decode_udp_envelope(&buf[..n]).unwrap();
         assert_eq!(down2.payload, vec![8, 8]);
 
         let face = plane.udp.as_ref().unwrap();
-        let entry = face.peek_entry(&flow).expect("exit 应有缓存条目");
-        assert!(entry.next_hop.is_none(), "next_hop=None 即本机为出口（§3）");
-        assert_eq!(entry.prev, from, "prev = 客户端来源地址");
-        assert_eq!(face.flows.len(), 1, "单 flow 一把 per-flow socket");
+        let entry = face
+            .peek_entry(&flow)
+            .expect("exit should have a cache entry");
+        assert!(
+            entry.next_hop.is_none(),
+            "next_hop=None means this host is the exit (§3)"
+        );
+        assert_eq!(entry.prev, from, "prev = client source address");
+        assert_eq!(
+            face.flows.len(),
+            1,
+            "one flow gets exactly one per-flow socket"
+        );
         assert_eq!(face.metrics.forwarded_down.load(Ordering::Relaxed), 2);
 
         serve.abort();
     }
 
-    /// §13-5 单任务循环头阻塞修复：exit 首包 target DNS 解析必须是有界的。
-    /// 不可解析 host（.invalid RFC 保证 NXDOMAIN 或解析失败）配 10ms 超时 →
-    /// exit_uplink 在超时量级返回 Err（解析失败或 timeout 两分支都收口），
-    /// 旧代码无超时时若解析挂起则整面 serve 循环被无限头阻塞。
+    /// §13-5 single-task loop head-of-line blocking fix: exit's first-packet target DNS lookup must be bounded.
+    /// An unresolvable host (.invalid, RFC guarantees NXDOMAIN or resolution failure) with a 10ms timeout →
+    /// exit_uplink returns Err at the timeout scale (both the resolution-failure and timeout branches are
+    /// contained); the old code, with no timeout, would block the whole face serve loop indefinitely if
+    /// resolution hung.
     #[tokio::test]
     async fn exit_uplink_dns_lookup_is_bounded() {
         let registry = Arc::new(MeshRegistry::new());
@@ -3942,7 +4194,7 @@ mod tests {
                 "127.0.0.1:1".parse().unwrap(),
             ))
             .unwrap();
-        // 10ms 上界：解析失败（NXDOMAIN）或超时两分支都应快速返回 Err。
+        // 10ms bound: both the resolution-failure (NXDOMAIN) and timeout branches should return Err quickly.
         let plane = MeshDataPlane::new("exit1".into(), registry)
             .with_udp(MeshUdpGate::new(true))
             .unwrap()
@@ -3967,24 +4219,26 @@ mod tests {
         let started = Instant::now();
         let result = plane.exit_uplink(&face, &face_sock, from, env, true).await;
         let elapsed = started.elapsed();
-        // .invalid RFC 保证不解析；个别环境（通配 DNS）可能返回地址 → 跳过断言。
+        // .invalid is guaranteed by RFC not to resolve; some environments (wildcard DNS) may return an
+        // address → skip the assertion.
         if let Err(e) = result {
             let err = format!("{e:#}");
             assert!(
                 err.contains("rillane-invalid-host.invalid") || err.contains("timed out"),
-                "错误应含目标 host 或指明超时: {err}"
+                "error should name the target host or indicate timeout: {err}"
             );
         }
         assert!(
             elapsed < Duration::from_secs(2),
-            "解析上界应为有界（10ms 超时 + 解析开销），实际 {elapsed:?}"
+            "resolution bound should be bounded (10ms timeout + lookup overhead), got {elapsed:?}"
         );
     }
 
-    /// §13-5 头阻塞修复（serve 级）：bad-host FULL 包触发 DNS 解析错误后，
-    /// serve 循环必须继续处理后续 good-host 包（错误不终止 serve、不头阻塞）。
-    /// 旧代码在无界 lookup_host 下若解析挂起会阻塞整面——本测试钉住
-    /// 「错误被丢弃 + 循环存活」性质。
+    /// §13-5 head-of-line blocking fix (serve level): after a bad-host FULL packet triggers a DNS
+    /// resolution error, the serve loop must keep processing later good-host packets (the error does not
+    /// terminate serve, no head-of-line blocking).
+    /// The old code, under unbounded lookup_host, would block the whole face if resolution hung — this
+    /// test pins the "error discarded + loop alive" property.
     #[tokio::test]
     async fn serve_udp_survives_bad_host_packet() {
         let registry = Arc::new(MeshRegistry::new());
@@ -4006,12 +4260,12 @@ mod tests {
         drop(probe);
         let serve = plane.spawn_udp(face_addr);
 
-        // good-host target：本机可发送 UDP 地址，保证 send 成功后建流。
+        // good-host target: a local sendable UDP address so the flow is created after a successful send.
         let good_target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let good_target_addr = good_target.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let _from = client.local_addr().unwrap();
-        // bad-host FULL：DNS 解析失败/超时 → handle_udp_datagram 返回 Err → serve 丢弃。
+        // bad-host FULL: DNS resolution failure/timeout → handle_udp_datagram returns Err → serve drops it.
         let bad = UdpEnvelope {
             version: UDP_ENVELOPE_VERSION,
             dir: UdpDir::Up,
@@ -4030,7 +4284,8 @@ mod tests {
             .await
             .unwrap();
 
-        // good-host FULL：若 serve 循环因 bad-host 错误终止/头阻塞，本包不会回包。
+        // good-host FULL: if the serve loop terminates / head-of-line blocks on the bad-host error,
+        // this packet would not get a reply.
         let good = UdpEnvelope {
             version: UDP_ENVELOPE_VERSION,
             dir: UdpDir::Up,
@@ -4049,7 +4304,8 @@ mod tests {
             .await
             .unwrap();
 
-        // 轮询面状态：bad-host 错误被丢弃后，good-host 包应成功建流（serve 存活）。
+        // poll face state: after the bad-host error is discarded, the good-host packet should create
+        // a flow (serve alive).
         let face = plane.udp.as_ref().unwrap().clone();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -4058,11 +4314,11 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "serve 循环应在 bad-host 错误后继续处理 good-host 包"
+                "serve loop should keep processing good-host packets after a bad-host error"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // 再发一个 bad-host 确认 serve 不因二次错误退出（仍存活）。
+        // send another bad-host packet to confirm serve does not exit on a second error (still alive).
         let bad2 = UdpEnvelope {
             version: UDP_ENVELOPE_VERSION,
             dir: UdpDir::Up,
@@ -4083,15 +4339,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !serve.is_finished(),
-            "serve 循环不得因 bad-host 解析错误终止"
+            "serve loop must not terminate on a bad-host resolution error"
         );
         serve.abort();
     }
 
-    /// P2-7 M1 §3.3 / §13-4：FULL 重关联保留 down_seq 续接（不归零）。
-    /// 旧代码新建 down_seq=0，客户端防重放窗口仍在（last>63）→ 新流下行
-    /// seq 0..36 判回退拒、≥37 自愈（瞬态丢包）。修复后重关联续接旧值，
-    /// 无断层即无瞬态窗口丢包。
+    /// P2-7 M1 §3.3 / §13-4: FULL re-association preserves down_seq continuation (not reset to zero).
+    /// The old code created down_seq=0 while the client's anti-replay window was still in place
+    /// (last>63) → the new flow's downlink seq 0..36 was judged as rewind and rejected, self-healing
+    /// only at >=37 (transient packet loss). After the fix, re-association continues from the old
+    /// value — no discontinuity means no transient window loss.
     #[tokio::test]
     async fn exit_full_reassociation_preserves_downlink_sequence() {
         let registry = Arc::new(MeshRegistry::new());
@@ -4110,7 +4367,7 @@ mod tests {
         let from: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let flow_id = [0x77; 16];
 
-        // 模拟已在运行的旧流：down_seq 已推进到 100（客户端窗口 last=100）。
+        // simulate an already-running old flow: down_seq advanced to 100 (client window last=100).
         let down_seq = Arc::new(AtomicU32::new(100));
         let old_task = tokio::spawn(std::future::pending::<()>());
         face.flows.insert(
@@ -4123,7 +4380,7 @@ mod tests {
             },
         );
 
-        // FULL 重关联到新 target（不同于旧 target 127.0.0.1:1）。
+        // FULL re-association to a new target (different from old target 127.0.0.1:1).
         let new_target_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let new_target_addr = new_target_sock.local_addr().unwrap();
         let env = UdpEnvelope {
@@ -4145,74 +4402,97 @@ mod tests {
             .await
             .unwrap();
 
-        // 断言重关联后 down_seq 续接（非归零），且任务仍在表内。
+        // assert down_seq continues after re-association (not reset to zero), and the task is still in the table.
         assert_eq!(
             face.flows
                 .get(&flow_id)
-                .expect("重关联后 ExitFlow 应在表内")
+                .expect("ExitFlow should remain in the table after re-association")
                 .down_seq
                 .load(Ordering::SeqCst),
             100,
-            "FULL 重关联后 down_seq 应续接（100），不得归零"
+            "FULL re-association should continue down_seq (100), not reset to zero"
         );
-        // 清理
+        // cleanup
         face.retire_flow(&flow_id);
     }
 
-    /// UDP serve `recv_from` 瞬时错误分类回归：EINTR/EAGAIN/ENOBUFS 不应
-    /// 终止整面 serve 任务（旧代码任意错误直接 return Err → 全面停摆）。
+    /// UDP serve `recv_from` transient error classification regression: EINTR/EAGAIN/ENOBUFS should not
+    /// terminate the whole face serve task (the old code returned Err on any error → full standstill).
     #[test]
     fn udp_recv_transient_error_classification() {
         let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
-        assert!(is_transient_recv_error(&interrupted), "EINTR 应视为瞬时");
+        assert!(
+            is_transient_recv_error(&interrupted),
+            "EINTR should be transient"
+        );
 
         let would_block = std::io::Error::from(std::io::ErrorKind::WouldBlock);
-        assert!(is_transient_recv_error(&would_block), "EAGAIN 应视为瞬时");
+        assert!(
+            is_transient_recv_error(&would_block),
+            "EAGAIN should be transient"
+        );
 
         let enobufs = std::io::Error::from_raw_os_error(libc::ENOBUFS);
-        assert!(is_transient_recv_error(&enobufs), "ENOBUFS 应视为瞬时");
+        assert!(
+            is_transient_recv_error(&enobufs),
+            "ENOBUFS should be transient"
+        );
 
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         assert!(
             !is_transient_recv_error(&refused),
-            "非瞬时错误应继续返回 Err 终止任务"
+            "non-transient errors should still return Err to terminate the task"
         );
     }
 
-    /// TCP mesh `accept` 瞬时错误分类回归：ECONNABORTED/EINTR/EMFILE/ENFILE/
-    /// ENOBUFS 不应终止监听任务（旧代码 `accept().await?` 任意错误即全面停摆）。
+    /// TCP mesh `accept` transient error classification regression: ECONNABORTED/EINTR/EMFILE/ENFILE/
+    /// ENOBUFS should not terminate the listener task (the old code's `accept().await?` returned Err on
+    /// any error → full standstill).
     #[test]
     fn tcp_accept_transient_error_classification() {
         let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
-        assert!(is_transient_accept_error(&interrupted), "EINTR 应视为瞬时");
+        assert!(
+            is_transient_accept_error(&interrupted),
+            "EINTR should be transient"
+        );
 
         let aborted = std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
         assert!(
             is_transient_accept_error(&aborted),
-            "ECONNABORTED 应视为瞬时"
+            "ECONNABORTED should be transient"
         );
 
         let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
-        assert!(is_transient_accept_error(&emfile), "EMFILE 应视为瞬时");
+        assert!(
+            is_transient_accept_error(&emfile),
+            "EMFILE should be transient"
+        );
         let enfile = std::io::Error::from_raw_os_error(libc::ENFILE);
-        assert!(is_transient_accept_error(&enfile), "ENFILE 应视为瞬时");
+        assert!(
+            is_transient_accept_error(&enfile),
+            "ENFILE should be transient"
+        );
         let enobufs = std::io::Error::from_raw_os_error(libc::ENOBUFS);
-        assert!(is_transient_accept_error(&enobufs), "ENOBUFS 应视为瞬时");
+        assert!(
+            is_transient_accept_error(&enobufs),
+            "ENOBUFS should be transient"
+        );
 
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         assert!(
             !is_transient_accept_error(&refused),
-            "非瞬时错误应继续返回 Err 终止监听"
+            "non-transient errors should still return Err to terminate the listener"
         );
     }
 
-    // ── P0-4 §10 T2（S6 收口）：两跳真 socket 往返 ──
-    // 落本模块而非 udp_chain.rs：需直读面内部状态（flows/cache/metrics）。
+    // ── P0-4 §10 T2 (S6 closure): two-hop real socket roundtrip ──
+    // Lives in this module rather than udp_chain.rs: needs to read face internal state
+    // (flows/cache/metrics) directly.
 
-    /// §0.1-② 第二路径：exit 侧回收语义（§13-1 触发点② 下行 task recv Err 走
-    /// `forget_flow`、触发点③ FULL 重关联/孤儿清扫走 `retire_flow`）——两路均拆
-    /// flows+cache 两表并同步 gauge（ICMP 诱发的真 recv Err 依赖环境，单测钉住
-    /// 回收单点的表语义）。
+    /// §0.1-② second path: exit-side reclamation semantics (§13-1 trigger ② downlink task recv Err goes
+    /// through `forget_flow`; trigger ③ FULL re-association / orphan sweep goes through `retire_flow`) —
+    /// both paths tear down the flows+cache tables and sync the gauge (ICMP-induced real recv Err is
+    /// environment-dependent; the unit test pins the table semantics of the reclamation single point).
     #[tokio::test]
     async fn exit_flow_retire_and_forget_cleanup() {
         let face = UdpFace::with_limits(Duration::from_secs(60), 64);
@@ -4235,13 +4515,13 @@ mod tests {
         assert!(face.contains(&flow));
         assert_eq!(face.metrics.flows_active.load(Ordering::Relaxed), 1);
 
-        // 触发点②路径：task 自清理（不 abort 自己）
+        // trigger ② path: task self-cleanup (does not abort itself)
         face.forget_flow(&flow);
-        assert_eq!(face.flows.len(), 0, "forget_flow 拆 flows");
-        assert!(!face.contains(&flow), "forget_flow 拆 cache");
+        assert_eq!(face.flows.len(), 0, "forget_flow tears down flows");
+        assert!(!face.contains(&flow), "forget_flow tears down cache");
         assert_eq!(face.metrics.flows_active.load(Ordering::Relaxed), 0);
 
-        // 触发点③路径：外部回收（abort task → 两表 → gauge）
+        // trigger ③ path: external reclamation (abort task → both tables → gauge)
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let task = tokio::spawn(std::future::pending::<()>());
         face.flows.insert(
@@ -4255,37 +4535,39 @@ mod tests {
         );
         face.associate(flow, None, prev);
         face.retire_flow(&flow);
-        assert_eq!(face.flows.len(), 0, "retire_flow 拆 flows");
-        assert!(!face.contains(&flow), "retire_flow 拆 cache");
+        assert_eq!(face.flows.len(), 0, "retire_flow tears down flows");
+        assert!(!face.contains(&flow), "retire_flow tears down cache");
         assert_eq!(face.metrics.flows_active.load(Ordering::Relaxed), 0);
     }
 
-    /// 并发 forget_flow 拆除后本包被静默丢弃（P1 修复）：flow miss 时
-    /// `forwarded_up` 不得无条件 +1——转发成功计数只应计入真实转发的包。
+    /// A packet is silently dropped after a concurrent forget_flow teardown (P1 fix): on flow miss
+    /// `forwarded_up` must not be unconditionally +1 — the forwarded-success counter should only count
+    /// packets actually forwarded.
     #[tokio::test]
     async fn send_existing_flow_miss_does_not_count_forwarded_up() {
         let face = UdpFace::with_limits(Duration::from_secs(60), 64);
         let flow = [0x9au8; 16];
         let before = face.metrics.forwarded_up.load(Ordering::Relaxed);
         let sent = face.send_existing_flow(&flow, &[1, 2, 3]).await.unwrap();
-        assert!(!sent, "flow miss 应返回 false（静默丢弃）");
+        assert!(!sent, "flow miss should return false (silent drop)");
         assert_eq!(
             face.metrics.forwarded_up.load(Ordering::Relaxed),
             before,
-            "flow miss 不得计入 forwarded_up"
+            "flow miss must not count into forwarded_up"
         );
     }
 
-    /// T2：client `MeshUdpRelay` → relay plane → exit plane → 环回 echo。上行 FULL
-    /// 剥自身逐跳推进，exit 建 per-flow socket 发 echo；下行 dir=Down/CACHED 经
-    /// relay 面 prev 链路回送——客户端 recv_from 只认 dir=Down，收到回包即
-    /// "dir=down 全链路"成立。第 2 包走 CACHED 全链路并复用 exit 既有 flow socket。
+    /// T2: client `MeshUdpRelay` → relay plane → exit plane → loopback echo. Uplink FULL strips
+    /// itself per hop; exit creates a per-flow socket and sends the echo; downlink dir=Down/CACHED
+    /// returns via the relay face prev chain — client recv_from only accepts dir=Down, so receiving
+    /// the reply proves the "dir=down full chain" property. The 2nd packet goes CACHED end-to-end
+    /// and reuses exit's existing flow socket.
     #[tokio::test]
     async fn t2_two_hop_real_socket_roundtrip() {
         use crate::udp_chain::MeshUdpBridge;
         use rillane_core::{FlowContext, FlowId, FlowMetadata, FlowTarget, RouteHop, TargetProto};
 
-        // —— 环回 echo server ——
+        // —— loopback echo server ——
         let echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let echo_addr = echo.local_addr().unwrap();
         tokio::spawn(async move {
@@ -4297,7 +4579,7 @@ mod tests {
             }
         });
 
-        // 探空闲端口（spawn_udp 内部 bind；同机竞争窗口可忽略——S3 同法）
+        // probe free ports (spawn_udp binds internally; same-host race window negligible — same as S3)
         let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_udp_addr = probe.local_addr().unwrap();
         drop(probe);
@@ -4305,7 +4587,7 @@ mod tests {
         let exit_udp_addr = probe.local_addr().unwrap();
         drop(probe);
 
-        // —— exit plane（path 终点：exit 分支 + 下行 task）——
+        // —— exit plane (path endpoint: exit branch + downlink task) ——
         let exit_registry = Arc::new(MeshRegistry::new());
         exit_registry
             .register_node(NodeRecord::new(
@@ -4321,7 +4603,7 @@ mod tests {
         );
         let exit_serve = exit_plane.spawn_udp(exit_udp_addr);
 
-        // —— relay plane（FULL 剥自身 / CACHED 查缓存 / Down 回 prev）——
+        // —— relay plane (FULL strips self / CACHED consults cache / Down replies to prev) ——
         let relay_registry = Arc::new(MeshRegistry::new());
         relay_registry
             .register_node(NodeRecord::new(
@@ -4344,7 +4626,7 @@ mod tests {
         );
         let relay_serve = relay_plane.spawn_udp(relay_udp_addr);
 
-        // —— 客户端出站：MeshUdpBridge → MeshUdpRelay（hops = client1→relay1→exit1）——
+        // —— client egress: MeshUdpBridge → MeshUdpRelay (hops = client1→relay1→exit1) ——
         let client_registry = Arc::new(MeshRegistry::new());
         client_registry
             .register_node(NodeRecord::new(
@@ -4393,37 +4675,42 @@ mod tests {
         ];
         let relay = bridge.associate(ctx, &hops).await.unwrap();
 
-        // —— 第 1 包：FULL 全链路 + dir=Down 回包 ——
+        // —— 1st packet: FULL full chain + dir=Down reply ——
         relay.send_to(&target, b"t2-ping").await.unwrap();
         let mut buf = [0u8; 2048];
         let (rt, rn) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
             .await
-            .expect("T2：两跳往返回包超时（dir=Down 全链路）")
+            .expect("T2: two-hop roundtrip reply timed out (dir=Down full chain)")
             .unwrap();
-        assert_eq!(&buf[..rn], b"t2-ping", "echo 载荷原样回送");
+        assert_eq!(&buf[..rn], b"t2-ping", "echo payload returned as-is");
         assert_eq!(rt.host, "127.0.0.1");
         assert_eq!(rt.port, echo_addr.port());
         assert_eq!(rt.proto, TargetProto::Udp);
 
-        // —— 第 2 包：CACHED 全链路（exit 复用 per-flow socket）——
+        // —— 2nd packet: CACHED full chain (exit reuses the per-flow socket) ——
         relay.send_to(&target, b"t2-second").await.unwrap();
         let (rt2, rn2) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
             .await
-            .expect("T2：CACHED 第二包回包超时")
+            .expect("T2: CACHED second packet reply timed out")
             .unwrap();
         assert_eq!(&buf[..rn2], b"t2-second");
         assert_eq!(rt2.port, echo_addr.port());
 
-        // exit 单 flow 一把 per-flow socket（两包共用）；relay/exit 各一条跳缓存
+        // exit has exactly one per-flow socket for the single flow (both packets share it);
+        // relay/exit each keep one hop cache entry
         let exit_face = exit_plane.udp.as_ref().unwrap();
         assert_eq!(exit_face.flows.len(), 1);
-        assert_eq!(exit_face.cache.map.len(), 1, "exit 一条跳缓存");
+        assert_eq!(exit_face.cache.map.len(), 1, "exit has one hop cache entry");
         let relay_face = relay_plane.udp.as_ref().unwrap();
-        assert_eq!(relay_face.cache.map.len(), 1, "relay 一条跳缓存");
+        assert_eq!(
+            relay_face.cache.map.len(),
+            1,
+            "relay has one hop cache entry"
+        );
         assert_eq!(
             exit_face.metrics.forwarded_down.load(Ordering::Relaxed),
             2,
-            "exit 下行回封两包"
+            "exit downlink re-encoded both packets"
         );
         assert_eq!(exit_face.metrics.forwarded_up.load(Ordering::Relaxed), 2);
 
@@ -4431,17 +4718,19 @@ mod tests {
         exit_serve.abort();
     }
 
-    // ── P0-5 §10-S3 测试 1：面快照（UdpFaceSnapshot）经真 socket 往返驱动 ──
+    // ── P0-5 §10-S3 test 1: face snapshot (UdpFaceSnapshot) driven by real socket roundtrip ──
 
-    /// 两跳小流量后 relay/exit 两侧 `udp_snapshot()` 数值断言（forwarded 双向=2、
-    /// flows_active=1——跳缓存各一、unknown_flow/evicted/malformed 恒 0）；
-    /// 起始全零态同测钉住。拓扑与 T2 同构（echo + 双 plane + client 桥）。
+    /// After two-hop small traffic, relay/exit both have `udp_snapshot()` value assertions
+    /// (forwarded bidirectional=2, flows_active=1 — each side has one hop cache entry,
+    /// unknown_flow/evicted/malformed/replay_dropped always 0);
+    /// the all-zero start state is pinned in the same test. Topology is T2-isomorphic
+    /// (echo + dual plane + client bridge).
     #[tokio::test]
     async fn udp_face_snapshot_after_roundtrip() {
         use crate::udp_chain::MeshUdpBridge;
         use rillane_core::{FlowContext, FlowId, FlowMetadata, FlowTarget, RouteHop, TargetProto};
 
-        // —— 环回 echo server ——
+        // —— loopback echo server ——
         let echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let echo_addr = echo.local_addr().unwrap();
         tokio::spawn(async move {
@@ -4453,7 +4742,7 @@ mod tests {
             }
         });
 
-        // 探空闲端口（spawn_udp 内部 bind；T2 同法）
+        // probe free ports (spawn_udp binds internally; same as T2)
         let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_udp_addr = probe.local_addr().unwrap();
         drop(probe);
@@ -4461,7 +4750,7 @@ mod tests {
         let exit_udp_addr = probe.local_addr().unwrap();
         drop(probe);
 
-        // —— exit plane（path 终点：exit 分支 + 下行 task）——
+        // —— exit plane (path endpoint: exit branch + downlink task) ——
         let exit_registry = Arc::new(MeshRegistry::new());
         exit_registry
             .register_node(NodeRecord::new(
@@ -4477,7 +4766,7 @@ mod tests {
         );
         let exit_serve = exit_plane.spawn_udp(exit_udp_addr);
 
-        // —— relay plane（FULL 剥自身 / CACHED 查缓存 / Down 回 prev）——
+        // —— relay plane (FULL strips self / CACHED consults cache / Down replies to prev) ——
         let relay_registry = Arc::new(MeshRegistry::new());
         relay_registry
             .register_node(NodeRecord::new(
@@ -4500,11 +4789,12 @@ mod tests {
         );
         let relay_serve = relay_plane.spawn_udp(relay_udp_addr);
 
-        // 起始态：面快照全零（挂载即有、无流量恒零——验收 #2 恒渲染口径的数据侧对位）
+        // start state: face snapshot all zero (present once mounted, always zero without traffic —
+        // data-side counterpart of acceptance #2's always-rendered display)
         assert_eq!(relay_plane.udp_snapshot(), Some(UdpFaceSnapshot::default()));
         assert_eq!(exit_plane.udp_snapshot(), Some(UdpFaceSnapshot::default()));
 
-        // —— 客户端出站两跳往返（FULL + CACHED 各一包）——
+        // —— client egress two-hop roundtrip (one FULL + one CACHED packet) ——
         let client_registry = Arc::new(MeshRegistry::new());
         client_registry
             .register_node(NodeRecord::new(
@@ -4557,17 +4847,17 @@ mod tests {
         let mut buf = [0u8; 2048];
         let (_, rn) = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
             .await
-            .expect("S3：两跳往返回包超时")
+            .expect("S3: two-hop roundtrip reply timed out")
             .unwrap();
-        assert_eq!(&buf[..rn], b"s3-ping", "echo 载荷原样回送");
+        assert_eq!(&buf[..rn], b"s3-ping", "echo payload returned as-is");
         relay.send_to(&target, b"s3-second").await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(&mut buf))
             .await
-            .expect("S3：CACHED 第二包回包超时")
+            .expect("S3: CACHED second packet reply timed out")
             .unwrap();
 
-        // 两包后 relay/exit 对称：上行各转发 2、下行各回送 2、跳缓存各 1、
-        // unknown_flow/evicted/malformed/replay_dropped 恒 0
+        // after both packets relay/exit are symmetric: 2 forwarded up each, 2 sent down each,
+        // 1 hop cache entry each, unknown_flow/evicted/malformed/replay_dropped always 0
         let expect = UdpFaceSnapshot {
             forwarded_up: 2,
             forwarded_down: 2,
@@ -4577,43 +4867,54 @@ mod tests {
             unknown_flow: 0,
             evicted: 0,
         };
-        assert_eq!(relay_plane.udp_snapshot(), Some(expect), "relay 面快照");
-        assert_eq!(exit_plane.udp_snapshot(), Some(expect), "exit 面快照");
+        assert_eq!(
+            relay_plane.udp_snapshot(),
+            Some(expect),
+            "relay face snapshot"
+        );
+        assert_eq!(
+            exit_plane.udp_snapshot(),
+            Some(expect),
+            "exit face snapshot"
+        );
 
         relay_serve.abort();
         exit_serve.abort();
     }
 
-    // ── P2-7 M1 §4.2 集成：exit 面防重放端到端（真 socket 双 plane + echo）──
+    // ── P2-7 M1 §4.2 integration: exit face anti-replay end-to-end (real socket dual plane + echo) ──
 
-    /// 轮询等待异步平面计数到位（serve 任务内同步递增，注入后短窗内可见）。
+    /// Poll until the async plane counters land (incremented synchronously inside the serve task,
+    /// visible within a short window after injection).
     async fn wait_for(mut f: impl FnMut() -> bool, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !f() {
-            assert!(Instant::now() < deadline, "等待 {what} 超时");
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    /// 读下行回包（带 5s 超时——T2 同款窗；helper 规避「闭包返回借用入参的
-    /// future」生命期问题）
+    /// Read the downlink reply (5s timeout — same window as T2; the helper sidesteps the
+    /// "closure returning a future borrowing its arguments" lifetime issue).
     async fn recv_downlink(relay: &Arc<dyn UdpRelay>, rbuf: &mut [u8]) -> usize {
         let rt = tokio::time::timeout(Duration::from_secs(5), relay.recv_from(rbuf))
             .await
-            .expect("应收到下行回包")
+            .expect("should receive a downlink reply")
             .unwrap();
         rt.1
     }
 
-    /// §4.2 前两条：注入同 seq 重放帧 → exit 面 replay_dropped=1 且 echo 目标
-    /// 收不到重复载荷（echo 观测通道无第四段）；乱序帧（seq+1 先于 seq+0）
-    /// 两包都到、窗口就位（client 桥/relay 面计数不受牵连）。
+    /// §4.2 first two items: injecting a replayed frame with the same seq → exit face replay_dropped=1
+    /// and the echo target never receives the duplicate payload (no 4th segment on the echo observation
+    /// channel); out-of-order frames (seq+1 ahead of seq+0) both arrive, window in place (client
+    /// bridge/relay face counters unaffected).
     #[tokio::test]
     async fn udp_exit_plane_replay_drop_and_out_of_order() {
         use crate::udp_chain::MeshUdpBridge;
         use rillane_core::{FlowContext, FlowId, FlowMetadata, FlowTarget, RouteHop, TargetProto};
 
-        // —— echo server，载荷逐段送观测通道（「未收到重复」的可断言证据）——
+        // —— echo server, payloads pushed segment by segment to the observation channel (assertable
+        // evidence of "no duplicate received") ——
         let echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let echo_addr = echo.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
@@ -4627,7 +4928,7 @@ mod tests {
             }
         });
 
-        // 探空闲端口（spawn_udp 内部 bind；T2 同法）
+        // probe free ports (spawn_udp binds internally; same as T2)
         let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_udp_addr = probe.local_addr().unwrap();
         drop(probe);
@@ -4635,7 +4936,7 @@ mod tests {
         let exit_udp_addr = probe.local_addr().unwrap();
         drop(probe);
 
-        // —— exit plane + relay plane（拓扑同 T2/S3）——
+        // —— exit plane + relay plane (topology same as T2/S3) ——
         let exit_registry = Arc::new(MeshRegistry::new());
         exit_registry
             .register_node(NodeRecord::new(
@@ -4673,7 +4974,7 @@ mod tests {
         );
         let relay_serve = relay_plane.spawn_udp(relay_udp_addr);
 
-        // —— client 桥（flow_id 持有，注入帧复用同 id）——
+        // —— client bridge (holds flow_id; injected frames reuse the same id) ——
         let client_registry = Arc::new(MeshRegistry::new());
         client_registry
             .register_node(NodeRecord::new(
@@ -4724,24 +5025,24 @@ mod tests {
         let relay = bridge.associate(ctx, &hops).await.unwrap();
         let mut rbuf = [0u8; 2048];
 
-        // echo 观测通道逐段断言（「未收到重复」的顺序一致性证据）
+        // echo observation channel segment-by-segment assertions (order-consistent evidence of "no duplicate")
         let expect_echo_payloads = |got: Vec<u8>, w: &'static [u8]| {
-            assert_eq!(got, w, "echo 收到的载荷应逐段匹配");
+            assert_eq!(got, w, "echo payloads should match segment by segment");
         };
 
-        // —— 1) 首包上行（FULL seq=0）→ echo 收 1 段、下行回包 ——
+        // —— 1) first uplink packet (FULL seq=0) → echo receives 1 segment, downlink reply ——
         relay.send_to(&target, b"ping").await.unwrap();
         let n = recv_downlink(&relay, &mut rbuf).await;
         assert_eq!(&rbuf[..n], b"ping");
         expect_echo_payloads(
             tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
-                .expect("echo 观测通道应收到 ping")
+                .expect("echo observation channel should receive ping")
                 .unwrap(),
             b"ping",
         );
 
-        // —— 2) 注入 FULL 帧直达 exit（绕过 relay——exit 面窗口独立）——
+        // —— 2) inject FULL frames straight to exit (bypassing relay — exit face window is independent) ——
         let inject = |seq: u32, payload: &[u8]| {
             let env = UdpEnvelope {
                 version: UDP_ENVELOPE_VERSION_V2,
@@ -4760,10 +5061,11 @@ mod tests {
         };
         let injector = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-        // 乱序帧：seq=2（later）先于 seq=1（middle）→ 两包都到。
-        // 注：注入的 FULL 使 exit 侧 prev 更新为 injector（§3 上行来源即下行
-        // 回包目标）——later/middle 的回包直回 injector，不经 relay/client；
-        // 这也正是「每接收跳独立窗口」的旁证：注入帧直入 exit 面窗口校验。
+        // out-of-order frames: seq=2 (later) arrives before seq=1 (middle) → both arrive.
+        // Note: the injected FULL updates exit-side prev to the injector (§3 uplink source = downlink
+        // reply target) — later/middle replies go straight to the injector, bypassing relay/client;
+        // this is the proof that "each receive hop has an independent window": injected frames go
+        // directly into the exit face window check.
         injector
             .send_to(&inject(2, b"later"), exit_udp_addr)
             .await
@@ -4772,10 +5074,13 @@ mod tests {
         let (n, _peer) =
             tokio::time::timeout(Duration::from_secs(5), injector.recv_from(&mut ibuf))
                 .await
-                .expect("应收到 later 回包")
+                .expect("should receive later reply")
                 .unwrap();
-        let env = decode_udp_envelope(&ibuf[..n]).expect("回包应为合法 envelope");
-        assert_eq!(env.payload, b"later", "跳跃前进 seq=2 应接受");
+        let env = decode_udp_envelope(&ibuf[..n]).expect("reply should be a valid envelope");
+        assert_eq!(
+            env.payload, b"later",
+            "jump-forward seq=2 should be accepted"
+        );
         injector
             .send_to(&inject(1, b"middle"), exit_udp_addr)
             .await
@@ -4783,27 +5088,30 @@ mod tests {
         let (n, _peer) =
             tokio::time::timeout(Duration::from_secs(5), injector.recv_from(&mut ibuf))
                 .await
-                .expect("应收到 middle 回包")
+                .expect("should receive middle reply")
                 .unwrap();
-        let env = decode_udp_envelope(&ibuf[..n]).expect("回包应为合法 envelope");
-        assert_eq!(env.payload, b"middle", "窗口内回退 seq=1（未收位）应接受");
+        let env = decode_udp_envelope(&ibuf[..n]).expect("reply should be a valid envelope");
+        assert_eq!(
+            env.payload, b"middle",
+            "rewind seq=1 within window (unreceived position) should be accepted"
+        );
         expect_echo_payloads(
             tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
-                .expect("echo 观测通道应收到 later")
+                .expect("echo observation channel should receive later")
                 .unwrap(),
             b"later",
         );
         expect_echo_payloads(
             tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
-                .expect("echo 观测通道应收到 middle")
+                .expect("echo observation channel should receive middle")
                 .unwrap(),
             b"middle",
         );
 
-        // —— 3) 重放注入：同 seq=2（last 恒拒）→ injector 无回包、echo 无
-        //    第四段、exit 计数 1 ——
+        // —— 3) replay injection: same seq=2 (last always rejected) → injector gets no reply, echo has
+        //    no 4th segment, exit counter=1 ——
         injector
             .send_to(&inject(2, b"later"), exit_udp_addr)
             .await
@@ -4812,13 +5120,13 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(400), injector.recv_from(&mut ibuf))
                 .await
                 .is_err(),
-            "重放帧到达 exit 被拒——下行不应再有任何回包"
+            "replay frame rejected at exit — no downlink reply should follow"
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(400), rx.recv())
                 .await
                 .is_err(),
-            "echo 观测通道不应收到重放副本"
+            "echo observation channel should not receive a replay duplicate"
         );
         wait_for(
             || exit_plane.udp_snapshot().unwrap().replay_dropped == 1,
@@ -4826,7 +5134,7 @@ mod tests {
         )
         .await;
 
-        // —— 4) 窗口内重放：同 seq=1（历史位已置）→ 计数 2 ——
+        // —— 4) replay within window: same seq=1 (history bit already set) → counter 2 ——
         injector
             .send_to(&inject(1, b"middle"), exit_udp_addr)
             .await
@@ -4835,7 +5143,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(400), injector.recv_from(&mut ibuf))
                 .await
                 .is_err(),
-            "窗口内重放同样被拒"
+            "replay within window is likewise rejected"
         );
         wait_for(
             || exit_plane.udp_snapshot().unwrap().replay_dropped == 2,
@@ -4843,37 +5151,53 @@ mod tests {
         )
         .await;
 
-        // —— 5) 终态快照：exit 收 3 段（ping/later/middle）、重放计 2 且不
-        //    混入 malformed/unknown；relay 面与 client 桥计数不受牵连 ——
+        // —— 5) final snapshot: exit received 3 segments (ping/later/middle), replay count 2 with no
+        //    malformed/unknown mixed in; relay face and client bridge counters unaffected ——
         let exit_snap = exit_plane.udp_snapshot().unwrap();
-        assert_eq!(exit_snap.forwarded_up, 3, "exit 上行三包");
-        assert_eq!(exit_snap.forwarded_down, 3, "exit 下行三包");
+        assert_eq!(
+            exit_snap.forwarded_up, 3,
+            "exit forwarded three uplink packets"
+        );
+        assert_eq!(
+            exit_snap.forwarded_down, 3,
+            "exit sent three downlink packets"
+        );
         assert_eq!(exit_snap.replay_dropped, 2);
-        assert_eq!(exit_snap.malformed, 0, "重放不混 malformed（E4 静默语义）");
+        assert_eq!(
+            exit_snap.malformed, 0,
+            "replays must not be counted as malformed (E4 silent semantics)"
+        );
         assert_eq!(exit_snap.unknown_flow, 0);
         let relay_snap = relay_plane.udp_snapshot().unwrap();
         assert_eq!(
             relay_snap.forwarded_up, 1,
-            "relay 仅转发 ping（注入直达 exit）"
+            "relay forwarded only ping (injections went straight to exit)"
         );
         assert_eq!(
             relay_snap.forwarded_down, 1,
-            "relay 仅下行转发 ping（later/middle 回包直回 injector，prev 已更新）"
+            "relay sent downlink only for ping (later/middle replies went straight to injector, prev updated)"
         );
-        assert_eq!(relay_snap.replay_dropped, 0, "relay 面窗口未见重放");
+        assert_eq!(
+            relay_snap.replay_dropped, 0,
+            "relay face window saw no replay"
+        );
         assert_eq!(relay_snap.malformed, 0);
         let client = bridge.client_metrics();
-        assert_eq!(client.replay_dropped(), 0, "client 桥下行无重放");
+        assert_eq!(
+            client.replay_dropped(),
+            0,
+            "client bridge saw no downlink replay"
+        );
         assert_eq!(client.dropped(), 0);
-        // echo 观测通道已整体消费（ping/later/middle 三段），无第四段残留
-        assert!(rx.try_recv().is_err(), "echo 通道应已耗尽");
+        // echo observation channel fully consumed (ping/later/middle, 3 segments), no 4th segment left
+        assert!(rx.try_recv().is_err(), "echo channel should be drained");
 
         relay_serve.abort();
         exit_serve.abort();
     }
 
-    /// P3-5 R2：write_frame 短写推进钉死——mock 每次最多写 `cap` 字节，
-    /// 断言 vectored 循环推进至收齐完整 `[len][payload]`。
+    /// P3-5 R2: write_frame short-write progress pinned — the mock writes at most `cap` bytes per call;
+    /// asserts the vectored loop advances until the full `[len][payload]` is collected.
     struct ShortWriter {
         cap: usize,
         written: Vec<u8>,
@@ -4937,20 +5261,23 @@ mod tests {
         let mut expect = (payload.len() as u32).to_be_bytes().to_vec();
         expect.extend_from_slice(&payload);
 
-        // cap=3：len 4B 需两次 + payload 多次——短写推进全路径
+        // cap=3: the 4-byte len needs two writes + several for payload — short-write progress across the full path
         let mut w = ShortWriter::new(3);
         write_frame(&mut w, &payload).await.unwrap();
         assert_eq!(w.written, expect);
 
-        // cap=1：最碎短写
+        // cap=1: the most fragmented short writes
         let mut w = ShortWriter::new(1);
         write_frame(&mut w, &payload).await.unwrap();
         assert_eq!(w.written, expect);
 
-        // cap 充足：单次调用写齐（TcpStream 形态，无多余 syscall）
+        // ample cap: everything written in a single call (TcpStream shape, no extra syscalls)
         let mut w = ShortWriter::new(usize::MAX);
         write_frame(&mut w, &payload).await.unwrap();
         assert_eq!(w.written, expect);
-        assert_eq!(w.calls, 1, "vectored 充足容量应一轮写齐");
+        assert_eq!(
+            w.calls, 1,
+            "ample vectored capacity should write everything in one round"
+        );
     }
 }

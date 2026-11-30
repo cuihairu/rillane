@@ -377,7 +377,10 @@ fn udp_mesh_and_capability_negotiation_refuse_incomplete_security() {
         .ensure_usable(None)
         .expect_err("未配置加密且未显式允许明文须拒绝");
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("明文"), "拒绝原因点名明文: {rendered}");
+    assert!(
+        rendered.contains("plaintext"),
+        "拒绝原因点名明文: {rendered}"
+    );
 
     // TLS 齐备：同一门放行（安全承载在场）
     let tls = MeshTlsConfig {

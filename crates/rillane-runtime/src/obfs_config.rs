@@ -1,9 +1,10 @@
-//! obfuscation 配置区块 → 混淆策略转换（obfuscation-middleware.md §3.2）
+//! obfuscation config block → obfuscation policy conversion (obfuscation-middleware.md §3.2)
 //!
-//! 裁决同 `network_config`：rillane-config 镜像 serde 类型，转换落本 crate
-//! （`UdpConfig`/`NetworkBlockConfig` 先例）。M0 交付策略解析（profile 选择 +
-//! spec 映射）；M1 本文件补链构造（`PaddingMiddleware` 消费 `PaddingPolicy`，
-//! 选择器闭包固化，§8 分步）。
+//! Same decision as `network_config`: rillane-config mirrors serde types, and the
+//! conversion lands in this crate (`UdpConfig`/`NetworkBlockConfig` precedents).
+//! M0 delivered policy parsing (profile selection + spec mapping); M1 added chain
+//! construction in this file (`PaddingMiddleware` consumes `PaddingPolicy`, with
+//! the selector closure captured, §8 steps).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,9 +26,10 @@ use rillane_protocols::middleware::{
     TimingMiddleware, TimingSelector, ANN_OBFS_PADDING,
 };
 
-/// 解析后的 padding 策略（选择器 + spec）：M1 构建 middleware 链、M2
-/// `PaddingMiddleware` 的构造输入。选择器按 §1.4 注解值匹配（`rillane.route.kind`
-/// = "chain"/"single"，`rillane.route.egress` = 最终节点名，M1 注入）。
+/// Parsed padding policy (selector + spec): construction input for the M1
+/// middleware chain and M2 `PaddingMiddleware`. The selector matches on §1.4
+/// annotation values (`rillane.route.kind` = "chain"/"single",
+/// `rillane.route.egress` = final node name, injected in M1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaddingPolicy {
     pub apply_to: ApplyTo,
@@ -35,8 +37,8 @@ pub struct PaddingPolicy {
 }
 
 impl PaddingPolicy {
-    /// 选择器匹配（§3.2 表行 2 的判定核心，注解值的字符串形）：
-    /// `kind` = `rillane.route.kind`，`egress` = `rillane.route.egress`（None = 未注入）。
+    /// Selector match (core of §3.2 table row 2, string form of annotation values):
+    /// `kind` = `rillane.route.kind`, `egress` = `rillane.route.egress` (None = not injected).
     pub fn matches(&self, kind: &str, egress: Option<&str>) -> bool {
         match &self.apply_to {
             ApplyTo::Chain => kind == "chain",
@@ -47,13 +49,15 @@ impl PaddingPolicy {
     }
 }
 
-/// `ObfuscationConfig` → `PaddingPolicy`（§3.2 转换映射表）。
+/// `ObfuscationConfig` → `PaddingPolicy` (§3.2 conversion mapping table).
 ///
-/// - `enabled=false` → `Ok(None)`：构建期零 middleware 零注解（§2.5 零开销旁路）；
-/// - E5：`apply_to = egress:<name>` 且 name 不在 `known_egress` → warning +
-///   降级不生效 → `Ok(None)`（不 Err：egress 名可来自订阅热更新，构建期未必齐备）；
-/// - spec 映射：mode 字符串 → `PaddingMode`，字段按模式拷贝、非本模式字段
-///   保持缺省（0/空，策略引擎按 mode 取用）。
+/// - `enabled=false` → `Ok(None)`: zero middleware and zero annotations at build time
+///   (§2.5 zero-overhead bypass);
+/// - E5: `apply_to = egress:<name>` and the name is not in `known_egress` → warning +
+///   degraded to ineffective → `Ok(None)` (not Err: an egress name may come from a
+///   subscription hot-update and may not be complete at build time);
+/// - spec mapping: mode string → `PaddingMode`, fields copied per mode, fields not
+///   for this mode left at default (0/empty, the policy engine consumes by mode).
 pub fn to_padding_policy(
     cfg: &ObfuscationConfig,
     known_egress: &[&str],
@@ -66,7 +70,7 @@ pub fn to_padding_policy(
             warn!(
                 target: "rillane::obfs",
                 egress = %name,
-                "obfuscation.apply_to 指向不存在的 egress，降级为不生效（E5：egress 名可来自订阅热更新）"
+                "obfuscation.apply_to points to a nonexistent egress; degrading to ineffective (E5: egress names may come from subscription hot-updates)"
             );
             return Ok(None);
         }
@@ -78,14 +82,17 @@ pub fn to_padding_policy(
             .and_then(|profile| profile.padding.as_ref())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "obfuscation.default_padding 指向未定义或无 padding 的 profile：{name:?}（E3/E1）"
+                    "obfuscation.default_padding references an undefined or padding-less profile: {name:?} (E3/E1)"
                 )
             })?,
         (None, Some(inline)) => inline,
-        // validate（§3.3-2）已拦互斥/皆缺；此处防御未过 validate 的直调
-        (Some(_), Some(_)) => anyhow::bail!("default_padding 与内联 padding 互斥（§3.3-2）"),
-        // P2-4 调整：enabled 时 padding 维可缺（由 timing/shaping 维承载策略）——
-        // 「 enabled 且三维皆缺」由 config validate E1 兜底；本函数维间语义对称（None = 未启用本维）
+        // validate (§3.3-2) already rejects mutual exclusion / both missing; direct calls
+        // that skipped validate are defended here.
+        (Some(_), Some(_)) => anyhow::bail!("default_padding and inline padding are mutually exclusive (§3.3-2)"),
+        // P2-4 adjustment: when enabled, the padding dimension may be absent (policy can
+        // be carried by timing/shaping) — "enabled with all three dimensions absent" is
+        // caught by config validate E1; this function treats dimensions symmetrically
+        // (None = this dimension is not enabled).
         (None, None) => return Ok(None),
     };
     let spec = padding_block_to_spec(block)?;
@@ -95,15 +102,18 @@ pub fn to_padding_policy(
     }))
 }
 
-/// `PaddingBlockConfig` → `PaddingSpec`（§3.2 表末行）：mode 字符串 → 枚举，
-/// 非法 mode 带原值 Err（E2；validate 未前置时的直调防御）。
+/// `PaddingBlockConfig` → `PaddingSpec` (last row of §3.2 table): mode string →
+/// enum; an invalid mode returns Err with the original value (E2; direct-call
+/// defense when validate did not run).
 fn padding_block_to_spec(block: &PaddingBlockConfig) -> Result<PaddingSpec> {
     let mode = match block.mode.as_str() {
         "fixed" => PaddingMode::Fixed,
         "bucket" => PaddingMode::Bucket,
         "range" => PaddingMode::Range,
         other => {
-            anyhow::bail!("obfuscation.padding.mode 非法：{other:?}（E2，须为 fixed|bucket|range）")
+            anyhow::bail!(
+                "obfuscation.padding.mode is invalid: {other:?} (E2, must be fixed|bucket|range)"
+            )
         }
     };
     Ok(PaddingSpec {
@@ -116,8 +126,8 @@ fn padding_block_to_spec(block: &PaddingBlockConfig) -> Result<PaddingSpec> {
     })
 }
 
-/// P2-4 §3：解析后的 timing 策略（选择器 + spec），与 `PaddingPolicy`
-/// 对称。§7 选择器匹配同语义。
+/// P2-4 §3: parsed timing policy (selector + spec), symmetric with `PaddingPolicy`.
+/// Selector matching follows the same semantics as §7.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimingPolicy {
     pub apply_to: ApplyTo,
@@ -135,7 +145,7 @@ impl TimingPolicy {
     }
 }
 
-/// P2-4 §3：解析后的 shaping 策略，与 `PaddingPolicy` 对称。
+/// P2-4 §3: parsed shaping policy, symmetric with `PaddingPolicy`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapingPolicy {
     pub apply_to: ApplyTo,
@@ -153,10 +163,11 @@ impl ShapingPolicy {
     }
 }
 
-/// `ObfuscationConfig` → `TimingPolicy`（P2-4 §3 对称 to_padding_policy）：
-/// 语义同——enabled 总开关短路、E5 降级、default_timing 与内联互斥（防御）、
-/// profile 内嵌解析；至少一维策略是调用侧 validate 的责任，本函数两块皆 None
-/// 时 → Ok(None)（timing 维未启用即不生 middleware）。
+/// `ObfuscationConfig` → `TimingPolicy` (P2-4 §3, symmetric with to_padding_policy):
+/// same semantics — enabled master switch short-circuits, E5 degradation,
+/// default_timing vs inline mutual exclusion (defensive), profile-embedded parsing.
+/// Ensuring at least one policy dimension is the caller's validate responsibility;
+/// when both blocks are None this returns Ok(None) (timing not enabled → no middleware).
 pub fn to_timing_policy(
     cfg: &ObfuscationConfig,
     known_egress: &[&str],
@@ -169,7 +180,7 @@ pub fn to_timing_policy(
             warn!(
                 target: "rillane::obfs",
                 egress = %name,
-                "obfuscation.apply_to 指向不存在的 egress，降级为不生效（E5）"
+                "obfuscation.apply_to points to a nonexistent egress; degrading to ineffective (E5)"
             );
             return Ok(None);
         }
@@ -181,11 +192,11 @@ pub fn to_timing_policy(
             .and_then(|profile| profile.timing.as_ref())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "obfuscation.default_timing 指向未定义或无 timing 的 profile：{name:?}（E3/E1）"
+                    "obfuscation.default_timing references an undefined or timing-less profile: {name:?} (E3/E1)"
                 )
             })?,
         (None, Some(inline)) => inline,
-        (Some(_), Some(_)) => anyhow::bail!("default_timing 与内联 timing 互斥（§3.3-2 同语义）"),
+        (Some(_), Some(_)) => anyhow::bail!("default_timing and inline timing are mutually exclusive (same semantics as §3.3-2)"),
         (None, None) => return Ok(None),
     };
     let spec = timing_block_to_spec(block)?;
@@ -195,7 +206,7 @@ pub fn to_timing_policy(
     }))
 }
 
-/// `ObfuscationConfig` → `ShapingPolicy`（P2-4 §3 对称 to_padding_policy）。
+/// `ObfuscationConfig` → `ShapingPolicy` (P2-4 §3, symmetric with to_padding_policy).
 pub fn to_shaping_policy(
     cfg: &ObfuscationConfig,
     known_egress: &[&str],
@@ -208,7 +219,7 @@ pub fn to_shaping_policy(
             warn!(
                 target: "rillane::obfs",
                 egress = %name,
-                "obfuscation.apply_to 指向不存在的 egress，降级为不生效（E5）"
+                "obfuscation.apply_to points to a nonexistent egress; degrading to ineffective (E5)"
             );
             return Ok(None);
         }
@@ -220,12 +231,12 @@ pub fn to_shaping_policy(
             .and_then(|profile| profile.shaping.as_ref())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "obfuscation.default_shaping 指向未定义或无 shaping 的 profile：{name:?}（E3/E1）"
+                    "obfuscation.default_shaping references an undefined or shaping-less profile: {name:?} (E3/E1)"
                 )
             })?,
         (None, Some(inline)) => inline,
         (Some(_), Some(_)) => {
-            anyhow::bail!("default_shaping 与内联 shaping 互斥（§3.3-2 同语义）")
+            anyhow::bail!("default_shaping and inline shaping are mutually exclusive (same semantics as §3.3-2)")
         }
         (None, None) => return Ok(None),
     };
@@ -236,14 +247,17 @@ pub fn to_shaping_policy(
     }))
 }
 
-/// `TimingBlockConfig` → `TimingSpec`：mode 字符串 → 枚举，非法 mode
-/// 带原值 Err（E2；validate 未前置时的直调防御）。
+/// `TimingBlockConfig` → `TimingSpec`: mode string → enum; an invalid mode
+/// returns Err with the original value (E2; direct-call defense when validate
+/// did not run).
 fn timing_block_to_spec(block: &TimingBlockConfig) -> Result<TimingSpec> {
     let mode = match block.mode.as_str() {
         "fixed" => TimingMode::Fixed,
         "uniform" => TimingMode::Uniform,
         other => {
-            anyhow::bail!("obfuscation.timing.mode 非法：{other:?}（E2，须为 fixed|uniform）")
+            anyhow::bail!(
+                "obfuscation.timing.mode is invalid: {other:?} (E2, must be fixed|uniform)"
+            )
         }
     };
     Ok(TimingSpec {
@@ -255,12 +269,12 @@ fn timing_block_to_spec(block: &TimingBlockConfig) -> Result<TimingSpec> {
     })
 }
 
-/// `ShapingBlockConfig` → `ShapingSpec`：同上。
+/// `ShapingBlockConfig` → `ShapingSpec`: same as above.
 fn shaping_block_to_spec(block: &ShapingBlockConfig) -> Result<ShapingSpec> {
     let mode = match block.mode.as_str() {
         "interval" => ShapingMode::Interval,
         other => {
-            anyhow::bail!("obfuscation.shaping.mode 非法：{other:?}（E2，须为 interval）")
+            anyhow::bail!("obfuscation.shaping.mode is invalid: {other:?} (E2, must be interval)")
         }
     };
     Ok(ShapingSpec {
@@ -271,9 +285,10 @@ fn shaping_block_to_spec(block: &ShapingBlockConfig) -> Result<ShapingSpec> {
     })
 }
 
-/// P1-4 §4.2/E9：从 `rillane.obfs.padding` 注解提取 spec——注解缺失或非法
-/// JSON 一律 `None`（不填充：伪装是增益，不得破坏转发）。帧执行侧
-/// （`forward_chain` → `dial_and_tunnel`）的消费入口。
+/// P1-4 §4.2/E9: extract spec from the `rillane.obfs.padding` annotation — a
+/// missing or invalid JSON annotation always yields `None` (no padding: obfuscation
+/// is a gain and must not break forwarding). Consumption entry point on the frame
+/// execution side (`forward_chain` → `dial_and_tunnel`).
 pub fn padding_spec_from_annotations(
     annotations: &BTreeMap<String, String>,
 ) -> Option<PaddingSpec> {
@@ -282,16 +297,20 @@ pub fn padding_spec_from_annotations(
         .and_then(|json| serde_json::from_str(json).ok())
 }
 
-/// `ObfuscationConfig` → `MiddlewareChain`（§3.2 表行 1：MVP 至多一个
-/// `PaddingMiddleware` + 调试显式挂的 `LatencyProbe`；§1.5 声明序即执行序）。
+/// `ObfuscationConfig` → `MiddlewareChain` (§3.2 table row 1: MVP mounts at most
+/// one `PaddingMiddleware` plus an explicitly mounted debug `LatencyProbe`;
+/// §1.5 declaration order is execution order).
 ///
-/// - 块缺席 / `enabled=false` → 空链（§2.5：build 期不构造任何 middleware，
-///   `latency_probe` 亦不挂——关闭语义覆盖整块，E11）；
-/// - `padding` → `to_padding_policy` 解析策略 + 选择器闭包固化（闭包捕获
-///   `PaddingPolicy` 委托 `matches`，§3.2 表行 2；E5 降级 None 时不挂）；
-/// - `latency_probe` → 显式挂载（§4.1：1ms sleep 为占位语义，默认不挂，
-///   仅配置声明时用于验证管线连通与调试）；
-/// - 未知名字 → Err（validate §3.3-5 已拦，此处直调防御）。
+/// - block absent / `enabled=false` → empty chain (§2.5: no middleware constructed
+///   at build time, `latency_probe` not mounted either — the off semantics override
+///   the whole block, E11);
+/// - `padding` → `to_padding_policy` parses the policy and the selector closure is
+///   captured (the closure holds `PaddingPolicy` and delegates to `matches`, §3.2
+///   table row 2; not mounted when E5 degrades to None);
+/// - `latency_probe` → explicitly mounted (§4.1: the 1ms sleep is placeholder
+///   semantics, not mounted by default, only when declared in config to verify
+///   pipeline connectivity and for debugging);
+/// - unknown name → Err (validate §3.3-5 already rejects it; direct-call defense here).
 pub fn build_middleware_chain(
     cfg: Option<&ObfuscationConfig>,
     known_egress: &[&str],
@@ -306,8 +325,9 @@ pub fn build_middleware_chain(
     }
 }
 
-/// 内置混淆链装配（两 feature 态共用）：padding/latency_probe/timing/shaping
-/// 按声明序（§3.3-5）；未知名字 → Err（validate §3.3-5 已拦，此处直调防御）。
+/// Built-in obfuscation chain assembly (shared by both feature states):
+/// padding/latency_probe/timing/shaping in declaration order (§3.3-5); an unknown
+/// name → Err (validate §3.3-5 already rejects it; direct-call defense here).
 fn builtin_middlewares(
     cfg: &ObfuscationConfig,
     known_egress: &[&str],
@@ -344,16 +364,17 @@ fn builtin_middlewares(
                 }
             }
             other => anyhow::bail!(
-                "obfuscation.middleware 含未知名字 {other:?}（须为 padding|latency_probe|timing|shaping，§3.3-5）"
+                "obfuscation.middleware contains an unknown name {other:?} (must be padding|latency_probe|timing|shaping, §3.3-5)"
             ),
         }
     }
     Ok(mws)
 }
 
-/// small/mobile 档装配（RIL-040：依赖图无 wasmtime/JIT）：仅内置链；
-/// `obfuscation.plugins` 声明点名硬错误（稳定码 `config.combo.unsupported`）
-/// ——不是隐藏配置入口，是配置校验期拒绝。
+/// small/mobile tier assembly (RIL-040: dependency graph has no wasmtime/JIT):
+/// built-in chain only; a declared `obfuscation.plugins` is a named hard error
+/// (stable code `config.combo.unsupported`) — not a hidden config entry, but a
+/// rejection at config validation time.
 #[cfg(not(feature = "plugins"))]
 pub fn build_middleware_chain_small(
     cfg: Option<&ObfuscationConfig>,
@@ -367,8 +388,8 @@ pub fn build_middleware_chain_small(
     }
     if !cfg.plugins.is_empty() {
         anyhow::bail!(
-            "{CODE_UNSUPPORTED_COMBINATION}: obfuscation.plugins 需要 wasmtime/JIT（WASM 插件），\
-             small/mobile 构建不支持；请改用 full 构建或移除 plugins 声明"
+            "{CODE_UNSUPPORTED_COMBINATION}: obfuscation.plugins requires wasmtime/JIT (WASM plugins),\
+             unsupported in small/mobile builds; use a full build or remove the plugins declaration"
         );
     }
     Ok(MiddlewareChain::new(builtin_middlewares(
@@ -377,8 +398,9 @@ pub fn build_middleware_chain_small(
     )?))
 }
 
-/// 装配并同时旁路插件具体类型句柄（观测轮：控制面 /plugins/stats 取数——
-/// 与链内同一实例，不二次 JIT；无 obfs/未启用 → (空链, 空表)）。
+/// Assemble while also bypassing concrete plugin-type handles (observation round:
+/// control plane /plugins/stats data source — same instances as in the chain, no
+/// second JIT; no obfs / not enabled → (empty chain, empty table)).
 #[cfg(feature = "plugins")]
 pub fn build_middleware_chain_with_plugins(
     cfg: Option<&ObfuscationConfig>,
@@ -394,8 +416,10 @@ pub fn build_middleware_chain_with_plugins(
         return Ok((MiddlewareChain::default(), Vec::new()));
     }
     let mut mws = builtin_middlewares(cfg, known_egress)?;
-    // P3-2（plugin-loader.md §2.1/§2.3）：插件在内置链之后按声明序追加——
-    // 链序 = 内置声明序 + plugins 声明序；JIT 编译在此同步发生（装配期，不占运行期）
+    // P3-2 (plugin-loader.md §2.1/§2.3): plugins are appended after the built-in chain
+    // in declaration order — chain order = builtin declaration order + plugins
+    // declaration order; JIT compilation happens synchronously here (assembly time,
+    // not run time).
     let mut plugins: Vec<Arc<rillane_plugins::WasmPluginMiddleware>> = Vec::new();
     for plugin in &cfg.plugins {
         let opts = rillane_plugins::PluginLoadOptions {
@@ -449,12 +473,13 @@ mod tests {
         }
     }
 
-    /// P2-4 §7-2：to_timing_policy 矩阵——enabled 短路零触 / profile 引用解析 /
-    /// 内联生效 + spec JSON 往返（注解形契约）/ E5 降级 None / 直调防御面
-    /// （互斥 / E3 / E2 带原值）。
+    /// P2-4 §7-2: to_timing_policy matrix — enabled short-circuit untouched / profile
+    /// reference resolution / inline effective + spec JSON round-trip (annotation-form
+    /// contract) / E5 degradation to None / direct-call defense surface
+    /// (mutual exclusion / E3 / E2 with original value).
     #[test]
     fn to_timing_policy_matrix() {
-        // 短路：disabled 时即便非法块也不触碰转换
+        // short-circuit: while disabled, even an invalid block is untouched by conversion
         let mut cfg = profile_cfg();
         cfg.enabled = false;
         cfg.timing = Some(TimingBlockConfig {
@@ -463,12 +488,12 @@ mod tests {
         });
         assert_eq!(to_timing_policy(&cfg, &[]).unwrap(), None);
 
-        // None 维：未配 timing 即 Ok(None)（timing 维未启用）
+        // None dimension: no timing configured → Ok(None) (timing dimension not enabled)
         cfg.enabled = true;
         cfg.timing = None;
         assert_eq!(to_timing_policy(&cfg, &[]).unwrap(), None);
 
-        // profile 引用解析
+        // profile reference resolution
         let mut with_profile = profile_cfg();
         with_profile.default_timing = Some("game".to_string());
         with_profile.profiles.get_mut("game").unwrap().timing = Some(TimingBlockConfig {
@@ -480,12 +505,12 @@ mod tests {
         });
         let policy = to_timing_policy(&with_profile, &[])
             .unwrap()
-            .expect("profile timing 应解析");
+            .expect("profile timing should parse");
         assert_eq!(policy.spec.mode, TimingMode::Uniform);
         assert_eq!(policy.spec.min_ms, 5);
         assert_eq!(policy.spec.max_delay_ms, 50);
 
-        // 内联生效 + JSON 往返
+        // inline effective + JSON round-trip
         let mut inline = profile_cfg();
         inline.timing = Some(TimingBlockConfig {
             mode: "fixed".to_string(),
@@ -495,14 +520,14 @@ mod tests {
         });
         let policy = to_timing_policy(&inline, &[])
             .unwrap()
-            .expect("内联 timing 应生效");
+            .expect("inline timing should take effect");
         assert_eq!(policy.spec.mode, TimingMode::Fixed);
         assert_eq!(policy.spec.fixed_ms, 12);
         let json = serde_json::to_string(&policy.spec).unwrap();
         let back: TimingSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(back, policy.spec);
 
-        // E5 降级：apply_to=egress:ghost 且未知 egress
+        // E5 degradation: apply_to=egress:ghost with an unknown egress
         let mut ghost = profile_cfg();
         ghost.apply_to = ApplyTo::Egress("ghost".to_string());
         ghost.timing = Some(TimingBlockConfig::default());
@@ -517,14 +542,14 @@ mod tests {
         });
         assert!(to_timing_policy(&hit, &["hk-1"]).unwrap().is_some());
 
-        // 直调防御面：互斥 / E3 / E2 带原值
+        // direct-call defense surface: mutual exclusion / E3 / E2 with original value
         let mut both = profile_cfg();
         both.default_timing = Some("game".to_string());
         both.timing = Some(TimingBlockConfig::default());
         assert!(to_timing_policy(&both, &[])
             .unwrap_err()
             .to_string()
-            .contains("互斥"));
+            .contains("mutually exclusive"));
         let mut bad_ref = profile_cfg();
         bad_ref.default_timing = Some("ghost".to_string());
         assert!(to_timing_policy(&bad_ref, &[])
@@ -542,7 +567,7 @@ mod tests {
             .contains("bogus"));
     }
 
-    /// P2-4 §7-2：to_shaping_policy 矩阵同 to_timing_policy。
+    /// P2-4 §7-2: to_shaping_policy matrix, same as to_timing_policy.
     #[test]
     fn to_shaping_policy_matrix() {
         let mut cfg = profile_cfg();
@@ -567,7 +592,7 @@ mod tests {
         });
         let policy = to_shaping_policy(&with_profile, &[])
             .unwrap()
-            .expect("profile shaping 应解析");
+            .expect("profile shaping should parse");
         assert_eq!(policy.spec.mode, ShapingMode::Interval);
         assert_eq!(policy.spec.interval_ms, 20);
         assert_eq!(policy.spec.jitter_ms, 5);
@@ -582,7 +607,7 @@ mod tests {
         assert!(to_shaping_policy(&both, &[])
             .unwrap_err()
             .to_string()
-            .contains("互斥"));
+            .contains("mutually exclusive"));
         let mut bad_mode = profile_cfg();
         bad_mode.shaping = Some(ShapingBlockConfig {
             mode: "bogus".to_string(),
@@ -594,7 +619,8 @@ mod tests {
             .contains("bogus"));
     }
 
-    /// §2.5/§3.3-1：enabled=false 短路——半成品配置（非法 mode）也不触碰转换。
+    /// §2.5/§3.3-1: enabled=false short-circuit — even a half-baked config (invalid
+    /// mode) is untouched by conversion.
     #[test]
     fn disabled_yields_none() {
         let mut cfg = profile_cfg();
@@ -607,12 +633,13 @@ mod tests {
         assert_eq!(to_padding_policy(&cfg, &[]).unwrap(), None);
     }
 
-    /// §3.2 表行 3：default_padding 引用解析 → 被选中 profile 的 padding 块。
+    /// §3.2 table row 3: default_padding reference resolution → padding block of
+    /// the selected profile.
     #[test]
     fn profile_reference_resolves() {
         let policy = to_padding_policy(&profile_cfg(), &[])
             .unwrap()
-            .expect("profile 引用应解析出策略");
+            .expect("profile reference should resolve to a policy");
         assert_eq!(
             policy.spec,
             PaddingSpec {
@@ -624,11 +651,16 @@ mod tests {
                 max_overhead_ratio: 0.5,
             }
         );
-        assert_eq!(policy.apply_to, ApplyTo::Chain, "apply_to 缺省 chain");
+        assert_eq!(
+            policy.apply_to,
+            ApplyTo::Chain,
+            "apply_to defaults to chain"
+        );
     }
 
-    /// §3.1：内联 padding（无 default_padding）直接生效；spec JSON 往返
-    /// 钉住注解序列化形（`rillane.obfs.padding` 注解 = 该 JSON）。
+    /// §3.1: inline padding (no default_padding) takes effect directly; the spec
+    /// JSON round-trip pins the annotation serialization form (the
+    /// `rillane.obfs.padding` annotation = that JSON).
     #[test]
     fn inline_padding_resolves_and_spec_roundtrips() {
         let mut cfg = profile_cfg();
@@ -642,17 +674,18 @@ mod tests {
         });
         let policy = to_padding_policy(&cfg, &[])
             .unwrap()
-            .expect("内联策略应生效");
+            .expect("inline policy should take effect");
         assert_eq!(policy.spec.mode, PaddingMode::Fixed);
         assert_eq!(policy.spec.target, 512);
 
-        // 注解形 = JSON 序列化往返等价（§2.2 serde 契约）
+        // annotation form = JSON serialization round-trip equivalence (§2.2 serde contract)
         let json = serde_json::to_string(&policy.spec).unwrap();
         let reparsed: PaddingSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(reparsed, policy.spec);
     }
 
-    /// §7.1 选择器：apply_to 四值对注解集的匹配/不匹配两态。
+    /// §7.1 selector: the four apply_to values against an annotation set, matching
+    /// and non-matching cases.
     #[test]
     fn selector_matches_four_variants() {
         let policy = |apply_to: ApplyTo| PaddingPolicy {
@@ -677,8 +710,9 @@ mod tests {
         assert!(!policy(ApplyTo::Egress("hk-1".into())).matches("single", None));
     }
 
-    /// §6 E5：apply_to 指向不存在 egress → warning + 降级不生效（Ok(None) 不 Err）；
-    /// 指向存在 egress 名则正常解析。
+    /// §6 E5: apply_to pointing to a nonexistent egress → warning + degraded to
+    /// ineffective (Ok(None), not Err); pointing to an existing egress name resolves
+    /// normally.
     #[test]
     fn unknown_egress_degrades_to_none() {
         let mut cfg = profile_cfg();
@@ -689,9 +723,10 @@ mod tests {
         assert!(to_padding_policy(&cfg, &["hk-1"]).unwrap().is_some());
     }
 
-    /// 直调防御面（validate 未前置时）：E3 profile 无 padding /
-    /// 互斥 / E2 非法 mode 逐条 Err；皆缺 padding 维 → Ok(None)（P2-4 维间
-    /// 对称语义；全三维皆缺由 validate E1 兜底）。
+    /// Direct-call defense surface (when validate did not run): E3 profile with no
+    /// padding / mutual exclusion / E2 invalid mode each return Err; all padding
+    /// dimensions absent → Ok(None) (P2-4 symmetric dimension semantics; all three
+    /// dimensions absent is caught by validate E1).
     #[test]
     fn defensive_bails_without_validate() {
         let mut cfg = profile_cfg();
@@ -710,7 +745,7 @@ mod tests {
             ..Default::default()
         });
         let err = to_padding_policy(&cfg, &[]).unwrap_err();
-        assert!(err.to_string().contains("互斥"), "{err}");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
 
         let mut cfg = profile_cfg();
         cfg.default_padding = None;
@@ -723,8 +758,8 @@ mod tests {
         assert!(err.to_string().contains("fixedx"), "{err}");
     }
 
-    /// §3.2 表行 1/§2.5/E11：块缺席或 enabled=false → 空链——关闭语义覆盖
-    /// 整块（latency_probe 亦不挂）。
+    /// §3.2 table row 1/§2.5/E11: block absent or enabled=false → empty chain — the
+    /// off semantics override the whole block (latency_probe not mounted either).
     #[test]
     fn build_chain_disabled_or_absent_yields_empty() {
         assert!(build_middleware_chain(None, &[]).unwrap().is_empty());
@@ -735,8 +770,9 @@ mod tests {
         assert!(build_middleware_chain(Some(&cfg), &[]).unwrap().is_empty());
     }
 
-    /// §1.5/§3.2：声明序挂载（[latency_probe, padding] → len=2）；E5 降级
-    /// （apply_to 指向不存在 egress）时 padding 不挂、其余照挂。
+    /// §1.5/§3.2: mounted in declaration order ([latency_probe, padding] → len=2);
+    /// with E5 degradation (apply_to points to a nonexistent egress), padding is not
+    /// mounted while the rest still are.
     #[test]
     fn build_chain_mounts_in_declaration_order_with_e5_skip() {
         let mut cfg = profile_cfg();
@@ -748,10 +784,15 @@ mod tests {
         cfg.apply_to = ApplyTo::Egress("ghost".to_string());
         cfg.middleware = vec!["latency_probe".to_string(), "padding".to_string()];
         let chain = build_middleware_chain(Some(&cfg), &[]).unwrap();
-        assert_eq!(chain.len(), 1, "E5 降级：padding 不挂，latency_probe 照挂");
+        assert_eq!(
+            chain.len(),
+            1,
+            "E5 degradation: padding not mounted, latency_probe still mounted"
+        );
     }
 
-    /// P2-4 M1：timing/shaping 名进白名单，四名字混排声明序挂载。
+    /// P2-4 M1: timing/shaping names are whitelisted; all four names in mixed order
+    /// mount in declaration order.
     #[test]
     fn build_chain_mounts_all_four_in_declaration_order() {
         let mut cfg = profile_cfg();
@@ -781,11 +822,12 @@ mod tests {
             pos("shaping") < pos("padding")
                 && pos("padding") < pos("timing")
                 && pos("timing") < pos("latency_probe"),
-            "声明序即执行序：{names}"
+            "declaration order is execution order: {names}"
         );
     }
 
-    /// §3.3-5 直调防御：未知 middleware 名 Err（带原值）。
+    /// §3.3-5 direct-call defense: an unknown middleware name returns Err with the
+    /// original value.
     #[test]
     fn build_chain_unknown_name_bails() {
         let mut cfg = profile_cfg();
@@ -794,8 +836,9 @@ mod tests {
         assert!(err.to_string().contains("bogus"), "{err}");
     }
 
-    /// §4.2/E9：`rillane.obfs.padding` 注解提取 spec——缺失/非法 JSON → None
-    /// （不填充：伪装是增益，不得破坏转发）；合法 JSON 还原 spec。
+    /// §4.2/E9: spec extraction from the `rillane.obfs.padding` annotation — missing
+    /// or invalid JSON → None (no padding: obfuscation is a gain and must not break
+    /// forwarding); valid JSON restores the spec.
     #[test]
     fn padding_spec_annotation_extraction_e9() {
         let spec = PaddingSpec {
@@ -807,27 +850,29 @@ mod tests {
             max_overhead_ratio: 0.5,
         };
 
-        // 注解缺席 → None（空链关闭态 / 未选中流）
+        // annotation absent → None (empty chain off state / unselected flow)
         let mut ann = BTreeMap::new();
         assert_eq!(padding_spec_from_annotations(&ann), None);
 
-        // 非法 JSON → None（E9：静默放弃填充，不 Err）
+        // invalid JSON → None (E9: silently drop padding, no Err)
         ann.insert(ANN_OBFS_PADDING.to_string(), "not json".to_string());
         assert_eq!(padding_spec_from_annotations(&ann), None);
 
-        // 合法 JSON（= PaddingMiddleware 写入形）→ 还原 spec
+        // valid JSON (= PaddingMiddleware's written form) → restore spec
         ann.insert(
             ANN_OBFS_PADDING.to_string(),
             serde_json::to_string(&spec).unwrap(),
         );
         assert_eq!(padding_spec_from_annotations(&ann), Some(spec));
     }
-    /// P3-2（plugin-loader.md §4.3）：build_middleware_chain 装配——plugins 在
-    /// 内置链之后按声明序追加（链名序断言）、坏路径构建期 Err。
+    /// P3-2 (plugin-loader.md §4.3): build_middleware_chain assembly — plugins are
+    /// appended after the built-in chain in declaration order (chain-name-order
+    /// assertion); a bad path returns Err at build time.
     #[cfg(feature = "plugins")]
     #[test]
     fn build_chain_appends_plugins_after_builtins() {
-        // 最小 wasm 插件（与 rillane-plugins §4.1 同 ABI 面；wat 内联编译落盘）
+        // minimal wasm plugin (same ABI surface as rillane-plugins §4.1; wat inlined
+        // and compiled to disk)
         let wat = r#"(module
             (memory (export "memory") 1)
             (global $heap (mut i32) (i32.const 1024))
@@ -850,15 +895,24 @@ mod tests {
             path: wasm_path.clone(),
             fuel: None,
         }];
-        let chain = build_middleware_chain(Some(&cfg), &[]).expect("装配应成功");
-        assert_eq!(chain.len(), 2, "内置 1 + 插件 1");
-        // 链名序断言（MiddlewareChain Debug 以名字呈现）：padding 在前、插件在后
+        let chain = build_middleware_chain(Some(&cfg), &[]).expect("assembly should succeed");
+        assert_eq!(chain.len(), 2, "1 built-in + 1 plugin");
+        // chain-name-order assertion (MiddlewareChain Debug renders names): padding
+        // first, plugin after
         let dbg = format!("{chain:?}");
-        let pad = dbg.find("padding").expect("内置名应可见");
-        let plug = dbg.find("chain-test-plugin").expect("插件名应可见");
-        assert!(pad < plug, "插件应追加在内置链之后：{dbg}");
+        let pad = dbg
+            .find("padding")
+            .expect("built-in name should be visible");
+        let plug = dbg
+            .find("chain-test-plugin")
+            .expect("plugin name should be visible");
+        assert!(
+            pad < plug,
+            "plugin should be appended after the built-in chain: {dbg}"
+        );
 
-        // 坏路径构建期 Err（validate 拦存在性；此处钉直调防御面）
+        // bad path → Err at build time (validate checks existence; this pins the
+        // direct-call defense surface)
         cfg.plugins = vec![ObfsPluginConfig {
             path: dir.join("ghost.wasm"),
             fuel: None,
@@ -869,13 +923,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// RIL-040：small/mobile 档（无 `plugins` feature）声明 obfs.plugins →
-    /// 配置校验期点名硬错误（稳定码 `config.combo.unsupported`），
-    /// 不是隐藏配置入口；无插件声明时内置链照常装配。
+    /// RIL-040: small/mobile tier (no `plugins` feature) declaring obfs.plugins →
+    /// a named hard error at config validation (stable code
+    /// `config.combo.unsupported`), not a hidden config entry; with no plugin
+    /// declaration the built-in chain assembles normally.
     #[cfg(not(feature = "plugins"))]
     #[test]
     fn small_mode_rejects_plugin_declarations() {
-        // 有插件声明 → 硬错误，错误带稳定码
+        // plugin declaration present → hard error carrying the stable code
         let mut cfg = profile_cfg();
         cfg.plugins = vec![rillane_config::ObfsPluginConfig {
             path: std::path::PathBuf::from("/tmp/unused.wasm"),
@@ -885,16 +940,17 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains(rillane_config::CODE_UNSUPPORTED_COMBINATION),
-            "错误应带稳定码：{msg}"
+            "error should carry the stable code: {msg}"
         );
         assert!(
             msg.contains("plugins"),
-            "错误应点名 obfuscation.plugins：{msg}"
+            "error should name obfuscation.plugins: {msg}"
         );
 
-        // 无插件声明 → 内置链不受裁剪影响
+        // no plugin declaration → built-in chain unaffected by the trim
         let cfg = profile_cfg();
-        let chain = build_middleware_chain(Some(&cfg), &[]).expect("内置链应照常装配");
-        assert_eq!(chain.len(), 1, "内置 padding 链仍应工作");
+        let chain = build_middleware_chain(Some(&cfg), &[])
+            .expect("built-in chain should assemble normally");
+        assert_eq!(chain.len(), 1, "built-in padding chain should still work");
     }
 }

@@ -1,73 +1,82 @@
-//! 协议目录与注册契约（RIL-104）：出口协议的编目、准入与选库证据锚点。
+//! Protocol catalog and registration contract (RIL-104): cataloging, admission, and backend-
+//! selection evidence anchors for egress protocols.
 //!
-//! - **编目即事实**：每个出口协议类型在目录中恰有一条记录——已评审准入
-//!   （带证据锚点与选库结论）或明确未准入（带原因）。目录外类型不存在
-//!   「隐式可用」；配置 IR 是封闭枚举，未知类型在订阅转换面即被丢弃/拒绝，
-//!   IR 面只会出现编目内类型。
-//! - **准入才进热路径**：装配期（RuntimeBuilder）先查目录，未准入类型在
-//!   建立任何连接器之前以稳定原因码拒绝——未审核配置不会走到拨号/转发。
-//! - **无实现证据是自写前置**：准入条目必须带评估记录锚点（版本、许可、
-//!   平台、公开 API、旁路/取消/统计与复用结论）；「无可选库」的结论本身
-//!   也要留证，之后才允许自写实现（RIL-105..134 的统一前置）。
+//! - **The catalog is the truth source**: every egress protocol type has exactly one record in
+//!   the catalog -- either admitted with an evidence anchor and backend-selection conclusion,
+//!   or explicitly non-admitted with a reason. Types outside the catalog have no "implicitly
+//!   available" state; the config IR is a closed enum, so unknown types are discarded/rejected
+//!   at the subscription-conversion surface and the IR surface only sees cataloged types.
+//! - **Admission is the gate to the hot path**: at assembly time (RuntimeBuilder), the
+//!   catalog is consulted first; non-admitted types are rejected with a stable reason code
+//!   before any connector is built -- unreviewed config never reaches dial/forward.
+//! - **No implementation evidence is a write-own prerequisite**: an admitted entry must carry
+//!   an evaluation-record anchor (version, license, platform, public API, bypass/cancel/stats
+//!   and reuse conclusions); the "no available library" conclusion itself must also be
+//!   documented before a self-written implementation is permitted (unified prerequisite for
+//!   RIL-105..134).
 //!
-//! 数据报能力列与运行期构建期扫描（runtime `scan_udp_capability`，口径
-//! 同 udp-relay-path §3.1 能力表）一致：目录是静态事实源，扫描是执行面。
+//! The datagram-capability column matches the runtime build-time scan
+//! (`scan_udp_capability`, same scale as udp-relay-path §3.1 capability table): the catalog is
+//! the static truth source, the scan is the execution surface.
 
 use crate::EgressConfig;
 
-/// 稳定原因码：出口类型已编目但后端未准入（装配期拒绝）。
+/// Stable reason code: egress type is cataloged but its backend is not admitted (rejected at
+/// assembly time).
 pub const CODE_EGRESS_NOT_ADMITTED: &str = "config.egress.not_admitted";
 
-/// 后端来源（选库结论的机器口径）。
+/// Backend source (machine-readable backend-selection conclusion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    /// 仓库自写实现（评估记录以源路径为证据；「无可选库」结论留证后才自写）
+    /// In-tree self-written implementation (evaluation record cites the source path; self-writing
+    /// is only allowed after the "no available library" conclusion is documented)
     InTree {
-        /// 自写实现的源路径
+        /// Source path of the self-written implementation
         path: &'static str,
     },
-    /// 第三方库（评估记录点名版本、许可、平台、公开 API）
+    /// Third-party library (evaluation record names version, license, platform, public API)
     Library {
-        /// 库名（crates.io 名）
+        /// Crate name (crates.io name)
         crate_name: &'static str,
-        /// 版本要求（Cargo.toml 声明；lock 实测版本在评估记录）
+        /// Version requirement (declared in Cargo.toml; actual lockfile version in the evaluation record)
         version_req: &'static str,
-        /// 许可（SPDX 表达式，取自库发布清单）
+        /// License (SPDX expression, from the library's published manifest)
         license: &'static str,
     },
-    /// 尚无后端（未准入的根因——不允许静默当 direct 用）
+    /// No backend yet (root cause of non-admission -- must not be silently used as direct)
     None,
 }
 
-/// 注册状态。
+/// Registration status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registration {
-    /// 已评审准入：证据锚点指向两语文档同名小节（`## <kind>`），
-    /// 小节内必含版本/许可/平台/公开 API/旁路/取消/统计/复用/结论。
+    /// Reviewed and admitted: the evidence anchor points to a same-named section in both
+    /// language docs (`## <kind>`), containing version/license/platform/public API/bypass/
+    /// cancel/stats/reuse/conclusion.
     Admitted {
-        /// 评估记录锚点（相对 docs/ 的路径 + 小节锚）
+        /// Evaluation record anchor (path relative to docs/ + section anchor)
         evidence: &'static str,
     },
-    /// 编目在案但未准入：配置可解析，装配期拒绝——不进热路径。
+    /// Cataloged but not admitted: the config parses, but assembly rejects it -- no hot-path use.
     NotAdmitted {
-        /// 拒绝原因（点名缺什么、谁是前置）
+        /// Rejection reason (names what is missing and what the prerequisite is)
         reason: &'static str,
     },
 }
 
-/// 目录条目：一个出口协议类型的全部编目事实。
+/// Catalog entry: all cataloged facts about one egress protocol type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogEntry {
-    /// 稳定类型名（= IR 出口类型口径，与 runtime `egress_kind` 同源）
+    /// Stable type name (= IR egress type scale, same source as runtime `egress_kind`)
     pub kind: &'static str,
     pub registration: Registration,
-    /// 数据报能力（目录口径 = 构建期 UDP 能力扫描的支持集）
+    /// Datagram capability (catalog scale = supported set of the build-time UDP capability scan)
     pub udp: bool,
     pub backend: Backend,
 }
 
 impl CatalogEntry {
-    /// 已准入则返回证据锚点
+    /// Return the evidence anchor if admitted
     pub fn evidence(self) -> Option<&'static str> {
         match self.registration {
             Registration::Admitted { evidence } => Some(evidence),
@@ -76,16 +85,16 @@ impl CatalogEntry {
     }
 }
 
-/// 协议目录（静态事实源；顺序即文档顺序）。
+/// Protocol catalog (static truth source; order matches documentation order).
 pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         kind: "reject",
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#reject",
         },
-        udp: true, // UDP 面注册为静默丢弃连接器（与 TCP 同口径拦截）
+        udp: true, // UDP side registered as a silent-drop connector (same interception semantics as TCP)
         backend: Backend::InTree {
-            path: "crates/rillane-core/src/udp（RejectUdpConnector）+ rillane-runtime RejectFlowOutput",
+            path: "crates/rillane-core/src/udp (RejectUdpConnector) + rillane-runtime RejectFlowOutput",
         },
     },
     CatalogEntry {
@@ -103,8 +112,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#socks5",
         },
-        // RIL-132：出站 UDP ASSOCIATE 自写面（tokio-socks 无 UDP 面——
-        // 选库结论留证于评估记录）
+        // RIL-132: in-tree outbound UDP ASSOCIATE surface (tokio-socks has no UDP surface --
+        // the backend-selection conclusion is documented in the evaluation record)
         udp: true,
         backend: Backend::Library {
             crate_name: "tokio-socks",
@@ -127,7 +136,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#shadowsocks",
         },
-        udp: true, // 插件（SIP003）模式 UDP 判负——见评估记录
+        udp: true, // Plugin (SIP003) mode UDP judged unsupported -- see evaluation record
         backend: Backend::Library {
             crate_name: "shadowsocks",
             version_req: "1.25",
@@ -139,8 +148,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#shadowsocks-shadow-tls",
         },
-        // RIL-110：载具与内层 SS 组合均无 UDP 面（shadow-tls 仅 TCP 伪
-        // 记录中继）——节点判负 UDP 连接器
+        // RIL-110: neither the carrier nor the inner SS combination has a UDP surface (shadow-tls
+        // is TCP-only record relay) -- node is judged negative for a UDP connector
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/shadowtls.rs",
@@ -151,7 +160,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#vmess",
         },
-        udp: true, // 仅 network=tcp（ws/grpc/h2 的 UDP 面未实现）
+        udp: true, // network=tcp only (UDP surface not implemented for ws/grpc/h2)
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/vmess.rs",
         },
@@ -161,9 +170,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#vless",
         },
-        // RIL-107：reality 传输面随客户端交付（rustls fork pin）；RIL-108：
-        // flow=xtls-rprx-vision 分帧随客户端交付（其余 flow 拨号期点名拒绝）
-        udp: true, // 仅 network=tcp；vless+reality 的 UDP 面走 VLESS UDP 面
+        // RIL-107: reality transport surface delivered with the client (rustls fork pin); RIL-108:
+        // flow=xtls-rprx-vision framing delivered with the client (other flows are explicitly
+        // rejected at dial time)
+        udp: true, // network=tcp only; vless+reality UDP surface goes through the VLESS UDP path
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/vless.rs",
         },
@@ -173,7 +183,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#trojan",
         },
-        udp: true, // 恒叠 TLS 且仅 network=tcp
+        udp: true, // Always layered with TLS and network=tcp only
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/trojan.rs",
         },
@@ -183,7 +193,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#anytls",
         },
-        // RIL-106：UoT（UDP-over-TCP）面随客户端特性交付（按库实际能力）
+        // RIL-106: UoT (UDP-over-TCP) surface delivered as a client feature (per the library's
+        // actual capabilities)
         udp: true,
         backend: Backend::Library {
             crate_name: "anytls",
@@ -196,8 +207,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#hysteria",
         },
-        // RIL-109：官方 UDP 会话+数据报协议自写面（v1 无任何可用库——评估
-        // 留证后自写；obfs/wechat/faketcp 包层传输判负，载具 = 原生 UDP 上的 QUIC）
+        // RIL-109: in-tree surface for the official UDP session + datagram protocol (no usable
+        // library in v1 -- self-written only after the evaluation is documented; the
+        // obfs/wechat/faketcp packet-layer transport was judged negative, the carrier is QUIC over
+        // native UDP)
         udp: true,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/hysteria.rs",
@@ -208,9 +221,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#hysteria2",
         },
-        udp: true, // RIL-133：官方 UDPMessage 数据报协议自写面（crate 无数据报 API，obfs 判负）
-        // RIL-138：hysteria2 crate 已出依赖——TCP 面亦自写。其 connect()
-        // 不回持 Endpoint（句柄随返回 Drop，连接收束连带全部会话），留证
+        udp: true, // RIL-133: in-tree surface for the official UDPMessage datagram protocol (the
+        // crate has no datagram API; obfs judged negative)
+        // RIL-138: hysteria2 crate has been removed from dependencies -- TCP surface also written
+        // in-tree. Its connect() does not retain the Endpoint (the handle is dropped on return,
+        // closing the connection along with all sessions); documented in
         // protocol-backends.md#hysteria2
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/hysteria2.rs",
@@ -221,8 +236,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#tuic",
         },
-        // RIL-105：官方 v5 Packet 数据报面随客户端自写交付
-        // （tuic 家族全版本 yanked + GPL-3.0 结论留证）
+        // RIL-105: in-tree official v5 Packet datagram surface delivered with the client
+        // (the whole tuic family is yanked + GPL-3.0 conclusion documented)
         udp: true,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/tuic.rs",
@@ -245,8 +260,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#snell",
         },
-        // RIL-111：TCP 段自写面（obfs=none/v4）；官方 UDP over TCP 数据报面
-        // 与协议内建复用未交付
+        // RIL-111: in-tree TCP segment surface (obfs=none/v4); the official UDP-over-TCP datagram
+        // surface and built-in protocol reuse are not delivered
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/snell.rs",
@@ -257,8 +272,9 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#shadowquic",
         },
-        // RIL-118：库承载 TCP 面（shadowquic 0.4.12——协议自身 Rust 实现）；
-        // 两种 UDP 中继面（over-datagram / over-stream）与服务端面未交付
+        // RIL-118: library-backed TCP surface (shadowquic 0.4.12 -- the protocol's own Rust
+        // implementation); both UDP relay surfaces (over-datagram / over-stream) and the server
+        // surface are not delivered
         udp: false,
         backend: Backend::Library {
             crate_name: "shadowquic",
@@ -271,8 +287,9 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#mieru",
         },
-        // RIL-116：官方 protocol.md 自写 TCP 客户端面（GPL 源未读——纯
-        // spec + 官方二进制黑盒对端）；UDP 载具与服务端面未交付
+        // RIL-116: in-tree TCP client surface from the official protocol.md (GPL sources not read
+        // -- spec only + official binary as black-box peer); the UDP carrier and server surfaces
+        // are not delivered
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/mieru.rs",
@@ -283,11 +300,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#shadowsocksr",
         },
-        // RIL-115：breakwa11 manyuser 分支（Apache-2.0 参考实现）自写 TCP
-        // 客户端面（首段：流密码 aes-cfb/ctr+chacha20-ietf+rc4-md5、
-        // auth_aes128_md5/sha1、plain/http_simple；对端 = 本机 GPL ssr-server
-        // 进程黑盒）；UDP 面、服务端面、tls1.2_ticket_auth/auth_chain_a-b/
-        // auth_sha1_v4 后段未交付
+        // RIL-115: in-tree TCP client surface from the breakwa11 manyuser branch (Apache-2.0
+        // reference implementation) (first segment: stream ciphers aes-cfb/ctr+chacha20-ietf+rc4-md5,
+        // auth_aes128_md5/sha1, plain/http_simple; peer = local GPL ssr-server process as a
+        // black box); the UDP surface, server surface, and the tls1.2_ticket_auth/auth_chain_a-b/
+        // auth_sha1_v4 later segments are not delivered
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/shadowsocksr.rs",
@@ -298,9 +315,9 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#trusttunnel",
         },
-        // RIL-119：官方 PROTOCOL.md v1.0 自写客户端面（Apache-2.0 端点
-        // 仓二进制黑盒对端）；TCP + UDP 两面交付，H3/QUIC 载具与 ICMP/
-        // 服务器面不交付
+        // RIL-119: in-tree client surface from the official PROTOCOL.md v1.0 (Apache-2.0
+        // endpoint repo binary as black-box peer); both TCP + UDP surfaces delivered, the
+        // H3/QUIC carrier and ICMP/server surfaces are not delivered
         udp: true,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/trusttunnel.rs",
@@ -311,10 +328,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#masque",
         },
-        // RIL-120：RFC 9298 CONNECT-UDP 自写客户端面（真实对端 = 本地
-        // 构建的 quic-go/masque-go v0.6.0 cmd/proxy，MIT；TCP 面留证对端
-        // = 进程内 h3 镜像对端——masque-go proxy 无通用 CONNECT handler）；
-        // TCP + UDP 两面交付；连接复用池与 mihomo 密钥隧道面未交付
+        // RIL-120: in-tree RFC 9298 CONNECT-UDP client surface (real peer = locally built
+        // quic-go/masque-go v0.6.0 cmd/proxy, MIT; TCP-surface documented peer = in-process h3
+        // mirror peer -- the masque-go proxy has no generic CONNECT handler); both TCP + UDP
+        // surfaces delivered; the connection-reuse pool and mihomo key-tunnel surface are not
+        // delivered
         udp: true,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/masque.rs",
@@ -325,10 +343,10 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#openconnect",
         },
-        // RIL-121：CSTP 自写客户端面（真实对端 = apt ocserv 1.3.0，本地
-        // /home/cui/ocpeer；线格式对照 OpenConnect 源码 cstp.c/auth.c 核
-        // 读）；TCP 面交付（用户态 smoltcp 三层桥 + 隧道 DNS），UDP/QUIC
-        // 应用面、DTLS 数据面与系统 TUN 路线未交付
+        // RIL-121: in-tree CSTP client surface (real peer = apt ocserv 1.3.0, local
+        // /home/cui/ocpeer; wire format checked against OpenConnect source cstp.c/auth.c);
+        // TCP surface delivered (user-space smoltcp L3 bridge + tunnel DNS), the UDP/QUIC
+        // application surface, DTLS data plane, and system TUN route are not delivered
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/openconnect.rs",
@@ -339,11 +357,11 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#openvpn",
         },
-        // RIL-122：corevpn-protocol 0.6.0 库承载三层 VPN 客户端面（标准对端 =
-        // apt openvpn 2.7.0，本席实机互通实测：TLS 1.3 握手 + KeyMethodV2 +
-        // PUSH_REPLY + 数据通道密钥派生全链通过）；TCP 面交付（用户态
-        // smoltcp 三层桥，与 OpenConnect 共用栈），UDP/QUIC 应用面、服务端
-        // 面与系统 TUN 路线未交付
+        // RIL-122: library-backed L3 VPN client surface via corevpn-protocol 0.6.0 (standard peer =
+        // apt openvpn 2.7.0; live interop tested on this seat: TLS 1.3 handshake + KeyMethodV2 +
+        // PUSH_REPLY + data-channel key derivation full chain passed); TCP surface delivered
+        // (user-space smoltcp L3 bridge, sharing the stack with OpenConnect), the UDP/QUIC
+        // application surface, server surface, and system TUN route are not delivered
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/openvpn.rs",
@@ -354,11 +372,12 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#tailscale",
         },
-        // RIL-123：tailscale 0.7.1（tailscale-rs）库承载三层 mesh 客户端面
-        // （自托管 headscale 或官方协调端点 + preauth key + WireGuard 数据
-        // 通道经 ts_netstack_smoltcp 用户态栈，Device::tcp_connect 直出
-        // 已解封 TCP 流）；TCP 面交付，UDP/QUIC 应用面、服务端面与系统 TUN
-        // 路线未交付（载具 pre-1.0 无兼容保证、NAT 穿透在研可能回退 DERP）
+        // RIL-123: library-backed L3 mesh client surface via tailscale 0.7.1 (tailscale-rs)
+        // (self-hosted headscale or official coordination endpoint + preauth key + WireGuard data
+        // channel through the ts_netstack_smoltcp user-space stack, with Device::tcp_connect
+        // exposing unwrapped TCP streams); TCP surface delivered, the UDP/QUIC application
+        // surface, server surface, and system TUN route are not delivered (the carrier is pre-1.0
+        // with no compatibility guarantee; NAT traversal is in progress and may fall back to DERP)
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/tailscale.rs",
@@ -369,13 +388,14 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#tailcat",
         },
-        // RIL-127：tailcat-client 0.1.1（kosumic/whip，MIT）库承载 mesh 客户端
-        // 面（出口）——tc 紧凑地址即端点身份（服务端 WireGuard 公钥 + 发现密钥 +
-        // DERP 区域 + 预共享密钥，即访问凭证），boringtun WireGuard + smoltcp
-        // 0.14 用户态栈 + DERP 中继，dial_tcp 直出已解封 TCP 流（无 TUN/无路由/
-        // 无 root）；TCP 面交付，UDP/QUIC 应用面与服务端面未交付（载具 client-
-        // only；入口/服务端载具 tailcat 0.1.0 被 ssh-key 精确 rc 冲突硬阻断——
-        // 见 protocol-backends.md#tailcat）
+        // RIL-127: library-backed mesh client surface (egress) via tailcat-client 0.1.1
+        // (kosumic/whip, MIT) -- the tc compact address is the endpoint identity (server
+        // WireGuard public key + discovery key + DERP region + pre-shared key, i.e. the access
+        // credential), boringtun WireGuard + smoltcp 0.14 user-space stack + DERP relay,
+        // dial_tcp exposing unwrapped TCP streams (no TUN/no routes/no root); TCP surface
+        // delivered, the UDP/QUIC application surface and server surface are not delivered (the
+        // carrier is client-only; the ingress/server carrier tailcat 0.1.0 is hard-blocked by an
+        // exact ssh-key rc conflict -- see protocol-backends.md#tailcat)
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/tailcat.rs",
@@ -386,15 +406,18 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#cloudflared",
         },
-        // RIL-128：客户端面自写（in-tree）——WS-over-TLS 拨 CF 隧道公共
-        // 主机名（RFC 6455 掩码写/非掩码读、16KiB 内部分片、16MiB 读上限；
-        // edge 终结 WS 帧后经 QUIC/H2 隧道转至隧道客户端，origin 收到帧
-        // 终结后的裸字节，与 cloudflared access tcp 客户端语义同构）。载具
-        // libcfd 0.2.0（apersomany/libcfd，Apache-2.0，crates.io 发布；
-        // 隧道客户端面参考实现=真实对端）仅作 dev-dependency 承担验收门
-        // （生产路径不经它——resolver v2 下不泄漏）。TCP 面交付；UDP/QUIC
-        // 应用面与隧道客户端/守护面未交付（载具可承载，本仓不做隧道服务
-        // 端面——catalog udp=false）；见 protocol-backends.md#cloudflared
+        // RIL-128: client surface written in-tree -- WS-over-TLS dials the CF tunnel public
+        // hostname (RFC 6455 masked writes/unmasked reads, 16KiB internal fragmentation, 16MiB
+        // read cap; after the edge terminates the WS frames it forwards them over the QUIC/H2
+        // tunnel to the tunnel client, and origin receives the raw bytes after frame termination,
+        // isomorphic to the cloudflared access tcp client semantics). The carrier libcfd 0.2.0
+        // (apersomany/libcfd, Apache-2.0, published on crates.io; the tunnel client surface
+        // reference implementation = the real peer) is only a dev-dependency carrying the
+        // acceptance gate (the production path does not go through it -- no leak under resolver
+        // v2). TCP surface delivered; the UDP/QUIC application surface and the tunnel
+        // client/daemon surfaces are not delivered (the carrier could carry them, but this repo
+        // does not build a tunnel server surface -- catalog udp=false); see
+        // protocol-backends.md#cloudflared
         udp: false,
         backend: Backend::InTree {
             path: "crates/rillane-protocols/src/outbound/cloudflared.rs",
@@ -405,8 +428,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#ssh",
         },
-        // RIL-113：russh 客户端面（direct-tcpip 仅 TCP）；协议内建通道复用
-        // 与服务端面未交付
+        // RIL-113: russh client surface (direct-tcpip, TCP only); built-in protocol channel reuse
+        // and the server surface are not delivered
         udp: false,
         backend: Backend::Library {
             crate_name: "russh",
@@ -419,8 +442,8 @@ pub const CATALOG: &[CatalogEntry] = &[
         registration: Registration::Admitted {
             evidence: "protocol-backends.md#tor",
         },
-        // RIL-114：arti-client 嵌入式客户端面（逐流隔离，客户端流仅 TCP）；
-        // 服务端面（onion service）未交付
+        // RIL-114: arti-client embedded client surface (per-stream isolation, client streams TCP
+        // only); the server surface (onion service) is not delivered
         udp: false,
         backend: Backend::Library {
             crate_name: "arti-client",
@@ -430,24 +453,25 @@ pub const CATALOG: &[CatalogEntry] = &[
     },
 ];
 
-/// 目录条目查询。
+/// Look up a catalog entry.
 pub fn entry_for(kind: &str) -> Option<&'static CatalogEntry> {
     CATALOG.iter().find(|e| e.kind == kind)
 }
 
-/// 准入判定（装配期热路径门）。
+/// Admission decision (assembly-time hot-path gate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
-    /// 已评审准入（可进装配）
+    /// Reviewed and admitted (may enter assembly)
     Admitted(&'static CatalogEntry),
-    /// 已编目但未准入（装配期拒绝，带条目内原因）
+    /// Cataloged but not admitted (rejected at assembly, with the entry's reason)
     NotAdmitted(&'static CatalogEntry),
-    /// 目录外类型（`config.egress.unknown`——IR 封闭枚举下装配面不可达，
-    /// 保留给订阅转换/诊断面点名未知类型）
+    /// Type outside the catalog (`config.egress.unknown` -- unreachable at the assembly surface
+    /// under the closed IR enum; retained for naming unknown types at the subscription-conversion
+    /// and diagnostic surfaces)
     Unknown,
 }
 
-/// 按类型名判定准入。
+/// Decide admission by type name.
 pub fn admission(kind: &str) -> Admission {
     match entry_for(kind) {
         Some(e) => match e.registration {
@@ -458,7 +482,7 @@ pub fn admission(kind: &str) -> Admission {
     }
 }
 
-/// IR 出口类型 → 稳定类型名（规范映射；runtime 的 `egress_kind` 委托本函数）。
+/// IR egress type -> stable type name (canonical mapping; runtime's `egress_kind` delegates here).
 pub const fn egress_kind(spec: &EgressConfig) -> &'static str {
     match spec {
         EgressConfig::Reject => "reject",
@@ -496,8 +520,8 @@ mod tests {
     use super::*;
     use crate::contract::CODE_UNKNOWN_EGRESS;
 
-    /// 构造每个 IR 出口变体（枚举增删字段即编译失败——目录必须同步更新），
-    /// 断言规范映射逐一落在目录内。
+    /// Construct every IR egress variant (adding/removing enum fields breaks compilation --
+    /// the catalog must be updated in sync), asserting each canonical mapping is in the catalog.
     #[test]
     fn catalog_covers_every_egress_variant() {
         let samples = [
@@ -747,23 +771,25 @@ mod tests {
         assert_eq!(
             CATALOG.len(),
             samples.len(),
-            "目录条目数 = IR 出口变体数（增变体必须同步编目）"
+            "catalog entry count = IR egress variant count (new variants must be cataloged)"
         );
         for spec in &samples {
             let kind = egress_kind(spec);
-            let entry = entry_for(kind).unwrap_or_else(|| panic!("变体 {kind} 未编目"));
+            let entry =
+                entry_for(kind).unwrap_or_else(|| panic!("variant {kind} is not cataloged"));
             assert_eq!(entry.kind, kind);
         }
-        // 目录无重复类型名
+        // No duplicate type names in the catalog
         let mut kinds: Vec<_> = CATALOG.iter().map(|e| e.kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), CATALOG.len(), "类型名唯一");
+        assert_eq!(kinds.len(), CATALOG.len(), "type names are unique");
     }
 
-    /// 准入判定稳定：全目录条目均已准入（RIL-109 flip 后无未准入条目；
-    /// 若再引入 NotAdmitted 条目，须同步在本测试与验收面登记拒绝样例）；
-    /// 目录外类型 → Unknown（订阅/诊断面按 `config.egress.unknown` 点名）。
+    /// Admission decisions are stable: all catalog entries are admitted (no non-admitted entry
+    /// after the RIL-109 flip; if a NotAdmitted entry is reintroduced, a rejection sample must be
+    /// registered in this test and the acceptance surface); types outside the catalog -> Unknown
+    /// (named as `config.egress.unknown` at the subscription/diagnostic surfaces).
     #[test]
     fn admission_decisions_are_stable() {
         for e in CATALOG {
@@ -772,13 +798,13 @@ mod tests {
                 Registration::Admitted { .. } => {
                     assert!(
                         matches!(verdict, Admission::Admitted(got) if got.kind == e.kind),
-                        "{} 应准入",
+                        "{} should be admitted",
                         e.kind
                     );
                 }
                 Registration::NotAdmitted { reason } => {
                     panic!(
-                        "编目出现未准入条目 {}（原因 {reason}）——准入决策面变更须同步登记拒绝样例",
+                        "non-admitted entry {} in the catalog (reason {reason}) -- an admission-surface change must register a rejection sample in sync",
                         e.kind
                     );
                 }
@@ -788,14 +814,15 @@ mod tests {
             assert_eq!(
                 admission(unknown),
                 Admission::Unknown,
-                "目录外类型 {unknown} 应 Unknown"
+                "type {unknown} outside the catalog should be Unknown"
             );
             assert_eq!(CODE_UNKNOWN_EGRESS, "config.egress.unknown");
         }
     }
 
-    /// 准入条目必须带证据锚点与选库结论；未准入条目必须带原因且无后端；
-    /// UDP 能力列与构建期扫描口径一致（§3.1 支持集）。
+    /// Admitted entries must carry an evidence anchor and backend-selection conclusion;
+    /// non-admitted entries must carry a reason and have no backend; the UDP capability column
+    /// matches the build-time scan (§3.1 supported set).
     #[test]
     fn admitted_requires_evidence_and_backend() {
         const UDP_SUPPORTED: [&str; 14] = [
@@ -819,42 +846,51 @@ mod tests {
                 Registration::Admitted { evidence } => {
                     assert!(
                         evidence.starts_with("protocol-backends.md#") && !evidence.ends_with('#'),
-                        "{} 证据锚点须指向评估记录小节: {evidence}",
+                        "{} evidence anchor must point to an evaluation-record section: {evidence}",
                         e.kind
                     );
-                    assert_ne!(e.backend, Backend::None, "{} 已准入必须有选库结论", e.kind);
+                    assert_ne!(
+                        e.backend,
+                        Backend::None,
+                        "{} admitted entries must have a backend-selection conclusion",
+                        e.kind
+                    );
                     assert_eq!(
                         e.udp,
                         UDP_SUPPORTED.contains(&e.kind),
-                        "{} UDP 能力列须与 §3.1 能力表一致",
+                        "{} UDP capability column must match the §3.1 capability table",
                         e.kind
                     );
                 }
                 Registration::NotAdmitted { reason } => {
-                    assert!(!reason.is_empty(), "未准入必带原因");
-                    assert!(!e.udp, "未准入不声明 UDP 能力");
+                    assert!(
+                        !reason.is_empty(),
+                        "non-admitted entries must carry a reason"
+                    );
+                    assert!(!e.udp, "non-admitted entries do not declare UDP capability");
                     assert_eq!(e.backend, Backend::None);
                 }
             }
         }
     }
 
-    /// 证据记录存在性（RIL-104 验收核心）：每个已准入条目的锚点在两语文档
-    /// 各有一个 `## <kind>` 小节，小节内必含 版本/许可/平台/公开 API/旁路/
-    /// 取消/统计/复用/结论（中文）与对应英文字段——缺字段即测试失败，
-    /// 「记录了什么」由文档小节承载，「必须记录什么」由本测试钉死。
+    /// Evidence record existence (RIL-104 acceptance core): the anchor of every admitted entry
+    /// has a `## <kind>` section in both language docs, containing version/license/platform/
+    /// public API/bypass/cancel/stats/reuse/conclusion (in Chinese) and the corresponding English
+    /// fields -- a missing field fails the test. "What is recorded" lives in the doc sections;
+    /// "what must be recorded" is pinned by this test.
     #[test]
     fn evidence_records_exist_for_every_admitted_entry() {
         const ZH_FIELDS: [&str; 9] = [
-            "版本",
-            "许可",
-            "平台",
-            "公开 API",
-            "旁路",
-            "取消",
-            "统计",
-            "复用",
-            "结论",
+            "版本",     // i18n-keep
+            "许可",     // i18n-keep
+            "平台",     // i18n-keep
+            "公开 API", // i18n-keep
+            "旁路",     // i18n-keep
+            "取消",     // i18n-keep
+            "统计",     // i18n-keep
+            "复用",     // i18n-keep
+            "结论",     // i18n-keep
         ];
         const EN_FIELDS: [&str; 9] = [
             "Version",
@@ -869,16 +905,16 @@ mod tests {
         ];
         let manifest = env!("CARGO_MANIFEST_DIR");
         let zh = std::fs::read_to_string(format!("{manifest}/../../docs/zh/protocol-backends.md"))
-            .expect("中文评估记录须存在");
+            .expect("the Chinese evaluation record must exist");
         let en = std::fs::read_to_string(format!("{manifest}/../../docs/protocol-backends.md"))
-            .expect("英文评估记录须存在");
+            .expect("the English evaluation record must exist");
 
-        // 按 `## ` 切小节，取 `## <kind>` 起到下一小节（或 EOF）的内容
+        // Split into sections on `## `, taking from `## <kind>` up to the next section (or EOF)
         let section = |doc: &str, kind: &str| -> String {
             let header = format!("## {kind}");
             let start = doc
                 .find(&format!("\n{header}\n"))
-                .expect("小节锚点须存在且独立成行");
+                .expect("section anchor must exist as its own line");
             let rest = &doc[start + 1..];
             let end = rest[header.len()..]
                 .find("\n## ")
@@ -891,7 +927,11 @@ mod tests {
             let zh_sec = section(&zh, e.kind);
             let en_sec = section(&en, e.kind);
             for f in ZH_FIELDS {
-                assert!(zh_sec.contains(f), "zh#{} 小节缺字段「{f}」", e.kind);
+                assert!(
+                    zh_sec.contains(f),
+                    "zh#{} section missing field \"{f}\"",
+                    e.kind
+                );
             }
             for f in EN_FIELDS {
                 assert!(
@@ -900,7 +940,8 @@ mod tests {
                     e.kind
                 );
             }
-            // 选库结论与目录机器口径一致：库名/自写路径必须出现在小节里
+            // Backend-selection conclusion must match the catalog's machine scale: the crate
+            // name / in-tree path must appear in the section
             match e.backend {
                 Backend::Library {
                     crate_name,
@@ -909,25 +950,25 @@ mod tests {
                 } => {
                     assert!(
                         zh_sec.contains(crate_name) && en_sec.contains(crate_name),
-                        "{} 小节须点名选库 {crate_name}",
+                        "{} section must name the selected library {crate_name}",
                         e.kind
                     );
                     assert!(
                         zh_sec.contains(version_req),
-                        "zh#{} 小节须记录版本要求 {version_req}",
+                        "zh#{} section must record the version requirement {version_req}",
                         e.kind
                     );
                 }
                 Backend::InTree { path } => {
-                    let src = path.split("（").next().unwrap_or(path);
+                    let src = path.split(" (").next().unwrap_or(path);
                     let dir = src.split(" + ").next().unwrap_or(src);
                     assert!(
                         zh_sec.contains(dir) && en_sec.contains(dir),
-                        "{} 小节须点名自写路径 {dir}",
+                        "{} section must name the in-tree path {dir}",
                         e.kind
                     );
                 }
-                Backend::None => unreachable!("准入条目无 None 后端"),
+                Backend::None => unreachable!("admitted entries have no None backend"),
             }
         }
     }

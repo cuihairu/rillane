@@ -1,24 +1,29 @@
-//! 配置发布协调器（RIL-019）：生成代际的事务化发布——
-//! prepare → apply → publish → drain → reclaim 五段与持久化顺序。
+//! Config publish coordinator (RIL-019): transactional publication of generated
+//! generations — the five phases prepare → apply → publish → drain → reclaim and
+//! their persistence order.
 //!
-//! **持久化顺序（验收：磁盘与有效状态可解释且可对账）**：journal 文件
-//! 是唯一权威——每段先落 journal（写临时文件 + rename 原子替换），再动
-//! 内存镜像与磁盘目录。publish 是**提交点**：journal 里 effective 翻到
-//! 新代际即生效；提交点之前的任何中断（prepare/applied 挂起）恢复时
-//! 一律回滚——旧代际保持有效，OS 面由启动装配按 effective 代际重新
-//! 导出，不存在「半应用」稳态。
+//! **Persistence order (acceptance: disk and effective state are explainable and
+//! reconcilable)**: the journal file is the sole authority — each phase writes the
+//! journal first (temp file + atomic rename), then mutates the in-memory mirror and
+//! on-disk directories. publish is the **commit point**: flipping `effective` to
+//! the new generation in the journal makes it live; any interruption before the
+//! commit point (a suspended prepare/applied) is rolled back on recovery — the old
+//! generation stays effective, and startup assembly re-exports the OS surface from
+//! the effective generation; there is no "half-applied" steady state.
 //!
-//! **崩溃可恢复**：`recover()` 启动时读 journal——`pending: Prepared`
-//! （候选已暂存未应用）丢弃暂存目录；`pending: Applied`（应用成功但
-//! 提交未落）同样回滚（应用幂等，未提交即不作数）。
+//! **Crash-recoverable**: `recover()` reads the journal at startup —
+//! `pending: Prepared` (candidate staged but not applied) discards the staging
+//! directory; `pending: Applied` (applied successfully but not committed) is also
+//! rolled back (application is idempotent; uncommitted means void).
 //!
-//! **可对账**：`reconcile()` 报告 effective / 暂存 / 保留 / 孤儿（磁盘
-//! 有目录而 journal 无记录）四类，`reclaim()` 收敛——孤儿与超保留界的
-//! 保留代际一并清除。
+//! **Reconcilable**: `reconcile()` reports four categories — effective / staged /
+//! retained / orphan (a directory on disk with no journal record) — and `reclaim()`
+//! converges: orphans and retained generations beyond the retention bound are
+//! removed together.
 //!
-//! 接线边界：runtime 配置面的接线（订阅刷新 → 代际 → transact）与
-//! OS 面的 drain 会话排空归 RIL-022/023 消费侧；本模块只契约化发布
-//! 事务与磁盘状态。
+//! Wiring boundary: runtime config-plane wiring (subscription refresh → generation
+//! → transact) and OS-plane drain session evacuation belong to the RIL-022/023
+//! consumer side; this module only contracts the publish transaction and disk state.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,33 +32,33 @@ use serde::{Deserialize, Serialize};
 
 use rillane_config::RuntimeGeneration;
 
-/// 稳定原因码：journal 损坏（不可解析 / 身份不一致）——不猜语义。
+/// Stable reason code: journal corrupted (unparseable / identity mismatch) — no semantic guessing.
 pub const CODE_JOURNAL_CORRUPT: &str = "publish.journal.corrupt";
-/// 稳定原因码：事务中代际与现役代际相同（无变化，拒绝空转提交）。
+/// Stable reason code: the transaction's generation equals the effective generation (no change; rejects a no-op commit).
 pub const CODE_GENERATION_UNCHANGED: &str = "publish.generation.unchanged";
 
-/// 发布协调器错误（文案可演进，`code()` 恒定）。
+/// Publish coordinator error (message text may evolve; `code()` is stable).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PublishError {
-    /// journal 文件损坏
-    #[error("{CODE_JOURNAL_CORRUPT}: 发布 journal 不可解析: {detail}")]
+    /// Journal file corrupted
+    #[error("{CODE_JOURNAL_CORRUPT}: publish journal is unparseable: {detail}")]
     JournalCorrupt {
-        /// 人读细节
+        /// Human-readable detail
         detail: String,
     },
-    /// 候选代际与现役代际相同
-    #[error("{CODE_GENERATION_UNCHANGED}: 候选代际 {generation_id} 与现役代际相同，拒绝空转发布")]
+    /// Candidate generation equals the effective generation
+    #[error("{CODE_GENERATION_UNCHANGED}: candidate generation {generation_id} equals the effective generation; refusing a no-op publish")]
     GenerationUnchanged {
-        /// 候选代际身份
+        /// Candidate generation identity
         generation_id: String,
     },
-    /// apply 阶段失败（OS 面/运行时面应用失败——旧代际保留）
-    #[error("发布事务 apply 失败（旧代际保留）: {0}")]
+    /// apply phase failed (OS/runtime plane application failed — old generation retained)
+    #[error("publish transaction apply failed (old generation retained): {0}")]
     ApplyFailed(String),
 }
 
 impl PublishError {
-    /// 稳定原因码（机器口径）
+    /// Stable reason code (machine-facing)
     pub fn code(&self) -> &'static str {
         match self {
             PublishError::JournalCorrupt { .. } => CODE_JOURNAL_CORRUPT,
@@ -63,8 +68,9 @@ impl PublishError {
     }
 }
 
-/// 事务阶段（journal 持久化面）：Prepared = 候选已暂存；Applied =
-/// 应用回调成功、提交未落。恢复口径：两者都回滚（publish 才是提交点）。
+/// Transaction phase (journal persistence surface): Prepared = candidate staged;
+/// Applied = apply callback succeeded but commit not written. Recovery policy:
+/// both roll back (publish is the commit point).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublishPhase {
@@ -72,45 +78,45 @@ pub enum PublishPhase {
     Applied,
 }
 
-/// 挂起事务（journal `pending` 面）：Some = 存在未完成事务，恢复时裁决。
+/// Suspended transaction (journal `pending` face): Some = an unfinished transaction exists; decided at recovery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingTx {
-    /// 候选代际身份
+    /// Candidate generation identity
     pub generation_id: String,
-    /// 已到达的阶段
+    /// Phase reached
     pub phase: PublishPhase,
-    /// 事务开始时刻（epoch 秒；诊断用，不参与裁决）
+    /// Transaction start time (epoch seconds; diagnostics only, not used in recovery decisions)
     pub started_at_epoch: u64,
 }
 
-/// 现役代际条目（journal `effective` 面）。
+/// Effective-generation entry (journal `effective` face).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectiveEntry {
-    /// 现役代际身份
+    /// Effective generation identity
     pub generation_id: String,
-    /// 提交时刻（epoch 秒）
+    /// Publish time (epoch seconds)
     pub published_at_epoch: u64,
 }
 
-/// 已退役保留代际（drain 面产物，reclaim 的收敛对象）。
+/// Retired generation kept for draining (drain-plane product, reclaimed by `reclaim()`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetainedEntry {
-    /// 退役代际身份
+    /// Retired generation identity
     pub generation_id: String,
-    /// 退役时刻（epoch 秒）
+    /// Retirement time (epoch seconds)
     pub retired_at_epoch: u64,
 }
 
-/// 发布 journal（磁盘权威状态）：`<state_dir>/publish-journal.json`。
+/// Publish journal (authoritative on-disk state): `<state_dir>/publish-journal.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PublishJournal {
-    /// 现役代际；None = 从未发布过
+    /// Effective generation; None = never published
     #[serde(default)]
     pub effective: Option<EffectiveEntry>,
-    /// 未完成事务；None = 无挂起
+    /// Unfinished transaction; None = no pending transaction
     #[serde(default)]
     pub pending: Option<PendingTx>,
-    /// 已退役保留代际（新→旧序，reclaim 从尾部收敛）
+    /// Retired generations kept (newest→oldest; reclaim converges from the tail)
     #[serde(default)]
     pub retained: Vec<RetainedEntry>,
 }
@@ -133,8 +139,8 @@ impl PublishJournal {
         }
     }
 
-    /// 原子落盘：写临时文件 + rename（持久化顺序——journal 是提交权威，
-    /// 半写的临时文件永不生效）。
+    /// Atomic write: temp file + rename (persistence order — the journal is the
+    /// commit authority; a half-written temp file never takes effect).
     fn store(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -142,22 +148,23 @@ impl PublishJournal {
         let tmp = path.with_extension("json.tmp");
         fs::write(
             &tmp,
-            serde_json::to_string_pretty(self).expect("journal 可序列化"),
+            serde_json::to_string_pretty(self).expect("journal should serialize"),
         )?;
         fs::rename(&tmp, path)
     }
 }
 
-/// 对账报告（`reconcile()` 产物）：磁盘与有效状态的四类解释。
+/// Reconcile report (product of `reconcile()`): the four-way explanation of disk
+/// vs effective state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileReport {
-    /// 现役代际（journal 权威）；None = 从未发布
+    /// Effective generation (journal authority); None = never published
     pub effective: Option<String>,
-    /// 候选暂存目录（有 pending 或遗留）
+    /// Candidate staging directories (pending present or left behind)
     pub staged: Vec<String>,
-    /// 保留代际（journal retained 面）
+    /// Retained generations (journal retained face)
     pub retained: Vec<String>,
-    /// 孤儿：磁盘有目录而 journal 无任何记录（reclaim 清除对象）
+    /// Orphans: a directory on disk with no journal record at all (removed by reclaim)
     pub orphans: Vec<String>,
 }
 
@@ -168,7 +175,8 @@ fn epoch_now() -> u64 {
         .unwrap_or_default()
 }
 
-/// 配置发布协调器：管理 `<state_dir>` 下的 journal 与代际暂存目录。
+/// Config publish coordinator: manages the journal and generation staging
+/// directories under `<state_dir>`.
 pub struct PublishCoordinator {
     state_dir: PathBuf,
     journal_path: PathBuf,
@@ -176,8 +184,9 @@ pub struct PublishCoordinator {
 }
 
 impl PublishCoordinator {
-    /// 打开（或初始化）协调器。journal 不可解析即拒绝——磁盘损坏不猜
-    /// 语义，要求人工对账（`CODE_JOURNAL_CORRUPT`）。
+    /// Open (or initialize) the coordinator. An unparseable journal is rejected —
+    /// corrupted disk means no semantic guessing; manual reconciliation is required
+    /// (`CODE_JOURNAL_CORRUPT`).
     pub fn open(state_dir: impl Into<PathBuf>) -> Result<Self, PublishError> {
         let state_dir = state_dir.into();
         let journal_path = state_dir.join("publish-journal.json");
@@ -189,18 +198,19 @@ impl PublishCoordinator {
         })
     }
 
-    /// 代际暂存目录
+    /// Generation staging directory
     fn gen_dir(&self, generation_id: &str) -> PathBuf {
         self.state_dir.join("generations").join(generation_id)
     }
 
-    /// 暂存候选代际（prepare 段的磁盘面）：序列化进
-    /// `generations/<gid>/generation.json`。已存在同身份目录视为幂等
-    /// 重入（同内容必同身份）。
+    /// Stage the candidate generation (disk face of the prepare phase): serialize
+    /// into `generations/<gid>/generation.json`. An existing directory with the
+    /// same identity is treated as an idempotent re-entry (same content implies
+    /// the same identity).
     fn stage(&self, generation: &RuntimeGeneration) -> std::io::Result<()> {
         let dir = self.gen_dir(generation.generation_id());
         fs::create_dir_all(&dir)?;
-        let text = serde_json::to_string_pretty(generation).expect("代际可序列化");
+        let text = serde_json::to_string_pretty(generation).expect("generation should serialize");
         fs::write(dir.join("generation.json"), text)
     }
 
@@ -208,11 +218,11 @@ impl PublishCoordinator {
         self.journal
             .store(&self.journal_path)
             .map_err(|e| PublishError::JournalCorrupt {
-                detail: format!("journal 落盘失败: {e}"),
+                detail: format!("journal write failed: {e}"),
             })
     }
 
-    /// 当前有效代际身份
+    /// Current effective generation identity
     pub fn effective(&self) -> Option<&str> {
         self.journal
             .effective
@@ -220,18 +230,20 @@ impl PublishCoordinator {
             .map(|e| e.generation_id.as_str())
     }
 
-    /// journal 只读镜像（诊断/控制面取数）
+    /// Read-only journal mirror (diagnostics / control-plane data source)
     pub fn journal(&self) -> &PublishJournal {
         &self.journal
     }
 
-    /// 恢复：裁决挂起事务（启动时调用一次）。
+    /// Recover: adjudicate the suspended transaction (call once at startup).
     ///
-    /// - `pending: Prepared` → 丢弃暂存目录、清 pending（旧代际保持有效）
-    /// - `pending: Applied`  → 清 pending、同弃暂存（应用幂等、未提交
-    ///   即不作数；OS 面由启动装配按 effective 重新导出）
+    /// - `pending: Prepared` → discard the staging directory and clear pending
+    ///   (the old generation stays effective)
+    /// - `pending: Applied`  → clear pending and likewise discard staging
+    ///   (application is idempotent; uncommitted means void; the OS surface is
+    ///   re-exported by startup assembly from `effective`)
     ///
-    /// 返回恢复动作说明（可观察性；空 = 无挂起事务）。
+    /// Returns recovery action notes (observability; empty = no pending transaction).
     pub fn recover(&mut self) -> Result<Vec<String>, PublishError> {
         let Some(pending) = self.journal.pending.take() else {
             return Ok(Vec::new());
@@ -239,28 +251,31 @@ impl PublishCoordinator {
         let dir = self.gen_dir(&pending.generation_id);
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| PublishError::JournalCorrupt {
-                detail: format!("暂存目录清理失败: {e}"),
+                detail: format!("staging directory cleanup failed: {e}"),
             })?;
         }
         let note = format!(
-            "回滚挂起事务 {}（{:?}）：未过发布提交点，旧代际保持有效",
+            "rolled back pending transaction {} ({:?}): publish commit point not passed; old generation stays effective",
             pending.generation_id, pending.phase
         );
         self.persist()?;
         Ok(vec![note])
     }
 
-    /// 完整发布事务：prepare → apply → publish（提交点）→ drain 记账。
+    /// Full publish transaction: prepare → apply → publish (commit point) → drain accounting.
     ///
-    /// 持久化顺序：
-    /// 1. prepare：暂存目录 + journal `pending{Prepared}` 先落盘
-    /// 2. apply：调用方回调把候选应用到运行时/OS 面；失败 → 清 pending
-    ///    （Err 返回，**旧代际保留**——验收「OS 应用失败保留旧代际」）
-    /// 3. publish：journal `effective` 翻新 + 清 pending 一次原子写——
-    ///    提交点；之后旧代际进 `retained`（drain 记账面，会话排空由
-    ///    消费侧按 retained 旧代际执行）
+    /// Persistence order:
+    /// 1. prepare: stage the directory + write journal `pending{Prepared}` first
+    /// 2. apply: caller callback applies the candidate to the runtime/OS plane;
+    ///    on failure → clear pending (return Err, **old generation retained** —
+    ///    acceptance: "OS apply failure retains the old generation")
+    /// 3. publish: flip journal `effective` + clear pending in one atomic write —
+    ///    the commit point; afterwards the old generation moves to `retained`
+    ///    (drain accounting face; session evacuation is performed by the consumer
+    ///    side against retained old generations)
     ///
-    /// `apply` 回调要求幂等：恢复路径可能让启动装配重新应用 effective。
+    /// The `apply` callback must be idempotent: recovery may cause startup assembly
+    /// to re-apply `effective`.
     pub fn transact<F>(
         &mut self,
         candidate: &RuntimeGeneration,
@@ -276,10 +291,10 @@ impl PublishCoordinator {
             });
         }
 
-        // —— prepare：先磁盘后 journal（半途崩溃恢复见 recover）——
+        // —— prepare: disk first, then journal (mid-crash recovery handled by recover) ——
         self.stage(candidate)
             .map_err(|e| PublishError::JournalCorrupt {
-                detail: format!("候选代际暂存失败: {e}"),
+                detail: format!("failed to stage candidate generation: {e}"),
             })?;
         self.journal.pending = Some(PendingTx {
             generation_id: candidate_id.clone(),
@@ -288,7 +303,7 @@ impl PublishCoordinator {
         });
         self.persist()?;
 
-        // —— apply：失败即回滚 pending，旧代际保留 ——
+        // —— apply: on failure roll back pending; old generation retained ——
         if let Err(reason) = apply(candidate) {
             self.journal.pending = None;
             self.persist()?;
@@ -297,11 +312,11 @@ impl PublishCoordinator {
         }
         self.journal.pending = Some(PendingTx {
             phase: PublishPhase::Applied,
-            ..self.journal.pending.take().expect("pending 在场")
+            ..self.journal.pending.take().expect("pending is present")
         });
         self.persist()?;
 
-        // —— publish：提交点（一次原子写翻 effective + 清 pending）——
+        // —— publish: commit point (one atomic write flips effective and clears pending) ——
         let previous = self.journal.effective.take();
         let previous_id = previous.as_ref().map(|e| e.generation_id.clone());
         self.journal.effective = Some(EffectiveEntry {
@@ -311,7 +326,7 @@ impl PublishCoordinator {
         self.journal.pending = None;
         self.persist()?;
 
-        // —— drain 记账：旧代际进 retained（消费侧按此排空会话）——
+        // —— drain accounting: old generation moves to retained (consumer side evacuates sessions against it) ——
         if let Some(old) = previous {
             self.journal.retained.insert(
                 0,
@@ -329,7 +344,8 @@ impl PublishCoordinator {
         })
     }
 
-    /// 对账：磁盘与有效状态的四类解释（验收「可解释且可对账」）。
+    /// Reconcile: the four-way explanation of disk vs effective state
+    /// (acceptance: "explainable and reconcilable").
     pub fn reconcile(&self) -> ReconcileReport {
         let mut report = ReconcileReport {
             effective: self.effective().map(str::to_string),
@@ -366,13 +382,15 @@ impl PublishCoordinator {
         report
     }
 
-    /// 收敛（reclaim 段）：清除孤儿目录与超保留界的退役代际（保留最新
-    /// `keep_retained` 个）。journal 持久化先于目录删除——先记账后动手，
-    /// 中断只多留目录（下次对账可见），不留无账目录。
+    /// Converge (reclaim phase): remove orphan directories and retired generations
+    /// beyond the retention bound (keeping the newest `keep_retained`). Journal
+    /// persistence happens before directory deletion — record first, act second;
+    /// an interruption can only leave extra directories (visible at the next
+    /// reconcile), never unaccounted ones.
     pub fn reclaim(&mut self, keep_retained: usize) -> Result<Vec<String>, PublishError> {
         let mut removed = Vec::new();
 
-        // 孤儿：journal 无记录的磁盘目录
+        // Orphans: on-disk directories with no journal record
         let report = self.reconcile();
         for orphan in &report.orphans {
             let dir = self.state_dir.join("generations").join(orphan);
@@ -381,9 +399,9 @@ impl PublishCoordinator {
             }
         }
 
-        // 退役代际超界：journal 先删账，再删目录
+        // Retired generations over the bound: remove the journal record first, then the directory
         while self.journal.retained.len() > keep_retained {
-            let entry = self.journal.retained.pop().expect("长度已核对");
+            let entry = self.journal.retained.pop().expect("length was checked");
             removed.push(entry.generation_id.clone());
         }
         self.persist()?;
@@ -394,12 +412,12 @@ impl PublishCoordinator {
     }
 }
 
-/// 一次发布事务的结果（可观察面）。
+/// The outcome of one publish transaction (observable surface).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishTxnOutcome {
-    /// 新现役代际
+    /// New effective generation
     pub published: String,
-    /// 被顶替的旧代际（None = 首次发布）
+    /// Replaced previous generation (None = first publish)
     pub previous: Option<String>,
 }
 
@@ -418,9 +436,10 @@ mod tests {
         dir
     }
 
-    /// 构造含一个节点对象的代际；tag 进对象内容摘要——不同 tag 必不同代际
+    /// Build a generation containing one node object; the tag goes into the object
+    /// content hash — different tags always yield different generations.
     fn gen(tag: &str) -> RuntimeGeneration {
-        let source = SourceId::new("local").expect("合法 SourceId");
+        let source = SourceId::new("local").expect("valid SourceId");
         RuntimeGeneration::build(
             vec![GenerationObject {
                 id: ObjectId::new(source, "n1"),
@@ -429,42 +448,44 @@ mod tests {
             }],
             vec![],
         )
-        .expect("合法代际")
+        .expect("valid generation")
     }
 
     #[test]
     fn transact_publishes_and_persists_commit_point() {
         let dir = temp_state_dir("txn");
         let mut coord = PublishCoordinator::open(&dir).expect("open");
-        assert_eq!(coord.effective(), None, "初始无现役");
+        assert_eq!(coord.effective(), None, "no effective generation initially");
 
         let g1 = gen("v1");
-        let outcome = coord.transact(&g1, |_| Ok(())).expect("首次发布成功");
+        let outcome = coord
+            .transact(&g1, |_| Ok(()))
+            .expect("first publish succeeds");
         assert_eq!(outcome.published, g1.generation_id());
         assert_eq!(outcome.previous, None);
         assert_eq!(coord.effective(), Some(g1.generation_id()));
 
-        // journal 磁盘权威：重新 open 读到同一 effective（持久化在内存之前）
+        // journal is disk-authoritative: re-open reads the same effective (persisted before in-memory)
         let reread = PublishCoordinator::open(&dir).expect("re-open");
         assert_eq!(reread.effective(), Some(g1.generation_id()));
-        assert!(reread.journal().pending.is_none(), "无挂起");
+        assert!(reread.journal().pending.is_none(), "no pending transaction");
         assert!(
             dir.join("generations")
                 .join(g1.generation_id())
                 .join("generation.json")
                 .exists(),
-            "代际内容已暂存落盘"
+            "generation content is staged and persisted"
         );
 
-        // 二次发布：旧代际进 retained（drain 记账面）
+        // second publish: old generation moves to retained (drain accounting face)
         let g2 = gen("v2");
-        let outcome = coord.transact(&g2, |_| Ok(())).expect("二次发布");
+        let outcome = coord.transact(&g2, |_| Ok(())).expect("second publish");
         assert_eq!(outcome.previous, Some(g1.generation_id().to_string()));
         assert_eq!(coord.journal().retained.len(), 1);
         assert_eq!(
             coord.journal().retained[0].generation_id,
             g1.generation_id(),
-            "旧代际记账保留"
+            "old generation is retained in accounting"
         );
     }
 
@@ -473,41 +494,45 @@ mod tests {
         let dir = temp_state_dir("apply-fail");
         let mut coord = PublishCoordinator::open(&dir).expect("open");
         let g1 = gen("v1");
-        coord.transact(&g1, |_| Ok(())).expect("首次发布");
+        coord.transact(&g1, |_| Ok(())).expect("first publish");
         let old_effective = g1.generation_id().to_string();
 
-        // 候选 apply 失败 → Err、旧代际保留、无挂起、暂存目录清掉
+        // candidate apply failure → Err, old generation retained, no pending, staging removed
         let g2 = gen("v2");
         let err = coord
-            .transact(&g2, |_| Err("OS 应用失败: 路由规则写入被拒".to_string()))
-            .expect_err("apply 失败须上抛");
+            .transact(&g2, |_| {
+                Err("OS apply failed: route rule write rejected".to_string())
+            })
+            .expect_err("apply failure must propagate");
         assert!(matches!(err, PublishError::ApplyFailed(_)));
         assert_eq!(
             coord.effective(),
             Some(old_effective.as_str()),
-            "旧代际保留"
+            "old generation retained"
         );
-        assert!(coord.journal().pending.is_none(), "无挂起事务");
+        assert!(coord.journal().pending.is_none(), "no pending transaction");
         let reread = PublishCoordinator::open(&dir).expect("re-open");
         assert_eq!(reread.effective(), Some(old_effective.as_str()));
         assert!(reread.journal().pending.is_none());
         assert!(
             !dir.join("generations").join(g2.generation_id()).exists(),
-            "失败候选的暂存目录已清"
+            "failed candidate's staging directory removed"
         );
 
-        // 同代际重发拒绝空转
-        let err = coord.transact(&g1, |_| Ok(())).expect_err("同代际拒绝");
+        // re-publishing the same generation rejects the no-op
+        let err = coord
+            .transact(&g1, |_| Ok(()))
+            .expect_err("same generation rejected");
         assert_eq!(err.code(), CODE_GENERATION_UNCHANGED);
     }
 
     #[test]
     fn recovery_rolls_back_prepared_and_applied() {
-        // 崩溃在 prepare 之后：journal 有 pending Prepared + 暂存目录
+        // crash after prepare: journal has pending Prepared + staging directory
         let dir = temp_state_dir("recover-prepared");
         let mut coord = PublishCoordinator::open(&dir).expect("open");
         let g1 = gen("v1");
-        coord.transact(&g1, |_| Ok(())).expect("首次发布");
+        coord.transact(&g1, |_| Ok(())).expect("first publish");
         let g2 = gen("v2");
         let staged = dir.join("generations").join(g2.generation_id());
         fs::create_dir_all(&staged).unwrap();
@@ -520,19 +545,19 @@ mod tests {
         coord.persist().expect("persist");
 
         let notes = coord.recover().expect("recover");
-        assert_eq!(notes.len(), 1, "回滚说明: {notes:?}");
+        assert_eq!(notes.len(), 1, "rollback notes: {notes:?}");
         assert_eq!(
             coord.effective(),
             Some(g1.generation_id()),
-            "旧代际保持有效"
+            "old generation stays effective"
         );
         assert!(coord.journal.pending.is_none());
-        assert!(!staged.exists(), "暂存目录清掉");
+        assert!(!staged.exists(), "staging directory removed");
 
-        // 崩溃在 apply 之后、publish 之前：pending Applied 同样回滚
+        // crash after apply, before publish: pending Applied is rolled back likewise
         let dir = temp_state_dir("recover-applied");
         let mut coord = PublishCoordinator::open(&dir).expect("open");
-        coord.transact(&g1, |_| Ok(())).expect("首次发布");
+        coord.transact(&g1, |_| Ok(())).expect("first publish");
         coord.journal.pending = Some(PendingTx {
             generation_id: g2.generation_id().to_string(),
             phase: PublishPhase::Applied,
@@ -541,7 +566,11 @@ mod tests {
         coord.persist().expect("persist");
         let notes = coord.recover().expect("recover");
         assert_eq!(notes.len(), 1);
-        assert_eq!(coord.effective(), Some(g1.generation_id()), "未提交不作数");
+        assert_eq!(
+            coord.effective(),
+            Some(g1.generation_id()),
+            "uncommitted means void"
+        );
         assert!(coord.journal.pending.is_none());
     }
 
@@ -550,7 +579,7 @@ mod tests {
         let dir = temp_state_dir("reconcile");
         let mut coord = PublishCoordinator::open(&dir).expect("open");
 
-        // 连发三个代际（每个都顶替前者，retained 增长）
+        // publish three generations in a row (each replaces the previous; retained grows)
         let g1 = gen("v1");
         coord.transact(&g1, |_| Ok(())).expect("p1");
         let g2 = gen("v2");
@@ -558,32 +587,32 @@ mod tests {
         let g3 = gen("v3");
         coord.transact(&g3, |_| Ok(())).expect("p3");
 
-        // 手工造一个孤儿目录（磁盘有、journal 无）
+        // manually create an orphan directory (on disk, absent from journal)
         let orphan = dir.join("generations").join("orphan-gid");
         fs::create_dir_all(&orphan).unwrap();
 
         let report = coord.reconcile();
         assert_eq!(report.effective, Some(g3.generation_id().to_string()));
-        assert!(report.staged.is_empty(), "无挂起: {:?}", report.staged);
+        assert!(report.staged.is_empty(), "no pending: {:?}", report.staged);
         assert_eq!(
             report.retained,
             vec![
                 g2.generation_id().to_string(),
                 g1.generation_id().to_string()
             ],
-            "retained 新→旧序"
+            "retained in newest→oldest order"
         );
         assert_eq!(report.orphans, vec!["orphan-gid".to_string()]);
 
-        // reclaim：孤儿清除 + retained 收敛到 1（最新退役）
+        // reclaim: orphan removed + retained converged to 1 (newest retirement)
         let removed = coord.reclaim(1).expect("reclaim");
         assert!(
             removed.iter().any(|i| i == "orphan-gid"),
-            "孤儿清除: {removed:?}"
+            "orphan removed: {removed:?}"
         );
         assert!(
             removed.iter().any(|id| id == g1.generation_id()),
-            "最旧退役清除: {removed:?}"
+            "oldest retirement removed: {removed:?}"
         );
         assert!(!orphan.exists());
         let report = coord.reconcile();
@@ -592,10 +621,10 @@ mod tests {
         assert_eq!(
             report.retained[0],
             g2.generation_id().to_string(),
-            "保留最新退役"
+            "newest retirement retained"
         );
 
-        // journal 磁盘权威对账：re-open 读到收敛后状态
+        // journal is disk-authoritative for reconciliation: re-open reads the converged state
         let reread = PublishCoordinator::open(&dir).expect("re-open");
         assert_eq!(reread.journal().retained.len(), 1);
         assert_eq!(reread.effective(), Some(g3.generation_id()));
@@ -608,7 +637,7 @@ mod tests {
         fs::write(dir.join("publish-journal.json"), "{{{ not json").unwrap();
         let err = PublishCoordinator::open(&dir)
             .err()
-            .expect("损坏 journal 拒绝");
+            .expect("corrupt journal rejected");
         assert_eq!(err.code(), CODE_JOURNAL_CORRUPT);
     }
 }

@@ -1,14 +1,14 @@
-//! Rillane 运行时库
+//! Rillane runtime library
 //!
-//! 提供完整的运行时环境，整合所有核心组件：
-//! - 运行时构建器
-//! - 网络虚拟化
-//! - 流量路由
-//! - Mesh 协作
-//! - 订阅管理
-//! - 热更新
-//! - 多跳链路构建
-//! - Mesh 数据平面传输
+//! Provides the complete runtime environment, integrating all core components:
+//! - runtime builder
+//! - network virtualization
+//! - traffic routing
+//! - mesh collaboration
+//! - subscription management
+//! - hot reload
+//! - multi-hop chain building
+//! - mesh data-plane transport
 
 pub mod chain;
 pub mod dns_config;
@@ -20,23 +20,27 @@ pub mod pool_config;
 pub mod publisher;
 pub mod runtime_builder;
 pub mod sniff;
-// 透明接管入口（RIL-139）：REDIRECT/TPROXY socket 面——Linux 门控
-//（iptables/IP_TRANSPARENT 内核面；同 tun_ingress 口径，非 Linux 整体门控）
+// Transparent takeover entry (RIL-139): REDIRECT/TPROXY socket face — Linux-gated
+// (iptables/IP_TRANSPARENT kernel face; same convention as tun_ingress, not
+// gating the whole non-Linux build)
 #[cfg(target_os = "linux")]
 pub mod transparent_ingress;
-// TUN 入口 + /proc 进程归因 + TCP 用户态栈（tun-dataplane.md §2；Linux 数据面）。
-// 非 Linux 编译单元整体门控（windows-gnu 打包面 platform-packaging.md；
-// 破损修复：tun_ingress 的 rillane_platform::network::linux import 无门控，
-// E0432 于 x86_64-pc-windows-gnu）
+// TUN ingress + /proc process attribution + TCP userspace stack (tun-dataplane.md
+// §2; Linux data plane).
+// Non-Linux compilation units gated entirely (windows-gnu packaging face,
+// platform-packaging.md; breakage fix: tun_ingress's
+// rillane_platform::network::linux import was ungated, E0432 on
+// x86_64-pc-windows-gnu)
 #[cfg(target_os = "linux")]
 pub mod tun_ingress;
 #[cfg(target_os = "linux")]
 pub mod tun_process;
 #[cfg(target_os = "linux")]
 pub mod tun_tcp;
-// 统计快照是平台无关面（控制面 rillane_tun_* 恒渲染，§2.8）
+// Stats snapshots are a platform-independent surface (control plane always renders
+// rillane_tun_*, §2.8)
 pub mod tun_stats;
-mod udp_chain; // P0-4 §5 客户端出站（私有：消费点 = runtime_builder UDP 块，S5 接线）
+mod udp_chain; // P0-4 §5 client egress (private: consumer = runtime_builder UDP block, S5 wiring)
 
 pub use chain::{
     ChainBuildResult, ChainBuilder, ChainConfig, ChainConstraints, ChainDryRunResult, ChainManager,
@@ -63,32 +67,34 @@ pub use runtime_builder::{
     SubscriptionEventType, LOCAL_SOURCE,
 };
 
-// O-slo1 观测面：路由组实时质量（控制面 /routing/stats 经 Runtime getter 取数）
+// O-slo1 observation surface: routing group real-time quality (control plane
+// /routing/stats fetches via Runtime getters)
 pub use rillane_routing::{GroupQuality, MemberQuality};
 #[cfg(target_os = "linux")]
 pub use tun_ingress::{Proto as TunProto, TunIngress, TunIngressConfig};
 #[cfg(target_os = "linux")]
 pub use tun_process::{ProcessAttributor, ProcessInfo, SockProto};
 pub use tun_stats::TunIngressStats;
-// P0-5 §2.4：client 出站侧 UDP 计数（模块私有，观测 getter 的返回类型经此公开）
+// P0-5 §2.4: client egress-side UDP counters (module-private; the observation
+// getter's return type is exposed here)
 pub use udp_chain::UdpClientMetrics;
 
 use rillane_config::EgressDescriptor;
 use rillane_core::EgressConnector;
 
-/// 简化的出口注册表实现
+/// Simplified egress registry implementation.
 pub struct EgressRegistry {
     pub connectors: Vec<(String, Box<dyn EgressConnector>)>,
 }
 
 impl EgressRegistry {
-    /// 获取出口描述符列表
+    /// Get the list of egress descriptors.
     pub fn get_egress_descriptors(&self) -> Vec<EgressDescriptor> {
         self.connectors
             .iter()
             .map(|(name, _)| EgressDescriptor {
                 name: name.clone(),
-                spec: rillane_config::EgressConfig::Direct, // 简化实现
+                spec: rillane_config::EgressConfig::Direct, // simplified implementation
             })
             .collect()
     }

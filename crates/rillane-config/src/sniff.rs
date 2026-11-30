@@ -1,57 +1,69 @@
-//! RIL-143 有界域名嗅探策略（纯面）。
+//! RIL-143 bounded domain-name sniffing policy (pure surface).
 //!
-//! 口径（todo RIL-143「关闭/按需/范围」三态）：
-//! - `off`：不做任何首包嗅探（零 peek，零首包时延）；
-//! - `on_demand`（缺省）：仅当路由面缺域名（目标为 IP 字面量）时嗅探——
-//!   既有 TUN 面目标恒为字面量，缺省 = 既有行为零差异；
-//! - `scope`：仅对显式声明的目标端口嗅探——**覆盖目标需显式配置**
-//!   （端口表空 = 不嗅探任何流）。
+//! Stance (todo RIL-143 three states: "off / on demand / scope"):
+//! - `off`: no first-packet sniffing at all (zero peek, zero first-packet
+//!   latency);
+//! - `on_demand` (default): sniff only when the routing surface has no
+//!   domain name (target is an IP literal) — existing TUN targets are always
+//!   literals, so the default = zero difference from existing behavior;
+//! - `scope`: sniff only explicitly declared target ports — **coverage
+//!   targets must be configured explicitly** (empty port list = no flow is
+//!   sniffed).
 //!
-//! 首包字节/时间双界可配且有硬上限（[`SNIFF_MAX_BYTES_CAP`] /
-//! [`SNIFF_TIMEOUT_MS_CAP`]）：嗅探只 peek 首包明文（不消费数据，
-//! forward 首包照常可读），绝不解密 HTTPS、不推断 PID、不越认证边界。
-//! 嗅探命中以 `sniff.source`（`tls_sni` | `http_host`）+ `sniff.domain`
-//! 注记交付来源契约；ECH（加密 ClientHello 无 server_name）与不支持
-//! 版本（SSLv2 记录 / QUIC draft）返回未知（None），不猜测域名。
+//! First-packet byte/time bounds are configurable with hard caps
+//! ([`SNIFF_MAX_BYTES_CAP`] / [`SNIFF_TIMEOUT_MS_CAP`]): sniffing only
+//! peeks at the first packet in plaintext (does not consume data; the first
+//! packet remains readable for forwarding), never decrypts HTTPS, infers
+//! PIDs, or crosses authentication boundaries. Sniff hits are delivered
+//! with `sniff.source` (`tls_sni` | `http_host`) + `sniff.domain`
+//! annotations per the source contract; ECH (encrypted ClientHello with no
+//! server_name) and unsupported versions (SSLv2 records / QUIC drafts)
+//! return unknown (None) — no domain-name guessing.
 
 use serde::{Deserialize, Serialize};
 
-/// 缺省首包字节界：单条最大 TLS 记录 16384 + 5 字节记录头
+/// Default first-packet byte bound: largest single TLS record 16384 + 5-byte
+/// record header
 pub const SNIFF_DEFAULT_MAX_BYTES: u32 = 16389;
-/// 首包字节界硬上限（IPv4 单包上限口径）
+/// Hard cap for the first-packet byte bound (IPv4 single-packet limit)
 pub const SNIFF_MAX_BYTES_CAP: u32 = 65535;
-/// 缺省首包等待（毫秒）
+/// Default first-packet wait (milliseconds)
 pub const SNIFF_DEFAULT_TIMEOUT_MS: u64 = 120;
-/// 首包等待硬上限（毫秒）——嗅探引入的首包时延不得失控
+/// Hard cap for the first-packet wait (milliseconds) — sniffing must not
+/// introduce unbounded first-packet latency
 pub const SNIFF_TIMEOUT_MS_CAP: u64 = 1000;
 
-/// 嗅探模式（RIL-143 三态；serde 名 snake_case）
+/// Sniff mode (RIL-143 three states; serde names in snake_case)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum SniffMode {
-    /// 关闭：不做任何首包嗅探
+    /// Off: no first-packet sniffing at all
     Off,
-    /// 按需（缺省）：仅当目标为 IP 字面量（路由面缺域名）时嗅探
+    /// On demand (default): sniff only when the target is an IP literal
+    /// (no domain name on the routing surface)
     #[default]
     OnDemand,
-    /// 范围：仅对显式声明的目标端口嗅探（覆盖目标需显式配置）
+    /// Scope: sniff only explicitly declared target ports (coverage targets
+    /// must be configured explicitly)
     Scope,
 }
 
-/// 有界域名嗅探策略（RIL-143）：`network.sniff` 声明面。缺省 = 按需 +
-/// 既有双界（16389B / 120ms）——块缺席或字段缺席均零差异。
-/// deny_unknown_fields 让拼错子字段立刻报错。
+/// Bounded domain-name sniffing policy (RIL-143): the `network.sniff`
+/// declaration surface. Default = on demand + existing dual bounds
+/// (16389B / 120ms) — absent block or absent fields are both zero-difference.
+/// deny_unknown_fields makes misspelled subfields fail immediately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SniffPolicy {
-    /// 嗅探模式
+    /// Sniff mode
     pub mode: SniffMode,
-    /// scope 模式的显式覆盖端口表（off/on_demand 忽略；不拒绝）
+    /// Explicit coverage port list for scope mode (ignored by off/on_demand;
+    /// not rejected)
     pub ports: Vec<u16>,
-    /// 首包字节界（peek 上限；1..=65535）
+    /// First-packet byte bound (peek cap; 1..=65535)
     pub max_bytes: u32,
-    /// 首包时间界（peek 等待毫秒；1..=1000）
+    /// First-packet time bound (peek wait in milliseconds; 1..=1000)
     pub timeout_ms: u64,
 }
 
@@ -67,9 +79,10 @@ impl Default for SniffPolicy {
 }
 
 impl SniffPolicy {
-    /// 嗅探门（纯函数，RIL-143）：策略 × 流目标 → 是否对本流做首包
-    /// 嗅探。`target_is_ip` = 目标主机是 IP 字面量（路由面缺域名证据）；
-    /// `dst_port` = 流目标端口。
+    /// Sniff gate (pure function, RIL-143): policy x flow target -> whether
+    /// to sniff the first packet of this flow. `target_is_ip` = the target
+    /// host is an IP literal (no domain-name evidence on the routing
+    /// surface); `dst_port` = flow destination port.
     pub fn applies(&self, target_is_ip: bool, dst_port: u16) -> bool {
         match self.mode {
             SniffMode::Off => false,
@@ -78,24 +91,26 @@ impl SniffPolicy {
         }
     }
 
-    /// 构建期校验（RIL-143）：字节/时间双界（≥1 且不越硬上限——有界性
-    /// 是验收面）；`scope` 的覆盖目标需显式配置（端口表非空）。`off`
-    /// 忽略端口表（不拒绝——多余声明无害）。
+    /// Build-time validation (RIL-143): byte/time dual bounds (>=1 and not
+    /// above the hard caps — boundedness is the acceptance surface); `scope`
+    /// coverage targets must be configured explicitly (non-empty port list).
+    /// `off` ignores the port list (does not reject — extra declarations are
+    /// harmless).
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.mode == SniffMode::Scope {
             anyhow::ensure!(
                 !self.ports.is_empty(),
-                "sniff.mode = scope 须显式声明覆盖端口（network.sniff.ports）——覆盖目标需显式配置"
+                "sniff.mode = scope requires explicit coverage ports (network.sniff.ports) — coverage targets must be configured explicitly"
             );
         }
         anyhow::ensure!(
             self.max_bytes >= 1 && self.max_bytes <= SNIFF_MAX_BYTES_CAP,
-            "network.sniff.max_bytes 须在 1..={SNIFF_MAX_BYTES_CAP}（首包字节界），当前 {}",
+            "network.sniff.max_bytes must be in 1..={SNIFF_MAX_BYTES_CAP} (first-packet byte bound), got {}",
             self.max_bytes
         );
         anyhow::ensure!(
             self.timeout_ms >= 1 && self.timeout_ms <= SNIFF_TIMEOUT_MS_CAP,
-            "network.sniff.timeout_ms 须在 1..={SNIFF_TIMEOUT_MS_CAP}（首包时间界毫秒），当前 {}",
+            "network.sniff.timeout_ms must be in 1..={SNIFF_TIMEOUT_MS_CAP} (first-packet time bound in milliseconds), got {}",
             self.timeout_ms
         );
         Ok(())
@@ -106,7 +121,8 @@ impl SniffPolicy {
 mod tests {
     use super::*;
 
-    /// 缺省 = 按需 + 既有双界（零差异口径钉住）
+    /// Default = on demand + existing dual bounds (zero-difference stance
+    /// pinned)
     #[test]
     fn default_is_on_demand_with_bounded_limits() {
         let p = SniffPolicy::default();
@@ -116,7 +132,8 @@ mod tests {
         assert!(p.validate().is_ok());
     }
 
-    /// 门矩阵：off 恒不嗅探；on_demand 只嗅 IP 字面量；scope 只认显式端口
+    /// Gate matrix: off never sniffs; on_demand only sniffs IP literals;
+    /// scope only accepts declared ports
     #[test]
     fn gate_matrix_by_mode() {
         let off = SniffPolicy {
@@ -124,14 +141,17 @@ mod tests {
             ports: vec![443],
             ..SniffPolicy::default()
         };
-        assert!(!off.applies(true, 443), "off 恒不嗅探");
-        assert!(off.validate().is_ok(), "off 忽略端口表");
+        assert!(!off.applies(true, 443), "off never sniffs");
+        assert!(off.validate().is_ok(), "off ignores the port list");
 
         let on_demand = SniffPolicy::default();
-        assert!(on_demand.applies(true, 443), "IP 字面量按需嗅探");
+        assert!(
+            on_demand.applies(true, 443),
+            "on-demand sniff of IP literal"
+        );
         assert!(
             !on_demand.applies(false, 443),
-            "已有域名证据（域名目标）不重复嗅探"
+            "no re-sniff when domain evidence already exists (domain target)"
         );
 
         let scope = SniffPolicy {
@@ -140,11 +160,15 @@ mod tests {
             ..SniffPolicy::default()
         };
         assert!(scope.applies(true, 443));
-        assert!(!scope.applies(true, 80), "未声明端口不嗅探");
-        assert!(scope.applies(false, 443), "scope 只看端口表——不看 IP 面");
+        assert!(!scope.applies(true, 80), "undeclared port is not sniffed");
+        assert!(
+            scope.applies(false, 443),
+            "scope only checks the port list, not the IP surface"
+        );
     }
 
-    /// scope 端口表空 = 不嗅探任何流（不缺省回落全端口——覆盖目标需显式配置）
+    /// Empty scope port list = no flow is sniffed (no fallback to all ports
+    /// — coverage targets must be configured explicitly)
     #[test]
     fn scope_with_empty_ports_never_applies() {
         let scope = SniffPolicy {
@@ -152,64 +176,80 @@ mod tests {
             ..SniffPolicy::default()
         };
         assert!(!scope.applies(true, 443));
-        assert!(scope.validate().is_err(), "空端口表校验拒绝");
+        assert!(
+            scope.validate().is_err(),
+            "empty port list rejected by validation"
+        );
     }
 
-    /// 校验点名：双界越界与 scope 空端口
+    /// Validation names each refusal: out-of-range bounds and empty scope
+    /// ports
     #[test]
     fn validate_names_each_refusal() {
         let p = SniffPolicy {
             mode: SniffMode::Scope,
             ..SniffPolicy::default()
         };
-        let err = p.validate().expect_err("scope 空端口须拒绝");
-        assert!(err.to_string().contains("ports"), "点名 ports: {err}");
+        let err = p
+            .validate()
+            .expect_err("scope with empty ports must be rejected");
+        assert!(err.to_string().contains("ports"), "names ports: {err}");
 
         let p = SniffPolicy {
             max_bytes: 0,
             ..SniffPolicy::default()
         };
-        let err = p.validate().expect_err("0 字节界须拒绝");
+        let err = p.validate().expect_err("0 byte bound must be rejected");
         assert!(
             err.to_string().contains("max_bytes"),
-            "点名 max_bytes: {err}"
+            "names max_bytes: {err}"
         );
 
         let p = SniffPolicy {
             max_bytes: SNIFF_MAX_BYTES_CAP + 1,
             ..SniffPolicy::default()
         };
-        assert!(p.validate().is_err(), "越字节硬上限须拒绝");
+        assert!(
+            p.validate().is_err(),
+            "above byte hard cap must be rejected"
+        );
 
         let p = SniffPolicy {
             timeout_ms: 0,
             ..SniffPolicy::default()
         };
-        let err = p.validate().expect_err("0 时间界须拒绝");
+        let err = p.validate().expect_err("0 time bound must be rejected");
         assert!(
             err.to_string().contains("timeout_ms"),
-            "点名 timeout_ms: {err}"
+            "names timeout_ms: {err}"
         );
 
         let p = SniffPolicy {
             timeout_ms: SNIFF_TIMEOUT_MS_CAP + 1,
             ..SniffPolicy::default()
         };
-        assert!(p.validate().is_err(), "越时间硬上限须拒绝");
+        assert!(
+            p.validate().is_err(),
+            "above time hard cap must be rejected"
+        );
     }
 
-    /// serde：snake_case 模式名与块级缺省（字段缺席取 Default = 既有双界）
+    /// serde: snake_case mode names and block-level defaults (absent fields
+    /// take Default = existing dual bounds)
     #[test]
     fn serde_snake_case_and_block_defaults() {
         let p: SniffPolicy =
-            serde_json::from_str(r#"{"mode":"scope","ports":[443]}"#).expect("可解析");
+            serde_json::from_str(r#"{"mode":"scope","ports":[443]}"#).expect("parseable");
         assert_eq!(p.mode, SniffMode::Scope);
         assert_eq!(p.ports, vec![443]);
-        assert_eq!(p.max_bytes, SNIFF_DEFAULT_MAX_BYTES, "字段缺席取缺省双界");
-        let json = serde_json::to_string(&SniffPolicy::default()).expect("可序列化");
+        assert_eq!(
+            p.max_bytes, SNIFF_DEFAULT_MAX_BYTES,
+            "absent field takes default bounds"
+        );
+        let json = serde_json::to_string(&SniffPolicy::default()).expect("serializable");
         assert!(
             json.contains("\"mode\":\"on_demand\""),
-            "模式名 snake_case: {json}"
+            "mode name in snake_case: {json}"
         );
     }
 }

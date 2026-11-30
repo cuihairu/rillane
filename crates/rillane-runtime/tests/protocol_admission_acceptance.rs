@@ -292,7 +292,10 @@ fn hysteria_assembly_carrier_gate() {
         panic!("UDP 可达集内的包层传输节点须构建期判负");
     };
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("不支持 UDP"), "能力扫描点名: {rendered}");
+    assert!(
+        rendered.contains("do not support UDP forwarding"),
+        "能力扫描点名: {rendered}"
+    );
     assert!(rendered.contains("hy1-obfs"), "点名节点: {rendered}");
 
     // 反面：UDP 开 + protocol 非 "udp"（无 QUIC 载具）→ 能力扫描点名判负
@@ -302,7 +305,10 @@ fn hysteria_assembly_carrier_gate() {
         panic!("UDP 可达集内的非 QUIC 载具节点须构建期判负");
     };
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("不支持 UDP"), "能力扫描点名: {rendered}");
+    assert!(
+        rendered.contains("do not support UDP forwarding"),
+        "能力扫描点名: {rendered}"
+    );
     assert!(rendered.contains("hy1-faketcp"), "点名节点: {rendered}");
 }
 
@@ -349,7 +355,10 @@ fn catalog_udp_column_matches_build_scan() {
         panic!("UDP 可达集内的无 UDP 节点须构建期判负");
     };
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("不支持 UDP"), "能力扫描点名: {rendered}");
+    assert!(
+        rendered.contains("do not support UDP forwarding"),
+        "能力扫描点名: {rendered}"
+    );
     assert!(rendered.contains("http-out"), "点名节点: {rendered}");
     assert!(rendered.contains("http"), "点名类型: {rendered}");
 
@@ -509,7 +518,7 @@ fn grpc_reuse_knobs_refused_on_non_grpc_network_at_build() {
             };
             let rendered = format!("{err:#}");
             assert!(
-                rendered.contains("仅 network=grpc 可携带"),
+                rendered.contains("may be carried only on network=grpc"),
                 "{proto}/{network}: {rendered}"
             );
             assert!(rendered.contains(network), "点名当前传输: {rendered}");

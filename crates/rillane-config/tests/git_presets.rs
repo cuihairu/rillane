@@ -177,9 +177,9 @@ fn preview_reports_order_cards_and_notes() {
         assert!(card.entries > 0);
     }
     let joined = p.notes.join("\n");
-    assert!(joined.contains("连通不等于加速"));
-    assert!(joined.contains("主机密钥"));
-    assert!(joined.contains("暂停"));
+    assert!(joined.contains("Connectivity is not acceleration"));
+    assert!(joined.contains("host keys"));
+    assert!(joined.contains("pause"));
 
     let bare = RillaneConfig::from_str(BASE_YAML, None).expect("解析");
     assert!(git_preset_preview(&bare.routing).is_none(), "无块无预览");

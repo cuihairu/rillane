@@ -1,14 +1,18 @@
-//! TUN 首包进程归因（tun-dataplane.md §2.5）
+//! TUN first-packet process attribution (tun-dataplane.md §2.5)
 //!
-//! `(src ip:port) → (pid, comm)` 归因：`/proc/net/{tcp,tcp6,udp,udp6}` 取
-//! 本端 socket 行 → inode → 扫 `/proc/<pid>/fd` 的 `socket:[inode]` 符号链接
-//! → `/proc/<pid>/comm`。best-effort：任何一步 miss/权限失败 → None（E15：
-//! 注解缺省 + `process_attr_miss` 计数，不报错）。
+//! `(src ip:port) → (pid, comm)` attribution: read the local socket row from
+//! `/proc/net/{tcp,tcp6,udp,udp6}` → inode → scan `/proc/<pid>/fd` for a
+//! `socket:[inode]` symlink → `/proc/<pid>/comm`. Best-effort: any miss or
+//! permission failure at any step → None (E15: annotation omitted +
+//! `process_attr_miss` counted, no error).
 //!
-//! - fs 读走 `spawn_blocking`（run 循环不被 /proc 扫描阻塞）；
-//! - 结果缓存 TTL 30s（含负缓存——归因 miss 多为「非本机 socket / 已关闭」，
-//!   重复扫描纯浪费）；
-//! - root 路径可注入（默认 `/proc`；测试指向 fixture 目录，§4.1 无特权）。
+//! - fs reads go through `spawn_blocking` (the run loop is not blocked by
+//!   /proc scanning);
+//! - Results cached with a 30s TTL (including negative caching — attribution
+//!   misses are usually "not a local socket / already closed", so repeated
+//!   scans are pure waste);
+//! - Root path is injectable (defaults to `/proc`; tests point to a fixture
+//!   directory, §4.1 unprivileged).
 
 use std::{
     collections::HashMap,
@@ -18,21 +22,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 归因 socket 表族选择（tcp/udp × v4/v6 四表）
+/// Attribution socket-table family selection (tcp/udp × v4/v6, four tables)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SockProto {
     Tcp,
     Udp,
 }
 
-/// 归因产物：pid + `/proc/<pid>/comm` 口径进程名（内核截断 15 字节）
+/// Attribution result: pid + `/proc/<pid>/comm` process name (kernel truncates to 15 bytes)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub comm: String,
 }
 
-/// `/proc/net/<table>` 行的本端地址解码（内核以 LE 字序打印 32 位字）
+/// Decode of the local address in a `/proc/net/<table>` row (the kernel prints
+/// 32-bit words in little-endian word order)
 fn parse_proc_hex_v4(hex: &str) -> Option<Ipv4Addr> {
     let v = u32::from_str_radix(hex, 16).ok()?;
     Some(Ipv4Addr::from(v.swap_bytes()))
@@ -51,7 +56,7 @@ fn parse_proc_hex_v6(hex: &str) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(octets))
 }
 
-/// `3600007F:0035` 形 → `127.0.0.54:53`
+/// `3600007F:0035` form → `127.0.0.54:53`
 fn parse_proc_local_addr(field: &str, v6: bool) -> Option<SocketAddr> {
     let (ip_hex, port_hex) = field.split_once(':')?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
@@ -63,9 +68,9 @@ fn parse_proc_local_addr(field: &str, v6: bool) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// 在一张 `/proc/net/<table>` 表中找本端地址命中的 inode
-///（行格式：`sl local_address rem_address st … inode ref pointer drops`，
-/// inode = 第 10 列；本机实测 `/proc/net/udp` 钉死）
+/// Find the inode matching a local address in one `/proc/net/<table>` table
+/// (row format: `sl local_address rem_address st ... inode ref pointer drops`,
+/// inode = 10th column; pinned against local `/proc/net/udp` measurements)
 fn find_inode(table: &str, src: SocketAddr) -> Option<u64> {
     for line in table.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -79,23 +84,25 @@ fn find_inode(table: &str, src: SocketAddr) -> Option<u64> {
     None
 }
 
-/// 扫 `/proc/<pid>/fd`：`socket:[inode]` 符号链接命中即返回 pid
+/// Scan `/proc/<pid>/fd`: a matching `socket:[inode]` symlink returns the pid
 fn find_pid_by_inode(root: &Path, inode: u64) -> Option<u32> {
     let expect = format!("socket:[{inode}]");
     let entries = std::fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue; // net/ 等 非 pid 目录
+            continue; // net/ etc. are not pid directories
         };
         let fd_dir = entry.path().join("fd");
         let Ok(fds) = std::fs::read_dir(&fd_dir) else {
-            continue; // 权限/已退出 → 下一个 pid
+            continue; // permission denied / process exited → next pid
         };
         for fd in fds.flatten() {
-            // /proc/<pid>/fd/* 恒为符号链接（内核 fd 表导出，无非链接形态）——
-            // 直读 read_link 免 symlink_metadata：strace 实测本机 593 进程
-            // 6.8k fd，statx 占归因扫描 syscall 面 ~36%（首包 345ms 里的大头）
+            // /proc/<pid>/fd/* are always symlinks (exported by the kernel fd
+            // table, never non-links) — read_link directly, skipping
+            // symlink_metadata: local strace of 593 processes / 6.8k fds showed
+            // statx accounting for ~36% of the attribution scan's syscalls
+            // (the bulk of the 345ms first-packet time)
             if std::fs::read_link(fd.path())
                 .ok()
                 .is_some_and(|l| l.to_string_lossy() == expect)
@@ -107,7 +114,7 @@ fn find_pid_by_inode(root: &Path, inode: u64) -> Option<u32> {
     None
 }
 
-/// 同步归因（spawn_blocking 内执行；root 可注入）
+/// Synchronous attribution (runs inside spawn_blocking; root injectable)
 fn lookup_sync(root: &Path, src: SocketAddr, proto: SockProto) -> Option<ProcessInfo> {
     let table = match (proto, src.is_ipv6()) {
         (SockProto::Tcp, false) => "net/tcp",
@@ -125,24 +132,29 @@ fn lookup_sync(root: &Path, src: SocketAddr, proto: SockProto) -> Option<Process
     Some(ProcessInfo { pid, comm })
 }
 
-/// 归因缓存（键含 proto：同地址的 tcp/udp 行在不同 /proc 表，结果独立）
+/// Attribution cache (key includes proto: the same address's tcp/udp rows live
+/// in different /proc tables, with independent results)
 type AttrCache = HashMap<(SocketAddr, SockProto), (Option<ProcessInfo>, Instant)>;
-/// 单flight 状态：`OnceCell` 存最终结果（`get()==Some` 表示已 set，含负结果）。
-/// 直接用 `OnceCell` 而非 `OnceCell + Notify`——`get_or_init` 无 lost-wakeup
-/// （tokio 内部 watch 通道），且 init future 被取消/panic 时自愈（下次
-/// get_or_init 重跑 init），首领挂起/等待者永挂均消除（审核发现 2026-11-04）。
+/// Singleflight state: `OnceCell` holds the final result (`get()==Some` means
+/// set, including negative results). Use `OnceCell` directly rather than
+/// `OnceCell + Notify` — `get_or_init` has no lost-wakeup (tokio's internal
+/// watch channel) and self-heals when the init future is cancelled/panics
+/// (the next get_or_init reruns init), eliminating both hanging leaders and
+/// waiters hanging forever (review finding 2026-11-04).
 type InflightCell = Arc<tokio::sync::OnceCell<Option<ProcessInfo>>>;
 
-/// 进程归因器（缓存 TTL 30s，含负缓存；§2.5「每流首包归因一次」的支撑面）
+/// Process attributor (cache TTL 30s, including negative caching; supports the
+/// §2.5 "attribute once per flow's first packet" policy)
 pub struct ProcessAttributor {
     root: PathBuf,
     ttl: Duration,
     cache: Arc<Mutex<AttrCache>>,
-    /// 并发同 key miss 单flight：合并重复 /proc 扫描（fd 遍历贵，见模块头）。
-    /// `tokio::sync::Mutex<HashMap<key, Arc<OnceCell>>>`——完成后移除占位，
-    /// TTL 过期后的下一次 miss 自会新建 cell。
+    /// Singleflight for concurrent same-key misses: coalesces duplicate /proc
+    /// scans (fd traversal is expensive, see module header).
+    /// `tokio::sync::Mutex<HashMap<key, Arc<OnceCell>>>` — the placeholder is
+    /// removed on completion; the next miss after TTL expiry creates a new cell.
     inflight: Arc<Mutex<HashMap<(SocketAddr, SockProto), InflightCell>>>,
-    /// 测试观测：lookup_sync 实际调用次数（并发合并断言用）。
+    /// Test observation: actual lookup_sync call count (for coalescing assertions).
     #[cfg(test)]
     scan_count: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -158,7 +170,8 @@ impl ProcessAttributor {
         Self::with_root("/proc")
     }
 
-    /// 测试注入形：root 指向 fixture 目录（`<root>/net/udp`、`<root>/<pid>/fd`）
+    /// Test injection form: root points to a fixture directory
+    /// (`<root>/net/udp`, `<root>/<pid>/fd`)
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -175,8 +188,9 @@ impl ProcessAttributor {
         self
     }
 
-    /// 归因（缓存 TTL 内直出；miss 走 spawn_blocking 读 /proc——fd 扫描贵，
-    /// 仅 `has_process_rules` 时由调用方触发）
+    /// Attribute (returns directly within the cache TTL; misses go through
+    /// spawn_blocking to read /proc — fd scanning is expensive, so the caller
+    /// only triggers this when `has_process_rules`)
     pub async fn attribute(&self, src: SocketAddr, proto: SockProto) -> Option<ProcessInfo> {
         if let Some((cached, at)) = self.cache.lock().unwrap().get(&(src, proto)) {
             if at.elapsed() < self.ttl {
@@ -185,12 +199,15 @@ impl ProcessAttributor {
         }
 
         let key = (src, proto);
-        // 占位守卫：仅由创建 cell 的首领（leader）安装，在正常完成与
-        // future 被取消两种路径都执行移除——审核发现 2026-11-04 指出旧
-        // 实现 await 后移除在「首领被取消」时不执行，映射强引用随不同源
-        // 地址累积永久残留。guard 持 inflight/key/cell，drop 时若占位仍
-        // 指向本 cell（防并发下他代误删）即移除；等待者（found existing）
-        // 不安装 guard，不承担移除职责。
+        // Placeholder guard: installed only by the leader that creates the
+        // cell; removal runs on both normal completion and future cancellation
+        // — review finding 2026-11-04 noted that the old implementation's
+        // post-await removal did not run when the leader was cancelled, so
+        // strong references in the map accumulated permanently across source
+        // addresses. The guard holds inflight/key/cell and on drop removes the
+        // placeholder if it still points to this cell (preventing a concurrent
+        // later generation from being wrongly removed); waiters (found
+        // existing) install no guard and bear no removal duty.
         let (cell, guard) = {
             let mut inflight = self.inflight.lock().unwrap();
             if let Some(existing) = inflight.get(&key) {
@@ -206,12 +223,15 @@ impl ProcessAttributor {
                 (cell, Some(guard))
             }
         };
-        // 显式持 guard：无论 get_or_init 正常返回还是 future 被取消（drop），
-        // guard 都在 attribute 作用域退出时移除占位（不再依赖 await 后代码）。
+        // Explicitly hold the guard: whether get_or_init returns normally or
+        // the future is cancelled (dropped), the guard removes the placeholder
+        // when the attribute scope exits (no longer relying on post-await
+        // code).
         let _guard = guard;
-        // get_or_init：并发同 key miss 合并为一次 init；init future 被取消/
-        // panic 时 OnceCell 自愈（下次调用重跑 init），无 lost-wakeup——
-        // 替代旧「OnceCell + Notify」模式（审核发现 2026-11-04）。
+        // get_or_init: concurrent same-key misses coalesce into one init; when
+        // the init future is cancelled/panics, OnceCell self-heals (the next
+        // call reruns init) with no lost-wakeup — replacing the old
+        // "OnceCell + Notify" pattern (review finding 2026-11-04).
         let found = cell
             .get_or_init(|| async {
                 let root = self.root.clone();
@@ -233,8 +253,9 @@ impl ProcessAttributor {
     }
 }
 
-/// 占位移除守卫：`attribute` 正常完成或 future 被取消（drop）时执行，
-/// 保证 inflight 映射不因取消而残留强引用（审核发现 2026-11-04）。
+/// Placeholder-removal guard: runs when `attribute` completes normally or the
+/// future is cancelled (dropped), ensuring the inflight map retains no strong
+/// references due to cancellation (review finding 2026-11-04).
 struct InflightRemoveGuard {
     inflight: Arc<Mutex<HashMap<(SocketAddr, SockProto), InflightCell>>>,
     key: (SocketAddr, SockProto),
@@ -258,9 +279,9 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    /// fixture：`<root>/net/udp`（v4 两行：192.168.0.192:4660 → inode 9999、
-    /// 10.0.0.7:53 → inode 8888）+ `<root>/net/udp6`（[::1]:53 → 7777）+
-    /// `<root>/4242/fd/3 → socket:[9999]` + comm "gameproc"；
+    /// Fixture: `<root>/net/udp` (two v4 rows: 192.168.0.192:4660 → inode 9999,
+    /// 10.0.0.7:53 → inode 8888) + `<root>/net/udp6` ([::1]:53 → 7777) +
+    /// `<root>/4242/fd/3 → socket:[9999]` + comm "gameproc";
     /// `<root>/7/fd/3 → socket:[7777]` + comm "dnsd"
     fn fixture() -> PathBuf {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -271,7 +292,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("net")).unwrap();
-        // 行列距真实 /proc：inode 在第 10 列（idx 9）
+        // Column spacing matches real /proc: inode is in the 10th column (idx 9)
         std::fs::write(
             dir.join("net/udp"),
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops            \n\
@@ -298,27 +319,27 @@ mod tests {
         dir
     }
 
-    /// §4.1：/proc 行地址解码（LE 字序打印）——v4/v6/端口真值
+    /// §4.1: /proc row address decoding (LE word-order printing) — v4/v6/port values
     #[test]
     fn proc_hex_address_decoding() {
         assert_eq!(
             parse_proc_hex_v4("3600007F"),
             Some(Ipv4Addr::new(127, 0, 0, 54)),
-            "本机 /proc/net/udp 实测行（127.0.0.54:53 systemd-resolved）"
+            "line measured from local /proc/net/udp (127.0.0.54:53 systemd-resolved)"
         );
         assert_eq!(
             parse_proc_local_addr("C000A8C0:1234", false),
             Some("192.168.0.192:4660".parse().unwrap())
         );
-        // ::1 = 末 32 位字 0x01000000（LE 打印）
+        // ::1 = last 32-bit word 0x01000000 (LE printed)
         let v6 = parse_proc_local_addr("00000000000000000000000001000000:0035", true).unwrap();
         assert_eq!(v6.port(), 53);
         assert_eq!(v6.ip(), IpAddr::V6(Ipv6Addr::LOCALHOST));
-        // 长度不足拒绝
+        // Reject insufficient length
         assert_eq!(parse_proc_hex_v6("01000000"), None);
     }
 
-    /// §2.5 全链路：socket 行 → inode → fd 扫描 → comm；miss 负缓存
+    /// §2.5 full chain: socket row → inode → fd scan → comm; negative caching on misses
     #[tokio::test]
     async fn attribute_hits_v4_v6_and_misses() {
         let root = fixture();
@@ -346,13 +367,13 @@ mod tests {
             })
         );
 
-        // miss：表内无此本端地址
+        // miss: this local address is absent from the table
         assert_eq!(
             attr.attribute("192.168.0.192:9999".parse().unwrap(), SockProto::Udp)
                 .await,
             None
         );
-        // tcp 表缺席（fixture 未建 net/tcp）→ None 不报错
+        // tcp table absent (fixture has no net/tcp) → None, no error
         assert_eq!(
             attr.attribute("192.168.0.192:4660".parse().unwrap(), SockProto::Tcp)
                 .await,
@@ -362,8 +383,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// §2.5 缓存语义：TTL 内命中缓存（fixture 撤除仍可归因）；TTL=0 恒重扫；
-    /// 负缓存同样生效
+    /// §2.5 cache semantics: hits within TTL (attribution still works after
+    /// the fixture is removed); TTL=0 always rescans; negative caching applies too
     #[tokio::test]
     async fn cache_ttl_and_negative_caching() {
         let root = fixture();
@@ -372,18 +393,20 @@ mod tests {
 
         let first = attr.attribute(src, SockProto::Udp).await;
         assert!(first.is_some());
-        // 撤掉 fixture：TTL 内仍出缓存值
+        // Remove the fixture: the cached value still applies within TTL
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(attr.attribute(src, SockProto::Udp).await, first);
 
-        // TTL=0：缓存恒过期 → 源已撤 → None（证明确实重扫）
+        // TTL=0: the cache is always expired → source removed → None (proves
+        // a real rescan)
         let root2 = fixture();
         let attr0 = ProcessAttributor::with_root(&root2).with_ttl(Duration::ZERO);
         assert!(attr0.attribute(src, SockProto::Udp).await.is_some());
         std::fs::remove_dir_all(&root2).unwrap();
         assert_eq!(attr0.attribute(src, SockProto::Udp).await, None);
 
-        // 负缓存：miss 后 TTL 内不重扫（fixture 恢复为「命中源」也不翻案）
+        // Negative caching: no rescan within TTL after a miss (even if the
+        // fixture is restored as a "hit source", the result is not overturned)
         let root3 = fixture();
         let attrn = ProcessAttributor::with_root(&root3);
         let miss: SocketAddr = "10.9.9.9:1234".parse().unwrap();
@@ -396,20 +419,21 @@ mod tests {
         .unwrap();
         assert!(
             attrn.attribute(miss, SockProto::Udp).await.is_none(),
-            "负缓存 TTL 内不重扫"
+            "no rescan within negative-cache TTL"
         );
         let _ = std::fs::remove_dir_all(&root3);
     }
 
-    /// 回归：并发同 key miss 只做一次 /proc 扫描（单flight 合并），
-    /// 其余等待者复用结果；TTL 过期后的下一次 miss 重扫（cell 已移除）。
+    /// Regression: concurrent same-key misses perform only one /proc scan
+    /// (singleflight coalescing) and other waiters reuse the result; the next
+    /// miss after TTL expiry rescans (the cell has been removed).
     #[tokio::test]
     async fn concurrent_miss_singleflights_one_scan() {
         let root = fixture();
         let attr = Arc::new(ProcessAttributor::with_root(&root));
         let src: SocketAddr = "192.168.0.192:4660".parse().unwrap();
 
-        // 并发 8 个同 key miss（首次扫描前都未命中缓存）。
+        // 8 concurrent same-key misses (none hits the cache before the first scan).
         let mut handles = Vec::new();
         for _ in 0..8 {
             let attr = attr.clone();
@@ -428,10 +452,11 @@ mod tests {
             );
         }
 
-        // 单flight 合并：8 个并发 miss 只触发 1 次 lookup_sync。
+        // Singleflight coalescing: 8 concurrent misses trigger only 1 lookup_sync.
         assert_eq!(attr.scan_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // cell 已完成并移除：TTL 过期后的下一次 miss 新建 cell 重扫。
+        // Cell completed and removed: the next miss after TTL expiry creates a
+        // new cell and rescans.
         let attr_expired =
             Arc::new(ProcessAttributor::with_root(&root).with_ttl(Duration::from_millis(50)));
         let attr_expired2 = attr_expired.clone();
@@ -450,24 +475,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 回归（审核发现 2026-11-04）：首领任务在 init 中被取消时，旧
-    /// `OnceCell + Notify` 模式使等待者永久挂起（lost-wakeup）。改用
-    /// `get_or_init` 后自愈——被取消的 init 由下一次 `get_or_init` 重跑，
-    /// 等待者不挂起且最终拿到结果。
+    /// Regression (review finding 2026-11-04): when the leader task is
+    /// cancelled inside init, the old `OnceCell + Notify` pattern left waiters
+    /// hanging forever (lost-wakeup). After switching to `get_or_init` it
+    /// self-heals — the cancelled init is rerun by the next `get_or_init`, so
+    /// waiters do not hang and eventually get the result.
     #[tokio::test]
     async fn cancelled_leader_self_heals_and_waiters_complete() {
         let root = fixture();
         let attr = Arc::new(ProcessAttributor::with_root(&root));
         let src: SocketAddr = "192.168.0.192:4660".parse().unwrap();
 
-        // 首启一个 attribute 任务并立即取消（模拟 init 中途被 drop——首领
-        // 挂起场景）。取消后 cell 未 set，占位仍在。
+        // Start one attribute task and cancel it immediately (simulating a
+        // mid-init drop — the hanging-leader scenario). After cancellation the
+        // cell is unset and the placeholder remains.
         let attr1 = attr.clone();
         let h = tokio::spawn(async move { attr1.attribute(src, SockProto::Udp).await });
         h.abort();
         let _ = h.await;
 
-        // 下一次 miss：get_or_init 应重跑 init（自愈），返回结果不挂起。
+        // Next miss: get_or_init should rerun init (self-heal), returning the
+        // result without hanging.
         let r = attr.attribute(src, SockProto::Udp).await;
         assert_eq!(
             r,
@@ -480,9 +508,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 回归（审核发现 2026-11-04）：最后一个调用者在初始化等待期间被取消
-    /// 时，旧实现的 await 后移除逻辑不会执行，inflight 映射持有强引用导致
-    /// 未再次访问的键永久残留。守卫 drop 后 inflight 必须为空。
+    /// Regression (review finding 2026-11-04): when the last caller is
+    /// cancelled while waiting for initialization, the old implementation's
+    /// post-await removal never ran, so the inflight map held strong
+    /// references and never-visited keys lingered forever. After the guard
+    /// drops, inflight must be empty.
     #[tokio::test]
     async fn cancelled_last_caller_removes_inflight_placeholder() {
         let root = fixture();
@@ -496,7 +526,7 @@ mod tests {
 
         assert!(
             attr.inflight.lock().unwrap().is_empty(),
-            "future 取消后占位必须由 Drop guard 移除，不得永久残留强引用"
+            "after future cancellation the placeholder must be removed by the Drop guard, never leaking strong references"
         );
 
         let _ = std::fs::remove_dir_all(&root);

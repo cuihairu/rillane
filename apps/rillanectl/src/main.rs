@@ -28,7 +28,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 mod udp_probe;
 
 #[derive(Parser)]
-#[command(author, version, about = "Rillane 控制台", propagate_version = true)]
+#[command(author, version, about = "Rillane console", propagate_version = true)]
 struct Cli {
     #[arg(short, long, default_value = "config/rillane.yaml")]
     config: String,
@@ -38,288 +38,288 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 校验配置文件
+    /// Validate a configuration file
     Check,
-    /// 打印配置摘要
+    /// Print a configuration summary
     Show,
-    /// 查看流量统计
+    /// View traffic statistics
     Stats {
-        /// 控制面完整 URL，如 http://127.0.0.1:9090/flows
+        /// Full control-plane URL, e.g. http://127.0.0.1:9090/flows
         #[arg(long)]
         endpoint: Option<String>,
     },
-    /// 查看组实时质量（O-slo1：成员数据源/门判定/当前选点）
+    /// View live group quality (O-slo1: member sources / gate decision / current selection)
     Group {
-        /// 控制面完整 URL，如 http://127.0.0.1:9090/routing/stats
+        /// Full control-plane URL, e.g. http://127.0.0.1:9090/routing/stats
         #[arg(long)]
         endpoint: Option<String>,
     },
-    /// 查看链路切换账本（O-link-obs2：最近 100 次 chain 切换事件）
+    /// View the link-switch ledger (O-link-obs2: last 100 chain switch events)
     Switches {
-        /// 控制面完整 URL，如 http://127.0.0.1:9090/mesh/switches
+        /// Full control-plane URL, e.g. http://127.0.0.1:9090/mesh/switches
         #[arg(long)]
         endpoint: Option<String>,
     },
-    /// 生成场景骨架配置（O-prof1：proxy|game|web 三选一即运行）
+    /// Generate a scenario skeleton config (O-prof1: pick proxy|game|web to run)
     Profile {
-        /// 场景：proxy | game | web
+        /// Scenario: proxy | game | web
         variant: String,
-        /// 输出文件路径（缺省打印到 stdout）
+        /// Output file path (default: print to stdout)
         #[arg(long)]
         out: Option<String>,
     },
-    /// TLS 指纹形态预设对照表（O-tfp1：各预设 shape_material 四维导出）
+    /// TLS fingerprint shape preset table (O-tfp1: 4-dim shape_material export per preset)
     TlsFingerprint,
-    /// 开发者终端与配置片段预览（RIL-147：终端变量/Git/SSH 片段，缺省只打印不修改系统）
+    /// Developer terminal and config snippets preview (RIL-147: terminal vars / Git / SSH snippets; by default only prints, does not modify the system)
     DevEnv {
-        /// 终端 shell：bash | zsh | fish | powershell | cmd
+        /// Terminal shell: bash | zsh | fish | powershell | cmd
         #[arg(long, default_value = "bash")]
         shell: String,
-        /// HTTP 代理入口 host:port（通常为 mixed 入口 bind）
+        /// HTTP proxy ingress host:port (usually the mixed ingress bind)
         #[arg(long)]
         http: String,
-        /// SOCKS5 代理入口 host:port（SSH ProxyCommand 用）
+        /// SOCKS5 proxy ingress host:port (for SSH ProxyCommand)
         #[arg(long)]
         socks: String,
-        /// SSH 走代理的主机表（逗号分隔；缺省 github.com,gitlab.com）
+        /// Hosts that go through the proxy over SSH (comma-separated; default github.com,gitlab.com)
         #[arg(long)]
         ssh_hosts: Option<String>,
-        /// 只读预览 ~/.ssh/config 写入 diff
+        /// Read-only preview of the ~/.ssh/config write diff
         #[arg(long, default_value_t = false)]
         ssh_diff: bool,
-        /// 写入 ~/.ssh/config 管理块（先备份 .rillane-bak；幂等；禁用键审计拦截）
+        /// Write the managed block to ~/.ssh/config (back up as .rillane-bak first; idempotent; forbidden-key audit guard)
         #[arg(long, default_value_t = false)]
         write_ssh: bool,
-        /// 执行 git config --global（http.proxy/https.proxy 两键，精确 argv）
+        /// Run git config --global (http.proxy/https.proxy keys, exact argv)
         #[arg(long, default_value_t = false)]
         apply_git: bool,
     },
-    /// 批量导入 geosite/chnroutes 文本规则源（O-dns1：路由或 DNS 分流规则）
+    /// Batch-import geosite/chnroutes text rule sources (O-dns1: routing or DNS split rules)
     ImportRules {
-        /// 规则源：文件路径或 http(s) URL（v2fly 文本清单行集）
+        /// Rule source: file path or http(s) URL (v2fly plain list lines)
         source: String,
-        /// routing 面：组/出口名；dns 面：domestic | trusted
+        /// routing face: group/egress name; dns face: domestic | trusted
         #[arg(long)]
         target: String,
-        /// 目标面：routing | dns（缺省 routing）
+        /// Target face: routing | dns (default routing)
         #[arg(long, default_value = "routing")]
         face: String,
-        /// 规则名（缺省取源文件名去扩展名）
+        /// Rule name (default: source file name without extension)
         #[arg(long)]
         name: Option<String>,
-        /// 输出文件路径（缺省打印到 stdout）
+        /// Output file path (default: print to stdout)
         #[arg(long)]
         out: Option<String>,
     },
-    /// UDP ASSOCIATE 联调探测（P0-5 §3.3：最小 RFC 1928 客户端）
+    /// UDP ASSOCIATE integration probe (P0-5 §3.3: minimal RFC 1928 client)
     UdpProbe {
-        /// SOCKS5 入口地址，如 127.0.0.1:1080
+        /// SOCKS5 ingress address, e.g. 127.0.0.1:1080
         #[arg(long)]
         socks5: String,
-        /// 目标主机（域名或 IP）
+        /// Target host (domain name or IP)
         #[arg(long)]
         host: String,
-        /// 目标端口
+        /// Target port
         #[arg(long)]
         port: u16,
-        /// 查询载荷 hex（如 DNS 查询）
+        /// Query payload hex (e.g. a DNS query)
         #[arg(long)]
         payload_hex: String,
-        /// 回包等待超时（支持 s/ms/m 单位）
+        /// Reply wait timeout (supports s/ms/m units)
         #[arg(long, default_value = "3s")]
         timeout: String,
-        /// SOCKS5 用户名（用户名/密码法，METHOD 0x02）
+        /// SOCKS5 username (user/password method, METHOD 0x02)
         #[arg(long)]
         user: Option<String>,
-        /// SOCKS5 密码（与 --user 成对）
+        /// SOCKS5 password (paired with --user)
         #[arg(long)]
         pass: Option<String>,
     },
-    /// 查看 mesh 节点
+    /// View mesh nodes
     Nodes {
         #[arg(long)]
         endpoint: Option<String>,
     },
-    /// 链路管理（多跳链路）
+    /// Link management (multi-hop chains)
     Chain {
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: ChainCommand,
     },
-    /// 出站连接池（O-pool3：P1-5 §6.2 端点的 CLI 取数面）
+    /// Egress connection pool (O-pool3: CLI access to the P1-5 §6.2 endpoint)
     Pool {
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: PoolCommand,
     },
-    /// 从 Clash YAML 订阅转换为 Rillane 配置 (preview)
+    /// Convert a Clash YAML subscription to Rillane config (preview)
     ImportClash {
-        /// 订阅 URL 或文件路径
+        /// Subscription URL or file path
         source: String,
-        /// 输出目标文件
+        /// Output target file
         #[arg(short, long, default_value = "config/clash_import.yaml")]
         output: String,
     },
-    /// 将 Rillane 配置回导出为 Clash YAML（preview，离线转换）
+    /// Export Rillane config back to Clash YAML (preview, offline conversion)
     ExportClash {
-        /// Rillane 配置文件路径
+        /// Rillane config file path
         source: String,
-        /// 输出目标文件
+        /// Output target file
         #[arg(short, long, default_value = "config/clash_export.yaml")]
         output: String,
     },
-    /// 订阅管理（rillaned 控制面）
+    /// Subscription management (rillaned control plane)
     Subscription {
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: SubscriptionCommand,
     },
-    /// 系统路由管理（network-route.md §4：apply/clear/status）
+    /// System route management (network-route.md §4: apply/clear/status)
     Route {
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: RouteCommand,
     },
-    /// 配置事务闭环（RIL-079：提案/预览/批准/应用/回滚/回执审计——
-    /// 全部走守护进程端点，授权与版本检查无本地旁路）
+    /// Config transaction lifecycle (RIL-079: propose/preview/approve/apply/rollback/receipt audit --
+    /// all through daemon endpoints; authorization and version checks have no local bypass)
     Config {
-        /// 控制面 base URL，如 http://127.0.0.1:9090
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// AI 分流模板一键开关（RIL-153：on 合入 / off 摘除——一条龙走
-    /// 提案/批准/应用事务链，不旁路）
+    /// One-shot AI split-template switch (RIL-153: on merges in / off removes --
+    /// full propose/approve/apply transaction chain, no bypass)
     Ai {
-        /// 控制面 base URL，如 http://127.0.0.1:9090
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: AiCommand,
     },
-    /// 真实连接轨迹查询（Trace CLI，RIL-060；语法冻结：
-    /// 退出码 0=成功 / 1=用法或连接错误 / 2=显式缺席）
+    /// Real connection trace query (Trace CLI, RIL-060; frozen syntax:
+    /// exit code 0=success / 1=usage or connection error / 2=explicit absence)
     Trace {
-        /// 控制面 base URL，如 http://127.0.0.1:9090
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: TraceCommand,
     },
-    /// 主动探测作业（Probe CLI，RIL-061；语法冻结：
-    /// 退出码 0=成功 / 1=用法或连接错误 / 2=显式缺席。
-    /// 显式网络副作用——目标必须在服务端登记范围内）
+    /// Active probe jobs (Probe CLI, RIL-061; frozen syntax:
+    /// exit code 0=success / 1=usage or connection error / 2=explicit absence.
+    /// Explicit network side effects -- targets must be registered server-side)
     Probe {
-        /// 控制面 base URL，如 http://127.0.0.1:9090
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090
         #[arg(long)]
         endpoint: Option<String>,
         #[command(subcommand)]
         command: ProbeCommand,
     },
-    /// 纯路由推演（RIL-065：生产求值器 + 冻结快照——无 DNS/拨号/OS 查询，
-    /// 零副作用。退出码 0=成功 / 1=用法或连接错误）
+    /// Pure routing explanation (RIL-065: production evaluator + frozen snapshot -- no DNS/dial/OS lookups,
+    /// zero side effects. Exit code 0=success / 1=usage or connection error)
     Explain {
-        /// 控制面 base URL，如 http://127.0.0.1:9090
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090
         #[arg(long)]
         endpoint: Option<String>,
-        /// 目标主机（域名或 IP 字面量）
+        /// Target host (domain name or IP literal)
         host: String,
-        /// 目标端口
+        /// Target port
         #[arg(long)]
         port: u16,
-        /// 传输协议字面归类：tcp | udp | quic
+        /// Transport protocol literal: tcp | udp | quic
         #[arg(long)]
         proto: String,
-        /// 入口标识（诊断可读；不参与匹配）
+        /// Ingress identifier (human-readable for diagnostics; not used in matching)
         #[arg(long)]
         ingress: Option<String>,
-        /// 计划代际（重放锚；缺省 = 未钉代际，如实标注）
+        /// Plan generation (replay anchor; default = unpinned, labeled honestly)
         #[arg(long)]
         generation: Option<String>,
-        /// 域名来源：unknown | user_provided | dns_observed | sniffed
+        /// Domain source: unknown | user_provided | dns_observed | sniffed
         #[arg(long, default_value = "unknown")]
         domain_source: String,
-        /// 进程名证据（/proc/<pid>/comm 口径；缺省 = 证据缺失）
+        /// Process-name evidence (/proc/<pid>/comm basis; default = evidence missing)
         #[arg(long)]
         process_name: Option<String>,
-        /// 可执行路径证据（缺省 = 证据缺失）
+        /// Executable-path evidence (default = evidence missing)
         #[arg(long)]
         process_path: Option<String>,
-        /// 显式注解 k=v（可多次；生产注解面逐键重放）
+        /// Explicit annotations k=v (repeatable; production annotations replayed key by key)
         #[arg(long = "annotation")]
         annotations: Vec<String>,
-        /// 输出版本化 JSON（schema_version=1 信封原样）
+        /// Output versioned JSON (schema_version=1 envelope verbatim)
         #[arg(long)]
         json: bool,
     },
-    /// 一键诊断信息收集（生成诊断目录，按范围选择快照/日志/配置）
+    /// One-shot diagnostics collection (creates a diagnostics directory, selecting snapshots/logs/config by scope)
     Diagnose {
-        /// 控制面 base URL，如 http://127.0.0.1:9090
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090
         #[arg(long)]
         endpoint: Option<String>,
-        /// 输出目录（默认 rillane-diagnose-<epoch>）
+        /// Output directory (default rillane-diagnose-<epoch>)
         #[arg(long)]
         output: Option<String>,
-        /// 包范围：safe（默认——不含订阅/运行配置/完整日志）/ full
-        /// （全快照，秘密仍剥除）/ raw（不脱敏——仅供本地人工排查，
-        /// 清单标注严禁直接上传 AI）
+        /// Bundle scope: safe (default -- no subscriptions/runtime config/full logs) / full
+        /// (all snapshots, secrets still stripped) / raw (no redaction -- local manual inspection only;
+        /// manifest marks it as strictly do-not-upload to AI)
         #[arg(long, default_value = "safe")]
         scope: String,
-        /// 不对配置做脱敏（等价 --scope raw）
+        /// Do not redact config (equivalent to --scope raw)
         #[arg(long)]
         no_redact: bool,
-        /// 不采集本机快照（路由/DNS/接口等）
+        /// Do not collect local snapshots (routes/DNS/interfaces etc.)
         #[arg(long)]
         no_local: bool,
     },
-    /// Mesh data-plane mTLS 证书工具（生成 CA/节点证书）
+    /// Mesh data-plane mTLS certificate tool (generate CA/node certificates)
     Mtls {
         #[command(subcommand)]
         command: MtlsCommand,
     },
 }
 
-/// Trace CLI 子命令（RIL-060，语法冻结——文本/版本化 JSON 双形态）
+/// Trace CLI subcommands (RIL-060, frozen syntax -- text/versioned JSON dual form)
 #[derive(Subcommand)]
 enum TraceCommand {
-    /// 活动/近期连接分页列表
+    /// Paginated list of active/recent connections
     List {
-        /// 按状态过滤：active|closed
+        /// Filter by state: active|closed
         #[arg(long)]
         state: Option<String>,
-        /// 按起止语义过滤：stream|association
+        /// Filter by start/end semantics: stream|association
         #[arg(long)]
         origin: Option<String>,
-        /// 按计划代际过滤
+        /// Filter by plan generation
         #[arg(long)]
         generation: Option<String>,
         #[arg(long, default_value_t = 0)]
         offset: usize,
         #[arg(long, default_value_t = 20)]
         limit: usize,
-        /// 输出版本化 JSON（schema_version=1 信封原样）
+        /// Output versioned JSON (schema_version=1 envelope verbatim)
         #[arg(long)]
         json: bool,
     },
-    /// 单流详情（完整轨迹或显式缺席答复——缺席退出码 2）
+    /// Single-flow detail (full trace or explicit absence reply -- absence exits 2)
     Flow {
-        /// 真实 flow ID（聚合键不在此面）
+        /// Real flow ID (aggregate keys are not part of this surface)
         id: String,
         #[arg(long)]
         json: bool,
-        /// 输出 SVG 路径图（RIL-062；GET /trace/flow.svg——与 JSON 同一
-        /// 查询快照；缺席仍退出码 2）
+        /// Output an SVG path diagram (RIL-062; GET /trace/flow.svg -- same
+        /// query snapshot as JSON; absence still exits 2)
         #[arg(long, conflicts_with = "json")]
         svg: bool,
     },
-    /// 事件增量读取（from_seq 起至多 limit 条）
+    /// Read events incrementally (up to limit entries starting at from_seq)
     Events {
-        /// 真实 flow ID
+        /// Real flow ID
         id: String,
         #[arg(long, default_value_t = 0)]
         from_seq: u64,
@@ -328,54 +328,55 @@ enum TraceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 交互路径检查（RIL-063）：单次边界读——配置来源定位（代际 +
-    /// 计划面事件原样，不重实现路由器）+ 分段展开（与路径图同一归层）
+    /// Interactive path inspection (RIL-063): single boundary read -- config-source attribution
+    /// (generation + plan-plane events verbatim, no router reimplementation) + lane expansion
+    /// (same classification as the path diagram)
     Inspect {
-        /// 真实 flow ID（聚合键不在此面）
+        /// Real flow ID (aggregate keys are not part of this surface)
         id: String,
-        /// 输出版本化 JSON（schema_version=1 信封原样）
+        /// Output versioned JSON (schema_version=1 envelope verbatim)
         #[arg(long)]
         json: bool,
     },
 }
 
-/// Probe CLI 子命令（RIL-061，语法冻结——文本/版本化 JSON 双形态）。
-/// id 用 String 手工解析：clap 参数错误退出码会顶掉冻结的缺席码 2。
+/// Probe CLI subcommands (RIL-061, frozen syntax -- text/versioned JSON dual form).
+/// id is parsed manually as String: clap argument errors would otherwise override the frozen absence code 2.
 #[derive(Subcommand)]
 enum ProbeCommand {
-    /// 显式发起探测作业（目标必须在服务端 probe.targets 登记范围内）
+    /// Explicitly submit a probe job (target must be registered server-side in probe.targets)
     Submit {
-        /// 目标类型：dns | connect | udp-echo
+        /// Target type: dns | connect | udp-echo
         #[arg(long)]
         kind: String,
-        /// dns 目标域名（kind=dns 必填）
+        /// dns target domain (required when kind=dns)
         #[arg(long)]
         host: Option<String>,
-        /// connect / udp-echo 目标地址 ip:port（对应 kind 必填）
+        /// connect / udp-echo target address ip:port (required for the matching kind)
         #[arg(long)]
         addr: Option<String>,
-        /// udp-echo 载荷字节数（默认 64；服务端按上限拒绝超额）
+        /// udp-echo payload byte count (default 64; server rejects over the limit)
         #[arg(long, default_value_t = 64)]
         payload_len: usize,
-        /// 输出版本化 JSON（schema_version=1 信封原样）
+        /// Output versioned JSON (schema_version=1 envelope verbatim)
         #[arg(long)]
         json: bool,
     },
-    /// 取消作业（排队中 → 立即终态；运行中 → 协作取消请求）
+    /// Cancel a job (queued -> immediate terminal state; running -> cooperative cancel request)
     Cancel {
-        /// 作业 ID（probe submit 返回的 job_id）
+        /// Job ID (job_id returned by probe submit)
         id: String,
         #[arg(long)]
         json: bool,
     },
-    /// 查询单个作业结果（未知 ID → 显式缺席，退出码 2）
+    /// Query a single job result (unknown ID -> explicit absence, exit code 2)
     Result {
-        /// 作业 ID
+        /// Job ID
         id: String,
         #[arg(long)]
         json: bool,
     },
-    /// 作业列表（限额与快照一屏可见）
+    /// List jobs (limits and snapshot visible on one screen)
     List {
         #[arg(long)]
         json: bool,
@@ -384,88 +385,88 @@ enum ProbeCommand {
 
 #[derive(Subcommand)]
 enum MtlsCommand {
-    /// 生成一个新的 CA（自签）
+    /// Generate a new CA (self-signed)
     InitCa {
-        /// 输出目录
+        /// Output directory
         #[arg(long)]
         out_dir: String,
-        /// CA 证书 CommonName
+        /// CA certificate CommonName
         #[arg(long, default_value = "rillane-mesh-ca")]
         common_name: String,
-        /// 证书有效期（天）
+        /// Certificate validity (days)
         #[arg(long, default_value_t = 3650)]
         valid_days: i64,
     },
-    /// 用 CA 为节点签发证书（客户端/服务端都可用）
+    /// Sign a node certificate with the CA (usable for both client and server)
     Issue {
-        /// 节点 ID（用于生成文件名与证书 CN）
+        /// Node ID (used for the file name and certificate CN)
         #[arg(long)]
         node_id: String,
-        /// rustls 验证使用的 server_name（默认 rillane；需出现在 SAN 里）
+        /// server_name for rustls verification (default rillane; must be present in the SAN)
         #[arg(long, default_value = "rillane")]
         server_name: String,
-        /// CA 证书 PEM 路径（ca.cert.pem）
+        /// CA certificate PEM path (ca.cert.pem)
         #[arg(long)]
         ca_cert: String,
-        /// CA 私钥 PEM 路径（ca.key.pem）
+        /// CA private key PEM path (ca.key.pem)
         #[arg(long)]
         ca_key: String,
-        /// 输出目录
+        /// Output directory
         #[arg(long)]
         out_dir: String,
-        /// 证书有效期（天）
+        /// Certificate validity (days)
         #[arg(long, default_value_t = 365)]
         valid_days: i64,
     },
-    /// 为节点生成新证书并原子替换（用于轮换；新连接自动生效）
+    /// Generate a new node certificate and atomically replace it (for rotation; new connections pick it up automatically)
     Rotate {
-        /// 节点 ID（用于生成文件名与证书 CN）
+        /// Node ID (used for the file name and certificate CN)
         #[arg(long)]
         node_id: String,
-        /// rustls 验证使用的 server_name（默认 rillane；需出现在 SAN 里）
+        /// server_name for rustls verification (default rillane; must be present in the SAN)
         #[arg(long, default_value = "rillane")]
         server_name: String,
-        /// CA 证书 PEM 路径（ca.cert.pem）
+        /// CA certificate PEM path (ca.cert.pem)
         #[arg(long)]
         ca_cert: String,
-        /// CA 私钥 PEM 路径（ca.key.pem）
+        /// CA private key PEM path (ca.key.pem)
         #[arg(long)]
         ca_key: String,
-        /// 输出目录
+        /// Output directory
         #[arg(long)]
         out_dir: String,
-        /// 不保留旧证书备份（默认会备份为 *.bak.<epoch>）
+        /// Do not keep a backup of the old certificate (by default backed up as *.bak.<epoch>)
         #[arg(long)]
         no_backup: bool,
-        /// 证书有效期（天）
+        /// Certificate validity (days)
         #[arg(long, default_value_t = 365)]
         valid_days: i64,
     },
-    /// 生成 CA bundle（多个 CA cert PEM 拼接）
+    /// Generate a CA bundle (multiple CA cert PEMs concatenated)
     BundleCa {
-        /// 输入 CA 证书 PEM 路径（可多次传入）：--ca-cert ca1.pem --ca-cert ca2.pem
+        /// Input CA certificate PEM paths (repeatable): --ca-cert ca1.pem --ca-cert ca2.pem
         #[arg(long = "ca-cert")]
         ca_certs: Vec<String>,
-        /// 输出文件路径（如 ca.bundle.pem）
+        /// Output file path (e.g. ca.bundle.pem)
         #[arg(long)]
         out_path: String,
     },
-    /// 生成新的 CA，并输出旧+新双信任 CA bundle（用于轮换窗口）
+    /// Generate a new CA and output an old+new dual-trust CA bundle (for the rotation window)
     RotateCa {
-        /// 旧 CA 证书 PEM 路径（ca.cert.pem）
+        /// Old CA certificate PEM path (ca.cert.pem)
         #[arg(long)]
         old_ca_cert: String,
-        /// 输出目录
+        /// Output directory
         #[arg(long)]
         out_dir: String,
-        /// 新 CA 证书 CommonName
+        /// New CA certificate CommonName
         #[arg(long, default_value = "rillane-mesh-ca-next")]
         common_name: String,
-        /// 新 CA 证书有效期（天）
+        /// New CA certificate validity (days)
         #[arg(long, default_value_t = 3650)]
         valid_days: i64,
     },
-    /// 管理撤销列表文件（按 node_id/CN）
+    /// Manage the revocation list file (by node_id/CN)
     Revoke {
         #[command(subcommand)]
         command: RevokeCommand,
@@ -474,77 +475,77 @@ enum MtlsCommand {
 
 #[derive(Subcommand)]
 enum RevokeCommand {
-    /// 列出撤销列表（逐行 node_id；忽略空行/#注释；支持逗号分隔）
+    /// List the revocation list (one node_id per line; ignore blank lines/#comments; comma-separated allowed)
     List {
-        /// 撤销列表文件路径（推荐配合 RILLANE_MESH_MTLS_REVOKED_NODES_FILE）
+        /// Revocation list file path (recommended with RILLANE_MESH_MTLS_REVOKED_NODES_FILE)
         #[arg(long)]
         file: String,
     },
-    /// 添加一个 node_id 到撤销列表
+    /// Add a node_id to the revocation list
     Add {
-        /// 撤销列表文件路径
+        /// Revocation list file path
         #[arg(long)]
         file: String,
-        /// 节点 ID（证书 CN）
+        /// Node ID (certificate CN)
         #[arg(long)]
         node_id: String,
     },
-    /// 从撤销列表移除一个 node_id
+    /// Remove a node_id from the revocation list
     Remove {
-        /// 撤销列表文件路径
+        /// Revocation list file path
         #[arg(long)]
         file: String,
-        /// 节点 ID（证书 CN）
+        /// Node ID (certificate CN)
         #[arg(long)]
         node_id: String,
     },
-    /// 查询运行节点的撤销生效面（GET 控制面 /mtls/revoked；分发—生效—校验闭环的「生效」观测）
+    /// Query the effective revocation surface of a running node (GET control-plane /mtls/revoked; the "effective" observation of the distribute-apply-verify loop)
     Status {
-        /// 控制面 base URL，如 http://127.0.0.1:9090（缺省读 config.control.api_bind）
+        /// Control-plane base URL, e.g. http://127.0.0.1:9090 (default: read config.control.api_bind)
         #[arg(long)]
         endpoint: Option<String>,
     },
 }
 
-/// 出站连接池子命令（O-pool3）
+/// Egress connection pool subcommand (O-pool3)
 #[derive(Subcommand)]
 enum PoolCommand {
-    /// 池快照：开关/TLS 复会话/复用率/计数族/每键 idle
+    /// Pool snapshot: enable flag / TLS resumption / reuse ratio / counter family / per-key idle
     Status,
 }
 
 #[derive(Subcommand)]
 enum ChainCommand {
-    /// 链路 dry-run（预检）
+    /// Chain dry-run (preflight)
     DryRun {
         #[arg(long)]
         source: String,
         #[arg(long)]
         target: String,
     },
-    /// 创建链路（或复用同一 session_id 的链路）
+    /// Create a chain (or reuse one with the same session_id)
     Create {
         #[arg(long)]
         source: String,
         #[arg(long)]
         target: String,
-        /// 可选：指定会话ID（UUID）；不指定会自动生成
+        /// Optional: session ID (UUID); generated automatically if omitted
         #[arg(long)]
         session_id: Option<String>,
     },
-    /// 获取链路详情
+    /// Get chain details
     Get { chain_id: String },
-    /// 终止链路
+    /// Terminate a chain
     Terminate { chain_id: String },
-    /// 获取链路统计
+    /// Get chain statistics
     Stats,
 }
 
 #[derive(Subcommand)]
 enum SubscriptionCommand {
-    /// 列出订阅
+    /// List subscriptions
     List,
-    /// 添加订阅
+    /// Add a subscription
     Add {
         name: String,
         url: String,
@@ -556,179 +557,179 @@ enum SubscriptionCommand {
         refresh_interval: Option<u64>,
         #[arg(long)]
         timeout: Option<u64>,
-        /// 自定义请求头（可多次传入）：--header k=v
+        /// Custom request headers (repeatable): --header k=v
         #[arg(long = "header")]
         headers: Vec<String>,
         #[arg(long)]
         user_agent: Option<String>,
     },
-    /// 移除订阅
+    /// Remove a subscription
     Remove { name: String },
-    /// 刷新订阅（并尝试合并到 runtime）
+    /// Refresh a subscription (and try to merge it into runtime)
     Refresh {
-        /// 不指定则刷新全部
+        /// Refresh all when omitted
         name: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
 enum RouteCommand {
-    /// 应用路由规则（幂等重放配置中的 include 目标）
+    /// Apply routing rules (idempotent replay of include targets in the config)
     Apply {
-        /// 仅打印计划执行的 ip 命令，不实际执行
+        /// Only print the planned ip commands, do not execute them
         #[arg(long)]
         dry_run: bool,
     },
-    /// 撤销所有已应用的路由规则（逆序清理）
+    /// Clear all applied routing rules (reverse-order cleanup)
     Clear,
-    /// 查看路由应用状态（设备态 + 已应用步骤表）
+    /// View route application status (device state + applied step table)
     Status,
 }
 
-/// 配置事务子命令（RIL-079）：提案/预览/批准/应用/回滚/回执审计。
-/// 与 MCP 同门——全部走守护进程端点，基准代际由 daemon 自填，CLI
-/// 无法绕过授权与版本检查。
+/// Config transaction subcommands (RIL-079): propose/preview/approve/apply/rollback/receipt audit.
+/// Same gate as MCP -- all through daemon endpoints; the daemon fills in the base generation,
+/// so the CLI cannot bypass authorization or version checks.
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// 查看现役配置面快照（代际 / 摘要 / 各账计数）
+    /// View the live config surface snapshot (generation / digest / per-ledger counts)
     State {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
     },
-    /// 登记正向提案（补丁为 JSON 文件；base 由守护进程自填）
+    /// Register a forward proposal (patch is a JSON file; base filled in by the daemon)
     Propose {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 所有者标签（如 cli:local；后续步骤须逐一匹配）
+        /// Owner tag (e.g. cli:local; later steps must match it one by one)
         #[arg(long)]
         owner: String,
-        /// 范围（逗号分隔，如 routing,dns）
+        /// Scope (comma-separated, e.g. routing,dns)
         #[arg(long)]
         scope: String,
-        /// 补丁 JSON 文件路径（RFC 7396 merge patch）
+        /// Patch JSON file path (RFC 7396 merge patch)
         #[arg(long)]
         patch_file: String,
-        /// 提案有效期（毫秒）
+        /// Proposal TTL (milliseconds)
         #[arg(long, default_value = "60000")]
         ttl_ms: u64,
     },
-    /// 预览补丁（只读：diff / 诊断 / 受影响类别 / 副作用提示）
+    /// Preview a patch (read-only: diff / diagnostics / affected categories / side-effect hints)
     Preview {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 补丁 JSON 文件路径
+        /// Patch JSON file path
         #[arg(long)]
         patch_file: String,
-        /// 范围过滤（逗号分隔，可省）
+        /// Scope filter (comma-separated, optional)
         #[arg(long)]
         scope: Option<String>,
     },
-    /// 显式批准提案（凭证绑定提案摘要——批准后提案再变即失配）
+    /// Explicitly approve a proposal (credential bound to the proposal digest -- changing the proposal after approval invalidates it)
     Approve {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 提案 ID（Propose 输出）
+        /// Proposal ID (from Propose output)
         #[arg(long)]
         proposal_id: String,
-        /// 所有者标签（须与提案一致）
+        /// Owner tag (must match the proposal)
         #[arg(long)]
         owner: String,
-        /// 授权范围（逗号分隔；缺省 = 提案全范围）
+        /// Authorized scope (comma-separated; default = full proposal scope)
         #[arg(long)]
         scope: Option<String>,
-        /// 凭证有效期（毫秒）
+        /// Credential TTL (milliseconds)
         #[arg(long, default_value = "60000")]
         ttl_ms: u64,
     },
-    /// 正向应用（幂等键：重试须逐字同键同身份）
+    /// Forward apply (idempotency key: retries must use the exact same key and identity)
     Apply {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 幂等键（回执寻址；重试须逐字同键）
+        /// Idempotency key (receipt addressing; retries must use the exact same key)
         #[arg(long)]
         idempotency_key: String,
-        /// 提案 ID
+        /// Proposal ID
         #[arg(long)]
         proposal_id: String,
-        /// 凭证 ID（Approve 输出）
+        /// Credential ID (from Approve output)
         #[arg(long)]
         approval_id: String,
-        /// 所有者标签
+        /// Owner tag
         #[arg(long)]
         owner: String,
     },
-    /// 回滚到指定回执的前置代际（回滚提案 → 批准 → 执行一条龙；
-    /// 候选身份与 live 基准全部 daemon 自填——客户端无法谎报）
+    /// Roll back to the pre-apply generation of a given receipt (full rollback proposal -> approve -> execute chain;
+    /// candidate identity and live baseline are filled in by the daemon -- the client cannot lie)
     Rollback {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 回滚自身的幂等键（重试须逐字同键）
+        /// Rollback's own idempotency key (retries must use the exact same key)
         #[arg(long)]
         idempotency_key: String,
-        /// 被回退 apply 的幂等键（回执寻址）
+        /// Idempotency key of the apply being rolled back (receipt addressing)
         #[arg(long)]
         target_key: String,
-        /// 所有者标签（须与目标回执一致）
+        /// Owner tag (must match the target receipt)
         #[arg(long)]
         owner: String,
-        /// 回滚提案 / 凭证有效期（毫秒）
+        /// Rollback proposal / credential TTL (milliseconds)
         #[arg(long, default_value = "60000")]
         ttl_ms: u64,
-        /// 排空时限（epoch 毫秒，可省——计划仍产出）
+        /// Drain deadline (epoch milliseconds, optional -- a plan is still produced)
         #[arg(long)]
         drain_deadline_ms: Option<u64>,
     },
-    /// 回执审计摘要（回执链 seq 降序 + 对账闭合判定）
+    /// Receipt audit summary (receipt chain in descending seq + reconcile closure verdict)
     Receipts {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
     },
 }
 
-/// AI 分流模板开关子命令（RIL-153）：模板规则名归 `ai-` 前缀命名空间，
-/// on/off 均产出普通配置事务提案（仍走 approve/apply），规则面零差异时
-/// 守护进程显式 no-op（无提案不动代际）。
+/// AI split-template switch subcommands (RIL-153): template rule names live in the `ai-` prefix namespace,
+/// both on/off produce ordinary config transaction proposals (still via approve/apply); when the rule
+/// surface is unchanged the daemon explicitly no-ops (no proposal, generation untouched).
 #[derive(Subcommand)]
 enum AiCommand {
-    /// 合入 AI 分流模板：四条 `ai-` 规则（openai/anthropic/gemini/other，
-    /// 纯域名面）插入用户规则之后、泛化区域规则之前，全部指向
-    /// `--proxy` 指定的组/出口；模板已在场且目标相同 = no-op
+    /// Merge in the AI split template: four `ai-` rules (openai/anthropic/gemini/other,
+    /// domain-only) inserted after user rules and before generic region rules, all pointing to
+    /// the group/egress given by `--proxy`; template already present with the same target = no-op
     On {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 分流目标：已声明组名或已声明出口名
+        /// Split target: a declared group name or egress name
         #[arg(long)]
         proxy: String,
-        /// 所有者标签（提案/凭证/应用共用）
+        /// Owner tag (shared by proposal/credential/apply)
         #[arg(long, default_value = "cli:ai")]
         owner: String,
-        /// 提案/凭证有效期（毫秒）
+        /// Proposal/credential TTL (milliseconds)
         #[arg(long, default_value = "60000")]
         ttl_ms: u64,
     },
-    /// 摘除 AI 分流模板（按 `ai-` 前缀；用户规则零触碰；不在场 = no-op）
+    /// Remove the AI split template (by `ai-` prefix; user rules untouched; absent = no-op)
     Off {
-        /// 控制面 base URL
+        /// Control-plane base URL
         #[arg(long)]
         endpoint: Option<String>,
-        /// 所有者标签（提案/凭证/应用共用）
+        /// Owner tag (shared by proposal/credential/apply)
         #[arg(long, default_value = "cli:ai")]
         owner: String,
-        /// 提案/凭证有效期（毫秒）
+        /// Proposal/credential TTL (milliseconds)
         #[arg(long, default_value = "60000")]
         ttl_ms: u64,
     },
 }
 
-/// 逗号分隔范围标签 → 列表（空白条目剔除）。
+/// Comma-separated scope labels -> list (blank entries dropped).
 fn config_scope_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
@@ -737,14 +738,15 @@ fn config_scope_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// 读取补丁 JSON 文件（客户端侧只做 JSON 解析——形状/合法性裁决在
-/// daemon 提案期 preview 预检发生）。
+/// Read a patch JSON file (the client only parses JSON -- shape/validity verdicts happen
+/// in the daemon's preview precheck at proposal time).
 fn read_patch_file(path: &str) -> Result<serde_json::Value> {
-    let raw = std::fs::read_to_string(path).with_context(|| format!("读取补丁文件失败: {path}"))?;
-    serde_json::from_str(&raw).with_context(|| format!("补丁文件不是合法 JSON: {path}"))
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read patch file: {path}"))?;
+    serde_json::from_str(&raw).with_context(|| format!("patch file is not valid JSON: {path}"))
 }
 
-/// 配置事务端点统一请求（稳定码信封错误透出为 CLI 错误）。
+/// Unified config transaction endpoint request (stable-code envelope errors surface as CLI errors).
 #[allow(clippy::result_large_err)]
 fn config_request(
     client: &Client,
@@ -758,20 +760,22 @@ fn config_request(
     let mut req = match method {
         reqwest::Method::POST => client.post(&url),
         reqwest::Method::GET => client.get(&url),
-        _ => anyhow::bail!("不支持的方法"),
+        _ => anyhow::bail!("unsupported method"),
     };
     if let Some(b) = body {
         req = req.json(b);
     }
     let resp = with_auth(req)
         .send()
-        .with_context(|| format!("无法访问 {url}"))?;
+        .with_context(|| format!("cannot reach {url}"))?;
     let status = resp.status();
-    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+    let v: serde_json::Value = resp
+        .json()
+        .context("failed to parse control-plane response")?;
     if !status.is_success() {
         let code = v["error"]["code"].as_str().unwrap_or("unknown");
         let msg = v["error"]["message"].as_str().unwrap_or("");
-        anyhow::bail!("控制面拒绝: {status} [{code}] {msg}");
+        anyhow::bail!("Control plane rejected: {status} [{code}] {msg}");
     }
     Ok(v)
 }
@@ -780,14 +784,14 @@ fn render_config_preview(v: &serde_json::Value) {
     println!("applicable: {}", v["applicable"].as_bool().unwrap_or(false));
     for d in v["diagnostics"].as_array().unwrap_or(&vec![]) {
         println!(
-            "诊断: [{}] {}",
+            "diagnostic: [{}] {}",
             d["code"].as_str().unwrap_or("-"),
             d["message"].as_str().unwrap_or("")
         );
     }
     let empty = Vec::new();
     let diff = v["diff"].as_array().unwrap_or(&empty);
-    println!("diff 条目: {}", diff.len());
+    println!("diff entries: {}", diff.len());
     for d in diff {
         println!(
             "  {} {} | {} -> {}",
@@ -799,14 +803,14 @@ fn render_config_preview(v: &serde_json::Value) {
     }
     for a in v["affected"].as_array().unwrap_or(&vec![]) {
         println!(
-            "受影响: {}（{}）",
+            "affected: {} ({})",
             a["category"].as_str().unwrap_or("-"),
             a["note"].as_str().unwrap_or("")
         );
     }
     for s in v["side_effects"].as_array().unwrap_or(&vec![]) {
         println!(
-            "副作用: {} {}（{}）",
+            "side effect: {} {} ({})",
             s["kind"].as_str().unwrap_or("-"),
             s["path"].as_str().unwrap_or("-"),
             s["note"].as_str().unwrap_or("")
@@ -814,7 +818,7 @@ fn render_config_preview(v: &serde_json::Value) {
     }
     let viol = v["scope_violations"].as_array().unwrap_or(&empty);
     if !viol.is_empty() {
-        println!("范围外路径（仅报告）: {}", viol.len());
+        println!("out-of-scope paths (reported only): {}", viol.len());
         for p in viol {
             println!("  {}", p.as_str().unwrap_or("-"));
         }
@@ -823,7 +827,7 @@ fn render_config_preview(v: &serde_json::Value) {
 
 fn render_config_receipt(r: &serde_json::Value) {
     println!(
-        "  #{} {} | {} | {} | 代际 {} | os_applied {}",
+        "  #{} {} | {} | {} | generation {} | os_applied {}",
         r["seq"],
         r["idempotency_key"].as_str().unwrap_or("-"),
         r["status"].as_str().unwrap_or("-"),
@@ -832,18 +836,18 @@ fn render_config_receipt(r: &serde_json::Value) {
         r["os_applied"].as_bool().unwrap_or(false)
     );
     if let Some(reason) = r["failure_reason"].as_str() {
-        println!("    失败理由: {reason}");
+        println!("    failure reason: {reason}");
     }
 }
 
 fn render_config_apply_outcome(v: &serde_json::Value) {
     println!(
-        "phase: {}（{}）",
+        "phase: {} ({})",
         v["phase"].as_str().unwrap_or("-"),
         if v["phase"] == "replayed" {
-            "幂等重试领回执——未再执行"
+            "idempotent retry got the receipt -- not executed again"
         } else {
-            "本次执行"
+            "executed this time"
         }
     );
     let r = &v["receipt"];
@@ -857,7 +861,7 @@ fn render_config_rollback(v: &serde_json::Value) {
     let drain = &v["drain"];
     if drain.is_object() {
         println!(
-            "排空计划: 退役 {} -> 重接入 {} | 时限 {}",
+            "drain plan: retire {} -> readmit {} | deadline {}",
             drain["retired_generation"].as_str().unwrap_or("-"),
             drain["readmitted_generation"].as_str().unwrap_or("-"),
             drain["deadline_ms"]
@@ -867,7 +871,7 @@ fn render_config_rollback(v: &serde_json::Value) {
     let connections = &v["connections"];
     if connections.is_object() {
         println!(
-            "连接真相: 既有会话钉在 {}（不迁移）",
+            "connection truth: existing sessions pinned to {} (not migrated)",
             connections["pinned_generation"].as_str().unwrap_or("-")
         );
         println!("  {}", connections["statement"].as_str().unwrap_or("-"));
@@ -875,10 +879,13 @@ fn render_config_rollback(v: &serde_json::Value) {
 }
 
 fn render_config_receipts(v: &serde_json::Value) {
-    println!("现役代际: {}", v["live_generation"].as_str().unwrap_or("-"));
+    println!(
+        "live generation: {}",
+        v["live_generation"].as_str().unwrap_or("-")
+    );
     let rc = &v["reconcile"];
     println!(
-        "对账: agrees={} | applied={} | failed={} | 链尾 {:?}",
+        "reconcile: agrees={} | applied={} | failed={} | chain tail {:?}",
         rc["agrees"].as_bool().unwrap_or(false),
         rc["applied_count"],
         rc["failed_count"],
@@ -887,16 +894,16 @@ fn render_config_receipts(v: &serde_json::Value) {
     let empty = Vec::new();
     let receipts = v["receipts"].as_array().unwrap_or(&empty);
     if receipts.is_empty() {
-        println!("回执链: 空");
+        println!("receipt chain: empty");
     } else {
-        println!("回执链（seq 降序）:");
+        println!("receipt chain (descending seq):");
         for r in receipts {
             render_config_receipt(r);
         }
     }
 }
 
-/// 配置事务子命令执行（全部走 daemon 端点——CLI 只是装配）。
+/// Config transaction subcommand dispatch (all through daemon endpoints -- the CLI only assembles requests).
 fn run_config_command(
     client: &Client,
     with_auth: &dyn Fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
@@ -913,10 +920,13 @@ fn run_config_command(
                 "/config/state",
                 None,
             )?;
-            println!("现役代际: {}", v["live_generation"].as_str().unwrap_or("-"));
-            println!("现役摘要: {}", v["live_hash"].as_str().unwrap_or("-"));
             println!(
-                "提案 {} | 凭证 {} | 回执 {} | 内容历史 {}",
+                "live generation: {}",
+                v["live_generation"].as_str().unwrap_or("-")
+            );
+            println!("live digest: {}", v["live_hash"].as_str().unwrap_or("-"));
+            println!(
+                "proposals {} | credentials {} | receipts {} | history {}",
                 v["proposals"], v["approvals"], v["receipts"], v["history"]
             );
         }
@@ -942,7 +952,7 @@ fn run_config_command(
                 "/config/proposals",
                 Some(&body),
             )?;
-            println!("提案已登记:");
+            println!("proposal registered:");
             println!("  proposal_id: {}", v["id"].as_str().unwrap_or("-"));
             println!(
                 "  base_generation: {}",
@@ -1003,7 +1013,7 @@ fn run_config_command(
                 "/config/approve",
                 Some(&body),
             )?;
-            println!("凭证已签发:");
+            println!("credential issued:");
             println!(
                 "  approval_id: {}",
                 v["approval_id"].as_str().unwrap_or("-")
@@ -1057,8 +1067,8 @@ fn run_config_command(
             drain_deadline_ms,
             ..
         } => {
-            // 一条龙：回滚提案 → 批准 → 执行（同一组 daemon 端点——
-            // 凭证仍是 daemon 授权权威签发的真实一次性核销）
+            // Full chain: rollback proposal -> approval -> execution (same daemon endpoints --
+            // the credential is still a real one-time redemption signed by the daemon's authorization authority)
             let body =
                 serde_json::json!({ "owner": owner, "target_key": target_key, "ttl_ms": ttl_ms });
             let proposal = config_request(
@@ -1071,7 +1081,7 @@ fn run_config_command(
             )?;
             let proposal_id = proposal["id"]
                 .as_str()
-                .context("回滚提案响应缺 id")?
+                .context("rollback proposal response missing id")?
                 .to_string();
             let approve_body = serde_json::json!({
                 "proposal_id": proposal_id,
@@ -1088,7 +1098,7 @@ fn run_config_command(
             )?;
             let approval_id = approval["approval_id"]
                 .as_str()
-                .context("凭证响应缺 approval_id")?
+                .context("credential response missing approval_id")?
                 .to_string();
             let mut rollback_body = serde_json::json!({
                 "idempotency_key": idempotency_key,
@@ -1125,10 +1135,11 @@ fn run_config_command(
     Ok(())
 }
 
-/// AI 分流模板开关一条龙（RIL-153）：模板提案（POST/DELETE /routing/ai）
-/// → 批准 → 应用——全程同一组 daemon 端点，凭证是 daemon 授权权威签发的
-/// 真实一次性核销；规则面零差异时 daemon 显式 no-op（无提案，不动代际）。
-/// 应用幂等键取 `ai:{proposal_id}`（同一提案重试逐字同键，重放安全）。
+/// AI split-template switch full chain (RIL-153): template proposal (POST/DELETE /routing/ai)
+/// -> approval -> apply -- all through the same daemon endpoints; the credential is a real one-time
+/// redemption signed by the daemon's authorization authority; when the rule surface is unchanged the
+/// daemon explicitly no-ops (no proposal, generation untouched).
+/// The apply idempotency key is `ai:{proposal_id}` (retries of the same proposal use the exact same key, replay-safe).
 fn run_ai_command(
     client: &Client,
     with_auth: &dyn Fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
@@ -1167,18 +1178,18 @@ fn run_ai_command(
     let (removed, added) = (&v["removed"], &v["added"]);
     let proposal = &v["proposal"];
     if proposal.is_null() {
-        println!("AI 分流模板无变化（no-op：规则面零差异，未登记提案不动代际）:");
-        println!("  在场规则: {rules}");
+        println!("AI split template unchanged (no-op: rule surface identical, no proposal registered, generation untouched):");
+        println!("  rules present: {rules}");
         println!("  removed: {removed} | added: {added}");
         return Ok(());
     }
     let proposal_id = proposal["id"]
         .as_str()
-        .context("提案响应缺 id")?
+        .context("proposal response missing id")?
         .to_string();
-    println!("提案已登记:");
+    println!("proposal registered:");
     println!("  proposal_id: {proposal_id}");
-    println!("  在场规则: {rules}");
+    println!("  rules present: {rules}");
     println!("  removed: {removed} | added: {added}");
     let approve_body = serde_json::json!({
         "proposal_id": proposal_id,
@@ -1195,7 +1206,7 @@ fn run_ai_command(
     )?;
     let approval_id = approval["approval_id"]
         .as_str()
-        .context("凭证响应缺 approval_id")?
+        .context("credential response missing approval_id")?
         .to_string();
     let apply_body = serde_json::json!({
         "idempotency_key": format!("ai:{proposal_id}"),
@@ -1216,10 +1227,10 @@ fn run_ai_command(
 }
 
 fn main() -> Result<()> {
-    // 冻结语法（RIL-060/061 help 自述）：1=用法或连接错误 / 2=显式缺席。
-    // clap 默认给参数用法错误退出码 2，会顶掉缺席码 2（缺席码只属于
-    // daemon 应答的显式缺席；id 手工解析已隔离同类问题）——这里把用法
-    // 错误统一收敛到 1。help/version 照常 0。
+    // Frozen syntax (RIL-060/061 help self-description): 1=usage or connection error / 2=explicit absence.
+    // clap gives argument usage errors exit code 2 by default, which would override the absence code 2
+    // (that code belongs only to explicit absence answered by the daemon; manual id parsing already
+    // isolated a similar issue) -- here usage errors are converged to 1. help/version remain 0.
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -1234,34 +1245,38 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Check => {
             RillaneConfig::load_from_path(&cli.config)?;
-            println!("配置有效");
+            println!("config valid");
         }
         Command::Show => {
             let config = RillaneConfig::load_from_path(&cli.config)?;
-            println!("控制平面监听: {}", config.control.api_bind);
-            println!("入口数量: {}", config.ingress.len());
-            println!("出口数量: {}", config.egress.len());
+            println!("control plane listening on: {}", config.control.api_bind);
+            println!("ingress count: {}", config.ingress.len());
+            println!("egress count: {}", config.egress.len());
         }
         Command::Stats { endpoint } => {
             let config = RillaneConfig::load_from_path(&cli.config)?;
             let target =
                 endpoint.unwrap_or_else(|| format!("http://{}/flows", config.control.api_bind));
-            // P0-5 §3.2：UDP 段与 /flows 同 base 推导（--endpoint 覆盖仅作用于 /flows 一侧）
+            // P0-5 §3.2: the UDP section derives from the same base as /flows (--endpoint override affects only the /flows side)
             let base = url_base(&target);
             let client = Client::new();
             let mut req = client.get(&target);
             if let Some(token) = &config.control.admin_token {
                 req = req.header("x-admin-token", token);
             }
-            let resp = req.send().with_context(|| format!("无法访问 {target}"))?;
+            let resp = req
+                .send()
+                .with_context(|| format!("cannot reach {target}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("控制面返回错误: {}", resp.status());
+                anyhow::bail!("control plane returned an error: {}", resp.status());
             }
-            let stats: Vec<FlowStatItem> = resp.json().context("解析控制面返回数据失败")?;
+            let stats: Vec<FlowStatItem> = resp
+                .json()
+                .context("failed to parse control-plane response")?;
             if stats.is_empty() {
-                println!("暂无流量数据");
+                println!("no traffic data yet");
             } else {
-                println!("Ingress -> Egress 流量统计：");
+                println!("Ingress -> Egress traffic statistics:");
                 for item in stats {
                     println!(
                         "{} -> {} | flows={} upstream={}B downstream={}B",
@@ -1269,11 +1284,11 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            // P0-5 §3.2/§9-2：追加 UDP 段（/udp/stats 不可达/404 → 占位行，不视为失败）
+            // P0-5 §3.2/§9-2: append the UDP section (/udp/stats unreachable/404 -> placeholder line, not a failure)
             println!();
             match fetch_udp_stats(&client, config.control.admin_token.as_deref(), &base) {
                 Some(udp) => print!("{}", render_udp_section(&udp)),
-                None => println!("UDP:\n  (控制面无 UDP 段)"),
+                None => println!("UDP:\n  (no UDP section from the control plane)"),
             }
         }
         Command::Group { endpoint } => {
@@ -1285,11 +1300,15 @@ fn main() -> Result<()> {
             if let Some(token) = &config.control.admin_token {
                 req = req.header("x-admin-token", token);
             }
-            let resp = req.send().with_context(|| format!("无法访问 {target}"))?;
+            let resp = req
+                .send()
+                .with_context(|| format!("cannot reach {target}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("控制面返回错误: {}", resp.status());
+                anyhow::bail!("control plane returned an error: {}", resp.status());
             }
-            let stats: RoutingStatsResponse = resp.json().context("解析控制面返回数据失败")?;
+            let stats: RoutingStatsResponse = resp
+                .json()
+                .context("failed to parse control-plane response")?;
             print!("{}", render_routing_stats(&stats.groups));
         }
         Command::Switches { endpoint } => {
@@ -1301,11 +1320,15 @@ fn main() -> Result<()> {
             if let Some(token) = &config.control.admin_token {
                 req = req.header("x-admin-token", token);
             }
-            let resp = req.send().with_context(|| format!("无法访问 {target}"))?;
+            let resp = req
+                .send()
+                .with_context(|| format!("cannot reach {target}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("控制面返回错误: {}", resp.status());
+                anyhow::bail!("control plane returned an error: {}", resp.status());
             }
-            let stats: MeshSwitchesResponse = resp.json().context("解析控制面返回数据失败")?;
+            let stats: MeshSwitchesResponse = resp
+                .json()
+                .context("failed to parse control-plane response")?;
             print!("{}", render_switches(&stats.events));
         }
         Command::Pool { endpoint, command } => {
@@ -1317,11 +1340,15 @@ fn main() -> Result<()> {
             if let Some(token) = &config.control.admin_token {
                 req = req.header("x-admin-token", token);
             }
-            let resp = req.send().with_context(|| format!("无法访问 {target}"))?;
+            let resp = req
+                .send()
+                .with_context(|| format!("cannot reach {target}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("控制面返回错误: {}", resp.status());
+                anyhow::bail!("control plane returned an error: {}", resp.status());
             }
-            let stats: EgressPoolStatsResponse = resp.json().context("解析控制面返回数据失败")?;
+            let stats: EgressPoolStatsResponse = resp
+                .json()
+                .context("failed to parse control-plane response")?;
             match command {
                 PoolCommand::Status => print!("{}", render_pool_status(&stats)),
             }
@@ -1329,11 +1356,12 @@ fn main() -> Result<()> {
         Command::Profile { variant, out } => {
             let variant = parse_profile_variant(&variant)?;
             let cfg = scenario_skeleton(&variant)?;
-            let yaml = serde_yaml::to_string(&cfg).context("场景骨架序列化失败")?;
+            let yaml =
+                serde_yaml::to_string(&cfg).context("failed to serialize scenario skeleton")?;
             match out {
                 Some(path) => {
-                    fs::write(&path, yaml).with_context(|| format!("写入 {path} 失败"))?;
-                    println!("已写入 {path}（RILLANE_CONFIG={path} rillaned）");
+                    fs::write(&path, yaml).with_context(|| format!("failed to write {path}"))?;
+                    println!("wrote {path} (RILLANE_CONFIG={path} rillaned)");
                 }
                 None => print!("{yaml}"),
             }
@@ -1362,7 +1390,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| vec!["github.com".to_string(), "gitlab.com".to_string()]);
             let host_refs: Vec<&str> = hosts.iter().map(String::as_str).collect();
 
-            // 片段产出（复制不修改系统——缺省只打印）
+            // Snippet generation (copy-only -- by default only prints, does not modify the system)
             println!("{}", terminal_env_lines(shell, &ep));
             for line in git_config_lines(&ep) {
                 println!("{line}");
@@ -1370,15 +1398,15 @@ fn main() -> Result<()> {
             let block = ssh_config_block(&host_refs, &ep);
             println!("{block}");
 
-            // 工具存在性验证（RIL-147）：SSH 片段依赖 nc，Git 片段依赖 git
+            // Tool-presence check (RIL-147): SSH snippet depends on nc, Git snippet depends on git
             let git_ok = helper_present("git");
             let nc_ok = helper_present("nc");
-            println!("工具存在性: git {git_ok} / nc {nc_ok}");
+            println!("tool presence: git {git_ok} / nc {nc_ok}");
             if !nc_ok {
-                eprintln!("提示: nc 缺席（netcat-openbsd）——SSH 片段不可用，ProxyCommand 将失败");
+                eprintln!("hint: nc absent (netcat-openbsd) -- SSH snippet unavailable, ProxyCommand will fail");
             }
             if !git_ok {
-                eprintln!("提示: git 缺席——Git 片段与 --apply-git 不可用");
+                eprintln!("hint: git absent -- Git snippet and --apply-git unavailable");
             }
 
             let path = ssh_config_path()?;
@@ -1387,7 +1415,7 @@ fn main() -> Result<()> {
             let plan = plan_ssh_write(&path_str, current.as_deref(), &block);
 
             if ssh_diff {
-                println!("--- {path_str} 写入预览 ---");
+                println!("--- {path_str} write preview ---");
                 for line in diff_preview(current.as_deref(), &block) {
                     println!("{line}");
                 }
@@ -1395,25 +1423,27 @@ fn main() -> Result<()> {
             if write_ssh {
                 anyhow::ensure!(
                     helper_present("nc"),
-                    "nc 缺席——SSH 片段写入被拒（工具存在性验证）"
+                    "nc absent -- SSH snippet write blocked (tool-presence check)"
                 );
                 let bad = forbidden_ssh_lines(&block);
-                anyhow::ensure!(bad.is_empty(), "禁用键审计拦截: {bad:?}");
+                anyhow::ensure!(bad.is_empty(), "forbidden-key audit guard: {bad:?}");
                 if plan.idempotent {
-                    println!("已含管理块，跳过写入（幂等）");
+                    println!("managed block already present, skipping write (idempotent)");
                 } else {
                     anyhow::ensure!(
                         !Path::new(&plan.backup_path).exists(),
-                        "备份 {} 已在场（冲突）——先恢复或移除备份再写",
+                        "backup {} already on disk (conflict) -- restore or remove the backup before writing",
                         plan.backup_path
                     );
                     if let Some(cur) = &current {
-                        fs::write(&plan.backup_path, cur)
-                            .with_context(|| format!("写备份 {} 失败", plan.backup_path))?;
+                        fs::write(&plan.backup_path, cur).with_context(|| {
+                            format!("failed to write backup {}", plan.backup_path)
+                        })?;
                     }
                     if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)
-                            .with_context(|| format!("建目录 {} 失败", parent.display()))?;
+                        fs::create_dir_all(parent).with_context(|| {
+                            format!("failed to create directory {}", parent.display())
+                        })?;
                     }
                     let mut out = current.unwrap_or_default();
                     if !out.is_empty() && !out.ends_with('\n') {
@@ -1421,27 +1451,32 @@ fn main() -> Result<()> {
                     }
                     out.push('\n');
                     out.push_str(&block);
-                    fs::write(&path, out).with_context(|| format!("写入 {path_str} 失败"))?;
+                    fs::write(&path, out).with_context(|| format!("failed to write {path_str}"))?;
                     println!(
-                        "已写入 {}（备份 {}；恢复：把备份拷回原路径）",
+                        "written {} (backup {}; restore by copying the backup back to the original path)",
                         plan.path, plan.backup_path
                     );
                 }
             }
             if apply_git {
-                anyhow::ensure!(git_ok, "git 缺席——--apply-git 被拒（工具存在性验证）");
+                anyhow::ensure!(
+                    git_ok,
+                    "git absent -- --apply-git blocked (tool-presence check)"
+                );
                 let proxy = format!("http://{}", ep.http);
                 for key in rillane_app::dev_snippets::GIT_CONFIG_KEYS {
                     let status = std::process::Command::new("git")
                         .args(["config", "--global", key, &proxy])
                         .status()
-                        .context("执行 git config 失败")?;
-                    anyhow::ensure!(status.success(), "git config --global {key} 失败");
-                    println!("git config --global {key} 已写");
+                        .context("failed to run git config")?;
+                    anyhow::ensure!(status.success(), "git config --global {key} failed");
+                    println!("git config --global {key} written");
                 }
             }
             if !write_ssh && !apply_git && !ssh_diff {
-                println!("（预览模式：未修改系统。写入需显式 --write-ssh / --apply-git）");
+                println!(
+                    "(preview mode: no system changes. Use --write-ssh / --apply-git to write)"
+                );
             }
         }
         Command::ImportRules {
@@ -1453,21 +1488,22 @@ fn main() -> Result<()> {
         } => {
             let raw = if source.starts_with("http://") || source.starts_with("https://") {
                 reqwest::blocking::get(&source)
-                    .with_context(|| format!("无法下载规则源 {source}"))?
+                    .with_context(|| format!("failed to download rule source {source}"))?
                     .text()
-                    .context("解析规则源内容失败")?
+                    .context("failed to parse rule source content")?
             } else {
-                fs::read_to_string(&source).with_context(|| format!("无法读取文件 {source}"))?
+                fs::read_to_string(&source)
+                    .with_context(|| format!("failed to read file {source}"))?
             };
             let name = name.unwrap_or_else(|| derive_rule_name(&source));
             let (yaml, skipped) = render_import_rules(&raw, &name, &target, &face)?;
             for s in &skipped {
-                eprintln!("跳过: {s}");
+                eprintln!("skipped: {s}");
             }
             match out {
                 Some(path) => {
-                    fs::write(&path, &yaml).with_context(|| format!("写入 {path} 失败"))?;
-                    println!("已写入 {path}");
+                    fs::write(&path, &yaml).with_context(|| format!("failed to write {path}"))?;
+                    println!("wrote {path}");
                 }
                 None => print!("{yaml}"),
             }
@@ -1483,15 +1519,15 @@ fn main() -> Result<()> {
         } => {
             let payload = decode_hex(&payload_hex)?;
             if payload.is_empty() {
-                anyhow::bail!("--payload-hex 不能为空");
+                anyhow::bail!("--payload-hex must not be empty");
             }
             let timeout = parse_duration_arg(&timeout)?;
             let auth = match (user, pass) {
                 (Some(u), Some(p)) => Some((u, p)),
                 (None, None) => None,
-                _ => anyhow::bail!("--user 与 --pass 需成对提供"),
+                _ => anyhow::bail!("--user and --pass must be provided as a pair"),
             };
-            let rt = tokio::runtime::Runtime::new().context("无法启动 tokio 运行时")?;
+            let rt = tokio::runtime::Runtime::new().context("failed to start tokio runtime")?;
             let auth_ref = auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
             let outcome = rt.block_on(udp_probe::run(
                 &socks5, &host, port, &payload, timeout, auth_ref,
@@ -1499,12 +1535,16 @@ fn main() -> Result<()> {
             match outcome {
                 Ok(ok) => {
                     println!(
-                        "udp-probe 往返成功: source={} payload_len={} rtt={:?}",
+                        "udp-probe round-trip succeeded: source={} payload_len={} rtt={:?}",
                         ok.source, ok.payload_len, ok.rtt
                     );
                 }
                 Err(e) => {
-                    eprintln!("udp-probe 失败（退出码 {}）: {}", e.exit_code(), e.detail());
+                    eprintln!(
+                        "udp-probe failed (exit code {}): {}",
+                        e.exit_code(),
+                        e.detail()
+                    );
                     std::process::exit(e.exit_code());
                 }
             }
@@ -1518,15 +1558,19 @@ fn main() -> Result<()> {
             if let Some(token) = &config.control.admin_token {
                 req = req.header("x-admin-token", token);
             }
-            let resp = req.send().with_context(|| format!("无法访问 {target}"))?;
+            let resp = req
+                .send()
+                .with_context(|| format!("cannot reach {target}"))?;
             if !resp.status().is_success() {
-                anyhow::bail!("控制面返回错误: {}", resp.status());
+                anyhow::bail!("control plane returned an error: {}", resp.status());
             }
-            let nodes: Vec<MeshNode> = resp.json().context("解析控制面返回数据失败")?;
+            let nodes: Vec<MeshNode> = resp
+                .json()
+                .context("failed to parse control-plane response")?;
             if nodes.is_empty() {
-                println!("暂无节点信息");
+                println!("no node information");
             } else {
-                println!("已注册节点：");
+                println!("registered nodes:");
                 for node in nodes {
                     println!(
                         "{} [{}] {} bw={:?} country={:?} isp={:?} tags={:?} online={} last_seen={}s",
@@ -1546,17 +1590,20 @@ fn main() -> Result<()> {
         Command::ImportClash { source, output } => {
             let raw = if source.starts_with("http://") || source.starts_with("https://") {
                 reqwest::blocking::get(&source)
-                    .with_context(|| format!("无法下载订阅 {source}"))?
+                    .with_context(|| format!("failed to download subscription {source}"))?
                     .text()
-                    .context("解析订阅内容失败")?
+                    .context("failed to parse subscription content")?
             } else {
-                fs::read_to_string(&source).with_context(|| format!("无法读取文件 {source}"))?
+                fs::read_to_string(&source)
+                    .with_context(|| format!("failed to read file {source}"))?
             };
 
             let converter = ClashConverter::new().with_filtering(true);
-            let clash = converter.parse(&raw).context("无法解析 Clash YAML")?;
+            let clash = converter
+                .parse(&raw)
+                .context("failed to parse Clash YAML")?;
             println!(
-                "Clash 订阅解析完成: proxies={}, proxy-groups={}, rules={}",
+                "Clash subscription parsed: proxies={}, proxy-groups={}, rules={}",
                 clash.proxies.len(),
                 clash.proxy_groups.len(),
                 clash.rules.len()
@@ -1564,7 +1611,7 @@ fn main() -> Result<()> {
 
             let mut converted = converter
                 .convert_to_rillane(&clash)
-                .context("Clash 转换失败")?;
+                .context("Clash conversion failed")?;
             converted.ingress = vec![build_ingress_from_clash(&clash)];
 
             // external-controller -> control.api_bind
@@ -1591,21 +1638,23 @@ fn main() -> Result<()> {
 
             let rendered = serde_yaml::to_string(&converted)?;
             fs::write(&output, rendered)?;
-            println!("已转换为 Rillane 配置并保存至 {output}");
+            println!("converted to Rillane config and saved to {output}");
         }
         Command::ExportClash { source, output } => {
             let config = RillaneConfig::load_from_path(&source)
-                .with_context(|| format!("无法读取 Rillane 配置 {source}"))?;
-            let (yaml, report) = ClashExporter.export(&config).context("Clash 回导出失败")?;
+                .with_context(|| format!("failed to read Rillane config {source}"))?;
+            let (yaml, report) = ClashExporter
+                .export(&config)
+                .context("Clash re-export failed")?;
             fs::write(&output, &yaml)?;
             println!(
-                "回导出完成: proxies={}, proxy-groups={}, rules={}（含 MATCH），输出 {output}",
+                "re-export complete: proxies={}, proxy-groups={}, rules={} (incl. MATCH), output {output}",
                 report.exported_proxies.len(),
                 report.exported_groups.len(),
                 report.exported_rules
             );
             if !report.skipped.is_empty() {
-                println!("降级/跳过 {} 条:", report.skipped.len());
+                println!("degraded/skipped {} entries:", report.skipped.len());
                 for s in &report.skipped {
                     println!("  - {s}");
                 }
@@ -1631,11 +1680,13 @@ fn main() -> Result<()> {
                     let body = serde_json::json!({ "source": source, "target": target });
                     let resp = with_auth(client.post(&url).json(&body))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 ChainCommand::Create {
@@ -1652,44 +1703,52 @@ fn main() -> Result<()> {
                     }
                     let resp = with_auth(client.post(&url).json(&obj))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 ChainCommand::Get { chain_id } => {
                     let url = format!("{base}/chains/{chain_id}");
                     let resp = with_auth(client.get(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 ChainCommand::Terminate { chain_id } => {
                     let url = format!("{base}/chains/{chain_id}");
                     let resp = with_auth(client.delete(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 ChainCommand::Stats => {
                     let url = format!("{base}/chains/stats");
                     let resp = with_auth(client.get(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
             }
@@ -1713,11 +1772,13 @@ fn main() -> Result<()> {
                     let url = format!("{base}/subscriptions");
                     let resp = with_auth(client.get(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 SubscriptionCommand::Add {
@@ -1750,22 +1811,26 @@ fn main() -> Result<()> {
                     });
                     let resp = with_auth(client.post(&url).json(&body))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 SubscriptionCommand::Remove { name } => {
                     let url = format!("{base}/subscriptions/{name}");
                     let resp = with_auth(client.delete(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
                 SubscriptionCommand::Refresh { name } => {
@@ -1775,11 +1840,13 @@ fn main() -> Result<()> {
                     };
                     let resp = with_auth(client.post(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 }
             }
@@ -1804,13 +1871,15 @@ fn main() -> Result<()> {
                     let body = serde_json::json!({ "dry_run": dry_run });
                     let resp = with_auth(client.post(&url).json(&body))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     let status = resp.status();
                     if !status.is_success() {
                         let err_text = resp.text().unwrap_or_default();
-                        anyhow::bail!("控制面返回错误: {} - {}", status, err_text);
+                        anyhow::bail!("control plane returned an error: {} - {}", status, err_text);
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     let undo = step_argv_lines(v.get("rolled_back"));
                     if dry_run {
                         println!("plan:");
@@ -1834,13 +1903,15 @@ fn main() -> Result<()> {
                     let url = format!("{base}/network/route/clear");
                     let resp = with_auth(client.post(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     let status = resp.status();
                     if !status.is_success() {
                         let err_text = resp.text().unwrap_or_default();
-                        anyhow::bail!("控制面返回错误: {} - {}", status, err_text);
+                        anyhow::bail!("control plane returned an error: {} - {}", status, err_text);
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     println!("undo:");
                     for line in step_argv_lines(v.get("undone")) {
                         println!("{line}");
@@ -1850,11 +1921,13 @@ fn main() -> Result<()> {
                     let url = format!("{base}/network/route/status");
                     let resp = with_auth(client.get(&url))
                         .send()
-                        .with_context(|| format!("无法访问 {url}"))?;
+                        .with_context(|| format!("cannot reach {url}"))?;
                     if !resp.status().is_success() {
-                        anyhow::bail!("控制面返回错误: {}", resp.status());
+                        anyhow::bail!("control plane returned an error: {}", resp.status());
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     print!("{}", render_route_status(&v));
                 }
             }
@@ -1901,8 +1974,9 @@ fn main() -> Result<()> {
                 .as_secs();
             let out_dir =
                 PathBuf::from(output.unwrap_or_else(|| format!("rillane-diagnose-{epoch}")));
-            fs::create_dir_all(&out_dir)
-                .with_context(|| format!("无法创建输出目录: {}", out_dir.display()))?;
+            fs::create_dir_all(&out_dir).with_context(|| {
+                format!("failed to create output directory: {}", out_dir.display())
+            })?;
 
             let config = RillaneConfig::load_from_path(&cli.config)?;
             let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
@@ -1912,17 +1986,17 @@ fn main() -> Result<()> {
 
             let mut log = String::new();
 
-            // Config：raw 范围原样落盘（清单标注禁止上传）；其余范围脱敏。
+            // Config: raw scope is written verbatim (manifest marks it do-not-upload); other scopes are redacted.
             let raw_config = fs::read_to_string(&cli.config)
-                .with_context(|| format!("无法读取 {}", cli.config))?;
+                .with_context(|| format!("failed to read {}", cli.config))?;
             let config_file = if scope == DiagnoseScope::Raw {
                 fs::write(out_dir.join("config.raw"), &raw_config)
-                    .context("写入 config.raw 失败")?;
+                    .context("failed to write config.raw")?;
                 "config.raw"
             } else {
                 let rendered_config = redact_config_by_extension(&raw_config, &cli.config);
                 fs::write(out_dir.join("config.redacted"), rendered_config)
-                    .context("写入 config.redacted 失败")?;
+                    .context("failed to write config.redacted")?;
                 "config.redacted"
             };
 
@@ -1958,9 +2032,10 @@ fn main() -> Result<()> {
                 &out_dir.join("chains_stats.json"),
                 &mut log,
             );
-            // 订阅列表快照按范围采集（RIL-058）：safe 不采集（下方 match
-            // 的 Safe 臂为空）；full 剥 URL 秘密；raw 原样。无条件抓取会
-            // 让 safe 包里明文落盘且 manifest 不列（audit C-01，已修）。
+            // Subscription list snapshot collected by scope (RIL-058): safe skips it
+            // (the Safe arm below is empty); full strips URL secrets; raw is verbatim.
+            // Fetching unconditionally would write plaintext into safe bundles without
+            // listing it in the manifest (audit C-01, fixed).
             fetch_text_snapshot(
                 &client,
                 token.as_deref(),
@@ -1975,9 +2050,9 @@ fn main() -> Result<()> {
                 &out_dir.join("runtime_stats.json"),
                 &mut log,
             );
-            // 按范围选择敏感快照（RIL-058）：safe 不采集订阅列表与
-            // 运行配置；full 采集但秘密仍剥除；raw 原样（清单标注禁止
-            // 上传 AI）。
+            // Sensitive snapshots selected by scope (RIL-058): safe skips the
+            // subscription list and runtime config; full collects them but still
+            // strips secrets; raw is verbatim (manifest marks it do-not-upload to AI).
             let mut review_files: Vec<&str> = vec![config_file, "events.log", "logs.txt"];
             match scope {
                 DiagnoseScope::Safe => {}
@@ -2020,8 +2095,8 @@ fn main() -> Result<()> {
                     review_files.push("subscriptions.json");
                 }
             }
-            // 错误日志/事件流出：raw 原样；其余逐行剥除私钥块与
-            // key=value 秘密对 + 不可信文本消毒
+            // Error log/event streams: raw is verbatim; other scopes strip private
+            // key blocks and key=value secret pairs line by line + sanitize untrusted text
             let log_transform: &dyn Fn(&str) -> String = match scope {
                 DiagnoseScope::Raw => &|text: &str| text.to_string(),
                 _ => &sanitize_diagnostic_log,
@@ -2111,16 +2186,19 @@ fn main() -> Result<()> {
                 out_dir.join("meta.json"),
                 serde_json::to_string_pretty(&meta)?,
             )
-            .context("写入 meta.json 失败")?;
-            fs::write(out_dir.join("requests.log"), log).context("写入 requests.log 失败")?;
+            .context("failed to write meta.json")?;
+            fs::write(out_dir.join("requests.log"), log).context("failed to write requests.log")?;
 
-            println!("诊断信息已生成: {}（范围 {scope_name}）", out_dir.display());
-            println!("上传政策: {ai_policy}——rillanectl 不做任何自动上传，分享前先看 meta.json");
+            println!(
+                "diagnostics bundle generated: {} (scope {scope_name})",
+                out_dir.display()
+            );
+            println!("upload policy: {ai_policy} -- rillanectl never uploads automatically; check meta.json before sharing");
         }
         Command::Trace { endpoint, command } => {
-            // RIL-060 Trace CLI：语法冻结（文本/版本化 JSON 双形态），
-            // 退出码 0=成功 / 1=用法或连接错误 / 2=显式缺席。
-            // RIL-065 起取数走共享应用服务边界（rillane-app 操作集）。
+            // RIL-060 Trace CLI: frozen syntax (text/versioned JSON dual form),
+            // exit code 0=success / 1=usage or connection error / 2=explicit absence.
+            // Since RIL-065, data access goes through the shared app service boundary (rillane-app operation set).
             let config = RillaneConfig::load_from_path(&cli.config)?;
             let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
             let token = config.control.admin_token.clone();
@@ -2155,12 +2233,13 @@ fn main() -> Result<()> {
                     svg: want_svg,
                 } => {
                     if want_svg {
-                        // SVG 路径图导出（RIL-062）：正文原样输出；404 =
-                        // 显式缺席（退出码 2），其余失败退出码 1
+                        // SVG path diagram export (RIL-062): body printed verbatim; 404 =
+                        // explicit absence (exit code 2), other failures exit code 1
                         match app.execute(AppOperation::FlowSvg { id: id.clone() }) {
                             Ok(reply) => {
-                                let body =
-                                    reply.text.ok_or_else(|| anyhow::anyhow!("SVG 正文缺席"))?;
+                                let body = reply
+                                    .text
+                                    .ok_or_else(|| anyhow::anyhow!("SVG body absent"))?;
                                 print!("{body}");
                             }
                             Err(err) => {
@@ -2168,12 +2247,12 @@ fn main() -> Result<()> {
                                 let ctx = err.context.as_str();
                                 if err.status == Some(404) {
                                     eprintln!(
-                                        "trace flow svg: 显式缺席（HTTP 404，{code}）: {ctx}"
+                                        "trace flow svg: explicit absence (HTTP 404, {code}): {ctx}"
                                     );
                                     std::process::exit(2);
                                 }
                                 let status = err.status.map(|s| s.to_string()).unwrap_or_default();
-                                eprintln!("trace flow svg: HTTP {status}（{code}）: {ctx}");
+                                eprintln!("trace flow svg: HTTP {status} ({code}): {ctx}");
                                 std::process::exit(1);
                             }
                         }
@@ -2205,10 +2284,10 @@ fn main() -> Result<()> {
                     let reply = match app.execute(AppOperation::FlowEvents(params)) {
                         Ok(reply) => reply,
                         Err(err) => {
-                            // 404 显式缺席：退出码 2（稳定码与说明投影）
+                            // 404 explicit absence: exit code 2 (stable code and context projected)
                             if err.status == Some(404) {
                                 eprintln!(
-                                    "trace events: 显式缺席（HTTP 404，{} 口径）: {}",
+                                    "trace events: explicit absence (HTTP 404, {} basis): {}",
                                     err.code, err.context
                                 );
                                 std::process::exit(2);
@@ -2218,7 +2297,7 @@ fn main() -> Result<()> {
                     };
                     let v = reply
                         .json()
-                        .ok_or_else(|| anyhow::anyhow!("控制面返回非 JSON 正文"))?;
+                        .ok_or_else(|| anyhow::anyhow!("control plane returned a non-JSON body"))?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(v)?);
                     } else {
@@ -2226,9 +2305,9 @@ fn main() -> Result<()> {
                     }
                 }
                 TraceCommand::Inspect { id, json } => {
-                    // RIL-063 交互路径检查：恰一次边界读（GET /trace/flow）；
-                    // 缺席退出码 2（既有缺席渲染——collector 计数可见），
-                    // 断连/无权限走信封错误 → 退出码 1（稳定码显式）
+                    // RIL-063 interactive path inspection: exactly one boundary read (GET /trace/flow);
+                    // absence exits 2 (existing absence rendering -- collector counts visible),
+                    // disconnection/no permission goes through envelope error -> exit code 1 (stable code explicit)
                     let v = app_json(&app, AppOperation::FlowTrace { id: id.clone() })?;
                     if let Some(absent) = trace_absence(&v) {
                         if json {
@@ -2247,9 +2326,9 @@ fn main() -> Result<()> {
             }
         }
         Command::Probe { endpoint, command } => {
-            // RIL-061 Probe CLI：语法冻结（文本/版本化 JSON 双形态），
-            // 退出码 0=成功 / 1=用法或连接错误 / 2=显式缺席。
-            // RIL-065 起取数走共享应用服务边界（rillane-app 操作集）。
+            // RIL-061 Probe CLI: frozen syntax (text/versioned JSON dual form),
+            // exit code 0=success / 1=usage or connection error / 2=explicit absence.
+            // Since RIL-065, data access goes through the shared app service boundary (rillane-app operation set).
             let config = RillaneConfig::load_from_path(&cli.config)?;
             let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
             let token = config.control.admin_token.clone();
@@ -2262,12 +2341,12 @@ fn main() -> Result<()> {
                     payload_len,
                     json,
                 } => {
-                    // 客户端侧用法校验（kind/参数对应/addr 可解析——非法
-                    // 值不发请求，退出码 1）
+                    // Client-side usage check (kind/argument match / addr parseable -- invalid
+                    // values send no request, exit code 1)
                     let spec =
                         build_probe_spec(&kind, host.as_deref(), addr.as_deref(), payload_len)?;
-                    // 400 稳定码信封（范围外/预算）/ 503 探测面关闭——
-                    // 用法或授权问题，退出码 1
+                    // 400 stable-code envelope (out of scope/budget) / 503 probe plane disabled --
+                    // usage or authorization issue, exit code 1
                     match app.execute(AppOperation::ProbeSubmit(spec)) {
                         Err(err) => {
                             let v = error_envelope_for_display(&err);
@@ -2280,14 +2359,14 @@ fn main() -> Result<()> {
                             std::process::exit(1);
                         }
                         Ok(reply) => {
-                            let v = reply
-                                .json()
-                                .ok_or_else(|| anyhow::anyhow!("控制面返回非 JSON 正文"))?;
+                            let v = reply.json().ok_or_else(|| {
+                                anyhow::anyhow!("control plane returned a non-JSON body")
+                            })?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(v)?);
                             } else {
                                 let id = v.get("job_id").and_then(|x| x.as_u64()).unwrap_or(0);
-                                println!("作业 {id} 已提交（probe result {id} 查询结果）");
+                                println!("job {id} submitted (query with probe result {id})");
                             }
                         }
                     }
@@ -2296,12 +2375,12 @@ fn main() -> Result<()> {
                     let id = parse_probe_id(&id)?;
                     match app.execute(AppOperation::ProbeCancel { id }) {
                         Err(err) if err.status == Some(404) => {
-                            // 未知作业：显式缺席（退出码 2）
+                            // Unknown job: explicit absence (exit code 2)
                             if json {
                                 let v = error_envelope_for_display(&err);
                                 println!("{}", serde_json::to_string_pretty(&v)?);
                             } else {
-                                eprintln!("probe cancel {id}: 显式缺席（{}）", err.code);
+                                eprintln!("probe cancel {id}: explicit absence ({})", err.code);
                             }
                             std::process::exit(2);
                         }
@@ -2316,15 +2395,15 @@ fn main() -> Result<()> {
                             std::process::exit(1);
                         }
                         Ok(reply) => {
-                            let v = reply
-                                .json()
-                                .ok_or_else(|| anyhow::anyhow!("控制面返回非 JSON 正文"))?;
+                            let v = reply.json().ok_or_else(|| {
+                                anyhow::anyhow!("control plane returned a non-JSON body")
+                            })?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(v)?);
                             } else {
                                 let verdict =
                                     v.get("verdict").and_then(|x| x.as_str()).unwrap_or("-");
-                                println!("作业 {id} 取消裁决: {verdict}");
+                                println!("job {id} cancel verdict: {verdict}");
                             }
                         }
                     }
@@ -2333,13 +2412,13 @@ fn main() -> Result<()> {
                     let id = parse_probe_id(&id)?;
                     match app.execute(AppOperation::ProbeResult { id }) {
                         Err(err) if err.status == Some(404) => {
-                            // 显式缺席（probe.job.unknown）：退出码 2
+                            // Explicit absence (probe.job.unknown): exit code 2
                             if json {
                                 let v = error_envelope_for_display(&err);
                                 println!("{}", serde_json::to_string_pretty(&v)?);
                             } else {
                                 eprintln!(
-                                    "probe result {id}: 显式缺席（{}）{}",
+                                    "probe result {id}: explicit absence ({}){}",
                                     err.code, err.context
                                 );
                             }
@@ -2350,9 +2429,9 @@ fn main() -> Result<()> {
                             std::process::exit(1);
                         }
                         Ok(reply) => {
-                            let v = reply
-                                .json()
-                                .ok_or_else(|| anyhow::anyhow!("控制面返回非 JSON 正文"))?;
+                            let v = reply.json().ok_or_else(|| {
+                                anyhow::anyhow!("control plane returned a non-JSON body")
+                            })?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(v)?);
                             } else {
@@ -2364,7 +2443,7 @@ fn main() -> Result<()> {
                 ProbeCommand::List { json } => {
                     match app.execute(AppOperation::ProbeList) {
                         Err(err) => {
-                            // 探测面关闭/用法问题：退出码 1（信封原样投影）
+                            // Probe plane disabled/usage issue: exit code 1 (envelope projected verbatim)
                             let v = error_envelope_for_display(&err);
                             if json {
                                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -2375,9 +2454,9 @@ fn main() -> Result<()> {
                             std::process::exit(1);
                         }
                         Ok(reply) => {
-                            let v = reply
-                                .json()
-                                .ok_or_else(|| anyhow::anyhow!("控制面返回非 JSON 正文"))?;
+                            let v = reply.json().ok_or_else(|| {
+                                anyhow::anyhow!("control plane returned a non-JSON body")
+                            })?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(v)?);
                             } else {
@@ -2401,8 +2480,8 @@ fn main() -> Result<()> {
             annotations,
             json,
         } => {
-            // RIL-065 Explain CLI：生产求值器 + 冻结快照（无 DNS/拨号，
-            // 零副作用）。退出码 0=成功 / 1=用法或连接错误
+            // RIL-065 Explain CLI: production evaluator + frozen snapshot (no DNS/dial,
+            // zero side effects). Exit code 0=success / 1=usage or connection error
             let config = RillaneConfig::load_from_path(&cli.config)?;
             let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
             let token = config.control.admin_token.clone();
@@ -2430,14 +2509,15 @@ fn main() -> Result<()> {
                 valid_days,
             } => {
                 let out_dir = PathBuf::from(out_dir);
-                fs::create_dir_all(&out_dir)
-                    .with_context(|| format!("无法创建输出目录: {}", out_dir.display()))?;
+                fs::create_dir_all(&out_dir).with_context(|| {
+                    format!("failed to create output directory: {}", out_dir.display())
+                })?;
                 let (cert_pem, key_pem) = generate_ca_pem(&common_name, valid_days)?;
                 let cert_path = out_dir.join("ca.cert.pem");
                 let key_path = out_dir.join("ca.key.pem");
-                fs::write(&cert_path, cert_pem).context("写入 ca.cert.pem 失败")?;
-                fs::write(&key_path, key_pem).context("写入 ca.key.pem 失败")?;
-                println!("已生成 CA:");
+                fs::write(&cert_path, cert_pem).context("failed to write ca.cert.pem")?;
+                fs::write(&key_path, key_pem).context("failed to write ca.key.pem")?;
+                println!("CA generated:");
                 println!("  cert: {}", cert_path.display());
                 println!("  key:  {}", key_path.display());
             }
@@ -2450,12 +2530,13 @@ fn main() -> Result<()> {
                 valid_days,
             } => {
                 let ca_cert_pem = fs::read_to_string(&ca_cert)
-                    .with_context(|| format!("无法读取 CA cert: {ca_cert}"))?;
+                    .with_context(|| format!("failed to read CA cert: {ca_cert}"))?;
                 let ca_key_pem = fs::read_to_string(&ca_key)
-                    .with_context(|| format!("无法读取 CA key: {ca_key}"))?;
+                    .with_context(|| format!("failed to read CA key: {ca_key}"))?;
                 let out_dir = PathBuf::from(out_dir);
-                fs::create_dir_all(&out_dir)
-                    .with_context(|| format!("无法创建输出目录: {}", out_dir.display()))?;
+                fs::create_dir_all(&out_dir).with_context(|| {
+                    format!("failed to create output directory: {}", out_dir.display())
+                })?;
 
                 let (cert_pem, key_pem) = generate_node_pem(
                     &node_id,
@@ -2466,16 +2547,18 @@ fn main() -> Result<()> {
                 )?;
                 let cert_path = out_dir.join(format!("{node_id}.cert.pem"));
                 let key_path = out_dir.join(format!("{node_id}.key.pem"));
-                fs::write(&cert_path, cert_pem).context("写入 node cert 失败")?;
-                fs::write(&key_path, key_pem).context("写入 node key 失败")?;
+                fs::write(&cert_path, cert_pem).context("failed to write node cert")?;
+                fs::write(&key_path, key_pem).context("failed to write node key")?;
 
-                println!("已签发节点证书:");
+                println!("node certificate issued:");
                 println!("  node_id: {node_id}");
                 println!("  server_name: {server_name}");
                 println!("  cert: {}", cert_path.display());
                 println!("  key:  {}", key_path.display());
                 println!();
-                println!("示例环境变量（在运行 rillaned 的环境中设置）：");
+                println!(
+                    "Example environment variables (set in the environment running rillaned):"
+                );
                 println!("  export RILLANE_MESH_MTLS=1");
                 println!(
                     "  export RILLANE_MESH_MTLS_CA={}",
@@ -2495,12 +2578,13 @@ fn main() -> Result<()> {
                 valid_days,
             } => {
                 let ca_cert_pem = fs::read_to_string(&ca_cert)
-                    .with_context(|| format!("无法读取 CA cert: {ca_cert}"))?;
+                    .with_context(|| format!("failed to read CA cert: {ca_cert}"))?;
                 let ca_key_pem = fs::read_to_string(&ca_key)
-                    .with_context(|| format!("无法读取 CA key: {ca_key}"))?;
+                    .with_context(|| format!("failed to read CA key: {ca_key}"))?;
                 let out_dir = PathBuf::from(out_dir);
-                fs::create_dir_all(&out_dir)
-                    .with_context(|| format!("无法创建输出目录: {}", out_dir.display()))?;
+                fs::create_dir_all(&out_dir).with_context(|| {
+                    format!("failed to create output directory: {}", out_dir.display())
+                })?;
 
                 let (cert_pem, key_pem) = generate_node_pem(
                     &node_id,
@@ -2520,8 +2604,8 @@ fn main() -> Result<()> {
                 let cert_tmp = out_dir.join(format!("{node_id}.cert.pem.tmp.{epoch}"));
                 let key_tmp = out_dir.join(format!("{node_id}.key.pem.tmp.{epoch}"));
 
-                fs::write(&cert_tmp, cert_pem).context("写入临时 cert 失败")?;
-                fs::write(&key_tmp, key_pem).context("写入临时 key 失败")?;
+                fs::write(&cert_tmp, cert_pem).context("failed to write temporary cert")?;
+                fs::write(&key_tmp, key_pem).context("failed to write temporary key")?;
 
                 if !no_backup {
                     let cert_bak = out_dir.join(format!("{node_id}.cert.pem.bak.{epoch}"));
@@ -2534,10 +2618,10 @@ fn main() -> Result<()> {
                     }
                 }
 
-                fs::rename(&cert_tmp, &cert_path).context("替换 cert 失败")?;
-                fs::rename(&key_tmp, &key_path).context("替换 key 失败")?;
+                fs::rename(&cert_tmp, &cert_path).context("failed to replace cert")?;
+                fs::rename(&key_tmp, &key_path).context("failed to replace key")?;
 
-                println!("已轮换节点证书（原子替换完成）：");
+                println!("node certificate rotated (atomic replacement done):");
                 println!("  node_id: {node_id}");
                 println!("  server_name: {server_name}");
                 println!("  cert: {}", cert_path.display());
@@ -2546,16 +2630,16 @@ fn main() -> Result<()> {
                     println!("  backup: *.bak.{epoch}");
                 }
                 println!();
-                println!("说明：rillaned mesh mTLS 已支持自动 reload，新连接会使用新证书；已有连接不受影响。");
+                println!("Note: rillaned mesh mTLS already supports automatic reload; new connections use the new certificate, existing connections are unaffected.");
             }
             MtlsCommand::BundleCa { ca_certs, out_path } => {
                 if ca_certs.is_empty() {
-                    return Err(anyhow::anyhow!("至少需要提供一个 --ca-cert"));
+                    return Err(anyhow::anyhow!("at least one --ca-cert is required"));
                 }
                 let mut bundle = String::new();
                 for (i, p) in ca_certs.iter().enumerate() {
-                    let pem =
-                        fs::read_to_string(p).with_context(|| format!("无法读取 CA cert: {p}"))?;
+                    let pem = fs::read_to_string(p)
+                        .with_context(|| format!("failed to read CA cert: {p}"))?;
                     if i > 0 && !bundle.ends_with('\n') {
                         bundle.push('\n');
                     }
@@ -2571,8 +2655,8 @@ fn main() -> Result<()> {
                     }
                 }
                 fs::write(&out_path, bundle)
-                    .with_context(|| format!("写入失败: {}", out_path.display()))?;
-                println!("已生成 CA bundle: {}", out_path.display());
+                    .with_context(|| format!("write failed: {}", out_path.display()))?;
+                println!("CA bundle generated: {}", out_path.display());
             }
             MtlsCommand::RotateCa {
                 old_ca_cert,
@@ -2581,16 +2665,19 @@ fn main() -> Result<()> {
                 valid_days,
             } => {
                 let old_pem = fs::read_to_string(&old_ca_cert)
-                    .with_context(|| format!("无法读取旧 CA cert: {old_ca_cert}"))?;
+                    .with_context(|| format!("failed to read old CA cert: {old_ca_cert}"))?;
                 let out_dir = PathBuf::from(out_dir);
-                fs::create_dir_all(&out_dir)
-                    .with_context(|| format!("无法创建输出目录: {}", out_dir.display()))?;
+                fs::create_dir_all(&out_dir).with_context(|| {
+                    format!("failed to create output directory: {}", out_dir.display())
+                })?;
 
                 let (new_cert_pem, new_key_pem) = generate_ca_pem(&common_name, valid_days)?;
                 let new_cert_path = out_dir.join("ca.next.cert.pem");
                 let new_key_path = out_dir.join("ca.next.key.pem");
-                fs::write(&new_cert_path, &new_cert_pem).context("写入 ca.next.cert.pem 失败")?;
-                fs::write(&new_key_path, &new_key_pem).context("写入 ca.next.key.pem 失败")?;
+                fs::write(&new_cert_path, &new_cert_pem)
+                    .context("failed to write ca.next.cert.pem")?;
+                fs::write(&new_key_path, &new_key_pem)
+                    .context("failed to write ca.next.key.pem")?;
 
                 let mut bundle = String::new();
                 bundle.push_str(&old_pem);
@@ -2602,14 +2689,14 @@ fn main() -> Result<()> {
                     bundle.push('\n');
                 }
                 let bundle_path = out_dir.join("ca.bundle.pem");
-                fs::write(&bundle_path, bundle).context("写入 ca.bundle.pem 失败")?;
+                fs::write(&bundle_path, bundle).context("failed to write ca.bundle.pem")?;
 
-                println!("已生成新 CA（用于轮换窗口）：");
+                println!("new CA generated (for the rotation window):");
                 println!("  new_cert: {}", new_cert_path.display());
                 println!("  new_key:  {}", new_key_path.display());
                 println!("  bundle:   {}", bundle_path.display());
                 println!();
-                println!("建议流程：先把 ca.bundle.pem 下发到所有节点作为 RILLANE_MESH_MTLS_CA，完成双信任窗口；再逐个轮换节点证书到新 CA；最后移除旧 CA。");
+                println!("Suggested flow: first distribute ca.bundle.pem to all nodes as RILLANE_MESH_MTLS_CA to complete the dual-trust window; then rotate node certificates to the new CA one by one; finally remove the old CA.");
             }
             MtlsCommand::Revoke { command } => match command {
                 RevokeCommand::List { file } => {
@@ -2628,7 +2715,7 @@ fn main() -> Result<()> {
                         items.dedup();
                     }
                     write_revoked_list_atomic(&path, &items)?;
-                    println!("已更新撤销列表: {}", path.display());
+                    println!("revocation list updated: {}", path.display());
                 }
                 RevokeCommand::Remove { file, node_id } => {
                     let path = PathBuf::from(file);
@@ -2637,7 +2724,7 @@ fn main() -> Result<()> {
                     items.sort();
                     items.dedup();
                     write_revoked_list_atomic(&path, &items)?;
-                    println!("已更新撤销列表: {}", path.display());
+                    println!("revocation list updated: {}", path.display());
                 }
                 RevokeCommand::Status { endpoint } => {
                     let config = RillaneConfig::load_from_path(&cli.config)?;
@@ -2648,13 +2735,15 @@ fn main() -> Result<()> {
                     if let Some(t) = &config.control.admin_token {
                         req = req.header("x-admin-token", t);
                     }
-                    let resp = req.send().with_context(|| format!("无法访问 {url}"))?;
+                    let resp = req.send().with_context(|| format!("cannot reach {url}"))?;
                     let status = resp.status();
                     if !status.is_success() {
                         let err_text = resp.text().unwrap_or_default();
-                        anyhow::bail!("控制面返回错误: {} - {}", status, err_text);
+                        anyhow::bail!("control plane returned an error: {} - {}", status, err_text);
                     }
-                    let v: serde_json::Value = resp.json().context("解析控制面返回数据失败")?;
+                    let v: serde_json::Value = resp
+                        .json()
+                        .context("failed to parse control-plane response")?;
                     print!("{}", render_mtls_revoked(&v));
                 }
             },
@@ -2665,7 +2754,7 @@ fn main() -> Result<()> {
 
 fn read_revoked_list(path: &PathBuf) -> Result<Vec<String>> {
     let raw = fs::read_to_string(path)
-        .with_context(|| format!("无法读取撤销列表: {}", path.display()))?;
+        .with_context(|| format!("failed to read revocation list: {}", path.display()))?;
     let mut out = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
@@ -2693,7 +2782,7 @@ fn write_revoked_list_atomic(path: &PathBuf, items: &[String]) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建目录: {}", parent.display()))?;
+                .with_context(|| format!("failed to create directory: {}", parent.display()))?;
         }
     }
     let epoch = SystemTime::now()
@@ -2701,8 +2790,10 @@ fn write_revoked_list_atomic(path: &PathBuf, items: &[String]) -> Result<()> {
         .unwrap_or_default()
         .as_secs();
     let tmp = path.with_extension(format!("tmp.{epoch}"));
-    fs::write(&tmp, body).with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("替换撤销列表失败: {}", path.display()))?;
+    fs::write(&tmp, body)
+        .with_context(|| format!("failed to write temporary file: {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("failed to replace revocation list: {}", path.display()))?;
     Ok(())
 }
 
@@ -2775,8 +2866,8 @@ fn fetch_json_snapshot(
     fetch_json_snapshot_with(client, token, url, out_path, log, &|_v| {});
 }
 
-/// 带 JSON 出口变换的快照抓取（RIL-058：runtime_config/订阅列表经
-/// 变换剥除秘密后才落盘——出口闸在写入之前）。
+/// Snapshot fetch with JSON egress transform (RIL-058: runtime_config/subscription lists
+/// are transformed to strip secrets before being written -- egress gate before write).
 fn fetch_json_snapshot_with(
     client: &Client,
     token: Option<&str>,
@@ -2848,8 +2939,8 @@ fn fetch_text_snapshot(
     fetch_text_snapshot_with(client, token, url, out_path, log, &|text| text.to_string());
 }
 
-/// 带文本出口变换的快照抓取（RIL-058：事件/日志流出逐行剥除秘密
-/// + 消毒后才落盘）。
+/// Snapshot fetch with text egress transform (RIL-058: event/log streams have secrets stripped
+/// line by line + sanitized before being written).
 fn fetch_text_snapshot_with(
     client: &Client,
     token: Option<&str>,
@@ -3018,18 +3109,18 @@ fn write_cmd_snapshot_candidates(
     }
 }
 
-/// 诊断包范围（RIL-058）：按范围选择快照/日志/配置，默认安全。
+/// Diagnostics bundle scope (RIL-058): select snapshots/logs/config by scope, safe by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiagnoseScope {
-    /// 默认：不含订阅列表、运行配置与完整错误日志的包（出口面最小）
+    /// Default: bundle without subscription list, runtime config, or full error logs (minimal egress surface)
     Safe,
-    /// 全快照：订阅 URL 与运行配置仍剥除秘密后落盘（身份字段保留）
+    /// All snapshots: subscription URLs and runtime config are written with secrets still stripped (identity fields kept)
     Full,
-    /// 原始包：不脱敏——仅供本地人工排查，清单标注禁止直接上传 AI
+    /// Raw bundle: no redaction -- local manual inspection only; the manifest marks it as strictly do-not-upload to AI
     Raw,
 }
 
-/// 范围解析（`--no-redact` 显式覆盖为 raw——向后兼容旧参数）。
+/// Scope parsing (`--no-redact` explicitly overrides to raw -- backward compatible with the old flag).
 fn parse_diagnose_scope(scope: &str, no_redact: bool) -> Result<DiagnoseScope> {
     if no_redact {
         return Ok(DiagnoseScope::Raw);
@@ -3038,14 +3129,16 @@ fn parse_diagnose_scope(scope: &str, no_redact: bool) -> Result<DiagnoseScope> {
         "safe" => Ok(DiagnoseScope::Safe),
         "full" => Ok(DiagnoseScope::Full),
         "raw" => Ok(DiagnoseScope::Raw),
-        other => anyhow::bail!("不支持的诊断范围 {other:?}（支持 safe/full/raw）"),
+        other => {
+            anyhow::bail!("unsupported diagnostics scope {other:?} (supported: safe/full/raw)")
+        }
     }
 }
 
-/// 订阅/URL 类 JSON 出口（RIL-058）：任意字符串值里的 URL 剥除秘密
-/// ——userinfo 凭证与 token/password/secret/key/sign 类查询参数整体
-/// 移除。语义与 RIL-057 `Redactor::url`（Detailed 档剥除面）一致：
-/// 诊断导出内秘密永不出边界（身份字段原样保留，供本机排查）。
+/// Subscription/URL-like JSON egress (RIL-058): URLs inside any string value have secrets stripped
+/// -- userinfo credentials and token/password/secret/key/sign-style query parameters are removed
+/// wholesale. Same semantics as RIL-057 `Redactor::url` (Detailed-tier strip surface):
+/// secrets never leave the boundary in diagnostics exports (identity fields kept verbatim for local inspection).
 fn strip_json_url_secrets(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(map) => {
@@ -3072,12 +3165,12 @@ fn strip_json_url_secrets(v: &mut serde_json::Value) {
     }
 }
 
-/// 错误日志/事件流出（RIL-058）：逐行剥除私钥块与 key=value 秘密对
-/// + 不可信文本消毒（RIL-057 `Redactor::error_message` 同一语义）。
+/// Error log/event egress (RIL-058): strip private-key blocks and key=value secret pairs line by line
+/// + sanitize untrusted text (same semantics as RIL-057 `Redactor::error_message`).
 ///
-/// 日志是不可信数据：不能以原始形态成为诊断包的一部分。
+/// Logs are untrusted data: they cannot be part of a diagnostics bundle in raw form.
 fn sanitize_diagnostic_log(text: &str) -> String {
-    // 整体先剥多行 PEM 块（块边界跨行——逐行消毒匹配不到完整块）
+    // Strip multi-line PEM blocks first (block boundaries span lines -- line-by-line sanitization cannot match a full block)
     let no_pem = rillane_core::redact::strip_pem(text);
     let mut red = Redactor::new(RedactionScope::Detailed);
     no_pem
@@ -3213,9 +3306,9 @@ fn build_ingress_from_clash(clash: &rillane_subscription::ClashConfig) -> Ingres
     }
 }
 
-// ---------- O-slo1：group 组实时质量 ----------
+// ---------- O-slo1: group live quality ----------
 
-/// `/routing/stats` 响应（rillaned `RoutingStatsDto` 的 rillanectl 侧反序列化视图）
+/// `/routing/stats` response (rillanectl-side deserialization view of rillaned `RoutingStatsDto`)
 #[derive(Debug, Deserialize)]
 struct RoutingStatsResponse {
     groups: Vec<RoutingGroupQuality>,
@@ -3245,10 +3338,10 @@ struct RoutingMemberQuality {
     gate_pass: Option<bool>,
 }
 
-// ---------- O-prof1：profile 场景骨架 ----------
+// ---------- O-prof1: profile scenario skeleton ----------
 
-/// 场景名白名单（O-prof1）：报错给合法值
-/// dev-env shell 参数解析（闭合枚举，白名单外点名拒绝）
+/// Scenario-name whitelist (O-prof1): errors name the legal values
+/// dev-env shell argument parsing (closed enum, values outside the whitelist are rejected by name)
 fn parse_dev_shell(s: &str) -> Result<DevShell> {
     match s {
         "bash" => Ok(DevShell::Bash),
@@ -3256,19 +3349,19 @@ fn parse_dev_shell(s: &str) -> Result<DevShell> {
         "fish" => Ok(DevShell::Fish),
         "powershell" => Ok(DevShell::PowerShell),
         "cmd" => Ok(DevShell::Cmd),
-        other => anyhow::bail!("未知 shell {other:?}（bash | zsh | fish | powershell | cmd）"),
+        other => anyhow::bail!("unknown shell {other:?} (bash | zsh | fish | powershell | cmd)"),
     }
 }
 
-/// ~/.ssh/config 路径（HOME/USERPROFILE 推导；SSH 管理块写入目标）
+/// ~/.ssh/config path (derived from HOME/USERPROFILE; SSH managed block write target)
 fn ssh_config_path() -> Result<PathBuf> {
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
-        .context("无法定位主目录（HOME/USERPROFILE 均缺席）")?;
+        .context("cannot locate home directory (HOME/USERPROFILE both absent)")?;
     Ok(PathBuf::from(home).join(".ssh").join("config"))
 }
 
-/// PATH 工具存在性检查（RIL-147 工具存在性验证面；Windows 补 .exe 后缀）
+/// PATH tool-presence check (RIL-147 tool-presence validation surface; appends .exe on Windows)
 fn helper_present(name: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
@@ -3285,14 +3378,14 @@ fn parse_profile_variant(s: &str) -> Result<String> {
     match s {
         "proxy" | "game" | "web" => Ok(s.to_string()),
         other => Err(anyhow::anyhow!(
-            "未知场景 {other}（合法值：proxy | game | web）"
+            "unknown scenario {other} (legal values: proxy | game | web)"
         )),
     }
 }
 
-/// 场景骨架（O-prof1）：最小可运行配置 + `profile:` 行，经 from_str 解析
-/// 校验并展开（scenario-profiles.md §2-D2：显式空位由 profile 缺省填充）——
-/// 输出为展开后的完整配置，可直接 `RILLANE_CONFIG=<path> rillaned` 运行。
+/// Scenario skeleton (O-prof1): minimal runnable config + `profile:` line, parsed via from_str
+/// for validation and expansion (scenario-profiles.md §2-D2: explicit holes are filled from profile defaults) --
+/// output is the fully expanded config, directly runnable as `RILLANE_CONFIG=<path> rillaned`.
 fn scenario_skeleton(variant: &str) -> Result<RillaneConfig> {
     let raw = format!(
         "control:\n  api_bind: 127.0.0.1:9090\n  uds_path: null\n  admin_token: rillane\n\n\
@@ -3302,12 +3395,12 @@ fn scenario_skeleton(variant: &str) -> Result<RillaneConfig> {
          routing:\n  default_node: direct-main\n  groups: []\n  rules: []\n\n\
          profile: {variant}\n"
     );
-    RillaneConfig::from_str(&raw, Some("yaml")).context("场景骨架解析失败")
+    RillaneConfig::from_str(&raw, Some("yaml")).context("failed to parse scenario skeleton")
 }
 
-// ---------- O-dns1：geosite/chnroutes 文本规则源批量导入 ----------
+// ---------- O-dns1: geosite/chnroutes text rule source batch import ----------
 
-/// 源路径/URL → 规则名：文件名去扩展名（URL 取末段 query 前）
+/// Source path/URL -> rule name: filename without extension (for URLs, last segment before query)
 fn derive_rule_name(source: &str) -> String {
     let trimmed = source.trim_end_matches('/');
     let before_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
@@ -3323,7 +3416,7 @@ fn derive_rule_name(source: &str) -> String {
     }
 }
 
-/// 规则源 → 目标面 YAML 片段 + 跳过清单（走 stderr，stdout 保持纯 YAML 可管道）
+/// Rule source -> target-face YAML fragment + skip list (goes to stderr, stdout stays pure YAML for piping)
 fn render_import_rules(
     raw: &str,
     name: &str,
@@ -3336,31 +3429,38 @@ fn render_import_rules(
         "routing" => {
             let rules = to_routing_rules(&src, name, target);
             if rules.is_empty() {
-                anyhow::bail!("规则源无可导入条目（全部为注释/空行/跳过项）");
+                anyhow::bail!(
+                    "rule source has no importable entries (all comments/blank lines/skipped)"
+                );
             }
-            let yaml = serde_yaml::to_string(&rules).context("路由规则序列化失败")?;
+            let yaml =
+                serde_yaml::to_string(&rules).context("failed to serialize routing rules")?;
             Ok((yaml, src.skipped))
         }
         "dns" => {
             let group = match target {
                 "domestic" => rillane_config::DnsGroup::Domestic,
                 "trusted" => rillane_config::DnsGroup::Trusted,
-                other => anyhow::bail!("未知 DNS 组 {other}（合法值：domestic | trusted）"),
+                other => {
+                    anyhow::bail!("unknown DNS group {other} (legal values: domestic | trusted)")
+                }
             };
             let rules = to_dns_rules(&src, group)?;
             if rules.is_empty() {
-                anyhow::bail!("规则源无可导入条目（全部为注释/空行/跳过项）");
+                anyhow::bail!(
+                    "rule source has no importable entries (all comments/blank lines/skipped)"
+                );
             }
-            let yaml = serde_yaml::to_string(&rules).context("DNS 规则序列化失败")?;
+            let yaml = serde_yaml::to_string(&rules).context("failed to serialize DNS rules")?;
             Ok((yaml, src.skipped))
         }
-        other => anyhow::bail!("未知目标面 {other}（合法值：routing | dns）"),
+        other => anyhow::bail!("unknown target face {other} (legal values: routing | dns)"),
     }
 }
 
-// ---------- O-pool3：出站连接池 CLI 取数面 ----------
+// ---------- O-pool3: egress connection pool CLI access ----------
 
-/// `/egress/pool/stats` 响应（rillaned `EgressPoolStatsDto` 的 rillanectl 侧反序列化视图）
+/// `/egress/pool/stats` response (rillanectl-side deserialization view of rillaned `EgressPoolStatsDto`)
 #[derive(Debug, Deserialize)]
 struct EgressPoolStatsResponse {
     enabled: bool,
@@ -3388,23 +3488,23 @@ struct EgressPoolCountersDto {
 fn render_pool_status(s: &EgressPoolStatsResponse) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "出站连接池: {}（TLS 复会话: {}）\n",
-        if s.enabled { "启用" } else { "未启用" },
-        if s.tls_resumption { "开" } else { "关" },
+        "egress connection pool: {} (TLS resumption: {})\n",
+        if s.enabled { "enabled" } else { "disabled" },
+        if s.tls_resumption { "on" } else { "off" },
     ));
     out.push_str(&format!(
-        "计数: hit={} miss={} stale_redial={} dials_ok={} dials_err={}\n",
+        "counters: hit={} miss={} stale_redial={} dials_ok={} dials_err={}\n",
         s.counters.hit,
         s.counters.miss,
         s.counters.stale_redial,
         s.counters.dials_ok,
         s.counters.dials_err,
     ));
-    out.push_str(&format!("复用率: {:.3}\n", s.reuse_ratio));
+    out.push_str(&format!("reuse ratio: {:.3}\n", s.reuse_ratio));
     if s.keys.is_empty() {
-        out.push_str("暂无池键\n");
+        out.push_str("no pool keys\n");
     } else {
-        out.push_str("池键 (idle):\n");
+        out.push_str("pool keys (idle):\n");
         for k in &s.keys {
             out.push_str(&format!("  {} idle={}\n", k.key, k.idle));
         }
@@ -3412,9 +3512,9 @@ fn render_pool_status(s: &EgressPoolStatsResponse) -> String {
     out
 }
 
-// ---------- O-link-obs2：switches 链路切换账本 ----------
+// ---------- O-link-obs2: switches link-change ledger ----------
 
-/// `/mesh/switches` 响应（rillaned `MeshSwitchesDto` 的 rillanectl 侧反序列化视图）
+/// `/mesh/switches` response (rillanectl-side deserialization view of rillaned `MeshSwitchesDto`)
 #[derive(Debug, Deserialize)]
 struct MeshSwitchesResponse {
     events: Vec<SwitchEventDto>,
@@ -3432,7 +3532,7 @@ struct SwitchEventDto {
 
 fn render_switches(events: &[SwitchEventDto]) -> String {
     if events.is_empty() {
-        return "暂无链路切换记录\n".to_string();
+        return "no link-switch records\n".to_string();
     }
     let mut out = String::new();
     for ev in events {
@@ -3450,8 +3550,8 @@ fn render_switches(events: &[SwitchEventDto]) -> String {
     out
 }
 
-/// O-tfp1：TLS 指纹形态预设对照表——各预设 shape_material 四维导出
-/// （版本/套件/群/签名方案），预设间两两互异由 fingerprint.rs §7-3 构造保证。
+/// O-tfp1: TLS fingerprint shape preset table -- 4-dim shape_material export per preset
+/// (version/suite/group/signature scheme); pairwise distinctness of presets is guaranteed by fingerprint.rs §7-3 construction.
 fn render_tls_fingerprints() -> String {
     use rillane_protocols::TlsFingerprint;
     let presets = [
@@ -3460,8 +3560,8 @@ fn render_tls_fingerprints() -> String {
         TlsFingerprint::Ios,
         TlsFingerprint::Safari,
     ];
-    let mut out = String::from("TLS 指纹形态预设对照表（shape_material）\n");
-    out.push_str("预设        形态串（版本|套件|群|签名方案，hex）\n");
+    let mut out = String::from("TLS fingerprint shape preset table (shape_material)\n");
+    out.push_str("preset      shape string (version|suite|group|signature scheme, hex)\n");
     out.push_str("----        -----------------------------------\n");
     for p in presets {
         out.push_str(&format!("{:<11} {}\n", p.as_str(), p.shape_material()));
@@ -3471,13 +3571,16 @@ fn render_tls_fingerprints() -> String {
 
 fn render_routing_stats(groups: &[RoutingGroupQuality]) -> String {
     if groups.is_empty() {
-        return "暂无路由组\n".to_string();
+        return "no routing groups\n".to_string();
     }
     let mut out = String::new();
     for g in groups {
         match &g.selected {
-            Some(sel) => out.push_str(&format!("组 {} [{}] 当前选点: {sel}\n", g.name, g.strategy)),
-            None => out.push_str(&format!("组 {} [{}]\n", g.name, g.strategy)),
+            Some(sel) => out.push_str(&format!(
+                "group {} [{}] current selection: {sel}\n",
+                g.name, g.strategy
+            )),
+            None => out.push_str(&format!("group {} [{}]\n", g.name, g.strategy)),
         }
         for m in &g.members {
             let p95 = m
@@ -3511,15 +3614,15 @@ fn render_routing_stats(groups: &[RoutingGroupQuality]) -> String {
     out
 }
 
-// ---------- P0-5 §3.2/§9-2：stats UDP 段 ----------
+// ---------- P0-5 §3.2/§9-2: stats UDP section ----------
 
-/// `/udp/stats` 响应（§9-1 结构的 rillanectl 侧反序列化视图；BTreeMap 固定序）
+/// `/udp/stats` response (rillanectl-side deserialization view of the §9-1 structure; BTreeMap fixed order)
 #[derive(Debug, Deserialize)]
 struct UdpStatsDto {
     table: UdpTableDto,
     ingress: UdpIngressDto,
     mesh: Option<UdpMeshDto>,
-    /// 旧 rillaned 无该键 → None（§3.6 对拷容错）
+    /// Older rillaned has no such key -> None (§3.6 cross-version tolerance)
     mesh_client: Option<UdpMeshClientDto>,
 }
 
@@ -3549,12 +3652,12 @@ struct UdpMeshDto {
     forwarded_down: u64,
     flows_active: i64,
     unknown_flow: u64,
-    /// P2-7 M1 §3.6：防重放窗口拒帧；旧 rillaned 无该键 → 缺省 0
+    /// P2-7 M1 §3.6: frames rejected by anti-replay window; older rillaned has no key -> default 0
     #[serde(default)]
     replay_dropped: u64,
 }
 
-/// P2-7 M1 §3.6：client 桥计数（旧 rillaned 无该键 → Option None；字段 default 容错）
+/// P2-7 M1 §3.6: client bridge counters (older rillaned has no key -> Option None; field default tolerance)
 #[derive(Debug, Deserialize)]
 struct UdpMeshClientDto {
     dropped: u64,
@@ -3562,8 +3665,8 @@ struct UdpMeshClientDto {
     replay_dropped: u64,
 }
 
-/// GET {base}/udp/stats；不可达 / 非 2xx / 解析失败均返回 None（§3.2：
-/// 对旧版 rillaned 兼容，打印占位行且不视为失败）
+/// GET {base}/udp/stats; unreachable / non-2xx / parse failure all return None (§3.2:
+/// compatible with older rillaned, print a placeholder line and do not treat it as a failure)
 fn fetch_udp_stats(client: &Client, token: Option<&str>, base: &str) -> Option<UdpStatsDto> {
     let mut req = client.get(format!("{base}/udp/stats"));
     if let Some(t) = token {
@@ -3576,18 +3679,18 @@ fn fetch_udp_stats(client: &Client, token: Option<&str>, base: &str) -> Option<U
     resp.json::<UdpStatsDto>().ok()
 }
 
-// 应用服务边界辅助（RIL-065）：trace/probe/explain 取数统一走
-// rillane-app 操作集——URL 拼装/令牌注入/信封解码内聚在 BlockingApp，
-// 这里只留边界答复到 CLI 形态的投影（错误 anyhow 化、信封提取、
-// 枚举参数解析与推演输入构造——全是纯函数，网络与进程退出只在
-// main 分发臂发生）。
+// App service boundary helpers (RIL-065): trace/probe/explain data access goes through the
+// rillane-app operation set -- URL assembly/token injection/envelope decoding are cohesive in BlockingApp;
+// only boundary answers projected to CLI form remain here (errors anyhow-ized, envelope extraction,
+// enum argument parsing and explanation input construction -- all pure functions; network access and
+// process exit only happen in the main dispatch arms).
 
-/// 边界错误 → anyhow（退出码 1 路径；稳定码与上下文原样投影）
+/// Boundary error -> anyhow (exit code 1 path; stable code and context projected verbatim)
 fn app_error_to_anyhow(err: rillane_app::AppError) -> anyhow::Error {
     match err.status {
         Some(status) => {
             anyhow::anyhow!(
-                "控制面返回错误（HTTP {status}，{}）: {}",
+                "control plane returned an error (HTTP {status}, {}): {}",
                 err.code,
                 err.context
             )
@@ -3596,17 +3699,17 @@ fn app_error_to_anyhow(err: rillane_app::AppError) -> anyhow::Error {
     }
 }
 
-/// 执行操作并取信封 JSON（JSON 面；文本正文面 SVG 不走此路）
+/// Execute an operation and get the envelope JSON (JSON surface; SVG text body does not go through here)
 fn app_json(app: &BlockingApp, op: AppOperation) -> Result<serde_json::Value> {
     let reply = app.execute(op).map_err(app_error_to_anyhow)?;
     reply
         .json()
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("控制面返回非 JSON 正文"))
+        .ok_or_else(|| anyhow::anyhow!("control plane returned a non-JSON body"))
 }
 
-/// 边界错误 → 展示用信封（错误路径仍以版本化信封形态输出——JSON
-/// 模式原样、文本模式经 render_probe_error 投影）
+/// Boundary error -> envelope for display (error paths still emit a versioned envelope -- verbatim
+/// in JSON mode, projected through render_probe_error in text mode)
 fn error_envelope_for_display(err: &rillane_app::AppError) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1u32,
@@ -3614,27 +3717,27 @@ fn error_envelope_for_display(err: &rillane_app::AppError) -> serde_json::Value 
     })
 }
 
-/// state 过滤解析（取值面冻结 active|closed——非法值不发请求）
+/// state filter parsing (value face frozen to active|closed -- invalid values never issue a request)
 fn parse_state_filter(state: Option<&str>) -> Result<Option<rillane_app::ops::StateFilter>> {
     match state {
         None => Ok(None),
         Some("active") => Ok(Some(rillane_app::ops::StateFilter::Active)),
         Some("closed") => Ok(Some(rillane_app::ops::StateFilter::Closed)),
-        Some(other) => anyhow::bail!("state 只接受 active 或 closed，得到 {other}"),
+        Some(other) => anyhow::bail!("state accepts only active or closed, got {other}"),
     }
 }
 
-/// origin 过滤解析（取值面冻结 stream|association）
+/// origin filter parsing (value face frozen to stream|association)
 fn parse_origin_filter(origin: Option<&str>) -> Result<Option<rillane_app::ops::OriginFilter>> {
     match origin {
         None => Ok(None),
         Some("stream") => Ok(Some(rillane_app::ops::OriginFilter::Stream)),
         Some("association") => Ok(Some(rillane_app::ops::OriginFilter::Association)),
-        Some(other) => anyhow::bail!("origin 只接受 stream 或 association，得到 {other}"),
+        Some(other) => anyhow::bail!("origin accepts only stream or association, got {other}"),
     }
 }
 
-/// 显式缺席答复（found:false 信封的 absence 对象投影）
+/// Explicit-absence answer (projection of the absence object from a found:false envelope)
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraceAbsentAnswer {
     code: String,
@@ -3642,7 +3745,7 @@ struct TraceAbsentAnswer {
     collector: serde_json::Value,
 }
 
-/// 从响应信封提取显式缺席（found:false 才算——其余形态不算缺席）
+/// Extract explicit absence from a response envelope (only found:false counts -- other shapes do not)
 fn trace_absence(v: &serde_json::Value) -> Option<TraceAbsentAnswer> {
     if v.get("found").and_then(|f| f.as_bool()) != Some(false) {
         return None;
@@ -3663,24 +3766,25 @@ fn trace_absence(v: &serde_json::Value) -> Option<TraceAbsentAnswer> {
     })
 }
 
-/// 缺席答复文本（固定说明原样带出——无记录 ≠ 未发包）
+/// Absence answer text (fixed note carried verbatim -- no record != no packet sent)
 fn render_trace_absent(id: &str, absent: &TraceAbsentAnswer) -> String {
     format!(
-        "flow {id}: 显式缺席（{}）\n{}\ncollector: {}\n",
+        "flow {id}: explicit absence ({})\n{}\ncollector: {}\n",
         absent.code,
         absent.note,
         serde_json::to_string(&absent.collector).unwrap_or_default()
     )
 }
 
-/// 列表文本：表头 + 逐行摘要 + 总数（items 空 = 无匹配不造行）
+/// List text: header + per-row summary + total (empty items = no invented rows for no matches)
 fn render_trace_list(v: &serde_json::Value) -> String {
     let items = v.get("items").and_then(|i| i.as_array());
     let Some(items) = items else {
-        return "trace list: 响应缺少 items 字段\n".into();
+        return "trace list: response missing items field\n".into();
     };
     if items.is_empty() {
-        return "无匹配轨迹（追踪关闭或暂无连接埋点）\n".into();
+        return "no matching traces (tracing disabled or no connection instrumentation yet)\n"
+            .into();
     }
     let mut out = String::from("FLOW\tORIGIN\tSTATE\tEVENTS\tGENERATION\tLAST\n");
     for item in items {
@@ -3702,12 +3806,12 @@ fn render_trace_list(v: &serde_json::Value) -> String {
     }
     if let Some(total) = v.get("total_matching").and_then(|t| t.as_u64()) {
         let offset = v.get("offset").and_then(|t| t.as_u64()).unwrap_or(0);
-        out.push_str(&format!("共 {total} 条匹配，offset={offset}\n"));
+        out.push_str(&format!("{total} matches, offset={offset}\n"));
     }
     out
 }
 
-/// 单事件行（flow 详情与 events 增量共用）
+/// Single event line (shared by flow detail and events incremental output)
 fn trace_event_line(event: &serde_json::Value) -> String {
     let seq = event.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
     let stage = event.get("stage").and_then(|x| x.as_str()).unwrap_or("-");
@@ -3732,7 +3836,7 @@ fn trace_event_line(event: &serde_json::Value) -> String {
     )
 }
 
-/// 流详情文本：头部（flow/origin/generation/closed）+ 全量事件行
+/// Flow detail text: header (flow/origin/generation/closed) + all event lines
 fn render_trace_flow(v: &serde_json::Value) -> String {
     let trace = v.get("trace").unwrap_or(&serde_json::Value::Null);
     let flow = trace.get("flow").and_then(|x| x.as_str()).unwrap_or("-");
@@ -3754,10 +3858,11 @@ fn render_trace_flow(v: &serde_json::Value) -> String {
     out
 }
 
-/// 交互路径检查文本（RIL-063）：头部 + 配置来源定位（代际 + 计划面
-/// 事件原样——归因读轨迹，不在 CLI 里重新求值规则）+ 分段展开（与
-/// 路径图同一归层 `lane_of_stage`；未知阶段显式列出，不猜层）+ 逐段
-/// 下钻指针（增量页/路径图——不为检查面发明第二取数路径）
+/// Interactive path inspection text (RIL-063): header + config source attribution (generation +
+/// plan-plane events verbatim -- attribution reads the trace, rules are not re-evaluated in the CLI)
+/// + lane expansion (same lane grouping `lane_of_stage` as the path diagram; unknown stages listed
+/// explicitly, never guessed) + per-lane drill-down pointers (incremental page/path diagram --
+/// no second data-fetch path is invented for the inspection surface)
 fn render_trace_inspect(v: &serde_json::Value) -> String {
     let trace = v.get("trace").unwrap_or(&serde_json::Value::Null);
     let flow = trace.get("flow").and_then(|x| x.as_str()).unwrap_or("-");
@@ -3779,8 +3884,8 @@ fn render_trace_inspect(v: &serde_json::Value) -> String {
         "flow {flow} origin={origin} generation={generation} closed={closed} events={}\n",
         events.len()
     );
-    // 配置来源定位
-    out.push_str("配置来源（代际 + 计划面事件，原样）:\n");
+    // Config source attribution
+    out.push_str("config source (generation + plan-plane events, verbatim):\n");
     let mut plan_any = false;
     for event in &events {
         let stage = event.get("stage").and_then(|x| x.as_str()).unwrap_or("");
@@ -3790,58 +3895,58 @@ fn render_trace_inspect(v: &serde_json::Value) -> String {
         }
     }
     if !plan_any {
-        out.push_str("  （无计划面事件——轨迹未记录规则求值）\n");
+        out.push_str("  (no plan-plane events -- trace did not record rule evaluation)\n");
     }
     if generation != "-" {
         out.push_str(&format!(
-            "  重放验证: rillanectl explain --generation {generation} <host> --port N --proto tcp|udp|quic\n"
+            "  replay check: rillanectl explain --generation {generation} <host> --port N --proto tcp|udp|quic\n"
         ));
     }
-    // 分段展开（l3/plan/conn 与路径图同层；未知阶段独立列出）
-    out.push_str("分段展开（与路径图同层）:\n");
+    // Lane expansion (l3/plan/conn share the path-diagram lanes; unknown stages listed separately)
+    out.push_str("lane expansion (same lanes as the path diagram):\n");
     let mut lanes: [(&str, Vec<u64>); 4] = [
         ("l3", Vec::new()),
         ("plan", Vec::new()),
         ("conn", Vec::new()),
-        ("未知", Vec::new()),
+        ("unknown", Vec::new()),
     ];
     for event in &events {
         let stage = event.get("stage").and_then(|x| x.as_str()).unwrap_or("");
         let seq = event.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
-        let lane = rillane_core::trace_svg::lane_of_stage(stage).unwrap_or("未知");
+        let lane = rillane_core::trace_svg::lane_of_stage(stage).unwrap_or("unknown");
         let slot = lanes
             .iter_mut()
             .find(|(name, _)| *name == lane)
-            .expect("lane 集固定四层");
+            .expect("lane set is fixed at four lanes");
         slot.1.push(seq);
     }
     for (name, seqs) in &lanes {
         if seqs.is_empty() {
-            out.push_str(&format!("  {name}: 无事件\n"));
+            out.push_str(&format!("  {name}: no events\n"));
         } else {
             out.push_str(&format!(
-                "  {name}: {} 事件（seq {}..{}）\n",
+                "  {name}: {} events (seq {}..{})\n",
                 seqs.len(),
                 seqs[0],
                 seqs[seqs.len() - 1]
             ));
         }
     }
-    // 下钻指针
+    // Drill-down pointers
     if let Some(last) = events
         .last()
         .and_then(|e| e.get("seq"))
         .and_then(|s| s.as_u64())
     {
         out.push_str(&format!(
-            "逐段下钻: rillanectl trace events {flow} --from-seq {} --limit 200；路径图: rillanectl trace flow {flow} --svg\n",
+            "per-lane drill-down: rillanectl trace events {flow} --from-seq {} --limit 200; path diagram: rillanectl trace flow {flow} --svg\n",
             last + 1
         ));
     }
     out
 }
 
-/// 事件增量文本：头部（flow/from_seq/count）+ 事件行
+/// Events incremental text: header (flow/from_seq/count) + event lines
 fn render_trace_events(v: &serde_json::Value) -> String {
     let flow = v.get("flow").and_then(|x| x.as_str()).unwrap_or("-");
     let from_seq = v.get("from_seq").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -3859,7 +3964,7 @@ fn render_trace_events(v: &serde_json::Value) -> String {
     out
 }
 
-/// 从完整 URL 提取 scheme://host 部分（§3.2：UDP 段与 /flows 同 base 推导）
+/// Extract the scheme://host portion from a full URL (§3.2: UDP section shares the /flows base derivation)
 fn url_base(url: &str) -> String {
     let (scheme, rest) = match url.split_once("://") {
         Some((s, r)) => (s, r),
@@ -3869,18 +3974,18 @@ fn url_base(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
-// ---------- Probe CLI 纯辅助（RIL-061）：用法校验/请求/渲染均抽纯函数
-// 便于单测——网络与进程退出只在 main 分发臂发生 ----------
+// ---------- Probe CLI pure helpers (RIL-061): usage validation/request/rendering all extracted
+// as pure functions for unit tests -- network access and process exit only happen in main dispatch arms ----------
 
-/// 作业 ID 解析（非负整数；clap 参数错误退出码会顶掉冻结缺席码 2——
-/// 手工解析让非法 ID 走退出码 1）
+/// Job ID parsing (non-negative integer; clap argument-error exit codes would override the frozen
+/// absence code 2 -- manual parsing routes invalid IDs to exit code 1)
 fn parse_probe_id(id: &str) -> Result<u64> {
     id.parse::<u64>()
-        .with_context(|| format!("作业 ID 须为非负整数（得到 {id}）"))
+        .with_context(|| format!("job ID must be a non-negative integer (got {id})"))
 }
 
-/// CLI kind/参数 → 边界提交规格（kind/参数对应/addr 可解析校验——
-/// 非法值不发请求，退出码 1；与控制面提交体同构）
+/// CLI kind/args -> boundary submission spec (kind/arg pairing/addr parseable validation --
+/// invalid values never issue a request, exit code 1; isomorphic to the control-plane submit body)
 fn build_probe_spec(
     kind: &str,
     host: Option<&str>,
@@ -3892,39 +3997,40 @@ fn build_probe_spec(
             let h = host
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("kind=dns 需要 --host"))?;
+                .ok_or_else(|| anyhow::anyhow!("kind=dns requires --host"))?;
             Ok(rillane_app::ops::ProbeJobSpec::Dns {
                 host: h.to_string(),
             })
         }
         "connect" => {
-            let a = addr.ok_or_else(|| anyhow::anyhow!("kind=connect 需要 --addr"))?;
+            let a = addr.ok_or_else(|| anyhow::anyhow!("kind=connect requires --addr"))?;
             let parsed: std::net::SocketAddr = a
                 .parse()
-                .with_context(|| format!("--addr 须为 ip:port（得到 {a}）"))?;
+                .with_context(|| format!("--addr must be ip:port (got {a})"))?;
             Ok(rillane_app::ops::ProbeJobSpec::Connect {
                 addr: parsed.to_string(),
             })
         }
         "udp-echo" => {
-            let a = addr.ok_or_else(|| anyhow::anyhow!("kind=udp-echo 需要 --addr"))?;
+            let a = addr.ok_or_else(|| anyhow::anyhow!("kind=udp-echo requires --addr"))?;
             let parsed: std::net::SocketAddr = a
                 .parse()
-                .with_context(|| format!("--addr 须为 ip:port（得到 {a}）"))?;
+                .with_context(|| format!("--addr must be ip:port (got {a})"))?;
             if payload_len == 0 {
-                anyhow::bail!("--payload-len 须 ≥ 1");
+                anyhow::bail!("--payload-len must be >= 1");
             }
             Ok(rillane_app::ops::ProbeJobSpec::UdpEcho {
                 addr: parsed.to_string(),
                 payload_len,
             })
         }
-        other => anyhow::bail!("kind 只接受 dns|connect|udp-echo，得到 {other}"),
+        other => anyhow::bail!("kind accepts only dns|connect|udp-echo, got {other}"),
     }
 }
 
-/// explain CLI 可选参数束（RIL-065）：可选面打包成结构传参——
-/// 构造与校验同处，函数签名只留必填三元组
+/// explain CLI optional argument bundle (RIL-065): pack optional surface into a struct passed as
+/// one argument -- construction and validation live together, leaving only the required triple
+/// in the function signature
 struct ExplainCliArgs<'a> {
     ingress: Option<&'a str>,
     generation: Option<&'a str>,
@@ -3934,9 +4040,9 @@ struct ExplainCliArgs<'a> {
     annotations: &'a [String],
 }
 
-/// CLI 参数 → 推演输入（RIL-065）：proto/域名来源取值面冻结，注解
-/// k=v 逐键解析——非法值不发请求（退出码 1）；generation 缺省 =
-/// 未钉代际（如实标注 unpinned，不冒充具体代际）
+/// CLI args -> explain input (RIL-065): proto/domain-source value faces are frozen, annotations
+/// parsed key by key as k=v -- invalid values never issue a request (exit code 1); generation
+/// default = unpinned generation (labeled unpinned honestly, never passed off as a specific generation)
 fn build_explain_input(
     host: &str,
     port: u16,
@@ -3945,7 +4051,7 @@ fn build_explain_input(
 ) -> Result<rillane_routing::ExplainInput> {
     let proto_lower = proto.to_ascii_lowercase();
     if !matches!(proto_lower.as_str(), "tcp" | "udp" | "quic") {
-        anyhow::bail!("proto 只接受 tcp|udp|quic，得到 {proto}");
+        anyhow::bail!("proto accepts only tcp|udp|quic, got {proto}");
     }
     let source = match args.domain_source {
         "unknown" => rillane_routing::DomainSource::Unknown,
@@ -3953,14 +4059,14 @@ fn build_explain_input(
         "dns_observed" => rillane_routing::DomainSource::DnsObserved,
         "sniffed" => rillane_routing::DomainSource::Sniffed,
         other => anyhow::bail!(
-            "domain-source 只接受 unknown|user_provided|dns_observed|sniffed，得到 {other}"
+            "domain-source accepts only unknown|user_provided|dns_observed|sniffed, got {other}"
         ),
     };
     let mut map = std::collections::BTreeMap::new();
     for kv in args.annotations {
         let (key, value) = kv
             .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("--annotation 须为 k=v（得到 {kv}）"))?;
+            .ok_or_else(|| anyhow::anyhow!("--annotation must be k=v (got {kv})"))?;
         map.insert(key.to_string(), value.to_string());
     }
     let process = if args.process_name.is_none() && args.process_path.is_none() {
@@ -3983,8 +4089,9 @@ fn build_explain_input(
     })
 }
 
-/// 推演答复文本形（RIL-065）：确定性级别/命中来源/预测出口/证据缺口
-/// 逐项显式——条件性结果不冒充确定，无预测不造出口
+/// Explanation answer text shape (RIL-065): certainty level/match source/predicted egress/evidence
+/// gaps all stated explicitly -- conditional results never posed as certain, no egress line invented
+/// when there is no prediction
 fn render_explanation(v: &serde_json::Value) -> String {
     let e = &v["explanation"];
     let mut out = String::new();
@@ -3995,51 +4102,51 @@ fn render_explanation(v: &serde_json::Value) -> String {
         e["target"]["proto"].as_str().unwrap_or("-"),
     );
     out.push_str(&format!(
-        "推演 {}（domain_source: {}）\n",
+        "explain {} (domain_source: {})\n",
         target,
         e["domain_source"].as_str().unwrap_or("-"),
     ));
     out.push_str(&format!(
-        "确定性: {}\n",
+        "certainty: {}\n",
         e["certainty"].as_str().unwrap_or("-"),
     ));
     if let Some(m) = e["matched_by"].as_str() {
-        out.push_str(&format!("命中: {m}\n"));
+        out.push_str(&format!("matched: {m}\n"));
     }
     if let Some(r) = e["reject"].as_str() {
-        out.push_str(&format!("拒绝: {r}\n"));
+        out.push_str(&format!("rejected: {r}\n"));
     }
     if let Some(err) = e["error"].as_str() {
-        out.push_str(&format!("错误: {err}\n"));
+        out.push_str(&format!("error: {err}\n"));
     }
     let predicted = &e["predicted"];
     if !predicted.is_null() {
         if let Some(chain) = predicted["group_chain"].as_array() {
             let names: Vec<&str> = chain.iter().filter_map(|n| n.as_str()).collect();
             if !names.is_empty() {
-                out.push_str(&format!("组链: {}\n", names.join(" → ")));
+                out.push_str(&format!("group chain: {}\n", names.join(" -> ")));
             }
         }
         if let Some(node) = predicted["node"].as_str() {
-            out.push_str(&format!("预测节点: {node}\n"));
+            out.push_str(&format!("predicted node: {node}\n"));
         } else if let Some(pool) = predicted["member_pool"].as_array() {
             let names: Vec<&str> = pool.iter().filter_map(|n| n.as_str()).collect();
             if !names.is_empty() {
-                out.push_str(&format!("候选池: {}\n", names.join(", ")));
+                out.push_str(&format!("candidate pool: {}\n", names.join(", ")));
             }
         }
         if let Some(reason) = predicted["unavailable_reason"].as_str() {
-            out.push_str(&format!("出口不可用: {reason}\n"));
+            out.push_str(&format!("egress unavailable: {reason}\n"));
         }
         if let Some(note) = predicted["note"].as_str() {
-            out.push_str(&format!("说明: {note}\n"));
+            out.push_str(&format!("note: {note}\n"));
         }
     } else {
-        out.push_str("预测出口: 无（未命中出口面——拒绝或错误见上）\n");
+        out.push_str("predicted egress: none (no egress matched -- rejection or error above)\n");
     }
     let unknowns = e["unknowns"].as_array().map(|a| a.len()).unwrap_or(0);
     if unknowns > 0 {
-        out.push_str(&format!("证据缺口 {unknowns} 条:\n"));
+        out.push_str(&format!("{unknowns} evidence gap(s):\n"));
         for u in e["unknowns"].as_array().into_iter().flatten() {
             let field = u["field"].as_str().unwrap_or("-");
             let reason = u["reason"].as_str().unwrap_or("");
@@ -4048,7 +4155,7 @@ fn render_explanation(v: &serde_json::Value) -> String {
     }
     let notes = e["notes"].as_array().map(|a| a.len()).unwrap_or(0);
     if notes > 0 {
-        out.push_str(&format!("备注 {notes} 条:\n"));
+        out.push_str(&format!("{notes} note(s):\n"));
         for n in e["notes"].as_array().into_iter().flatten() {
             if let Some(text) = n.as_str() {
                 out.push_str(&format!("  - {text}\n"));
@@ -4056,13 +4163,13 @@ fn render_explanation(v: &serde_json::Value) -> String {
         }
     }
     out.push_str(&format!(
-        "输入摘要: {}\n",
+        "input digest: {}\n",
         e["input_digest"].as_str().unwrap_or("-"),
     ));
     out
 }
 
-/// 错误信封可读形（error.code + context；非 JSON 原样带出）
+/// Error envelope readable form (error.code + context; non-JSON carried verbatim)
 fn render_probe_error(v: &serde_json::Value, raw: &str) -> String {
     let code = v
         .get("error")
@@ -4075,15 +4182,15 @@ fn render_probe_error(v: &serde_json::Value, raw: &str) -> String {
         .and_then(|c| c.as_str())
         .unwrap_or("");
     if code == "-" {
-        // 非 JSON/无信封：原文截断带出（不造语义）
+        // Non-JSON/no envelope: carry a truncated verbatim excerpt (no invented semantics)
         raw.chars().take(200).collect()
     } else {
         format!("{code}: {context}")
     }
 }
 
-/// 测量文本（outcome 三路标记逐行显式——无回应不造 RTT，丢包由计数
-/// 可算，无任何路径/跳点推断）
+/// Measurement text (outcome's three-way marker stated line by line -- no fabricated RTT when
+/// there is no reply, loss computable from counters, no path/hop inference at all)
 fn probe_outcome_line(outcome: &serde_json::Value) -> String {
     let measurement = outcome
         .get("measurement")
@@ -4133,7 +4240,7 @@ fn probe_outcome_line(outcome: &serde_json::Value) -> String {
     }
 }
 
-/// 单作业文本：头部（id/target/state/时刻）+ 失败行 + 测量行
+/// Single job text: header (id/target/state/timestamps) + failure line + measurement line
 fn render_probe_job(v: &serde_json::Value) -> String {
     let job = v.get("job").unwrap_or(v);
     let id = job.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -4163,12 +4270,12 @@ fn render_probe_job(v: &serde_json::Value) -> String {
             out.push_str("  outcome:\n");
             out.push_str(&probe_outcome_line(o));
         }
-        _ => out.push_str("  outcome: none（未完成/失败/取消无测量）\n"),
+        _ => out.push_str("  outcome: none (unfinished/failed/cancelled -- no measurement)\n"),
     }
     out
 }
 
-/// 列表文本：限额行 + 表头 + 逐作业行（jobs 空 = 无作业不造行）
+/// List text: limits line + header + per-job rows (empty jobs = no invented rows)
 fn render_probe_list(v: &serde_json::Value) -> String {
     let limits = v.get("limits");
     let max_active = limits
@@ -4195,7 +4302,7 @@ fn render_probe_list(v: &serde_json::Value) -> String {
         return out;
     };
     if jobs.is_empty() {
-        out.push_str("无探测作业（probe submit 显式发起）\n");
+        out.push_str("no probe jobs (submit one with probe submit)\n");
         return out;
     }
     out.push_str("ID\tTARGET\tSTATE\tSUBMITTED\tFINISHED\n");
@@ -4219,9 +4326,9 @@ fn render_probe_list(v: &serde_json::Value) -> String {
     out
 }
 
-// ---------- network-route.md §4：route 输出渲染（纯函数，§7.1 断言消费） ----------
+// ---------- network-route.md §4: route output rendering (pure functions, consumed by §7.1 assertions) ----------
 
-/// step 数组 → 逐行 argv 表（两空格缩进、argv 空格连接；缺键/非数组 → 空表）
+/// step array -> per-row argv table (two-space indent, argv joined by spaces; missing key/non-array -> empty table)
 fn step_argv_lines(steps: Option<&serde_json::Value>) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(arr) = steps.and_then(|s| s.as_array()) {
@@ -4240,8 +4347,8 @@ fn step_argv_lines(steps: Option<&serde_json::Value>) -> Vec<String> {
     lines
 }
 
-/// route status 渲染（§4：mode/device/mtu/up 四行设备态 + applied 逐行 argv 表；
-/// 缺键容错——unknown/false 占位，与 §3 响应形状宽松对齐）
+/// route status rendering (§4: four device-state lines mode/device/mtu/up + applied argv table;
+/// missing-key tolerance -- unknown/false placeholders, loosely aligned with §3 response shape)
 fn render_route_status(v: &serde_json::Value) -> String {
     let mut out = format!(
         "mode: {}\ndevice: {}\nmtu: {}\nup: {}\n",
@@ -4262,8 +4369,8 @@ fn render_route_status(v: &serde_json::Value) -> String {
     out
 }
 
-/// P2-7 M0 §2.3：`mtls revoke status` 渲染（纯函数，测试直调）。
-/// 形状：static 计数行 + file 状态行（null → 未配置占位）+ 逐条 revoked。
+/// P2-7 M0 §2.3: `mtls revoke status` rendering (pure function, called directly by tests).
+/// Shape: static count line + file status line (null -> not-configured placeholder) + per-entry revoked.
 fn render_mtls_revoked(v: &serde_json::Value) -> String {
     let mut out = format!(
         "static: {}\n",
@@ -4276,7 +4383,7 @@ fn render_mtls_revoked(v: &serde_json::Value) -> String {
                 .get("error")
                 .and_then(|e| e.as_str())
                 .filter(|e| !e.is_empty())
-                .unwrap_or("(无)");
+                .unwrap_or("(none)");
             out.push_str(&format!(
                 "file: {} (loaded={} mtime={} entries={} error={})\n",
                 f.get("path").and_then(|p| p.as_str()).unwrap_or("unknown"),
@@ -4293,14 +4400,15 @@ fn render_mtls_revoked(v: &serde_json::Value) -> String {
                 }
             }
         }
-        _ => out.push_str("file: (未配置 RILLANE_MESH_MTLS_REVOKED_NODES_FILE)\n"),
+        _ => out.push_str("file: (RILLANE_MESH_MTLS_REVOKED_NODES_FILE not set)\n"),
     }
     out
 }
 
-/// §9-2 UDP 段渲染（纯函数，测试直调）。零值行照打（与 §6-2「序列不因开关
-/// 消失」同口径，渲染侧无需分支）；dropped/expired 固定序只列非零 reason、
-/// 全零打 `(none)`；mesh 未启用打占位（与零流量对象两态可区分）。
+/// §9-2 UDP section rendering (pure function, called directly by tests). Zero-value lines still print
+/// (same calibration as §6-2 "the sequence does not disappear because a switch is off", no branching
+/// on the render side); dropped/expired use a fixed order listing only non-zero reasons, all-zero
+/// prints `(none)`; mesh disabled prints a placeholder (distinguishable from a zero-traffic object).
 fn render_udp_section(s: &UdpStatsDto) -> String {
     let mut out = String::from("UDP:\n");
     push_udp_line(
@@ -4341,9 +4449,9 @@ fn render_udp_section(s: &UdpStatsDto) -> String {
                 m.forwarded_up, m.forwarded_down, m.flows_active, m.unknown_flow, m.replay_dropped
             ),
         ),
-        None => push_udp_line(&mut out, "mesh", "(面未启用)".to_string()),
+        None => push_udp_line(&mut out, "mesh", "(face disabled)".to_string()),
     }
-    // P2-7 M1 §3.6：client 桥计数在装配时渲染（旧 rillaned 无该键 → 不渲染）
+    // P2-7 M1 §3.6: client bridge counters render only when present (old rillaned lacks the key -> skip)
     if let Some(mc) = &s.mesh_client {
         push_udp_line(
             &mut out,
@@ -4361,7 +4469,7 @@ fn push_udp_line(out: &mut String, label: &str, rest: String) {
     out.push_str(&format!("  {label:<12}{rest}\n"));
 }
 
-/// reason 键值渲染：固定序（BTreeMap）只列非零，全零 `(none)`
+/// reason map rendering: fixed order (BTreeMap) lists only non-zero; all-zero prints `(none)`
 fn render_reason_map(m: &std::collections::BTreeMap<String, u64>) -> String {
     let parts: Vec<String> = m
         .iter()
@@ -4390,34 +4498,34 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
-/// 最小 hex 解码（P0-5 §3.3 `--payload-hex`；不引入依赖，容忍空白）
+/// Minimal hex decoding (P0-5 §3.3 `--payload-hex`; no new dependency, tolerates whitespace)
 fn decode_hex(raw: &str) -> Result<Vec<u8>> {
     let s: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     if !s.len().is_multiple_of(2) {
-        anyhow::bail!("--payload-hex 长度须为偶数：{s}");
+        anyhow::bail!("--payload-hex length must be even: {s}");
     }
     (0..s.len())
         .step_by(2)
         .map(|i| {
             u8::from_str_radix(&s[i..i + 2], 16)
-                .with_context(|| format!("无效 hex：{}", &s[i..i + 2]))
+                .with_context(|| format!("invalid hex: {}", &s[i..i + 2]))
         })
         .collect()
 }
 
-/// 时长参数解析（支持 3 / 3s / 250ms / 2m；udp-probe `--timeout` 默认 3s）
+/// Duration argument parsing (accepts 3 / 3s / 250ms / 2m; udp-probe `--timeout` defaults to 3s)
 fn parse_duration_arg(raw: &str) -> Result<Duration> {
     let t = raw.trim();
     let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
     let (num, unit) = t.split_at(split);
     let n: f64 = num
         .parse()
-        .with_context(|| format!("无法解析时长数字：{raw}"))?;
+        .with_context(|| format!("failed to parse duration number: {raw}"))?;
     let secs = match unit {
         "" | "s" => n,
         "ms" => n / 1000.0,
         "m" => n * 60.0,
-        other => anyhow::bail!("不支持的时长单位 {other:?}（支持 s/ms/m）"),
+        other => anyhow::bail!("unsupported duration unit {other:?} (supported: s/ms/m)"),
     };
     Ok(Duration::from_secs_f64(secs))
 }
@@ -4426,7 +4534,7 @@ fn parse_duration_arg(raw: &str) -> Result<Duration> {
 mod tests {
     use super::*;
 
-    /// RIL-147：dev-env shell 白名单解析（合法/非法两态）
+    /// RIL-147: dev-env shell whitelist parsing (valid/invalid two states)
     #[test]
     fn dev_shell_parse_whitelist() {
         for (name, want) in [
@@ -4436,22 +4544,25 @@ mod tests {
             ("powershell", DevShell::PowerShell),
             ("cmd", DevShell::Cmd),
         ] {
-            assert_eq!(parse_dev_shell(name).expect("合法"), want);
+            assert_eq!(parse_dev_shell(name).expect("valid"), want);
         }
-        assert!(parse_dev_shell("pwsh").is_err(), "白名单外拒绝");
+        assert!(
+            parse_dev_shell("pwsh").is_err(),
+            "rejected outside whitelist"
+        );
         assert!(parse_dev_shell("").is_err());
     }
 
-    /// RIL-147：工具存在性检查——缺席工具返回 false（不误报）
+    /// RIL-147: tool presence check -- a missing tool returns false (no false positive)
     #[test]
     fn helper_present_reports_missing_tool() {
         assert!(
             !helper_present("rillane-definitely-missing-tool-xyz"),
-            "不存在的工具必须判否"
+            "a nonexistent tool must be reported absent"
         );
     }
 
-    /// §9-1 响应示例原文（数字为设计稿示意）
+    /// §9-1 verbatim response sample (numbers are illustrative)
     const SAMPLE: &str = r#"{
       "table": {
         "sessions_active": 3, "sessions_total": 128, "mappings_active": 7,
@@ -4472,7 +4583,7 @@ mod tests {
       "mesh_client": {"dropped": 5, "replay_dropped": 1}
     }"#;
 
-    /// §10-S5 测试 4：§9-1 JSON → §9-2 文本逐行断言（纯函数，零网络）
+    /// §10-S5 test 4: §9-1 JSON -> §9-2 text asserted line by line (pure function, zero network)
     #[test]
     fn stats_udp_section_render() {
         let stats: UdpStatsDto = serde_json::from_str(SAMPLE).unwrap();
@@ -4489,11 +4600,11 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(renderled(rendered), expected);
-        // P2-7 M1 §3.6：装配态 mesh_client 渲染；旧 rillaned 缺键 → 整段不渲染
+        // P2-7 M1 §3.6: assembled mesh_client renders; old rillaned lacking the key -> whole line skipped
         assert!(stats.mesh.is_some());
         assert!(stats.mesh_client.is_some());
 
-        // 全零 + mesh null：零值行照打（§9-2 注记），reason 全零 (none)、面占位
+        // all-zero + mesh null: zero-value lines still print (§9-2 note), all-zero reasons (none), face placeholder
         let zero: UdpStatsDto = serde_json::from_str(
             r#"{"table":{"sessions_active":0,"sessions_total":0,"mappings_active":0,
                 "bytes_up":0,"bytes_down":0,
@@ -4510,9 +4621,9 @@ mod tests {
         assert!(r2.contains("  relay       0 B up / 0 B down (0 / 0 packets)"));
         assert!(r2.contains("  dropped     (none)"));
         assert!(r2.contains("  expired     (none)"));
-        assert!(r2.contains("  mesh        (面未启用)"));
+        assert!(r2.contains("  mesh        (face disabled)"));
 
-        // 旧 rillaned 对拷容错（§3.6）：mesh/mesh_client 缺 replay_dropped 键 → 缺省 0
+        // Old-rillaned compatibility (§3.6): mesh/mesh_client missing replay_dropped -> default 0
         let legacy: UdpStatsDto = serde_json::from_str(
             r#"{"table":{"sessions_active":0,"sessions_total":0,"mappings_active":0,
                 "bytes_up":0,"bytes_down":0,"dropped":{},"expired":{}},
@@ -4541,8 +4652,8 @@ mod tests {
         assert_eq!(url_base("127.0.0.1:9090/flows"), "http://127.0.0.1:9090");
     }
 
-    /// network-route.md §7.1 CLI 组装断言（不真发）：route 三动作参数形状——
-    /// --endpoint/--config 透传、apply --dry-run 开关、缺省 dry_run=false
+    /// network-route.md §7.1 CLI assembly assertions (no real send): three route actions' argument shapes --
+    /// --endpoint/--config pass-through, apply --dry-run switch, default dry_run=false
     #[test]
     fn route_command_parse_shapes() {
         let cli = Cli::parse_from(["rillanectl", "route", "status"]);
@@ -4582,7 +4693,7 @@ mod tests {
             }
         ));
 
-        // apply 缺省真执行（dry_run=false）
+        // apply defaults to real execution (dry_run=false)
         let cli = Cli::parse_from(["rillanectl", "route", "apply"]);
         assert!(matches!(
             &cli.command,
@@ -4593,8 +4704,8 @@ mod tests {
         ));
     }
 
-    /// mesh-advanced-security.md §2.3/§4.3：mtls revoke status 参数形状——
-    /// --endpoint 在子命令体内透传（顶层 mtls 无 endpoint）
+    /// mesh-advanced-security.md §2.3/§4.3: mtls revoke status parameter shapes --
+    /// --endpoint is passed inside the subcommand (top-level mtls has no endpoint)
     #[test]
     fn mtls_revoke_status_parse_shapes() {
         let cli = Cli::parse_from(["rillanectl", "mtls", "revoke", "status"]);
@@ -4630,9 +4741,9 @@ mod tests {
         assert_eq!(cli.config, "y.yaml");
     }
 
-    /// mesh-advanced-security.md §2.3/§4.3：`mtls revoke status` 输出格式——
-    /// static 计数行 + file 状态行（loaded/mtime/entries/error）+ 逐条 revoked；
-    /// file null → 未配置占位（缺键容错）
+    /// mesh-advanced-security.md §2.3/§4.3: `mtls revoke status` output format --
+    /// static count line + file status line (loaded/mtime/entries/error) + per-entry revoked;
+    /// file null -> not-configured placeholder (missing-key tolerance)
     #[test]
     fn mtls_revoke_status_render() {
         let v = serde_json::json!({
@@ -4650,7 +4761,7 @@ mod tests {
             renderled(render_mtls_revoked(&v)),
             [
                 "static: 2",
-                "file: /etc/rillane/revoked.list (loaded=true mtime=1760000000 entries=2 error=(无))",
+                "file: /etc/rillane/revoked.list (loaded=true mtime=1760000000 entries=2 error=(none))",
                 "  revoked: node-b",
                 "  revoked: node-c",
             ]
@@ -4661,12 +4772,12 @@ mod tests {
         let out = render_mtls_revoked(&v2);
         assert_eq!(
             out,
-            "static: 0\nfile: (未配置 RILLANE_MESH_MTLS_REVOKED_NODES_FILE)\n"
+            "static: 0\nfile: (RILLANE_MESH_MTLS_REVOKED_NODES_FILE not set)\n"
         );
     }
 
-    /// network-route.md §4/§3 输出格式：argv 逐行表 + status 四行设备态 +
-    /// 缺键容错（unknown/false 占位）
+    /// network-route.md §4/§3 output format: per-row argv table + four device-state lines +
+    /// missing-key tolerance (unknown/false placeholders)
     #[test]
     fn route_render_steps_and_status() {
         let v = serde_json::json!({
@@ -4725,7 +4836,7 @@ mod tests {
         assert!(decode_hex("zz").is_err());
     }
 
-    /// O-slo1：`/routing/stats` 响应解析 + 渲染（选点标记/门判定/unknown 占位）
+    /// O-slo1: `/routing/stats` response parsing + rendering (selection marker/gate verdict/unknown placeholder)
     #[test]
     fn routing_stats_parse_and_render() {
         let body = r#"{
@@ -4747,25 +4858,28 @@ mod tests {
           ]
         }"#;
         let resp: RoutingStatsResponse =
-            serde_json::from_str(body).expect("routing stats 应可解析");
+            serde_json::from_str(body).expect("routing stats should parse");
         assert_eq!(resp.groups.len(), 2);
 
         let out = render_routing_stats(&resp.groups);
-        assert!(out.contains("组 auto [latency] 当前选点: real\n"), "{out}");
+        assert!(
+            out.contains("group auto [latency] current selection: real\n"),
+            "{out}"
+        );
         assert!(out.contains("real * | real | ok | p95=30ms loss=0.0% score=30.0 gate=pass"));
         assert!(out.contains("violator | real | ok | p95=80ms loss=2.0% score=100.0 gate=FAIL"));
         assert!(out.contains("ghost | unknown | down | p95=- loss=- score=- gate=-"));
-        // 非 latency 组无选点标记，raw 数据照常渲染
-        assert!(out.contains("组 fixed-g [fixed]\n"));
+        // non-latency group has no selection marker, raw data still renders
+        assert!(out.contains("group fixed-g [fixed]\n"));
         assert!(out.contains("x | real | ok | p95=70ms loss=0.0% score=- gate=-"));
     }
 
     #[test]
     fn routing_stats_render_empty() {
-        assert_eq!(render_routing_stats(&[]), "暂无路由组\n");
+        assert_eq!(render_routing_stats(&[]), "no routing groups\n");
     }
 
-    /// O-link-obs2：`/mesh/switches` 响应解析 + 渲染（路径/原因/终止事件）
+    /// O-link-obs2: `/mesh/switches` response parsing + rendering (path/reason/termination events)
     #[test]
     fn switches_parse_and_render() {
         let body = r#"{
@@ -4778,7 +4892,7 @@ mod tests {
              "epoch_seconds": 1750000001}
           ]
         }"#;
-        let resp: MeshSwitchesResponse = serde_json::from_str(body).expect("switches 应可解析");
+        let resp: MeshSwitchesResponse = serde_json::from_str(body).expect("switches should parse");
         assert_eq!(resp.events.len(), 2);
 
         let out = render_switches(&resp.events);
@@ -4792,42 +4906,43 @@ mod tests {
 
     #[test]
     fn switches_render_empty() {
-        assert_eq!(render_switches(&[]), "暂无链路切换记录\n");
+        assert_eq!(render_switches(&[]), "no link-switch records\n");
     }
 
-    /// O-prof1：三场景骨架解析展开（P2-3 缺省填充 + 显式恒优先口径）
+    /// O-prof1: three scenario skeleton parsing/expansion (P2-3 default fill + explicit always wins)
     #[test]
     fn scenario_skeleton_expands_all_variants() {
-        let proxy = scenario_skeleton("proxy").expect("proxy 骨架应可解析");
+        let proxy = scenario_skeleton("proxy").expect("proxy skeleton should parse");
         assert_eq!(proxy.profile, Some(rillane_config::ProfileKind::Proxy));
         assert_eq!(proxy.routing.groups.len(), 1);
         assert_eq!(proxy.routing.groups[0].name, "auto");
         assert!(proxy.routing.rules.iter().any(|r| r.name == "cn"));
         assert!(proxy.obfuscation.is_none() && proxy.egress_pool.is_none());
 
-        let game = scenario_skeleton("game").expect("game 骨架应可解析");
+        let game = scenario_skeleton("game").expect("game skeleton should parse");
         assert_eq!(game.profile, Some(rillane_config::ProfileKind::Game));
         assert_eq!(game.routing.groups[0].name, "game-auto");
         let slo = game.routing.groups[0]
             .slo
             .as_ref()
-            .expect("game 组应带 SLO 目标");
+            .expect("game group should carry SLO targets");
         assert_eq!(slo.p95_ms, Some(80));
         assert!(game.obfuscation.is_some());
         assert!(game.egress_pool.is_none());
 
-        let web = scenario_skeleton("web").expect("web 骨架应可解析");
+        let web = scenario_skeleton("web").expect("web skeleton should parse");
         assert_eq!(web.routing.groups[0].name, "web-auto");
         assert!(web.egress_pool.is_some());
         assert!(web.obfuscation.is_none());
-        // 骨架恒含最小 ingress/egress 与 default_node（三场景同构部分）
+        // skeletons always include minimal ingress/egress and default_node (same across three scenarios)
         assert_eq!(web.ingress.len(), 1);
         assert_eq!(web.egress.len(), 1);
         assert_eq!(web.routing.default_node, "direct-main");
 
-        // 序列化产物仍是合法配置（展开幂等，重载组模板不变）
-        let yaml = serde_yaml::to_string(&web).expect("应可序列化");
-        let reloaded = RillaneConfig::from_str(&yaml, Some("yaml")).expect("序列化产物应可重载");
+        // serialized output is still valid config (expansion idempotent, reloaded group template unchanged)
+        let yaml = serde_yaml::to_string(&web).expect("serializable");
+        let reloaded =
+            RillaneConfig::from_str(&yaml, Some("yaml")).expect("serialized output reloadable");
         assert_eq!(reloaded.routing.groups[0].name, "web-auto");
     }
 
@@ -4840,7 +4955,7 @@ mod tests {
         assert!(err.to_string().contains("fps"), "{}", err);
     }
 
-    /// O-tfp1：对照表含四预设且各预设名与其 shape_material 均呈现
+    /// O-tfp1: comparison table contains all four presets with each preset name and its shape_material
     #[test]
     fn tls_fingerprint_table_lists_all_presets() {
         use rillane_protocols::TlsFingerprint;
@@ -4856,7 +4971,7 @@ mod tests {
         }
     }
 
-    /// O-pool3：池快照渲染（启用含键 / 未启用空键两态）
+    /// O-pool3: pool snapshot rendering (enabled with keys / disabled with empty keys, two states)
     #[test]
     fn pool_status_renders_both_states() {
         let s = EgressPoolStatsResponse {
@@ -4876,11 +4991,11 @@ mod tests {
             reuse_ratio: 0.9,
         };
         let out = render_pool_status(&s);
-        assert!(out.contains("启用"), "{out}");
-        assert!(out.contains("复用率: 0.900"), "{out}");
+        assert!(out.contains("enabled"), "{out}");
+        assert!(out.contains("reuse ratio: 0.900"), "{out}");
         assert!(out.contains("tls:sni=example.com:443 idle=2"), "{out}");
         assert!(out.contains("hit=9 miss=1"), "{out}");
-        assert!(!out.contains("暂无池键"), "{out}");
+        assert!(!out.contains("no pool keys"), "{out}");
 
         let off = EgressPoolStatsResponse {
             enabled: false,
@@ -4890,47 +5005,48 @@ mod tests {
             reuse_ratio: 0.0,
         };
         let out = render_pool_status(&off);
-        assert!(out.contains("未启用"), "{out}");
-        assert!(out.contains("暂无池键"), "{out}");
+        assert!(out.contains("disabled"), "{out}");
+        assert!(out.contains("no pool keys"), "{out}");
     }
 
-    /// O-dns1：规则名派生与片段渲染（routing/dns 双面 + 面/组白名单）
+    /// O-dns1: rule-name derivation and fragment rendering (routing/dns faces + face/group whitelist)
     #[test]
     fn import_rules_helpers() {
         assert_eq!(derive_rule_name("https://x.io/data/cn.txt?a=1"), "cn");
         assert_eq!(derive_rule_name("/tmp/chnroutes.txt"), "chnroutes");
         assert_eq!(derive_rule_name("/"), "imported");
 
-        // routing 面：域+CIDR+regexp 混源 → 三条规则 YAML，跳过项走报告
+        // routing face: domain+CIDR+regexp mixed source -> three rule YAMLs, skips go to the report
         let (yaml, skipped) = render_import_rules(
             "example.com\n10.0.0.0/8\nregexp:^x\n",
             "cn",
             "direct-main",
             "routing",
         )
-        .expect("routing 面应可渲染");
-        let rules: Vec<rillane_config::RouteRule> = serde_yaml::from_str(&yaml).expect("应可读回");
-        assert_eq!(rules.len(), 3, "域/CIDR/regexp 各成一条规则");
-        assert_eq!(skipped.len(), 0, "regexp 现支持，无跳过项");
+        .expect("routing face should render");
+        let rules: Vec<rillane_config::RouteRule> =
+            serde_yaml::from_str(&yaml).expect("readable back");
+        assert_eq!(rules.len(), 3, "domain/CIDR/regexp each become one rule");
+        assert_eq!(skipped.len(), 0, "regexp is now supported, nothing skipped");
 
-        // dns 面：裸域展开 exact + suffix，组随 target
+        // dns face: bare domain expands to exact + suffix, group follows target
         let (yaml, _) =
-            render_import_rules("a.com\n", "n", "trusted", "dns").expect("dns 面应可渲染");
+            render_import_rules("a.com\n", "n", "trusted", "dns").expect("dns face should render");
         let rules: Vec<rillane_config::DnsRuleConfig> =
-            serde_yaml::from_str(&yaml).expect("应可读回");
+            serde_yaml::from_str(&yaml).expect("readable back");
         assert_eq!(rules.len(), 2);
         assert!(rules
             .iter()
             .all(|r| r.group == rillane_config::DnsGroup::Trusted));
 
-        // 面白名单 / DNS 组白名单 / DNS 面拒 CIDR
+        // face whitelist / DNS group whitelist / DNS face rejects CIDR
         assert!(render_import_rules("a.com", "n", "x", "lan").is_err());
         assert!(render_import_rules("a.com", "bogus", "x", "dns").is_err());
         assert!(render_import_rules("10.0.0.0/8", "domestic", "x", "dns").is_err());
     }
 
-    /// RIL-058：范围解析——默认 safe；--no-redact 显式覆盖 raw；
-    /// 非法值报错。
+    /// RIL-058: scope parsing -- default safe; --no-redact explicitly overrides raw;
+    /// invalid values error.
     #[test]
     fn diagnose_scope_parsing() {
         assert_eq!(
@@ -4945,7 +5061,7 @@ mod tests {
             parse_diagnose_scope("raw", false).unwrap(),
             DiagnoseScope::Raw
         );
-        // --no-redact 是显式的 raw 意图：覆盖任何 scope 参数
+        // --no-redact is explicit raw intent: overrides any scope argument
         assert_eq!(
             parse_diagnose_scope("safe", true).unwrap(),
             DiagnoseScope::Raw
@@ -4953,9 +5069,9 @@ mod tests {
         assert!(parse_diagnose_scope("everything", false).is_err());
     }
 
-    /// RIL-058：订阅/URL 类 JSON 出口——嵌套与数组里的 url 字段剥除
-    /// 秘密（userinfo 凭证 + token/password 类查询参数），非 URL 字段
-    /// 原样。
+    /// RIL-058: subscription/URL-like JSON outlets -- url fields nested in objects and arrays are
+    /// stripped of secrets (userinfo credentials + token/password-type query params); non-URL
+    /// fields are untouched.
     #[test]
     fn subscription_json_urls_strip_secrets() {
         let mut v: serde_json::Value = serde_json::from_str(
@@ -4971,10 +5087,19 @@ mod tests {
         strip_json_url_secrets(&mut v);
         let items = v["items"].as_array().unwrap();
         let stripped = items[0]["url"].as_str().unwrap();
-        assert!(!stripped.contains("user:secret"), "userinfo 凭证剥除");
-        assert!(!stripped.contains("token=abc"), "token 查询参数剥除");
-        assert!(stripped.starts_with("https://example.com"), "剥除后仍可读");
-        // 无秘密的 URL 原样；非 URL 字段不受影响
+        assert!(
+            !stripped.contains("user:secret"),
+            "userinfo credential stripped"
+        );
+        assert!(
+            !stripped.contains("token=abc"),
+            "token query param stripped"
+        );
+        assert!(
+            stripped.starts_with("https://example.com"),
+            "still readable after stripping"
+        );
+        // secret-free URL verbatim; non-URL fields unaffected
         assert_eq!(
             items[1]["nested"]["subscription_url"],
             "https://host.example/path"
@@ -4983,30 +5108,36 @@ mod tests {
         assert_eq!(items[2]["name"], "plain");
     }
 
-    /// RIL-058：错误日志/事件流出——私钥块与 key=value 秘密对逐行
-    /// 剥除，行数保持（结构不丢）。
+    /// RIL-058: error log/event outlets -- private key blocks and key=value secret pairs are
+    /// stripped line by line, line count preserved (structure not lost).
     #[test]
     fn diagnostic_log_lines_strip_secrets() {
         let raw = "connect failed to 10.0.0.1:443\npassword=hunter2 rejected\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\ndone";
         let clean = sanitize_diagnostic_log(raw);
-        assert!(!clean.contains("hunter2"), "key=value 秘密对剥除");
-        assert!(!clean.contains("PRIVATE KEY"), "私钥块剥除");
-        assert!(clean.contains("connect failed"), "非秘密内容保留");
-        assert!(clean.contains("done"), "块外尾行保留");
+        assert!(!clean.contains("hunter2"), "key=value secret pair stripped");
+        assert!(!clean.contains("PRIVATE KEY"), "private key block stripped");
+        assert!(
+            clean.contains("connect failed"),
+            "non-secret content preserved"
+        );
+        assert!(
+            clean.contains("done"),
+            "trailing line outside block preserved"
+        );
         assert!(
             clean.lines().count() <= raw.lines().count(),
-            "PEM 块塌缩为占位——行数只减不增"
+            "PEM block collapses to a placeholder -- line count only decreases"
         );
     }
 
-    /// RIL-065：过滤参数解析——取值面冻结，非法值不发请求
+    /// RIL-065: filter parameter parsing -- value faces frozen, invalid values never issue a request
     #[test]
     fn trace_filter_parse_rejects_unknown_values() {
         assert!(parse_state_filter(Some("active")).is_ok());
         assert!(parse_origin_filter(None).is_ok());
-        assert!(parse_state_filter(Some("open")).is_err(), "state 非法");
-        assert!(parse_origin_filter(Some("tcp")).is_err(), "origin 非法");
-        // 合法值映射到边界枚举（构造面会转成线上取值）
+        assert!(parse_state_filter(Some("open")).is_err(), "state invalid");
+        assert!(parse_origin_filter(Some("tcp")).is_err(), "origin invalid");
+        // valid values map to boundary enums (construction side converts to on-wire values)
         assert_eq!(
             parse_state_filter(Some("closed")).unwrap(),
             Some(rillane_app::ops::StateFilter::Closed)
@@ -5017,8 +5148,8 @@ mod tests {
         );
     }
 
-    /// RIL-060：显式缺席提取——只认 found:false 信封；code/note/collector
-    /// 三件齐全
+    /// RIL-060: explicit absence extraction -- only a found:false envelope counts; the
+    /// code/note/collector trio is complete
     #[test]
     fn trace_absence_extracts_found_false_envelope() {
         let absent = serde_json::json!({
@@ -5031,18 +5162,18 @@ mod tests {
                 "collector": {"traces_admitted": 0}
             }
         });
-        let answer = trace_absence(&absent).expect("found:false 是缺席");
+        let answer = trace_absence(&absent).expect("found:false is absence");
         assert_eq!(answer.code, "query.flow.unknown");
         assert_eq!(answer.note, "no record is not evidence of no traffic");
         assert_eq!(answer.collector["traces_admitted"], 0);
 
         let found = serde_json::json!({"schema_version": 1, "found": true, "trace": {}});
-        assert!(trace_absence(&found).is_none(), "found:true 不是缺席");
+        assert!(trace_absence(&found).is_none(), "found:true is not absence");
     }
 
-    /// RIL-063：交互检查文本——配置来源定位（计划面事件原样 + 代际
-    /// 重放指针）、分段展开（与路径图同层；未知阶段显式列出）、下钻
-    /// 指针（增量页/路径图）
+    /// RIL-063: interactive inspection text -- config source attribution (plan-plane events
+    /// verbatim + generation replay pointer), lane expansion (same lanes as the path diagram;
+    /// unknown stages listed explicitly), drill-down pointers (incremental page/path diagram)
     #[test]
     fn trace_inspect_renders_attribution_lanes_and_pointers() {
         let v = serde_json::json!({
@@ -5071,37 +5202,46 @@ mod tests {
             }
         });
         let out = render_trace_inspect(&v);
-        // 头部（事件计数诚实）
+        // header (event count honest)
         assert!(
             out.starts_with("flow f-inspect origin=stream generation=gen-9 closed=true events=6\n"),
             "{out}"
         );
-        // 配置来源定位：计划面事件原样（归因读轨迹，不重求值规则）
-        assert!(out.contains("配置来源"), "{out}");
+        // config source attribution: plan-plane events verbatim (attribution reads the trace,
+        // rules are not re-evaluated)
+        assert!(out.contains("config source"), "{out}");
         assert!(
             out.contains("#1 rule route.selected evidence=predicted attempt=- mono=2 wall=1002 rule=domestic group=proxy"),
-            "计划面事件行原样: {out}"
+            "plan-plane event line verbatim: {out}"
         );
         assert!(out.contains("plan.built"), "{out}");
         assert!(
-            out.contains("重放验证: rillanectl explain --generation gen-9"),
-            "代际重放指针: {out}"
+            out.contains("replay check: rillanectl explain --generation gen-9"),
+            "generation replay pointer: {out}"
         );
-        // 非计划面事件（takeover/egress）不进配置来源段
-        let attribution = out.split("分段展开").next().expect("attribution section");
+        // non-plan-plane events (takeover/egress) stay out of the config source section
+        let attribution = out
+            .split("lane expansion")
+            .next()
+            .expect("attribution section");
         assert!(!attribution.contains("route.selected\r") && !attribution.contains("#0 takeover"));
-        // 分段展开：同层计数 + 未知阶段显式列出（不猜层）
-        assert!(out.contains("分段展开（与路径图同层）:"), "{out}");
-        assert!(out.contains("  l3: 1 事件（seq 0..0）"), "{out}");
-        assert!(out.contains("  plan: 2 事件（seq 1..2）"), "{out}");
-        assert!(out.contains("  conn: 2 事件（seq 3..4）"), "{out}");
+        // lane expansion: per-lane counts + unknown stages listed explicitly (never guessed)
         assert!(
-            out.contains("  未知: 1 事件（seq 5..5）"),
-            "未知阶段显式列出: {out}"
+            out.contains("lane expansion (same lanes as the path diagram):"),
+            "{out}"
         );
-        // 下钻指针：增量页 + 路径图（无第二取数路径）
+        assert!(out.contains("  l3: 1 events (seq 0..0)"), "{out}");
+        assert!(out.contains("  plan: 2 events (seq 1..2)"), "{out}");
+        assert!(out.contains("  conn: 2 events (seq 3..4)"), "{out}");
         assert!(
-            out.contains("逐段下钻: rillanectl trace events f-inspect --from-seq 6 --limit 200"),
+            out.contains("  unknown: 1 events (seq 5..5)"),
+            "unknown stage listed explicitly: {out}"
+        );
+        // drill-down pointers: incremental page + path diagram (no second data-fetch path)
+        assert!(
+            out.contains(
+                "per-lane drill-down: rillanectl trace events f-inspect --from-seq 6 --limit 200"
+            ),
             "{out}"
         );
         assert!(
@@ -5110,7 +5250,8 @@ mod tests {
         );
     }
 
-    /// RIL-063：无计划面事件如实声明（轨迹未记录规则求值——不造归因）
+    /// RIL-063: absence of plan-plane events declared honestly (trace did not record rule
+    /// evaluation -- attribution not invented)
     #[test]
     fn trace_inspect_without_plan_events_declares_absence() {
         let v = serde_json::json!({
@@ -5127,15 +5268,15 @@ mod tests {
         });
         let out = render_trace_inspect(&v);
         assert!(
-            out.contains("（无计划面事件——轨迹未记录规则求值）"),
+            out.contains("(no plan-plane events -- trace did not record rule evaluation)"),
             "{out}"
         );
-        assert!(out.contains("  conn: 1 事件（seq 0..0）"), "{out}");
-        assert!(out.contains("  l3: 无事件"), "{out}");
+        assert!(out.contains("  conn: 1 events (seq 0..0)"), "{out}");
+        assert!(out.contains("  l3: no events"), "{out}");
     }
 
-    /// RIL-063：Inspect 走的边界操作就是 FlowTrace（恰一个读——
-    /// 检查面不发明第二取数路径）
+    /// RIL-063: Inspect's boundary operation is exactly FlowTrace (exactly one read --
+    /// the inspection surface invents no second data-fetch path)
     #[test]
     fn trace_inspect_maps_to_single_flow_trace_operation() {
         let (op, _) = rillane_app::dispatch::build_operation(
@@ -5146,14 +5287,17 @@ mod tests {
         assert!(matches!(op, AppOperation::FlowTrace { .. }));
     }
 
-    /// RIL-060：列表文本——空页不造行；有页逐行 + 总数尾行
+    /// RIL-060: list text -- empty page invents no rows; populated page rows + total tail line
     #[test]
     fn render_trace_list_handles_empty_and_populated_pages() {
         let empty = serde_json::json!({
             "schema_version": 1, "total_matching": 0, "offset": 0, "limit": 20, "items": []
         });
         let out = render_trace_list(&empty);
-        assert!(out.contains("无匹配轨迹"), "空页显式说明");
+        assert!(
+            out.contains("no matching traces"),
+            "empty page stated explicitly"
+        );
 
         let page = serde_json::json!({
             "schema_version": 1, "total_matching": 2, "offset": 1, "limit": 20,
@@ -5170,16 +5314,16 @@ mod tests {
         assert!(lines[1].starts_with("f-b\tassociation\tclosed\t3\tgen-9\tstream.closed"));
         assert!(
             lines[2].starts_with("f-a\tstream\tactive\t1\tgen-1\t-"),
-            "null last_code 占位 -"
+            "null last_code placeholder -"
         );
         assert!(
-            out.contains("共 2 条匹配，offset=1"),
-            "总数与 offset 诚实回显"
+            out.contains("2 matches, offset=1"),
+            "total and offset echoed honestly"
         );
     }
 
-    /// RIL-060：详情/事件文本——事件行携带 seq/stage/code/evidence/attempt，
-    /// attempt 缺省占位 -
+    /// RIL-060: detail/events text -- event lines carry seq/stage/code/evidence/attempt,
+    /// attempt default placeholder -
     #[test]
     fn render_trace_flow_and_events_lines() {
         let found = serde_json::json!({
@@ -5214,7 +5358,7 @@ mod tests {
         assert!(out.contains("#1 attempt outbound.established"));
     }
 
-    /// RIL-060：缺席文本——稳定码 + 固定说明 + 采集计数齐全
+    /// RIL-060: absence text -- stable code + fixed note + collector count all present
     #[test]
     fn render_trace_absent_carries_code_note_and_collector() {
         let answer = TraceAbsentAnswer {
@@ -5223,18 +5367,21 @@ mod tests {
             collector: serde_json::json!({"traces_admitted": 7}),
         };
         let out = render_trace_absent("f-ghost", &answer);
-        assert!(out.starts_with("flow f-ghost: 显式缺席（query.flow.unknown）"));
+        assert!(out.starts_with("flow f-ghost: explicit absence (query.flow.unknown)"));
         assert!(out.contains("no record is not evidence of no traffic"));
-        assert!(out.contains("\"traces_admitted\":7"), "计数快照可见");
+        assert!(
+            out.contains("\"traces_admitted\":7"),
+            "collector snapshot visible"
+        );
     }
 
     // -------------------------------------------------------------------
-    // Probe CLI 纯辅助（RIL-061）
+    // Probe CLI pure helpers (RIL-061)
     // -------------------------------------------------------------------
 
-    /// 提交用法校验：kind/参数对应 + addr 客户端预解析 + 载荷为正
-    /// RIL-065：CLI kind/参数 → 边界提交规格（与控制面提交体同构；
-    /// addr 解析成 SocketAddr 再回字符串——非法值不发请求）
+    /// Submit usage validation: kind/arg pairing + addr client-side pre-parse + positive payload
+    /// RIL-065: CLI kind/args -> boundary submission spec (isomorphic to the control-plane submit
+    /// body; addr parsed into SocketAddr then back to string -- invalid values never issue a request)
     #[test]
     fn probe_submit_maps_kind_to_boundary_spec() {
         let dns = build_probe_spec("dns", Some(" example.invalid "), None, 64).unwrap();
@@ -5260,7 +5407,7 @@ mod tests {
             }
         );
 
-        // 用法错误逐项拒绝
+        // usage errors rejected one by one
         assert!(build_probe_spec("dns", None, None, 64).is_err());
         assert!(build_probe_spec("dns", Some("  "), None, 64).is_err());
         assert!(build_probe_spec("connect", None, None, 64).is_err());
@@ -5269,8 +5416,8 @@ mod tests {
         assert!(build_probe_spec("handshake", None, Some("127.0.0.1:1"), 64).is_err());
     }
 
-    /// RIL-065：CLI 参数 → 推演输入——proto/域名来源取值面冻结、注解
-    /// k=v 逐键解析、generation 缺省如实 unpinned
+    /// RIL-065: CLI args -> explain input -- proto/domain-source value faces frozen, annotations
+    /// parsed key by key as k=v, generation default honestly unpinned
     #[test]
     fn explain_args_map_to_validated_input() {
         let input = build_explain_input(
@@ -5286,10 +5433,13 @@ mod tests {
                 annotations: &["client.cidr=10.0.0.1/32".to_string()],
             },
         )
-        .expect("合法参数");
-        assert_eq!(input.proto, "tcp", "proto 归一小写");
+        .expect("valid arguments");
+        assert_eq!(input.proto, "tcp", "proto normalized to lowercase");
         assert_eq!(input.domain_source, rillane_routing::DomainSource::Sniffed);
-        assert_eq!(input.generation_id, "unpinned", "未钉代际如实标注");
+        assert_eq!(
+            input.generation_id, "unpinned",
+            "unpinned generation stated honestly"
+        );
         assert_eq!(
             input.process.as_ref().and_then(|p| p.name.clone()),
             Some("game.exe".to_string())
@@ -5298,7 +5448,7 @@ mod tests {
             input.annotations.get("client.cidr").map(String::as_str),
             Some("10.0.0.1/32")
         );
-        // 进程证据双缺省 = None（不是空结构冒充证据）
+        // both process evidence defaults = None (no empty struct posing as evidence)
         let no_process = build_explain_input(
             "h",
             1,
@@ -5316,7 +5466,7 @@ mod tests {
         assert!(no_process.process.is_none());
         assert_eq!(no_process.generation_id, "gen-9");
 
-        // 用法错误逐项拒绝
+        // usage errors rejected one by one
         let blank = ExplainCliArgs {
             ingress: None,
             generation: None,
@@ -5348,8 +5498,8 @@ mod tests {
         .is_err());
     }
 
-    /// RIL-065：推演答复文本形——确定性/命中/预测/缺口逐项显式，
-    /// 缺预测不造出口行
+    /// RIL-065: explanation answer text shape -- certainty/match/prediction/gaps stated
+    /// item by item, no egress line invented when prediction is missing
     #[test]
     fn explanation_renders_certainty_prediction_and_unknowns() {
         let v = serde_json::json!({
@@ -5374,16 +5524,16 @@ mod tests {
             }
         });
         let out = render_explanation(&v);
-        assert!(out.contains("example.com:443/tcp"), "目标回显 {out}");
-        assert!(out.contains("确定性: conditional"));
-        assert!(out.contains("命中: default"));
-        assert!(out.contains("组链: proxy → auto"));
-        assert!(out.contains("预测节点: node-a"));
+        assert!(out.contains("example.com:443/tcp"), "target echoed {out}");
+        assert!(out.contains("certainty: conditional"));
+        assert!(out.contains("matched: default"));
+        assert!(out.contains("group chain: proxy -> auto"));
+        assert!(out.contains("predicted node: node-a"));
         assert!(out.contains("geoip.db"));
         assert!(out.contains("scenario fallback"));
         assert!(out.contains(&"ab".repeat(32)));
 
-        // 无预测：不造出口行（拒绝/错误面显式说明）
+        // no prediction: no egress line (rejection/error stated explicitly)
         let rejected = serde_json::json!({
             "schema_version": 1,
             "explanation": {
@@ -5396,13 +5546,16 @@ mod tests {
             }
         });
         let out = render_explanation(&rejected);
-        assert!(out.contains("拒绝: scenario rejected"));
-        assert!(out.contains("预测出口: 无"), "无预测不造出口 {out}");
-        assert!(!out.contains("预测节点"));
+        assert!(out.contains("rejected: scenario rejected"));
+        assert!(
+            out.contains("predicted egress: none"),
+            "no prediction, no invented egress {out}"
+        );
+        assert!(!out.contains("predicted node"));
     }
 
-    /// 作业 ID 手工解析：非负整数通过、负数/非数字拒绝（退出码 1 路径，
-    /// 不与缺席码 2 冲突）
+    /// Job ID manual parsing: non-negative integers pass, negative/non-numeric rejected
+    /// (exit code 1 path, no conflict with absence code 2)
     #[test]
     fn probe_id_parses_non_negative_integers_only() {
         assert_eq!(parse_probe_id("7").unwrap(), 7);
@@ -5412,9 +5565,10 @@ mod tests {
         assert!(parse_probe_id("").is_err());
     }
 
-    /// URL 拼装：尾斜杠归一 + 空地址拒绝
-    /// 单作业渲染：头部 + 失败/测量三路标记分列（丢包由计数可算、
-    /// 无回应 rtt=none 不造数、failure none/null 分明）
+    /// URL assembly: trailing-slash normalization + empty address rejected
+    /// Single job rendering: header + failure/measurement three-way markers listed separately
+    /// (loss computable from counters, rtt=none without reply means no invented number,
+    /// failure none/null kept distinct)
     #[test]
     fn probe_job_renders_measurements_separately() {
         let completed = serde_json::json!({
@@ -5448,7 +5602,7 @@ mod tests {
             out.contains("measurement=udp_echo sent=3 replies=1 loss=0.6667 rtt=9ms payload=64B")
         );
 
-        // 无回应：rtt=none（不造数）；丢失率 none→sent=0 场景 null
+        // no reply: rtt=none (no invented number); loss none -> sent=0 scenario null
         let silent = serde_json::json!({
             "job": {
                 "id": 1,
@@ -5471,7 +5625,7 @@ mod tests {
         assert!(out.contains("rtt=none"), "{out}");
         assert!(out.contains("loss=1"));
 
-        // 失败态：failure 带稳定码 + detail，outcome 显式 none（无测量）
+        // failed state: failure carries stable code + detail, outcome explicitly none (no measurement)
         let failed = serde_json::json!({
             "job": {
                 "id": 2,
@@ -5486,9 +5640,9 @@ mod tests {
         let out = render_probe_job(&failed);
         assert!(out.contains("state=failed"));
         assert!(out.contains("failure: probe.exec.failed tcp connect failed: refused"));
-        assert!(out.contains("outcome: none（未完成/失败/取消无测量）"));
+        assert!(out.contains("outcome: none (unfinished/failed/cancelled -- no measurement)"));
 
-        // dns 测量：解析地址逐个列出 + rtt
+        // dns measurement: resolved addresses listed one by one + rtt
         let dns = serde_json::json!({
             "job": {
                 "id": 4,
@@ -5511,7 +5665,7 @@ mod tests {
         );
     }
 
-    /// 列表渲染：限额行 + 表头 + 逐行；空列表不造行
+    /// List rendering: limits line + header + per-row; empty list invents no rows
     #[test]
     fn probe_list_renders_limits_and_rows() {
         let empty = serde_json::json!({
@@ -5522,7 +5676,7 @@ mod tests {
         });
         let out = render_probe_list(&empty);
         assert!(out.contains("limits: max_active=4 timeout=5000ms udp_max=512B budget=65536B"));
-        assert!(out.contains("无探测作业（probe submit 显式发起）"));
+        assert!(out.contains("no probe jobs (submit one with probe submit)"));
 
         let one = serde_json::json!({
             "schema_version": 1,
@@ -5541,7 +5695,7 @@ mod tests {
         assert!(out.contains("1\tdns:example.invalid\trunning\t1760000000010\t-"));
     }
 
-    /// 错误信封可读形：code+context 提取；非 JSON 原文带出
+    /// Error envelope readable form: code+context extraction; non-JSON carried verbatim
     #[test]
     fn probe_error_envelope_renders_code_and_fallback() {
         let envelope = serde_json::json!({
@@ -5558,7 +5712,7 @@ mod tests {
         assert_eq!(out, "probe disabled plain text");
     }
 
-    /// RIL-079 CLI 侧纯助手：范围标签拆分（trim + 空条目剔除）。
+    /// RIL-079 CLI-side pure helper: scope label splitting (trim + drop empty entries).
     #[test]
     fn config_scope_list_trims_and_drops_empty() {
         assert_eq!(
@@ -5574,8 +5728,8 @@ mod tests {
         assert_eq!(config_scope_list("solo"), vec!["solo".to_string()]);
     }
 
-    /// RIL-079 CLI 侧纯助手：补丁文件只做 JSON 解析（形状裁决在 daemon）。
-    /// 三分支：正常解析 / 非 JSON 报错 / 文件缺失报错。
+    /// RIL-079 CLI-side pure helper: patch files only get JSON parsing (shape verdict happens in the daemon).
+    /// Three branches: valid parse / non-JSON error / missing-file error.
     #[test]
     fn read_patch_file_parses_json_and_reports_errors() {
         let dir = std::env::temp_dir().join(format!("rillanectl-patch-{}", std::process::id()));
@@ -5588,14 +5742,14 @@ mod tests {
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "{not json").unwrap();
         let err = format!("{}", read_patch_file(bad.to_str().unwrap()).unwrap_err());
-        assert!(err.contains("补丁文件不是合法 JSON"), "got: {err}");
+        assert!(err.contains("patch file is not valid JSON"), "got: {err}");
 
         let missing = dir.join("missing.json");
         let err = format!(
             "{}",
             read_patch_file(missing.to_str().unwrap()).unwrap_err()
         );
-        assert!(err.contains("读取补丁文件失败"), "got: {err}");
+        assert!(err.contains("failed to read patch file"), "got: {err}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5605,7 +5759,7 @@ mod tests {
 mod diagnose_export_redaction_tests {
     use super::*;
 
-    /// safe/full 档配置导出：秘密键递归剥除，非秘密身份字段保留。
+    /// safe/full tier config export: secret keys recursively stripped, non-secret identity fields kept.
     #[test]
     fn redact_config_strips_secret_keys_recursively() {
         let yaml = r#"
@@ -5624,28 +5778,43 @@ routing:
   default_node: main
 "#;
         let out = redact_config_by_extension(yaml, "rillane.yaml");
-        assert!(!out.contains("super-secret"), "admin_token 未剥：{out}");
-        assert!(!out.contains("hunter2"), "password 未剥：{out}");
-        assert!(!out.contains("PEM-SECRET"), "private_key 未剥：{out}");
-        assert!(out.contains("REDACTED"), "缺剥除占位：{out}");
-        // 非秘密身份字段保留（诊断仍需可定位）。
-        assert!(out.contains("socks-in"), "入口名被误剥：{out}");
-        assert!(out.contains("127.0.0.1:7890"), "bind 被误剥：{out}");
-        assert!(out.contains("main"), "出口名被误剥：{out}");
+        assert!(
+            !out.contains("super-secret"),
+            "admin_token not stripped: {out}"
+        );
+        assert!(!out.contains("hunter2"), "password not stripped: {out}");
+        assert!(
+            !out.contains("PEM-SECRET"),
+            "private_key not stripped: {out}"
+        );
+        assert!(
+            out.contains("REDACTED"),
+            "redaction placeholder missing: {out}"
+        );
+        // non-secret identity fields kept (diagnostics still need them locatable)
+        assert!(
+            out.contains("socks-in"),
+            "ingress name wrongly stripped: {out}"
+        );
+        assert!(
+            out.contains("127.0.0.1:7890"),
+            "bind wrongly stripped: {out}"
+        );
+        assert!(out.contains("main"), "egress name wrongly stripped: {out}");
 
         let json = r#"{"control":{"admin_token":"t","api_bind":"127.0.0.1:9090"},"egress":[{"name":"n","token":"s"}]}"#;
         let out = redact_config_by_extension(json, "rillane.json");
         assert!(
             !out.contains("\"t\"") && !out.contains("\"s\""),
-            "JSON 秘密未剥：{out}"
+            "JSON secret not stripped: {out}"
         );
         assert!(
             out.contains("127.0.0.1:9090") && out.contains("\"n\""),
-            "JSON 非秘密被误剥：{out}"
+            "JSON non-secret wrongly stripped: {out}"
         );
     }
 
-    /// 订阅 URL：userinfo 与 token/密码查询参数剥除，host 与路径保留。
+    /// Subscription URL: userinfo and token/password query params stripped, host and path kept.
     #[test]
     fn strip_json_url_secrets_removes_credentials_but_keeps_endpoint() {
         let mut v = serde_json::json!({
@@ -5657,18 +5826,27 @@ routing:
         });
         strip_json_url_secrets(&mut v);
         let text = v.to_string();
-        assert!(!text.contains("user:pass"), "userinfo 未剥：{text}");
-        assert!(!text.contains("token=abc"), "token 参数未剥：{text}");
-        assert!(!text.contains("YWVz:pass"), "ss URL 密码未剥：{text}");
+        assert!(!text.contains("user:pass"), "userinfo not stripped: {text}");
+        assert!(
+            !text.contains("token=abc"),
+            "token param not stripped: {text}"
+        );
+        assert!(
+            !text.contains("YWVz:pass"),
+            "ss URL password not stripped: {text}"
+        );
         assert!(
             text.contains("example.test") && text.contains("host.test"),
-            "host 被误剥：{text}"
+            "host wrongly stripped: {text}"
         );
-        assert!(text.contains("tag=work"), "非秘密查询参数被误剥：{text}");
-        assert!(text.contains("sub"), "名称被误剥：{text}");
+        assert!(
+            text.contains("tag=work"),
+            "non-secret query param wrongly stripped: {text}"
+        );
+        assert!(text.contains("sub"), "name wrongly stripped: {text}");
     }
 
-    /// 日志/事件出口：PEM 私钥块与 key=value 秘密对剥除。
+    /// Log/event outlets: PEM private key blocks and key=value secret pairs stripped.
     #[test]
     fn sanitize_diagnostic_log_strips_pem_and_secret_pairs() {
         let raw = concat!(
@@ -5680,13 +5858,25 @@ routing:
             " INFO done\n",
         );
         let out = sanitize_diagnostic_log(raw);
-        assert!(!out.contains("supersecret"), "token 值未剥：{out}");
-        assert!(!out.contains("hunter2"), "password 值未剥：{out}");
-        assert!(!out.contains("MIIEvgIBADANBg"), "私钥块未剥：{out}");
-        assert!(!out.contains("BEGIN PRIVATE KEY"), "PEM 边界未剥：{out}");
+        assert!(
+            !out.contains("supersecret"),
+            "token value not stripped: {out}"
+        );
+        assert!(
+            !out.contains("hunter2"),
+            "password value not stripped: {out}"
+        );
+        assert!(
+            !out.contains("MIIEvgIBADANBg"),
+            "private key block not stripped: {out}"
+        );
+        assert!(
+            !out.contains("BEGIN PRIVATE KEY"),
+            "PEM boundary not stripped: {out}"
+        );
         assert!(
             out.contains("request ok") && out.contains("done"),
-            "普通日志行被误删：{out}"
+            "ordinary log line wrongly deleted: {out}"
         );
     }
 }

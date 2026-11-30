@@ -243,7 +243,7 @@ fn profile_and_scenarios_together_rejected() {
     let err = RillaneConfig::from_str(&yaml, Some("yaml")).expect_err("两面同时声明须拒绝");
     let msg = err.to_string();
     assert!(
-        msg.contains("profile") && msg.contains("scenarios") && msg.contains("二选一"),
+        msg.contains("profile") && msg.contains("scenarios") && msg.contains("choose one"),
         "拒绝理由点名两面: {msg}"
     );
 }

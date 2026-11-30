@@ -1,9 +1,10 @@
-//! PolicyGroup.url_test 配置集成测试（G1-9，reality-vision-outbound.md 及
-//! url-test 实测数据面）。
+//! PolicyGroup.url_test config integration tests (G1-9,
+//! reality-vision-outbound.md and the url-test measured data plane).
 //!
-//! 覆盖：serde 缺省值（interval 300s / timeout 5000ms / 组缺 url_test =
-//! None）、validate 矩阵（probe host:port / path / interval / timeout）、
-//! `RoutingConfig::validate` 逐组调用面。
+//! Covers: serde defaults (interval 300s / timeout 5000ms / group without
+//! url_test = None), the validate matrix (probe host:port / path / interval /
+//! timeout), and the per-group invocation surface of
+//! `RoutingConfig::validate`.
 
 use rillane_config::{RoutingConfig, UrlTestConfig};
 
@@ -16,11 +17,14 @@ fn valid() -> UrlTestConfig {
     }
 }
 
-/// 合法值域通过；serde 缺省面：仅给 probe/path 时 interval 300s、timeout
-/// 5000ms；组不带 url_test 键 = None（存量配置零差异）。
+/// Legal value ranges pass; serde default surface: with only probe/path
+/// given, interval 300s and timeout 5000ms; a group without the url_test key
+/// = None (no difference for existing config).
 #[test]
 fn url_test_defaults_and_valid_form() {
-    valid().validate("auto").expect("合法值域应通过");
+    valid()
+        .validate("auto")
+        .expect("legal value ranges should pass");
 
     let src = r#"
 default_node: direct
@@ -38,24 +42,31 @@ groups:
       - node-a
 rules: []
 "#;
-    let cfg: RoutingConfig = serde_yaml::from_str(src).expect("应可解析");
+    let cfg: RoutingConfig = serde_yaml::from_str(src).expect("should parse");
     let auto = cfg.groups.iter().find(|g| g.name == "auto").unwrap();
-    let url_test = auto.url_test.as_ref().expect("url_test 块应在");
-    assert_eq!(url_test.interval_secs, 300, "间隔缺省 300s");
-    assert_eq!(url_test.timeout_ms, 5000, "超时缺省 5000ms");
+    let url_test = auto
+        .url_test
+        .as_ref()
+        .expect("url_test block should be present");
+    assert_eq!(url_test.interval_secs, 300, "interval defaults to 300s");
+    assert_eq!(url_test.timeout_ms, 5000, "timeout defaults to 5000ms");
     let plain = cfg.groups.iter().find(|g| g.name == "plain").unwrap();
-    assert!(plain.url_test.is_none(), "组不带 url_test 键应为 None");
-    cfg.validate().expect("全合法应通过 validate");
+    assert!(
+        plain.url_test.is_none(),
+        "a group without the url_test key should be None"
+    );
+    cfg.validate().expect("all-legal should pass validate");
 }
 
-/// probe 值域矩阵：缺 host / 缺端口 / 端口 0 / 非数字端口全拒。
+/// probe value-range matrix: missing host / missing port / port 0 /
+/// non-numeric port all rejected.
 #[test]
 fn url_test_probe_matrix() {
     let cases = [
-        (":443", "缺 host"),
-        ("www.gstatic.com", "缺端口"),
-        ("www.gstatic.com:0", "端口不能为 0"),
-        ("www.gstatic.com:abc", "端口非法"),
+        (":443", "missing the host"),
+        ("www.gstatic.com", "missing the port"),
+        ("www.gstatic.com:0", "port must not be 0"),
+        ("www.gstatic.com:abc", "invalid port"),
     ];
     for (probe, expect) in cases {
         let mut cfg = valid();
@@ -63,41 +74,41 @@ fn url_test_probe_matrix() {
         let err = cfg.validate("auto").expect_err(probe);
         assert!(
             err.to_string().contains(expect),
-            "probe {probe:?} 应报 {expect:?}：{err}"
+            "probe {probe:?} should report {expect:?}: {err}"
         );
     }
 }
 
-/// path 须以 / 开头；interval_secs / timeout_ms 须 ≥1。
+/// path must start with /; interval_secs / timeout_ms must be >= 1.
 #[test]
 fn url_test_path_interval_timeout_matrix() {
     let mut cfg = valid();
     cfg.path = "generate_204".to_string();
     assert!(cfg
         .validate("auto")
-        .expect_err("path 缺 / 应拒")
+        .expect_err("path without / should be rejected")
         .to_string()
-        .contains("以 / 开头"));
+        .contains("must start with /"));
 
     let mut cfg = valid();
     cfg.interval_secs = 0;
     assert!(cfg
         .validate("auto")
-        .expect_err("interval 0 应拒")
+        .expect_err("interval 0 should be rejected")
         .to_string()
-        .contains("≥1"));
+        .contains(">= 1"));
 
     let mut cfg = valid();
     cfg.timeout_ms = 0;
     assert!(cfg
         .validate("auto")
-        .expect_err("timeout 0 应拒")
+        .expect_err("timeout 0 should be rejected")
         .to_string()
-        .contains("≥1"));
+        .contains(">= 1"));
 }
 
-/// `RoutingConfig::validate` 逐组调用面：组内 url_test 非法时整配置校验
-/// 报错且错误信息带组名。
+/// `RoutingConfig::validate` calls it per group: an invalid in-group url_test
+/// fails whole-config validation and the error carries the group name.
 #[test]
 fn routing_config_validate_propagates_url_test_errors() {
     let src = r#"
@@ -112,10 +123,12 @@ groups:
       path: /generate_204
 rules: []
 "#;
-    let cfg: RoutingConfig = serde_yaml::from_str(src).expect("应可解析");
-    let err = cfg.validate().expect_err("端口 0 应整配置拒绝");
+    let cfg: RoutingConfig = serde_yaml::from_str(src).expect("should parse");
+    let err = cfg
+        .validate()
+        .expect_err("port 0 should be rejected by whole-config validation");
     assert!(
-        err.to_string().contains("auto") && err.to_string().contains("端口不能为 0"),
-        "错误应带组名与原因：{err}"
+        err.to_string().contains("auto") && err.to_string().contains("port must not be 0"),
+        "the error should carry the group name and cause: {err}"
     );
 }

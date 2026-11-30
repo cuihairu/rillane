@@ -1,9 +1,10 @@
-//! network.dns 配置块 → 引擎类型转换 + DNS 服务生命周期（dns-partition.md
-//! §4-4）。
+//! network.dns config block → engine type conversion + DNS service lifecycle (dns-partition.md
+//! §4-4).
 //!
-//! 裁决：rillane-config 定义镜像 serde 类型（零 platform 依赖），转换落本 crate
-//! （`NetworkBlockConfig` → `NetworkConfig` 同模式先例）。监听独立于 TUN/
-//! 网络虚拟化开关（§9-4：本地监听即独立可用面，TUN 劫持归 P1-2 落地后集成）。
+//! Decision: rillane-config mirrors serde types (zero platform dependency); conversion
+//! lands in this crate (`NetworkBlockConfig` → `NetworkConfig`, same precedent).
+//! Listening is independent of the TUN / network-virtualization switches (§9-4: local
+//! listening is a standalone usable surface; TUN hijack integration lands after P1-2).
 
 use std::{
     fmt,
@@ -27,14 +28,17 @@ use tokio::{
 };
 use tracing::warn;
 
-/// `DnsBlockConfig` → 引擎 `ResolverConfig`（dns-partition.md §4-4 映射）。
+/// `DnsBlockConfig` → engine `ResolverConfig` (dns-partition.md §4-4 mapping).
 ///
-/// - domestic 缺省（空）回落 `tun_dns_servers` 加 53 端口（E5 面可满足性在
-///   此落——validate 只见本块）；回落后仍空且被 default/rules 引用 → Err；
-/// - trusted 不设回落（可信性由部署者保证，§10-R-dns1），空且被引用 → Err；
-/// - 规则前导点 = suffix、其余 = exact（D-2 判别式）；规范化归引擎
-///   `DnsPartition` 构造期（M0 已验）；
-/// - validate 未前置时直调防御：上游逐条带原串报错。
+/// - an empty domestic list falls back to `tun_dns_servers` with port 53 (E5
+///   satisfiability is settled here — validate only sees this block); still empty
+///   after fallback and referenced by default/rules → Err;
+/// - trusted has no fallback (trust is the deployer's responsibility, §10-R-dns1);
+///   empty and referenced → Err;
+/// - a leading dot in a rule = suffix, otherwise exact (D-2 criterion);
+///   normalization happens at engine `DnsPartition` construction (verified in M0);
+/// - direct-call defense when validate did not run: report each bad upstream
+///   with the original string.
 pub fn dns_block_to_resolver_config(
     cfg: &DnsBlockConfig,
     tun_dns_servers: &[IpAddr],
@@ -44,7 +48,7 @@ pub fn dns_block_to_resolver_config(
             .iter()
             .map(|s| {
                 DnsUpstream::parse(s).with_context(|| {
-                    format!("network.dns.{group} 上游解析失败:{s:?}（ip:port / tls://host:port / https://url）")
+                    format!("network.dns.{group} upstream parse failed: {s:?} (ip:port / tls://host:port / https://url)")
                 })
             })
             .collect()
@@ -54,7 +58,7 @@ pub fn dns_block_to_resolver_config(
         warn!(
             target: "rillane::network",
             count = tun_dns_servers.len(),
-            "network.dns.domestic 缺省，回落 network.tun.dns_servers:53"
+            "network.dns.domestic is empty, falling back to network.tun.dns_servers:53"
         );
         domestic = tun_dns_servers
             .iter()
@@ -62,9 +66,11 @@ pub fn dns_block_to_resolver_config(
             .collect();
     }
     let trusted = parse_group("trusted", &cfg.trusted)?;
-    // 引导组（RIL-144）：配置层已限 IP 字面量；此处逐条转换带原串报错。
-    // 声明后 DoT 域名 host 排他走引导（落地失败即查询失败，不静默回落
-    // 系统解析器）；空 = 既有口径。
+    // Bootstrap group (RIL-144): the config layer already restricts this to IP literals;
+    // convert each entry here, reporting the original string on error.
+    // Once declared, domain-name DoT hosts go exclusively through bootstrap (failure
+    // to reach it fails the query; no silent fallback to the system resolver);
+    // empty = legacy behavior.
     let bootstrap = parse_group("bootstrap", &cfg.bootstrap)?;
 
     let map_group = |g: DnsGroup| match g {
@@ -95,11 +101,11 @@ pub fn dns_block_to_resolver_config(
             .any(|(_, g)| matches!(g, UpstreamGroup::Trusted));
     anyhow::ensure!(
         !(domestic.is_empty() && domestic_referenced),
-        "network.dns.domestic 为空且 tun.dns_servers 未配置，但 domestic 组被 default/rules 引用（E1）——请配置 network.dns.domestic 或 network.tun.dns_servers"
+        "network.dns.domestic is empty and tun.dns_servers is not configured, but the domestic group is referenced by default/rules (E1) — configure network.dns.domestic or network.tun.dns_servers"
     );
     anyhow::ensure!(
         !(trusted.is_empty() && trusted_referenced),
-        "network.dns.trusted 为空但被 default/rules 引用（E1）——trusted 组必须显式配置（dns-partition.md §10-R-dns1）"
+        "network.dns.trusted is empty but referenced by default/rules (E1) — the trusted group must be configured explicitly (dns-partition.md §10-R-dns1)"
     );
 
     let cache = cfg.cache.as_ref().map(|c| DnsCacheConfig {
@@ -130,10 +136,12 @@ pub fn dns_block_to_resolver_config(
     })
 }
 
-/// 引导面构建期提示（RIL-144「不冒充零泄漏」）：逐组点名两类残余风险
-/// ——①域名形式 DoT 上游存在而引导组未声明：连接期走系统解析器（TUN
-/// include 下可能回环/泄漏）；②DoH 上游（URL host 恒走系统栈，引导面
-/// 本版本不覆盖 reqwest 传输）。每次构建各至多一条（进程级去重）。
+/// Bootstrap build-time hints (RIL-144 "no false claim of zero leakage"): name
+/// two residual risks per group: (1) a domain-form DoT upstream exists while no
+/// bootstrap group is declared — connection goes through the system resolver
+/// (possible loop/leak under TUN include); (2) DoH upstreams (URL host always
+/// uses the system stack; bootstrap does not cover reqwest transport in this
+/// version). At most one of each per build (process-level dedup).
 fn warn_bootstrap_gaps(
     domestic: &[DnsUpstream],
     trusted: &[DnsUpstream],
@@ -151,41 +159,47 @@ fn warn_bootstrap_gaps(
     if has_domain_dot && bootstrap.is_empty() && DOT_WARNED.set(()).is_ok() {
         warn!(
             target: "rillane::network",
-            "DoT 上游含域名形式 host 且未声明 network.dns.bootstrap——连接期将经系统解析器落地（TUN include 下存在回环/泄漏风险）；请声明 bootstrap 组（IP 字面量上游）或改用 IP 形式上游"
+            "DoT upstream has a domain-form host and network.dns.bootstrap is not declared — connections will go through the system resolver (possible loop/leak under TUN include); declare a bootstrap group (IP-literal upstreams) or switch to IP-form upstreams"
         );
     }
     if has_doh && DOH_WARNED.set(()).is_ok() {
         warn!(
             target: "rillane::network",
-            "DoH 上游 URL host 本版本恒经系统栈落地（bootstrap 面不覆盖 reqwest 传输，无 socket 级入口）——不冒充零泄漏；需要引导落地请改用 UDP/DoT 上游"
+            "DoH upstream URL hosts always go through the system stack in this version (bootstrap does not cover reqwest transport; no socket-level hook) — no false claim of zero leakage; use UDP/DoT upstreams if bootstrap routing is required"
         );
     }
 }
 
-/// DNS 服务（P2-8 M1 观测接缝）：`DnsResolver` 单例 + 本地 UDP 监听生命周期。
-/// start/stop 语义对齐 `EngineDnsHandler`（oneshot 关桥 + JoinHandle 留存；
-/// 取出再 await 避免 MutexGuard 跨 await——rollback_all 同款修复先例）。
+/// DNS service (P2-8 M1 observation seam): `DnsResolver` singleton + local UDP
+/// listener lifecycle. start/stop semantics align with `EngineDnsHandler` (oneshot
+/// shutdown bridge + JoinHandle retained; take-then-await avoids MutexGuard across
+/// await boundaries — same fix precedent as rollback_all).
 pub struct DnsService {
     resolver: Arc<DnsResolver>,
     listen: SocketAddr,
-    /// fake-ip 池（G1-10）：Some = 本地监听面对客户端 A 查询按池段稳定假
-    /// 地址应答；None = 关闭（存量零差异）。RIL-142 起 v6 池随表装配
+    /// fake-ip pool (G1-10): Some = the local listener answers client A queries
+    /// with stable fake addresses from the pool; None = disabled (no behavior
+    /// change from before). Since RIL-142, the v6 pool is assembled with the table.
     fake_ip: Option<Arc<rillane_core::fake_ip::FakeIpTable>>,
-    /// 例外域名表（RIL-142）：Some = 命中例外的 A/AAAA 查询跳过池分配
-    /// 照常真实解析；None = 无例外（存量零差异）
+    /// exception domain table (RIL-142): Some = A/AAAA queries matching an exception
+    /// skip pool allocation and resolve normally; None = no exceptions (no behavior
+    /// change from before).
     fake_ip_exceptions: Option<Arc<rillane_core::fake_ip::FakeIpExceptions>>,
-    /// 静态 hosts 表（G2-15）：Some = 本地监听面 A/AAAA 查询命中直接应答
-    /// 真实映射地址（优先于 fake-ip）；None = 无表（存量零差异）
+    /// static hosts table (G2-15): Some = the local listener answers A/AAAA queries
+    /// with the mapped real address directly (takes precedence over fake-ip);
+    /// None = no table (no behavior change from before).
     hosts: Option<Arc<rillane_core::hosts::DnsHosts>>,
-    /// 代际源（RIL-020 解析上下文）：Some = fake-ip 分配把当下配置代际
-    /// 写进绑定；None = 空代际（显式缺失）。发布协调器（RIL-019）接线
-    /// 后由运行时装配传入真实代际读数。
+    /// generation source (RIL-020 resolution context): Some = fake-ip allocation
+    /// writes the current config generation into the binding; None = empty
+    /// generation (explicitly absent). Once the publish coordinator (RIL-019)
+    /// is wired up, runtime assembly supplies the real generation reading.
     generation_source: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     run: Mutex<Option<DnsServiceRun>>,
 }
 
 struct DnsServiceRun {
-    /// 发送侧随句柄留存；drop 亦关桥（stop 走显式 send 保语义清晰）
+    /// Sender is retained with the handle; drop also closes the bridge (stop
+    /// uses an explicit send for clear semantics).
     _shutdown: oneshot::Sender<()>,
     task: JoinHandle<Result<()>>,
 }
@@ -216,8 +230,9 @@ impl DnsService {
         }
     }
 
-    /// 注入例外域名表（RIL-142）：命中例外的 A/AAAA 查询跳过池分配
-    /// 照常真实解析。未注入 = 无例外。
+    /// Inject the exception domain table (RIL-142): A/AAAA queries matching an
+    /// exception skip pool allocation and resolve normally. Not injected = no
+    /// exceptions.
     pub fn with_fake_ip_exceptions(
         mut self,
         exceptions: Arc<rillane_core::fake_ip::FakeIpExceptions>,
@@ -226,57 +241,62 @@ impl DnsService {
         self
     }
 
-    /// 注入代际源（RIL-020 解析上下文）：本地监听面 fake-ip 分配时取
-    /// 当下配置代际写进绑定（`FakeIpTable::reverse_with_context` 可读，
-    /// 路由据此挂正确代际建计划）。未注入 = 空代际。
+    /// Inject the generation source (RIL-020 resolution context): when the local
+    /// listener allocates a fake-ip, it writes the current config generation into
+    /// the binding (readable via `FakeIpTable::reverse_with_context`; routing uses
+    /// it to attach the correct generation when building plans). Not injected =
+    /// empty generation.
     pub fn with_generation_source(mut self, source: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
         self.generation_source = Some(source);
         self
     }
 
-    /// fake-ip 池句柄（None = 未启用）——运行时装配把它交给入口面做
-    /// 出站 target 域名回填（G1-10）。
+    /// fake-ip pool handle (None = disabled) — runtime assembly hands it to the
+    /// entry plane for outbound target-domain backfill (G1-10).
     pub fn fake_ip(&self) -> Option<Arc<rillane_core::fake_ip::FakeIpTable>> {
         self.fake_ip.clone()
     }
 
-    /// 静态 hosts 表句柄（None = 未配置）——观测/验收面。
+    /// Static hosts table handle (None = not configured) — observation/acceptance surface.
     pub fn hosts(&self) -> Option<Arc<rillane_core::hosts::DnsHosts>> {
         self.hosts.clone()
     }
 
-    /// 解析器单例（控制面 flush/指标外的直用面）
+    /// Resolver singleton (direct-use surface beyond control-plane flush/metrics).
     pub fn resolver(&self) -> &Arc<DnsResolver> {
         &self.resolver
     }
 
-    /// 配置监听地址（绑定失败在任务内浮出，非此处回读实名）
+    /// Configured listen address (bind failures surface inside the task; this
+    /// getter does not confirm the actual bound address).
     pub fn listen(&self) -> SocketAddr {
         self.listen
     }
 
-    /// 统计快照（控制面 /dns/stats 取数；验收「命中率有指标」口径）
+    /// Stats snapshot (control plane /dns/stats data source; satisfies the
+    /// "hit rate has a metric" acceptance criterion).
     pub fn stats_snapshot(&self) -> DnsStatsSnapshot {
         self.resolver.stats_snapshot()
     }
 
-    /// 解析器形状快照（控制面 /dns/resolvers 取数；RIL-144 诊断「展示
-    /// 实际解析器/查询出站」）
+    /// Resolver shape snapshot (control plane /dns/resolvers data source;
+    /// RIL-144 diagnostics "show the actual resolver/query egress").
     pub fn resolver_snapshot(&self) -> DnsResolverSnapshot {
         self.resolver.resolver_snapshot()
     }
 
-    /// 清缓存（控制面运维面透传）
+    /// Clear the cache (pass-through for control-plane operations).
     pub fn clear_cache(&self) {
         self.resolver.clear_cache();
     }
 
-    /// 启动本地监听；重复 start Err。绑定失败在任务内浮出——与入口端点
-    /// 「异常退出」同一呈现路径。
+    /// Start the local listener; a repeated start returns Err. Bind failures
+    /// surface inside the task — presented through the same path as entry-endpoint
+    /// "abnormal exit".
     pub async fn start(&self) -> Result<()> {
         let mut run = self.run.lock().await;
         if run.is_some() {
-            anyhow::bail!("DNS 服务已在运行（listen {}）", self.listen);
+            anyhow::bail!("DNS service already running (listen {})", self.listen);
         }
         let (tx, rx) = oneshot::channel();
         let mut server = LocalDnsServer::new(
@@ -300,12 +320,16 @@ impl DnsService {
         Ok(())
     }
 
-    /// 关桥并等待监听任务退出；未运行 = no-op Ok。
+    /// Close the bridge and wait for the listener task to exit; not running =
+    /// no-op Ok.
     pub async fn stop(&self) -> Result<()> {
         let run = self.run.lock().await.take();
         if let Some(run) = run {
             let _ = run._shutdown.send(());
-            return run.task.await.context("DNS 监听任务异常退出")?;
+            return run
+                .task
+                .await
+                .context("DNS listener task exited abnormally")?;
         }
         Ok(())
     }
@@ -322,10 +346,11 @@ mod tests {
     use tokio::net::UdpSocket;
 
     fn block(yaml: &str) -> DnsBlockConfig {
-        serde_yaml::from_str(yaml).expect("块应可解析")
+        serde_yaml::from_str(yaml).expect("block should parse")
     }
 
-    /// §4-4 全字段映射：规则两模式判别式、组映射、防污染、缓存、超时。
+    /// §4-4 full-field mapping: both rule-mode criteria, group mapping,
+    /// anti-poisoning, cache, and timeout.
     #[test]
     fn conversion_maps_all_fields() {
         let cfg = block(
@@ -340,7 +365,7 @@ mod tests {
              retries: 3\n\
              cache: { max_entries: 128, min_ttl: 30, max_ttl: 600, enable_negative_cache: false, negative_ttl: 60 }",
         );
-        let out = dns_block_to_resolver_config(&cfg, &[]).expect("转换应成功");
+        let out = dns_block_to_resolver_config(&cfg, &[]).expect("conversion should succeed");
         assert_eq!(
             out.domestic,
             vec![DnsUpstream::Udp(
@@ -351,18 +376,18 @@ mod tests {
         assert_eq!(
             out.trusted[1],
             DnsUpstream::Udp("[2001:db8::1]:53".parse::<SocketAddr>().unwrap()),
-            "IPv6 上游应可解析"
+            "IPv6 upstream should parse"
         );
         assert_eq!(out.rules.len(), 2);
         assert_eq!(
             out.rules[0].0,
             PartitionPattern::Suffix(".cn".to_string()),
-            "前导点 = suffix"
+            "leading dot = suffix"
         );
         assert_eq!(
             out.rules[1].0,
             PartitionPattern::Exact("Example.COM.".to_string()),
-            "无前导点 = exact（规范化归引擎构造期）"
+            "no leading dot = exact (normalization belongs to engine construction)"
         );
         assert_eq!(out.rules[0].1, UpstreamGroup::Domestic);
         assert_eq!(out.rules[1].1, UpstreamGroup::Trusted);
@@ -370,7 +395,7 @@ mod tests {
         assert_eq!(out.anti_poison, AntiPoison::CrossCheck);
         assert_eq!(out.timeout, Duration::from_millis(2_500));
         assert_eq!(out.retries, 3);
-        let cache = out.cache.expect("cache 块应映射");
+        let cache = out.cache.expect("cache block should be mapped");
         assert_eq!(cache.max_entries, 128);
         assert_eq!(cache.min_ttl, 30);
         assert_eq!(cache.max_ttl, 600);
@@ -378,31 +403,34 @@ mod tests {
         assert_eq!(cache.negative_ttl, 60);
     }
 
-    /// domestic 缺省回落 tun.dns_servers:53；显式 domestic 优先不混入回落。
+    /// An empty domestic list falls back to tun.dns_servers:53; an explicit
+    /// domestic list takes precedence and is not mixed with fallback entries.
     #[test]
     fn domestic_falls_back_to_tun_dns_servers() {
         let cfg = block("default_group: trusted\ntrusted: ['1.1.1.1:53']");
         let tun_dns = ["192.168.1.1".parse::<IpAddr>().unwrap()];
-        let out = dns_block_to_resolver_config(&cfg, &tun_dns).expect("回落应成功");
+        let out = dns_block_to_resolver_config(&cfg, &tun_dns).expect("fallback should succeed");
         assert_eq!(
             out.domestic,
             vec![DnsUpstream::Udp(SocketAddr::from(([192, 168, 1, 1], 53)))],
-            "回落应派生 53 端口"
+            "fallback should derive port 53"
         );
 
         let cfg =
             block("domestic: ['223.5.5.5:53']\ndefault_group: trusted\ntrusted: ['1.1.1.1:53']");
-        let out = dns_block_to_resolver_config(&cfg, &tun_dns).expect("显式优先应成功");
+        let out =
+            dns_block_to_resolver_config(&cfg, &tun_dns).expect("explicit should take priority");
         assert_eq!(
             out.domestic,
             vec![DnsUpstream::Udp(
                 "223.5.5.5:53".parse::<SocketAddr>().unwrap()
             )],
-            "显式 domestic 不混入回落"
+            "explicit domestic should not be mixed with fallback"
         );
     }
 
-    /// G1-8：tls:// / dot:// / https:// 上游串 → 引擎 DnsUpstream 三态映射。
+    /// G1-8: tls:// / dot:// / https:// upstream strings → three engine DnsUpstream
+    /// variants.
     #[test]
     fn encrypted_upstream_forms_convert() {
         let cfg = block(
@@ -410,7 +438,7 @@ mod tests {
              trusted: ['dot://one-dot.example', 'https://dns.example/dns-query', '1.1.1.1:53']\n\
              default_group: trusted",
         );
-        let out = dns_block_to_resolver_config(&cfg, &[]).expect("转换应成功");
+        let out = dns_block_to_resolver_config(&cfg, &[]).expect("conversion should succeed");
         assert_eq!(
             out.domestic,
             vec![DnsUpstream::Dot {
@@ -426,7 +454,7 @@ mod tests {
                 port: 853,
                 sni: "one-dot.example".into()
             },
-            "dot:// 别名 + 缺省 853"
+            "dot:// alias + default port 853"
         );
         assert_eq!(
             out.trusted[1],
@@ -437,63 +465,77 @@ mod tests {
         assert_eq!(
             out.trusted[2],
             DnsUpstream::Udp("1.1.1.1:53".parse().unwrap()),
-            "裸 ip:port 仍为 UDP"
+            "bare ip:port still maps to UDP"
         );
-        assert!(!out.tls_skip_verify, "缺省校验证书");
+        assert!(!out.tls_skip_verify, "certificates are verified by default");
 
-        // tls_skip_verify 配置透传
+        // tls_skip_verify config pass-through
         let cfg =
             block("trusted: ['tls://a.example']\ndefault_group: trusted\ntls_skip_verify: true");
-        let out = dns_block_to_resolver_config(&cfg, &[]).expect("转换应成功");
+        let out = dns_block_to_resolver_config(&cfg, &[]).expect("conversion should succeed");
         assert!(out.tls_skip_verify);
 
-        // 非法形态点名报错
+        // an invalid form is reported by name
         let cfg = block("trusted: ['ftp://x']\ndefault_group: trusted");
         let err = dns_block_to_resolver_config(&cfg, &[]).unwrap_err();
         assert!(err.to_string().contains("trusted"), "{err}");
     }
 
-    /// 回落后仍空且被引用 → Err 带指引；未被引用（default=trusted 且无
-    /// domestic 规则）→ Ok（引擎侧再兜底）。trusted 空被引用同理 Err。
+    /// Still empty after fallback and referenced → Err with guidance; unreferenced
+    /// (default=trusted and no domestic rule) → Ok (engine validates as a backstop).
+    /// An empty trusted group that is referenced is rejected likewise.
     #[test]
     fn empty_referenced_group_rejected() {
         let cfg = block("trusted: ['1.1.1.1:53']");
-        let err =
-            dns_block_to_resolver_config(&cfg, &[]).expect_err("default=domestic 且双空应拒绝");
+        let err = dns_block_to_resolver_config(&cfg, &[])
+            .expect_err("default=domestic with both empty should be rejected");
         assert!(
             err.to_string().contains("tun.dns_servers"),
-            "应指引回落面：{err}"
+            "should point to the fallback surface: {err}"
         );
 
         let cfg = block("trusted: ['1.1.1.1:53']\nrules:\n  - { pattern: '.cn', group: domestic }");
-        let err = dns_block_to_resolver_config(&cfg, &[]).expect_err("规则引用空 domestic 应拒绝");
+        let err = dns_block_to_resolver_config(&cfg, &[])
+            .expect_err("rule referencing empty domestic should be rejected");
         assert!(
             err.to_string().contains("domestic"),
-            "应点名 domestic：{err}"
+            "should name domestic: {err}"
         );
 
         let cfg = block("default_group: trusted\ntrusted: ['1.1.1.1:53']");
-        dns_block_to_resolver_config(&cfg, &[]).expect("domestic 未被引用应放行（引擎校验兜底）");
+        dns_block_to_resolver_config(&cfg, &[])
+            .expect("unreferenced domestic should be allowed (engine validation backstop)");
 
         let cfg = block(
             "domestic: ['223.5.5.5:53']\nrules:\n  - { pattern: 'example.com', group: trusted }",
         );
-        let err = dns_block_to_resolver_config(&cfg, &[]).expect_err("规则引用空 trusted 应拒绝");
-        assert!(err.to_string().contains("trusted"), "应点名 trusted：{err}");
+        let err = dns_block_to_resolver_config(&cfg, &[])
+            .expect_err("rule referencing empty trusted should be rejected");
+        assert!(
+            err.to_string().contains("trusted"),
+            "should name trusted: {err}"
+        );
     }
 
-    /// validate 未前置时直调防御：坏上游串带原串传播。
+    /// Direct-call defense when validate did not run: a bad upstream string is
+    /// propagated with the original value.
     #[test]
     fn invalid_upstream_propagates_with_original() {
         let cfg = block("domestic: ['223.5.5.5']\ndefault_group: trusted\ntrusted: ['1.1.1.1:53']");
-        let err = dns_block_to_resolver_config(&cfg, &[]).expect_err("缺端口应拒绝");
-        assert!(err.to_string().contains("223.5.5.5"), "应带原串：{err}");
+        let err =
+            dns_block_to_resolver_config(&cfg, &[]).expect_err("missing port should be rejected");
+        assert!(
+            err.to_string().contains("223.5.5.5"),
+            "should include the original string: {err}"
+        );
     }
 
-    // ---- DnsService 生命周期 + 端到端（mock 上游本地 UDP，零外网依赖）----
+    // ---- DnsService lifecycle + end-to-end (mock upstream on local UDP, no external network) ----
 
     async fn spawn_mock() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("mock 应可绑定");
+        let sock = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("mock should bind");
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
@@ -518,12 +560,13 @@ mod tests {
     }
 
     fn free_udp_port() -> u16 {
-        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("探针应可绑定");
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe should bind");
         probe.local_addr().unwrap().port()
     }
 
     fn service(resolver_cfg: ResolverConfig, port: u16) -> DnsService {
-        let resolver = Arc::new(DnsResolver::new(resolver_cfg).expect("引擎装配应成功"));
+        let resolver =
+            Arc::new(DnsResolver::new(resolver_cfg).expect("engine assembly should succeed"));
         DnsService::new(
             resolver,
             SocketAddr::from(([127, 0, 0, 1], port)),
@@ -532,27 +575,34 @@ mod tests {
         )
     }
 
-    /// 生命周期：重复 start Err → 端到端查询 + stats 命中面 → stop →
-    /// 重启 Ok → stop；未运行 stop = no-op Ok。
+    /// Lifecycle: repeated start Err → end-to-end query + stats hit surface → stop →
+    /// restart Ok → stop; stop while not running = no-op Ok.
     #[tokio::test]
     async fn dns_service_lifecycle_and_end_to_end() {
         let mock = spawn_mock().await;
         let base = block("default_group: trusted\ntrusted: ['127.0.0.1:53']");
-        let mut resolver_cfg = dns_block_to_resolver_config(&base, &[]).expect("缺省转换应成功");
+        let mut resolver_cfg =
+            dns_block_to_resolver_config(&base, &[]).expect("default conversion should succeed");
         resolver_cfg.trusted = vec![DnsUpstream::Udp(mock)];
         let port = free_udp_port();
         let svc = service(resolver_cfg, port);
 
-        svc.start().await.expect("首次 start 应成功");
-        let err = svc.start().await.expect_err("重复 start 应拒绝");
-        assert!(err.to_string().contains("已在运行"), "应点名状态：{err}");
+        svc.start().await.expect("first start should succeed");
+        let err = svc
+            .start()
+            .await
+            .expect_err("repeated start should be rejected");
+        assert!(
+            err.to_string().contains("already running"),
+            "should name the state: {err}"
+        );
 
-        // 端到端：客户端查询 → 本地监听 → mock 上游 → 应答
+        // end-to-end: client query → local listener → mock upstream → response
         let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         cli.connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        let q = encode_query(0x0501, "example.com", DnsRecordType::A).expect("查询应可编码");
+        let q = encode_query(0x0501, "example.com", DnsRecordType::A).expect("query should encode");
         let mut got = None;
         for _ in 0..100 {
             if cli.send(&q).await.is_err() {
@@ -567,48 +617,65 @@ mod tests {
                 break;
             }
         }
-        let raw = got.expect("应收到应答");
-        let resp =
-            rillane_platform::network::dns_engine::decode_response(&raw).expect("应答应可解码");
+        let raw = got.expect("should receive a response");
+        let resp = rillane_platform::network::dns_engine::decode_response(&raw)
+            .expect("response should decode");
         assert_eq!(resp.id, 0x0501);
         assert_eq!(resp.rcode, 0);
         assert_eq!(resp.answers.len(), 1);
 
         let snap = svc.stats_snapshot();
-        assert!(snap.total_queries >= 1, "total 应计数：{snap:?}");
+        assert!(
+            snap.total_queries >= 1,
+            "total should count queries: {snap:?}"
+        );
         assert_eq!(
             snap.trusted_queries, snap.total_queries,
-            "default=trusted 全落 trusted"
+            "default=trusted sends all queries to trusted"
         );
 
-        svc.stop().await.expect("stop 应成功");
-        svc.stop().await.expect("未运行 stop 应 no-op Ok");
-        svc.start().await.expect("stop 后重启应成功");
-        svc.stop().await.expect("收尾 stop 应成功");
+        svc.stop().await.expect("stop should succeed");
+        svc.stop()
+            .await
+            .expect("stop while not running should be no-op Ok");
+        svc.start()
+            .await
+            .expect("restart after stop should succeed");
+        svc.stop().await.expect("final stop should succeed");
     }
 
-    /// RIL-020：解析器配置继承进程出站 fwmark（DNS 上游 socket 旁路面，
-    /// TUN include 下上游查询不进代理环）。mark 全局态测试内自复位。
+    /// RIL-020: resolver config inherits the process egress fwmark (DNS upstream
+    /// sockets are out of the proxy path, so upstream queries do not loop through
+    /// the proxy under TUN include). The global mark is reset within the test.
     #[test]
     fn resolver_config_inherits_egress_fwmark() {
         rillane_core::net_mark::set_egress_fwmark(0x5E45);
         let base = block("default_group: trusted\ntrusted: ['223.5.5.5:53']");
-        let out = dns_block_to_resolver_config(&base, &[]).expect("转换应成功");
-        assert_eq!(out.egress_mark, 0x5E45, "转换面应继承进程出站 mark");
+        let out = dns_block_to_resolver_config(&base, &[]).expect("conversion should succeed");
+        assert_eq!(
+            out.egress_mark, 0x5E45,
+            "conversion should inherit the process egress mark"
+        );
         rillane_core::net_mark::set_egress_fwmark(0);
-        let out = dns_block_to_resolver_config(&base, &[]).expect("转换应成功");
-        assert_eq!(out.egress_mark, 0, "复位后回落不打 mark");
+        let out = dns_block_to_resolver_config(&base, &[]).expect("conversion should succeed");
+        assert_eq!(
+            out.egress_mark, 0,
+            "after reset, fallback should carry no mark"
+        );
     }
 
-    /// RIL-020 解析上下文端到端：DnsService 注入代际源 → A 查询得假地址
-    /// → 池表反查携带当下代际（路由面据此挂正确代际建计划）。
+    /// RIL-020 resolution-context end-to-end: DnsService injects a generation source
+    /// → A query yields a fake address → pool reverse lookup carries the current
+    /// generation (routing uses it to attach the correct generation when building plans).
     #[tokio::test]
     async fn dns_service_wires_generation_source_into_fake_ip() {
         let mock = spawn_mock().await;
         let base = block("default_group: trusted\ntrusted: ['127.0.0.1:53']");
-        let mut resolver_cfg = dns_block_to_resolver_config(&base, &[]).expect("转换应成功");
+        let mut resolver_cfg =
+            dns_block_to_resolver_config(&base, &[]).expect("conversion should succeed");
         resolver_cfg.trusted = vec![DnsUpstream::Udp(mock)];
-        let resolver = Arc::new(DnsResolver::new(resolver_cfg).expect("引擎装配应成功"));
+        let resolver =
+            Arc::new(DnsResolver::new(resolver_cfg).expect("engine assembly should succeed"));
         let table =
             Arc::new(rillane_core::fake_ip::FakeIpTable::from_cidr("198.18.0.0/15").unwrap());
         let port = free_udp_port();
@@ -620,12 +687,12 @@ mod tests {
             None,
         )
         .with_generation_source(gen_src);
-        svc.start().await.expect("启动应成功");
+        svc.start().await.expect("startup should succeed");
         let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         cli.connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        let q = encode_query(0x0601, "ctx.example", DnsRecordType::A).expect("查询应可编码");
+        let q = encode_query(0x0601, "ctx.example", DnsRecordType::A).expect("query should encode");
         let mut raw = None;
         for _ in 0..100 {
             if cli.send(&q).await.is_err() {
@@ -640,21 +707,28 @@ mod tests {
                 break;
             }
         }
-        let resp =
-            rillane_platform::network::dns_engine::decode_response(&raw.expect("应收到应答"))
-                .expect("应答应可解码");
+        let resp = rillane_platform::network::dns_engine::decode_response(
+            &raw.expect("should receive a response"),
+        )
+        .expect("response should decode");
         assert_eq!(resp.rcode, 0);
         let DnsAnswerData::A(ip) = resp.answers[0].data else {
-            panic!("应为 A 应答");
+            panic!("expected an A response");
         };
-        let ctx = table.reverse_with_context(&ip).expect("池表应有绑定");
+        let ctx = table
+            .reverse_with_context(&ip)
+            .expect("pool table should have a binding");
         assert_eq!(ctx.domain, "ctx.example");
-        assert_eq!(ctx.generation_id, "gen-svc-7", "代际源应写进绑定");
-        svc.stop().await.expect("收尾 stop 应成功");
+        assert_eq!(
+            ctx.generation_id, "gen-svc-7",
+            "generation source should be written into the binding"
+        );
+        svc.stop().await.expect("final stop should succeed");
     }
-    /// RIL-144：bootstrap 组转换——IP 字面量上游（UDP/DoT 两形态）落
-    /// `ResolverConfig.bootstrap`；转换层不做形态裁决（配置层已具名拒绝
-    /// 域名/DoH 引导），此处只钉映射完整性。
+    /// RIL-144: bootstrap group conversion — IP-literal upstreams (UDP and DoT
+    /// forms) land in `ResolverConfig.bootstrap`; the conversion layer does not
+    /// make shape decisions (the config layer already rejects domain/DoH
+    /// bootstrap by name); this only pins mapping completeness.
     #[test]
     fn conversion_maps_bootstrap_group() {
         let cfg = block(
@@ -662,14 +736,14 @@ mod tests {
              default_group: domestic\n\
              bootstrap: ['223.5.5.5:53', 'tls://1.1.1.1:853']\n",
         );
-        let out = dns_block_to_resolver_config(&cfg, &[]).expect("转换应成功");
+        let out = dns_block_to_resolver_config(&cfg, &[]).expect("conversion should succeed");
         assert_eq!(out.bootstrap.len(), 2);
         assert!(
             matches!(
                 out.bootstrap[0],
                 rillane_platform::network::dns_engine::DnsUpstream::Udp(_)
             ),
-            "UDP 引导应落 Udp 形态"
+            "UDP bootstrap should map to the Udp variant"
         );
         assert!(
             matches!(
@@ -677,16 +751,16 @@ mod tests {
                 rillane_platform::network::dns_engine::DnsUpstream::Dot { ref host, .. }
                     if host == "1.1.1.1"
             ),
-            "DoT 引导应落 Dot 形态（IP host）"
+            "DoT bootstrap should map to the Dot variant (IP host)"
         );
-        // 快照读取面：声明引导 = 排他模式（引擎侧经 resolver_snapshot 呈现，
-        // 转换层钉字段映射）
+        // Snapshot read surface: declared bootstrap = exclusive mode (presented by
+        // the engine via resolver_snapshot; the conversion layer pins field mapping).
         let resolver =
-            rillane_platform::network::dns_engine::DnsResolver::new(out).expect("应可构造");
+            rillane_platform::network::dns_engine::DnsResolver::new(out).expect("should construct");
         let snap = resolver.resolver_snapshot();
         assert_eq!(snap.bootstrap_mode, "declared-exclusive");
         assert_eq!(snap.bootstrap.len(), 2);
-        assert!(!snap.doh_egress_marked, "DoH 缺口恒具名 false");
+        assert!(!snap.doh_egress_marked, "DoH gap is always named false");
         assert_eq!(snap.domestic.len(), 1);
         assert_eq!(snap.rules, 0);
     }

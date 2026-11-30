@@ -1,22 +1,32 @@
-//! 可选 stdio MCP 程序（RIL-067，debug-and-mcp.md §5）：显式启动的
-//! 本机 stdio 适配器——**默认不启用、不监听任何端口**（无
-//! TcpListener；它是控制面的客户端，经 rillane-app 边界（RIL-065）
-//! 出站访问守护进程）。
+//! Optional stdio MCP program (RIL-067, debug-and-mcp.md §5): an explicitly
+//! started local stdio adapter — **off by default, listens on no port** (no
+//! TcpListener; it is a client of the control plane, reaching the daemon
+//! outbound through the rillane-app boundary, RIL-065).
 //!
-//! stdio 契约（官方 2026-07-28 modern era，RIL-066 冻结）：
-//! - stdout **只有**协议消息（一行一条 JSON-RPC）；日志全走 stderr；
-//! - EOF（stdin 关闭）→ 干净退出（退出码 0）——进程不遗留后台任务：
-//!   本会话已提交且未释放的探测作业逐个补发取消（RIL-071；作业本就
-//!   受守护进程配额/TTL 管束，补发是会话礼貌）；
-//! - 单请求限时（边界执行器 [`rillane_app::client::BlockingApp`] 内
-//!   置 30 s 上限）——卡死的控制面不会无限占住会话；
-//! - 取消：`notifications/cancelled` 登记后，被取消请求的答复**不写**；
-//!   该请求已提交的探测作业同步补发释放（官方契约：停止处理、释放
-//!   资源、不答复；登记集有界，超限挤最旧）。
-//! - 授权（RIL-068）：授权档**只**来自启动配置（默认只读——最小面），
-//!   请求面没有任何字段能改变它（模型声称授权不能升级范围是结构性
-//!   保证）；越权/超限在执行前拒绝（稳定码 -32001/-32002），被拒请求
-//!   不进入执行、不消耗配额；凭证只进执行器私有字段。
+//! stdio contract (official 2026-07-28 modern era, frozen by RIL-066):
+//! - stdout carries **only** protocol messages (one JSON-RPC per line); all
+//!   logging goes to stderr;
+//! - EOF (stdin closed) -> clean exit (exit code 0) — the process leaves no
+//!   background tasks behind: probe jobs submitted but not yet released by
+//!   this session get a late cancel one by one (RIL-071; the jobs are
+//!   already governed by the daemon's quota/TTL, so the extra cancel is
+//!   session courtesy);
+//! - Per-request time limit (the boundary executor
+//!   [`rillane_app::client::BlockingApp`] has a built-in 30 s cap) — a hung
+//!   control plane cannot hold the session indefinitely;
+//! - Cancellation: once `notifications/cancelled` is registered, the
+//!   cancelled request's reply is **never written**; probe jobs already
+//!   submitted by that request get a synchronous late release (official
+//!   contract: stop processing, release resources, do not reply; the
+//!   registration set is bounded, evicting the oldest on overflow).
+//! - Authorization (RIL-068): the granted tier comes **only** from startup
+//!   configuration (read-only by default — minimal surface); no field on
+//!   the request surface can change it (a model's claimed authorization
+//!   cannot escalate the scope — that is a structural guarantee);
+//!   out-of-scope/over-limit requests are rejected before execution (stable
+//!   codes -32001/-32002); rejected requests do not execute and do not
+//!   consume quota; the credential goes only into the executor's private
+//!   field.
 
 use clap::Parser;
 use rillane_app::authz::{self, GrantedScopes, RateLimiter};
@@ -29,14 +39,16 @@ use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
 
-/// 取消登记集上限（有界——恶意客户端的取消风暴不涨内存）
+/// Cancellation registration set cap (bounded — a malicious client's
+/// cancellation storm cannot grow memory)
 const CANCELLED_SET_CAP: usize = 4096;
 
-/// 探测作业追踪上限（RIL-071）：会话最多追踪这么多个「已提交未释放」
-/// 的探测作业；溢出挤最旧（追踪是会话礼貌——硬边界在守护进程侧配额）
+/// Probe-job tracking cap (RIL-071): the session tracks at most this many
+/// "submitted but unreleased" probe jobs; overflow evicts the oldest
+/// (tracking is session courtesy — the hard bound is the daemon-side quota)
 const PROBE_TRACK_CAP: usize = 256;
 
-/// 速率限制固定窗口宽（每窗 = 每分钟）
+/// Fixed-window width for rate limiting (one window = one minute)
 const RATE_WINDOW_SECS: u64 = 60;
 
 #[derive(Parser)]
@@ -45,27 +57,31 @@ const RATE_WINDOW_SECS: u64 = 60;
     about = "rillane optional stdio MCP adapter (off by default)"
 )]
 struct Cli {
-    /// 配置文件路径（读 control.api_bind 与 admin_token 作默认值）
+    /// Config file path (reads control.api_bind and admin_token as defaults)
     #[arg(short, long, default_value = "config/rillane.yaml")]
     config: String,
-    /// 控制面 base URL（覆盖配置）
+    /// Control-plane base URL (overrides config)
     #[arg(long)]
     endpoint: Option<String>,
-    /// 管理令牌（覆盖配置；只进执行器，不出现在任何答复/日志里）
+    /// Admin token (overrides config; goes only into the executor, never
+    /// appears in any reply/log)
     #[arg(long)]
     token: Option<String>,
-    /// 本会话授权档（逗号分隔 read|detailed|probe|write；默认只读；
-    /// 启动期解析失败即退出——不带病运行）
+    /// Session authorization tier (comma-separated read|detailed|probe|write;
+    /// read-only by default; a startup parse failure exits immediately — no
+    /// running in a broken state)
     #[arg(long, default_value = "read")]
     scope: String,
-    /// 每分钟窗内工具调用上限（0 = 不限速；默认 60）
+    /// Tool-call cap per minute window (0 = unlimited; default 60)
     #[arg(long, default_value_t = 60)]
     rate_limit: u32,
 }
 
-/// 会话状态：边界执行器 + 授权态（RIL-068：只来自启动配置）+ 被取消
-/// 请求登记（有界队列 + 成员集）+ 本会话已提交未释放的探测作业追踪
-/// （RIL-071：(请求, 作业) 关联——取消命中或会话退出时补发释放）
+/// Session state: boundary executor + authorization state (RIL-068: only
+/// from startup config) + cancellation registrations (bounded queue +
+/// membership set) + tracking of probe jobs submitted but not yet released
+/// by this session (RIL-071: (request, job) association — a late release is
+/// issued on a cancellation hit or when the session exits)
 struct ServerState {
     app: BlockingApp,
     grants: GrantedScopes,
@@ -87,8 +103,10 @@ impl ServerState {
         }
     }
 
-    /// 登记一次成功提交的探测作业（容量有界——溢出挤最旧；被挤掉的
-    /// 作业仍受守护进程配额/TTL 管束，追踪面只欠会话礼貌不欠硬保证）
+    /// Register a successfully submitted probe job (bounded capacity —
+    /// overflow evicts the oldest; an evicted job is still governed by the
+    /// daemon's quota/TTL, so tracking owes only session courtesy, not a
+    /// hard guarantee)
     fn track_probe_job(&mut self, req: RequestId, job: u64) {
         if self.probe_jobs.len() >= PROBE_TRACK_CAP {
             self.probe_jobs.pop_front();
@@ -96,19 +114,21 @@ impl ServerState {
         self.probe_jobs.push_back((req, job));
     }
 
-    /// 按请求 ID 取出关联作业（取消命中时补发释放——取出即不再追踪）
+    /// Take the job associated with a request ID (issues a late release on
+    /// cancellation hit — once taken it is no longer tracked)
     fn take_tracked_job(&mut self, req: &RequestId) -> Option<u64> {
         let pos = self.probe_jobs.iter().position(|(r, _)| r == req)?;
         let (_, job) = self.probe_jobs.remove(pos)?;
         Some(job)
     }
 
-    /// 按作业 ID 解除登记（显式 probe_cancel 成功后——EOF 不再重复补发）
+    /// Unregister by job ID (after an explicit probe_cancel succeeds — EOF
+    /// will not re-issue the release)
     fn forget_job(&mut self, job: u64) {
         self.probe_jobs.retain(|(_, j)| *j != job);
     }
 
-    /// 未释放作业清单（EOF 退出时逐个补发取消）
+    /// List of unreleased jobs (canceled one by one on EOF exit)
     fn outstanding_jobs(&self) -> Vec<u64> {
         self.probe_jobs.iter().map(|(_, j)| *j).collect()
     }
@@ -137,9 +157,10 @@ impl ServerState {
     }
 }
 
-/// 单行处理 → 待写 stdout 的答复（None = 静默——通知/客户端答复/
-/// 被取消请求不产生输出）。畸形消息答 -32700/-32600（id 不可知以
-/// null 应答——JSON-RPC 2.0 规定）。
+/// Process one line -> a reply to write to stdout (None = silence —
+/// notifications / client replies / cancelled requests produce no output).
+/// Malformed messages answer -32700/-32600 (id unknown, so answered with
+/// null — per JSON-RPC 2.0).
 fn handle_line(state: &mut ServerState, line: &str) -> Option<Value> {
     match mcp::parse_line(line) {
         Err(err) => Some(mcp::error_response(None, &err)),
@@ -148,8 +169,10 @@ fn handle_line(state: &mut ServerState, line: &str) -> Option<Value> {
         Ok(Some(IncomingMessage::Notification { method, params })) => {
             if method == mcp::methods::CANCELLED_NOTIFICATION {
                 if let Some(notice) = mcp::parse_cancelled(params.as_ref()) {
-                    // 迟到的取消（请求已答完）：关联的探测作业若还挂着，
-                    // 此刻补发释放——资源随取消归还，不活得比取消久
+                    // Late cancellation (request already answered): if the
+                    // associated probe job is still outstanding, issue the
+                    // late release now — resources are returned with the
+                    // cancellation and do not outlive it
                     if let Some(job) = state.take_tracked_job(&notice.request_id) {
                         release_probe_job(state, job);
                     }
@@ -160,9 +183,11 @@ fn handle_line(state: &mut ServerState, line: &str) -> Option<Value> {
         }
         Ok(Some(IncomingMessage::Request { id, method, params })) => {
             let outcome = dispatch_request(state, &id, &method, params.as_ref());
-            // 取消语义：处理期间收到取消 → 丢弃答复（不写）。若该请求
-            // 已提交探测作业（取消先于答复到达的竞态），补发释放——
-            // 调用方看不到 job_id 不等于作业可以无人认领
+            // Cancellation semantics: a cancellation received during
+            // processing -> discard the reply (never write it). If the
+            // request already submitted a probe job (race where cancellation
+            // arrives before the reply), issue a late release — the caller
+            // never seeing job_id does not mean the job may go unclaimed
             if state.take_cancelled(&id) {
                 if let Some(job) = state.take_tracked_job(&id) {
                     release_probe_job(state, job);
@@ -177,9 +202,10 @@ fn handle_line(state: &mut ServerState, line: &str) -> Option<Value> {
     }
 }
 
-/// 请求分派：discover 是探测面（不要求版本声明）；其余逐请求版本门。
-/// 工具执行失败是带内答复（isError:true）——只有协议面畸形走
-/// JSON-RPC error。
+/// Request dispatch: discover is a probe surface (no version declaration
+/// required); everything else goes through the per-request version gate. A
+/// tool execution failure is an in-band reply (isError:true) — only
+/// protocol-level malformation goes through JSON-RPC error.
 fn dispatch_request(
     state: &mut ServerState,
     id: &RequestId,
@@ -204,10 +230,14 @@ fn dispatch_request(
                 JsonRpcError::invalid_params("tools/call needs a tool name")
                     .with_code_data("mcp.input.required", serde_json::json!({"field": "name"}))
             })?;
-            // 范围门与限速门（RIL-068）先于参数校验：授权只读工具目录
-            // 的服务端档位——请求面字段（声称授权/scope/granted 等）与
-            // 工具注解都不参与判定；被拒请求不进入校验/执行、不消耗
-            // 配额。未知名无档位可言——落回 build_operation 的 -32602。
+            // The scope gate and rate gate (RIL-068) precede argument
+            // validation: authorization reads only the server-side tier from
+            // the tool catalog — request-surface fields (claimed
+            // authorization / scope / granted, etc.) and tool annotations
+            // never participate in the decision; a rejected request does not
+            // enter validation/execution and does not consume quota. An
+            // unknown name has no tier to speak of — it falls back to
+            // build_operation's -32602.
             if let Some(tool) = rillane_app::tools::tool(name) {
                 if !state.grants.grants(tool.scope) {
                     eprintln!(
@@ -223,16 +253,19 @@ fn dispatch_request(
                 }
             }
             let (op, _tool) = dispatch::build_operation(name, args.get("arguments"))?;
-            // 显式取消面（RIL-071）：取消成功即解除登记——EOF 不再重复补发
+            // Explicit cancellation surface (RIL-071): a successful cancel
+            // unregisters the job — EOF will not re-issue the release
             let explicitly_cancelled = match &op {
                 AppOperation::ProbeCancel { id: job } => Some(*job),
                 _ => None,
             };
             let started = std::time::Instant::now();
             let reply = state.app.execute(op);
-            // 探测作业登记（RIL-071）：提交成功即关联 (请求, 作业)——
-            // 取消命中或会话退出时补发释放；拒绝不产生作业（服务面契约），
-            // 失败答复无可登记面
+            // Probe-job registration (RIL-071): a successful submission
+            // associates (request, job) — a late release is issued on a
+            // cancellation hit or session exit; a rejection produces no job
+            // (service-surface contract), and a failed reply has nothing to
+            // register
             if name == "probe_submit" {
                 if let Ok(ok_reply) = &reply {
                     if let Some(job) = ok_reply
@@ -262,17 +295,21 @@ fn dispatch_request(
     }
 }
 
-/// 执行失败：stderr 记日志（含稳定码，不含上下文正文——正文可能携带
-/// 目标/地址等敏感面），带内答 isError:true。
+/// Execution failure: log to stderr (stable code only, no context body —
+/// the body may carry sensitive surfaces such as targets/addresses), and
+/// answer in-band with isError:true.
 fn log_and_result(tool: &str, err: &AppError) -> Value {
     eprintln!("rillane-mcp: tool {} failed with code {}", tool, err.code);
     rillane_app::tools::result_from_error(err)
 }
 
-/// 会话礼貌释放（RIL-071）：对本会话已提交、尚未释放的探测作业补发
-/// 取消。这不是工具调用——不过范围门/限速门、不消耗配额（能留下作业
-/// 的会话必然持有 probe 档：范围门已在提交时把守）；尽力而为——失败
-/// 只记稳定码（正文可能携带目标面），作业本就受守护进程配额/TTL 管束。
+/// Session-courtesy release (RIL-071): issue a late cancel for probe jobs
+/// submitted but not yet released by this session. This is not a tool call —
+/// it bypasses the scope/rate gates and consumes no quota (a session that
+/// could leave a job behind must hold the probe tier: the scope gate already
+/// guarded submission); best-effort — failures log only the stable code
+/// (the body may carry target surfaces), and the jobs are governed by the
+/// daemon's quota/TTL anyway.
 fn release_probe_job(state: &mut ServerState, job: u64) {
     match state.app.execute(AppOperation::ProbeCancel { id: job }) {
         Ok(_) => eprintln!("rillane-mcp: probe job {job} released"),
@@ -285,8 +322,9 @@ fn release_probe_job(state: &mut ServerState, job: u64) {
     }
 }
 
-/// 释放全部未释放作业（EOF 退出路径）——返回补发数供测试断言；
-/// 登记随会话终结一并清空（追踪面已消费）
+/// Release all unreleased jobs (EOF exit path) — returns the number of
+/// late releases for test assertions; registrations are cleared along with
+/// session teardown (the tracking surface is consumed)
 fn release_outstanding_jobs(state: &mut ServerState) -> usize {
     let outstanding = state.outstanding_jobs();
     for job in &outstanding {
@@ -309,7 +347,8 @@ fn main() {
         .endpoint
         .unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let token = cli.token.or(config.control.admin_token.clone());
-    // 授权档启动期解析（RIL-068）——未知档名/空串退出，不带病运行
+    // Startup-time parse of the authorization tier (RIL-068) — an unknown
+    // tier name / empty string exits; no running in a broken state
     let grants = match GrantedScopes::parse(&cli.scope) {
         Ok(grants) => grants,
         Err(reason) => {
@@ -351,8 +390,9 @@ fn main() {
             continue;
         }
         if let Some(outgoing) = handle_line(&mut state, &line) {
-            // stdout 只走协议（serde 序列化失败不可能——答复是构造的
-            // Value；若发生按致命错误退出而不是写出残缺行）
+            // stdout carries protocol only (serde serialization failure is
+            // impossible — replies are constructed Values; if it happens,
+            // exit as a fatal error rather than write a truncated line)
             let text = serde_json::to_string(&outgoing).unwrap_or_else(|err| {
                 eprintln!("rillane-mcp: reply serialization failed: {err}");
                 std::process::exit(1);
@@ -361,9 +401,11 @@ fn main() {
         }
     }
     eprintln!("rillane-mcp: stdin closed, exiting");
-    // EOF 干净退出（RIL-071）：本会话已提交且未释放的探测作业逐个补发
-    // 取消（尽力而为——守护进程不在也只记稳定码）；作业本就受守护进程
-    // 配额/TTL 管束，补发取消是会话礼貌：探测不活得比会话久
+    // Clean exit on EOF (RIL-071): unreleased probe jobs submitted by this
+    // session get a late cancel one by one (best-effort — if the daemon is
+    // down, only the stable code is logged); the jobs are governed by the
+    // daemon's quota/TTL anyway, so the late cancel is session courtesy:
+    // probes do not outlive the session
     let released = release_outstanding_jobs(&mut state);
     if released > 0 {
         eprintln!("rillane-mcp: released {released} probe job(s) at exit");
@@ -382,7 +424,8 @@ mod tests {
         state_with(GrantedScopes::read_only(), 0)
     }
 
-    /// 自定授权态构造（rate_max = 0 → 不限速）
+    /// Build state with a custom authorization tier (rate_max = 0 -> no rate
+    /// limit)
     fn state_with(grants: GrantedScopes, rate_max: u32) -> ServerState {
         ServerState::new(
             BlockingApp::new("http://127.0.0.1:1", None).expect("app"),
@@ -395,7 +438,8 @@ mod tests {
         )
     }
 
-    /// tools/call 请求行构造（带版本声明与 arguments）
+    /// Build a tools/call request line (with version declaration and
+    /// arguments)
     fn call_line(id: u64, name: &str, arguments: Value) -> String {
         format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{}"}},"name":"{name}","arguments":{arguments}}}}}"#,
@@ -409,7 +453,8 @@ mod tests {
 
     #[test]
     fn discover_answers_without_version_declaration() {
-        // era 探测面：无 _meta 版本也答 DiscoverResult（官方 stdio 探测契约）
+        // era probe surface: answers DiscoverResult even without a _meta
+        // version (official stdio probe contract)
         let line = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#;
         let out = handle_line(&mut state(), line).expect("answer");
         assert_eq!(out["id"], 1);
@@ -419,13 +464,13 @@ mod tests {
 
     #[test]
     fn version_gate_rejects_legacy_and_missing_declarations() {
-        // 无版本声明 → -32022
+        // No version declaration -> -32022
         let line = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let out = handle_line(&mut state(), line).expect("answer");
         assert_eq!(out["error"]["code"], -32022);
         assert_eq!(out["error"]["data"]["supported"][0], mcp::PROTOCOL_VERSION);
 
-        // legacy 版本声明 → -32022 + requested 回显
+        // legacy version declaration -> -32022 + requested echoed back
         let line =
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}}"#.to_string();
         let out = handle_line(&mut state(), &line).expect("answer");
@@ -470,8 +515,9 @@ mod tests {
         assert_eq!(out["error"]["data"]["code"], "mcp.tool.unknown");
 
         let mut bad = base;
-        // flow_list 是 Read 档——只读会话能到参数校验（畸形字段在
-        // 校验面拒绝，与范围门分立）
+        // flow_list is a Read-tier tool — a read-only session can reach
+        // argument validation (malformed fields are rejected at the
+        // validation surface, separate from the scope gate)
         bad["name"] = json!("flow_list");
         bad["arguments"] = json!({"raw": true});
         let line = format!(
@@ -481,7 +527,7 @@ mod tests {
         let out = handle_line(&mut state(), &line).expect("answer");
         assert_eq!(out["error"]["data"]["code"], "mcp.input.unknown_field");
 
-        // 缺 name
+        // Missing name
         let line = format!(
             r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{}"}}}}}}"#,
             mcp::PROTOCOL_VERSION
@@ -493,17 +539,17 @@ mod tests {
     #[test]
     fn cancelled_request_answer_is_suppressed() {
         let mut st = state();
-        // 正常请求有答复
+        // A normal request gets a reply
         let line = format!(
             r#"{{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{{"_meta":{{"io.modelcontextprotocol/protocolVersion":"{}"}}}}}}"#,
             mcp::PROTOCOL_VERSION
         );
         assert!(handle_line(&mut st, &line).is_some());
-        // 取消登记 + 同 id 请求 → 无答复
+        // Cancel registration + same-id request -> no reply
         let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9,"reason":"slow"}}"#;
         assert!(handle_line(&mut st, cancel).is_none());
         assert!(handle_line(&mut st, &line).is_none());
-        // 登记已消费：再来一次同 id 请求恢复有答复
+        // Registration consumed: another same-id request gets a reply again
         assert!(handle_line(&mut st, &line).is_some());
     }
 
@@ -519,7 +565,8 @@ mod tests {
 
     #[test]
     fn tools_call_reaches_boundary_and_projects_envelope() {
-        // 单连接应答器：/runtime/stats 回版本化信封——tools/call 端到端
+        // Single-connection responder: /runtime/stats returns a versioned
+        // envelope — tools/call end to end
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
@@ -563,7 +610,7 @@ mod tests {
             st.mark_cancelled(RequestId::Num(i as i64));
         }
         assert!(st.cancelled_queue.len() <= CANCELLED_SET_CAP);
-        // 最旧的被挤出
+        // The oldest was evicted
         assert!(!st.cancelled_set.contains(&RequestId::Num(0)));
         assert!(st
             .cancelled_set
@@ -572,8 +619,9 @@ mod tests {
 
     #[test]
     fn read_only_session_denies_detailed_and_probe_tools() {
-        // 只读档（默认）：详细身份档与探测档在执行前拒绝——稳定码
-        // -32001、data 只带所需档名（不带请求回显）
+        // Read-only tier (default): detailed-identity and probe tiers are
+        // rejected before execution — stable code -32001, data carries only
+        // the required tier name (no request echo)
         for (name, args, required) in [
             ("flow_trace", json!({"id": "f-1"}), "detailed"),
             ("flow_events", json!({"id": "f-1"}), "detailed"),
@@ -584,14 +632,16 @@ mod tests {
                 "probe",
             ),
             ("probe_cancel", json!({"id": 1}), "probe"),
-            // RIL-080：提案登记是写档——只读会话在范围门即拒（预检
-            // validate_config 是 Read 档，不在拒列表）
+            // RIL-080: proposal registration is write-tier — a read-only
+            // session is rejected at the scope gate (the pre-check
+            // validate_config is Read tier and is not in the deny list)
             (
                 "preview_config_change",
                 json!({"patch": {"telemetry": {}}}),
                 "write",
             ),
-            // RIL-081：应用/回滚是写档执行面——只读会话在范围门即拒
+            // RIL-081: apply/rollback are write-tier execution surfaces — a
+            // read-only session is rejected at the scope gate
             (
                 "apply_config_change",
                 json!({"proposal_id": "p", "approval_id": "a"}),
@@ -612,9 +662,11 @@ mod tests {
 
     #[test]
     fn claimed_authorization_in_request_cannot_escalate_scope() {
-        // 直接构造调用（携带声称授权的请求面字段：scope/granted/
-        // authorized/_meta 附加键）——没有任何字段参与判定，仍按启动档
-        // 拒绝（升级范围在结构上不可能：GrantedScopes 只来自启动配置）
+        // Construct a direct call carrying request-surface fields claiming
+        // authorization: scope/granted/authorized/_meta extra keys — no field
+        // participates in the decision; still rejected by the startup tier
+        // (scope escalation is structurally impossible: GrantedScopes comes
+        // only from startup configuration)
         let mut params = meta_params();
         params["name"] = json!("flow_trace");
         params["arguments"] = json!({"id": "f-1"});
@@ -631,10 +683,12 @@ mod tests {
 
     #[test]
     fn granted_scope_reaches_execution_and_scope_gate_precedes_validation() {
-        // 探测档会话里 probe_submit 越过范围门进入执行（边界不可达 →
-        // 带内 control.unreachable——证明走的是执行路径而非拒绝）；
-        // 只读会话里同一请求答 -32001（范围门先于参数校验——被拒请求
-        // 不泄露参数面细节、不进入执行）
+        // In a probe-tier session, probe_submit passes the scope gate into
+        // execution (unreachable boundary -> in-band control.unreachable —
+        // proving the execution path rather than a rejection); in a read-only
+        // session the same request answers -32001 (scope gate precedes
+        // argument validation — a rejected request leaks no argument-surface
+        // detail and does not execute)
         let probe = GrantedScopes::parse("read,probe").expect("parse");
         let mut params = meta_params();
         params["name"] = json!("probe_submit");
@@ -655,8 +709,9 @@ mod tests {
 
     #[test]
     fn rate_limit_blocks_excess_calls_in_window() {
-        // 每窗 2 次：前两次（执行失败也消耗配额——配额约束的是到达执行
-        // 的调用）有带内答复，第三次 -32002
+        // Two per window: the first two (even execution failures consume
+        // quota — the quota constrains calls that reach execution) get
+        // in-band replies, the third gets -32002
         let mut st = state_with(GrantedScopes::read_only(), 2);
         let line = call_line(23, "runtime_stats", json!({}));
         assert!(handle_line(&mut st, &line).is_some());
@@ -669,7 +724,8 @@ mod tests {
 
     #[test]
     fn denied_calls_do_not_consume_rate_quota() {
-        // 越权拒绝不消耗配额：任意多次越权后，合法调用仍按原配额可用
+        // Out-of-scope rejections consume no quota: after any number of
+        // rejected calls, a valid call still has the original quota
         let mut st = state_with(GrantedScopes::read_only(), 2);
         let denied = call_line(
             24,
@@ -684,7 +740,10 @@ mod tests {
         assert!(handle_line(&mut st, &line).is_some());
         assert!(handle_line(&mut st, &line).is_some());
         let out = handle_line(&mut st, &line).expect("answer");
-        assert_eq!(out["error"]["code"], -32002, "合法调用仍按 2 次窗满拒绝");
+        assert_eq!(
+            out["error"]["code"], -32002,
+            "valid call still hits the 2-per-window limit"
+        );
     }
 
     #[test]
@@ -702,8 +761,10 @@ mod tests {
 
     #[test]
     fn cancelled_probe_submission_releases_the_job() {
-        // 迟到的取消（请求已答完）：提交成功登记 (请求, 作业)，取消命中
-        // 即补发 POST /probe/cancel——资源随取消归还，不留无人认领作业
+        // Late cancellation (request already answered): a successful
+        // submission registers (request, job), and a cancellation hit issues
+        // a late POST /probe/cancel — resources are returned with the
+        // cancellation, leaving no unclaimed job
         let (seen, base) = scripted_stub(vec![
             ("HTTP/1.1 200 OK", r#"{"schema_version":1,"job_id":41}"#),
             (
@@ -722,13 +783,21 @@ mod tests {
         )
         .expect("answer");
         assert_eq!(out["result"]["structuredContent"]["job_id"], 41);
-        assert_eq!(st.probe_jobs.len(), 1, "提交成功即登记");
+        assert_eq!(
+            st.probe_jobs.len(),
+            1,
+            "successful submission is registered"
+        );
         assert!(
             handle_line(&mut st, &cancel_notice(50)).is_none(),
-            "取消通知不产生输出"
+            "cancellation notice produces no output"
         );
         let requests = seen.lock().expect("lock").clone();
-        assert_eq!(requests.len(), 2, "提交 + 释放各恰一次边界请求");
+        assert_eq!(
+            requests.len(),
+            2,
+            "exactly one boundary request each for submit + release"
+        );
         assert!(requests[0].starts_with("POST /probe"), "{}", requests[0]);
         assert!(requests[0].contains("203.0.113.9:443"));
         assert!(
@@ -736,14 +805,16 @@ mod tests {
             "{}",
             requests[1]
         );
-        assert!(st.probe_jobs.is_empty(), "释放后追踪清空");
+        assert!(st.probe_jobs.is_empty(), "tracking cleared after release");
     }
 
     #[test]
     fn cancelled_before_answer_probe_job_is_still_released() {
-        // 取消先于答复到达（投机取消竞态）：probe_submit 执行、job 已
-        // 产生、调用方永远看不到 job_id——补发释放把资源收回（孤儿作业
-        // 在结构上不可能：登记先于取消检查）
+        // Cancellation arrives before the reply (speculative cancel race):
+        // probe_submit executes, the job is created, the caller never sees
+        // job_id — the late release reclaims the resource (an orphan job is
+        // structurally impossible: registration precedes the cancellation
+        // check)
         let (seen, base) = scripted_stub(vec![
             ("HTTP/1.1 200 OK", r#"{"schema_version":1,"job_id":7}"#),
             (
@@ -761,7 +832,7 @@ mod tests {
                 json!({"kind": "dns", "host": "example.com"}),
             ),
         );
-        assert!(out.is_none(), "被取消请求的答复不写");
+        assert!(out.is_none(), "cancelled request's reply is not written");
         let requests = seen.lock().expect("lock").clone();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].starts_with("POST /probe"));
@@ -775,7 +846,8 @@ mod tests {
 
     #[test]
     fn eof_releases_outstanding_probe_jobs() {
-        // 会话退出：未释放作业逐个补发取消（探测不活得比会话久）
+        // Session exit: unreleased jobs get a late cancel one by one (probes
+        // do not outlive the session)
         let (seen, base) = scripted_stub(vec![
             ("HTTP/1.1 200 OK", r#"{"schema_version":1,"job_id":3}"#),
             (
@@ -806,8 +878,9 @@ mod tests {
 
     #[test]
     fn explicit_cancel_forgets_tracked_job() {
-        // 显式 probe_cancel 成功即解除登记——EOF 退出不再重复补发（作业
-        // 的资源已由调用方自己的取消动作归还）
+        // A successful explicit probe_cancel unregisters the job — EOF exit
+        // will not re-issue the release (the job's resources were already
+        // returned by the caller's own cancellation)
         let (seen, base) = scripted_stub(vec![
             ("HTTP/1.1 200 OK", r#"{"schema_version":1,"job_id":8}"#),
             (
@@ -832,16 +905,18 @@ mod tests {
         assert_eq!(
             release_outstanding_jobs(&mut st),
             0,
-            "已显式取消——退出无补发"
+            "explicitly cancelled — no late release at exit"
         );
         assert_eq!(seen.lock().expect("lock").len(), 2);
     }
 
     #[test]
     fn out_of_scope_intranet_target_is_rejected_by_daemon_policy() {
-        // 任意内网目标被目标策略拒绝：适配层不预审目标（原样转发——
-        // 允许/拒绝只由守护进程登记面裁决），拒绝信封原文贯通、拒绝不
-        // 产生作业（无登记面可释放）
+        // Any intranet target is rejected by the daemon policy: the adapter
+        // does not pre-screen targets (pass-through — allow/reject is decided
+        // only by the daemon's registration surface), the rejection envelope
+        // passes through verbatim, and a rejection produces no job (no
+        // registration surface to release)
         let (seen, base) = scripted_stub(vec![(
             "HTTP/1.1 400 Bad Request",
             r#"{"schema_version":1,"error":{"code":"probe.target.out_of_scope","context":"target not in registered probe scope"}}"#,
@@ -865,16 +940,17 @@ mod tests {
         assert!(requests[0].starts_with("POST /probe"));
         assert!(
             requests[0].contains("192.168.1.1:443"),
-            "内网目标原样到达守护进程: {}",
+            "intranet target reaches the daemon verbatim: {}",
             requests[0]
         );
-        assert!(st.probe_jobs.is_empty(), "拒绝不产生作业");
+        assert!(st.probe_jobs.is_empty(), "a rejection produces no job");
     }
 
     #[test]
     fn budget_exhausted_answer_passes_through_verbatim() {
-        // 单独配额面：预算耗尽显式拒绝（probe.limit.budget）原文贯通
-        // ——适配层不吞码、不重试（重试会放大守护进程负载）
+        // Standalone quota surface: budget-exhausted explicit rejection
+        // (probe.limit.budget) passes through verbatim — the adapter neither
+        // swallows the code nor retries (retries would amplify daemon load)
         let (seen, base) = scripted_stub(vec![(
             "HTTP/1.1 400 Bad Request",
             r#"{"schema_version":1,"error":{"code":"probe.limit.budget","context":"probe budget exhausted"}}"#,
@@ -898,19 +974,24 @@ mod tests {
             "probe budget exhausted"
         );
         assert!(st.probe_jobs.is_empty());
-        assert_eq!(seen.lock().expect("lock").len(), 1, "拒绝后无重试、无补发");
+        assert_eq!(
+            seen.lock().expect("lock").len(),
+            1,
+            "no retry or late release after rejection"
+        );
     }
 
     #[test]
     fn probe_job_tracking_is_bounded() {
-        // 追踪面有界（溢出挤最旧）——提交风暴不涨内存；硬边界仍在守护
-        // 进程配额
+        // Tracking surface is bounded (overflow evicts the oldest) — a
+        // submission storm cannot grow memory; the hard bound remains the
+        // daemon's quota
         let mut st = state_probe_at("http://127.0.0.1:1");
         for i in 0..PROBE_TRACK_CAP + 9 {
             st.track_probe_job(RequestId::Num(i as i64), i as u64);
         }
         assert_eq!(st.probe_jobs.len(), PROBE_TRACK_CAP);
-        assert_eq!(st.outstanding_jobs()[0], 9, "最旧 9 条被挤出");
+        assert_eq!(st.outstanding_jobs()[0], 9, "oldest 9 entries were evicted");
         assert_eq!(
             *st.outstanding_jobs().last().expect("last"),
             (PROBE_TRACK_CAP + 8) as u64
@@ -919,10 +1000,12 @@ mod tests {
 
     #[test]
     fn malicious_answer_data_stays_data_and_protocol_stays_protocol() {
-        // 守护进程载荷里的恶意订阅名（零宽 + CRLF + ANSI ESC + 伪 JSON-RPC
-        // 文本）只能作为数据贯通：序列化后无裸控制字符（stdout 恒单行——
-        // println 一行即一条协议消息，载荷变不成第二条指令）；后续协议
-        // 行照常处理（无串扰）
+        // A malicious subscription name inside the daemon payload (zero-width
+        // + CRLF + ANSI ESC + fake JSON-RPC text) can only pass through as
+        // data: after serialization there are no bare control characters
+        // (stdout is always single-line — one println is one protocol
+        // message, so the payload cannot become a second instruction);
+        // subsequent protocol lines are processed normally (no cross-talk)
         let payload = r#"{"groups":[{"name":"sub\u200bx\r\nGET /admin HTTP/1.1\u001b[31m{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\"}","members":[]}]}"#;
         let (seen, base) = capturing_one_shot("HTTP/1.1 200 OK", payload);
         let mut st = state_at(&base);
@@ -931,14 +1014,22 @@ mod tests {
         let _ = seen.lock().expect("lock").clone().expect("one request");
         let sc = &out["result"]["structuredContent"];
         let name = sc["groups"][0]["name"].as_str().expect("name");
-        // 数据原文贯通（字节忠实——脱敏是守护进程侧 RIL-057 的契约）
+        // Data passes through verbatim (byte-faithful — redaction is the
+        // daemon-side RIL-057 contract)
         assert!(name.contains("tools/call"));
         assert!(name.contains('\r') && name.contains('\n'));
         let text = out.to_string();
-        assert!(!text.contains('\n'), "答复序列化恒单行");
-        assert!(!text.contains('\r'), "无裸回车");
-        assert!(!text.contains('\u{1b}'), "无裸 ANSI ESC——控制字符全部转义");
-        // 后续协议行照常处理（载荷不串扰协议流）
+        assert!(
+            !text.contains('\n'),
+            "reply serialization is always single-line"
+        );
+        assert!(!text.contains('\r'), "no bare carriage return");
+        assert!(
+            !text.contains('\u{1b}'),
+            "no bare ANSI ESC — control characters all escaped"
+        );
+        // Subsequent protocol lines are processed normally (payload does not
+        // cross-talk into the protocol stream)
         let discover = r#"{"jsonrpc":"2.0","id":61,"method":"server/discover"}"#;
         let next = handle_line(&mut st, discover).expect("answer");
         assert_eq!(next["id"], 61);
@@ -947,9 +1038,11 @@ mod tests {
 
     #[test]
     fn malicious_flow_id_cannot_inject_boundary_requests() {
-        // 恶意 flow id（空格 + & 参数注入 + CRLF 伪请求行）到不了守护
-        // 进程第二行：ops 层消毒（控制字符→U+FFFD）+ 执行器值面百分号
-        // 编码（& %26 空格 %20）——恰一次边界请求、请求行恒单行
+        // A malicious flow id (space + & parameter injection + CRLF fake
+        // request line) cannot reach a second daemon request line: the ops
+        // layer sanitizes (control characters -> U+FFFD) plus the executor's
+        // percent-encoding of the value surface (& %26, space %20) — exactly
+        // one boundary request, and the request line stays single-line
         let payload = r#"{"schema_version":1,"found":true,"trace":{"flow_id":"f-1","events":[]}}"#;
         let (seen, base) = capturing_one_shot("HTTP/1.1 200 OK", payload);
         let mut st = state_at(&base);
@@ -964,22 +1057,29 @@ mod tests {
         assert_eq!(
             request.matches("GET ").count(),
             1,
-            "请求行恰一处 GET——注入文本整体在值面内编码"
+            "exactly one GET in the request line — injected text is entirely encoded within the value surface"
         );
         let first = request.lines().next().expect("request line");
         assert!(first.starts_with("GET /trace/flow?id=f%20"), "{first}");
         assert!(
             first.contains("%26x%3D2"),
-            "& 编码成参数分隔符之外的值面: {first}"
+            "& encoded as value surface rather than parameter separator: {first}"
         );
-        assert!(first.contains("%EF%BF%BD"), "CRLF→U+FFFD→编码: {first}");
-        assert!(!request.contains("\r\nGET /admin"), "无注入的第二请求行");
+        assert!(
+            first.contains("%EF%BF%BD"),
+            "CRLF -> U+FFFD -> encoded: {first}"
+        );
+        assert!(
+            !request.contains("\r\nGET /admin"),
+            "no injected second request line"
+        );
     }
 
     #[test]
     fn oversized_daemon_payload_answers_bounded_without_echo() {
-        // 超大结果样本端到端（RIL-069 闸的线上一路）：>256 KiB 载荷 →
-        // 有界 mcp.result.oversize 答复——无载荷回显、答复本身有界
+        // Oversized result sample end to end (online path of the RIL-069
+        // gate): a >256 KiB payload -> a bounded mcp.result.oversize reply —
+        // no payload echo, and the reply itself is bounded
         let mut payload = String::from(r#"{"schema_version":1,"blob":""#);
         payload.push_str(&"x".repeat(300_000));
         payload.push_str(r#"","marker":"TOPSECRET-blob-echo-test"}"#);
@@ -995,14 +1095,23 @@ mod tests {
             "mcp.result.oversize"
         );
         let text = out.to_string();
-        assert!(text.len() < 4096, "答复自身有界: {} bytes", text.len());
-        assert!(!text.contains("TOPSECRET-blob-echo-test"), "无载荷回显");
+        assert!(
+            text.len() < 4096,
+            "reply itself is bounded: {} bytes",
+            text.len()
+        );
+        assert!(
+            !text.contains("TOPSECRET-blob-echo-test"),
+            "no payload echo"
+        );
     }
 
     #[test]
     fn detailed_scope_cannot_bypass_probe_gate_or_secrecy() {
-        // 详细身份档不能绕过：probe 门对 detailed 档同样关死（错误数据
-        // 只带档名——无请求回显）；失败路径答复同样无凭证
+        // The detailed-identity tier cannot bypass: the probe gate is just as
+        // closed for the detailed tier (error data carries only the tier
+        // name — no request echo); the failure-path reply also carries no
+        // credential
         for grants in ["detailed", "read,detailed,write"] {
             let mut st = state_with(GrantedScopes::parse(grants).expect("parse"), 0);
             let line = call_line(
@@ -1015,7 +1124,7 @@ mod tests {
             assert_eq!(out["error"]["data"]["required"], "probe");
             assert!(
                 !out.to_string().contains("example.com"),
-                "拒绝数据无请求回显"
+                "rejection data has no request echo"
             );
         }
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1040,16 +1149,18 @@ mod tests {
         assert_eq!(out["result"]["isError"], true);
         assert!(
             !out.to_string().contains("sekrit-detailed-token"),
-            "详细身份档失败答复同样无凭证"
+            "detailed-tier failure reply carries no credential either"
         );
     }
 
     #[test]
     fn status_quality_answers_are_byte_faithful_envelopes() {
-        // /routing/stats 形载荷（守护进程 DTO，无信封版本字段）逐字段
-        // 贯通：时效（source=legacy/real）与缺失（p95/loss/gate null）
-        // 原样保留——不补零、不发明字段、不改名（与 CLI 消费同一守护
-        // 进程载荷——同一端点同一服务，结果一致是结构性事实）
+        // A /routing/stats-shaped payload (daemon DTO, no envelope version
+        // field) passes through field by field: freshness
+        // (source=legacy/real) and absence (p95/loss/gate null) preserved
+        // verbatim — no zero-filling, no invented fields, no renames
+        // (consumes the same daemon payload as the CLI — same endpoint, same
+        // service; identical results are a structural fact)
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let payload = r#"{"groups":[{"name":"proxy","strategy":"latency","selected":"node-a","members":[{"name":"node-a","healthy":true,"source":"legacy","p95_ms":null,"loss_ratio":null,"score":null,"gate_pass":null},{"name":"node-b","healthy":false,"source":"real","p95_ms":420,"loss_ratio":0.02,"score":98.0,"gate_pass":false}]}]}"#;
@@ -1065,14 +1176,19 @@ mod tests {
             }
         });
         let mut st = state_with(GrantedScopes::read_only(), 0);
-        // 换上指向一次性应答器的执行器（state_with 默认执行器端口不可达）
+        // Swap in an executor pointing at the one-shot responder (state_with's
+        // default executor port is unreachable)
         st.app = BlockingApp::new(&format!("http://{addr}"), None).expect("app");
         let line = call_line(30, "routing_quality", json!({}));
         let out = handle_line(&mut st, &line).expect("answer");
         let sc = out["result"]["structuredContent"].clone();
         let expected: Value = serde_json::from_str(payload).expect("payload json");
-        assert_eq!(sc, expected, "信封原文贯通——不重排不加工");
-        // 时效/缺失语义逐字段显式（legacy 数据源 + null 不当零）
+        assert_eq!(
+            sc, expected,
+            "envelope passes through verbatim — not reordered, not processed"
+        );
+        // Freshness/absence semantics explicit per field (legacy data source
+        // + null not treated as zero)
         assert_eq!(sc["groups"][0]["members"][0]["source"], "legacy");
         assert_eq!(sc["groups"][0]["members"][0]["p95_ms"], Value::Null);
         assert_eq!(sc["groups"][0]["members"][1]["gate_pass"], false);
@@ -1081,8 +1197,9 @@ mod tests {
 
     #[test]
     fn admin_token_never_appears_in_answers() {
-        // 凭证只进执行器（x-admin-token 头）：成功与失败两路的 stdout
-        // 答复都不携带凭证字符串
+        // The credential goes only into the executor (x-admin-token header):
+        // neither the success nor the failure path carries the credential
+        // string in the stdout reply
         for (status, body, expect_error) in [
             (
                 "HTTP/1.1 200 OK",
@@ -1116,15 +1233,17 @@ mod tests {
             assert_eq!(out["result"]["isError"], expect_error);
             assert!(
                 !out.to_string().contains("sekrit-mcp-token"),
-                "答复不携带凭证（{status}）"
+                "reply carries no credential ({status})"
             );
         }
     }
 
-    /// 一次性捕获应答器：记录完整请求行（GET 查询串或 POST 正文），
-    /// 回给定状态与正文——断言面同时覆盖「守护进程收到了什么」与
-    /// 「模型看到了什么」。只接受一条连接：一次 tools/call 若隐式发出
-    /// 第二个边界请求，将无应答超时而被测试捕获。
+    /// One-shot capturing responder: records the complete request line (GET
+    /// query string or POST body), answers with the given status and body —
+    /// the assertion surface covers both "what the daemon received" and "what
+    /// the model saw". Accepts only one connection: if one tools/call
+    /// implicitly issues a second boundary request, it will time out without
+    /// an answer and be caught by the test.
     fn capturing_one_shot(
         status: &'static str,
         body: &'static str,
@@ -1149,23 +1268,27 @@ mod tests {
     }
 
     fn state_at(base: &str) -> ServerState {
-        // 连接/轨迹面需详细身份档（flow_trace/flow_events 是
-        // DetailedIdentity 档工具——RIL-068 范围门放行）
+        // Connection/trace surfaces need the detailed-identity tier
+        // (flow_trace/flow_events are DetailedIdentity-tier tools — passed by
+        // the RIL-068 scope gate)
         let mut st = state_with(GrantedScopes::parse("read,detailed").expect("parse"), 0);
         st.app = BlockingApp::new(base, None).expect("app");
         st
     }
 
-    /// 探测档会话（read,probe——probe_submit/probe_cancel 过 RIL-068 范围门）
+    /// Probe-tier session (read,probe — probe_submit/probe_cancel pass the
+    /// RIL-068 scope gate)
     fn state_probe_at(base: &str) -> ServerState {
         let mut st = state_with(GrantedScopes::parse("read,probe").expect("parse"), 0);
         st.app = BlockingApp::new(base, None).expect("app");
         st
     }
 
-    /// 逐连接脚本应答器：按顺序接受 N 条连接、记录每条完整请求行、
-    /// 各回脚本里的状态行与正文（每请求一条连接——Connection: close）。
-    /// 请求序 = 适配层发出的边界请求序，断言面同时覆盖次序与内容。
+    /// Per-connection scripted responder: accepts N connections in order,
+    /// records each complete request line, answers with the status line and
+    /// body from the script (one connection per request — Connection: close).
+    /// Request order = the order of boundary requests emitted by the adapter;
+    /// the assertion surface covers both order and content.
     fn scripted_stub(
         responses: Vec<(&'static str, &'static str)>,
     ) -> (std::sync::Arc<std::sync::Mutex<Vec<String>>>, String) {
@@ -1202,8 +1325,9 @@ mod tests {
 
     #[test]
     fn flow_list_paging_reaches_daemon_and_totals_stay_honest() {
-        // 分页参数原样到达守护进程查询串；匹配总数诚实贯通——查询
-        // 服务口径（匹配总数 + 近期优先）不被适配层改写
+        // Paging parameters arrive verbatim in the daemon query string; the
+        // match total passes through honestly — the query service semantics
+        // (match total + recency-first) are not rewritten by the adapter
         let payload = r#"{"schema_version":1,"total":42,"returned":2,"flows":[
             {"flow_id":"f-a","generation":"g-9","origin":"stream","state":"closed"},
             {"flow_id":"f-b","generation":"g-9","origin":"association","state":"closed"}]}"#;
@@ -1221,17 +1345,21 @@ mod tests {
             request.starts_with(
                 "GET /trace/flows?state=closed&origin=stream&generation=gen-1&offset=40&limit=2"
             ),
-            "分页与过滤参数原样到达守护进程: {request}"
+            "paging and filter parameters arrive verbatim at the daemon: {request}"
         );
         let expected: Value = serde_json::from_str(payload).expect("payload");
-        assert_eq!(out["result"]["structuredContent"], expected, "信封原文贯通");
+        assert_eq!(
+            out["result"]["structuredContent"], expected,
+            "envelope passes through verbatim"
+        );
         assert_eq!(out["result"]["structuredContent"]["total"], 42);
     }
 
     #[test]
     fn flow_trace_and_events_preserve_generation_and_evidence_kinds() {
-        // 代际与证据类型贯通：predicted/observed 逐事件原样保留（RIL-051
-        // 口径——证据类型不混淆），代际 g-9 不被适配层改写
+        // Generation and evidence kinds pass through: predicted/observed are
+        // preserved per event verbatim (RIL-051 stance — evidence kinds are
+        // never conflated), generation g-9 is not rewritten by the adapter
         let payload = r#"{"schema_version":1,"found":true,"trace":{
             "flow_id":"f-1","generation":"g-9","events":[
             {"seq":0,"stage":"rule","code":"route.selected","evidence":"predicted"},
@@ -1255,7 +1383,7 @@ mod tests {
             "g-9"
         );
 
-        // 增量页：from_seq/limit 到达查询串
+        // Incremental page: from_seq/limit reach the query string
         let (seen, base) = capturing_one_shot("HTTP/1.1 200 OK", payload);
         let mut st = state_at(&base);
         let line = call_line(
@@ -1274,9 +1402,11 @@ mod tests {
 
     #[test]
     fn explain_posts_sanitized_input_and_answers_conditionality_verbatim() {
-        // 纯推演面：POST /explain 零副作用（RIL-054 契约——无 DNS/拨号/
-        // OS 查询），输入消毒在 ops 层（RIL-065 钉住），答复的条件性
-        // 结论 + 证据缺口 + 输入摘要原文贯通——条件性不冒充确定
+        // Pure derivation surface: POST /explain has zero side effects
+        // (RIL-054 contract — no DNS/dial/OS queries), input sanitization is
+        // at the ops layer (pinned by RIL-065), and the reply's conditional
+        // conclusion + evidence gaps + input digest pass through verbatim —
+        // conditionality does not pretend to be certainty
         let payload = r#"{"schema_version":1,"explain":{
             "conclusion":{"chain":["A"],"matched":false,"conditional":true},
             "gaps":["process annotation missing","geo database unloaded"],
@@ -1302,9 +1432,10 @@ mod tests {
         assert_eq!(sc["explain"]["gaps"].as_array().map(Vec::len), Some(2));
     }
 
-    /// RIL-080 端点隔离：validate_config（Read 档）恰一次请求打到
-    /// /config/preview（只读投影——不触提案路径）；预检面透传为
-    /// structuredContent（daemon 侧已脱敏）。
+    /// RIL-080 endpoint isolation: validate_config (Read tier) hits
+    /// /config/preview exactly once (read-only projection — does not touch
+    /// the proposal path); the pre-check surface passes through as
+    /// structuredContent (daemon-side already redacted).
     #[test]
     fn validate_config_hits_preview_only() {
         let payload = r#"{"schema_version":1,"applicable":true,"diff":[{"op":"changed","path":"telemetry.log_level","before":"info","after":"debug"}],"diagnostics":[]}"#;
@@ -1318,7 +1449,11 @@ mod tests {
         );
         let out = handle_line(&mut st, &line).expect("answer");
         let requests = seen.lock().expect("lock").clone();
-        assert_eq!(requests.len(), 1, "预检恰一次边界请求");
+        assert_eq!(
+            requests.len(),
+            1,
+            "exactly one boundary request for the pre-check"
+        );
         assert!(
             requests[0].starts_with("POST /config/preview"),
             "{}",
@@ -1326,7 +1461,7 @@ mod tests {
         );
         assert!(
             !requests[0].contains("/config/proposals"),
-            "预检不触提案路径——只读会话无登记面"
+            "pre-check does not touch the proposal path — a read-only session has no registration surface"
         );
         assert_eq!(out["result"]["isError"], false);
         let sc = &out["result"]["structuredContent"];
@@ -1334,11 +1469,13 @@ mod tests {
         assert_eq!(sc["diff"][0]["path"], "telemetry.log_level");
     }
 
-    /// RIL-080 提案登记：写档会话 preview_config_change 打到
-    /// /config/proposals；**owner 由适配器固定**（请求体 owner 恒
-    /// "mcp"——模型面无 owner 字段，冒充他人在结构上不可能）；答复
-    /// 携服务端提案 ID + 提案期预检（激活仍不在工具面——批准与应用
-    /// 归操作员/独立授权）。
+    /// RIL-080 proposal registration: a write-tier session's
+    /// preview_config_change hits /config/proposals; **owner is fixed by the
+    /// adapter** (request-body owner is always "mcp" — the model surface has
+    /// no owner field, so impersonation is structurally impossible); the
+    /// reply carries the server-side proposal ID + proposal-time pre-check
+    /// (activation is still outside the tool surface — approval and apply
+    /// belong to the operator / separate authorization).
     #[test]
     fn write_session_proposes_with_fixed_owner() {
         let payload = r#"{"schema_version":1,"id":"prop-1","base_generation":"g1","base_hash":"h1","owner":"mcp","scope":["telemetry"],"created_ms":1,"expires_ms":2,"preview":{"applicable":true,"diff":[],"diagnostics":[]}}"#;
@@ -1360,18 +1497,19 @@ mod tests {
         );
         assert!(
             requests[0].contains(r#""owner":"mcp""#),
-            "owner 适配器固定: {}",
+            "owner fixed by the adapter: {}",
             requests[0]
         );
         assert_eq!(out["result"]["isError"], false);
         let sc = &out["result"]["structuredContent"];
-        assert_eq!(sc["id"], "prop-1", "服务端提案 ID 透传");
+        assert_eq!(sc["id"], "prop-1", "server-side proposal ID passed through");
         assert_eq!(sc["preview"]["applicable"], true);
-        assert_eq!(sc["expires_ms"], 2, "限制面（有效期）透传");
+        assert_eq!(sc["expires_ms"], 2, "limit surface (expiry) passed through");
     }
 
-    /// RIL-080：只读会话 preview_config_change 被范围门拒（-32001）且
-    /// 不产生任何边界请求（被拒请求不进入执行）。
+    /// RIL-080: a read-only session's preview_config_change is rejected by
+    /// the scope gate (-32001) and produces no boundary request (rejected
+    /// requests do not enter execution).
     #[test]
     fn read_only_session_cannot_propose_config_change() {
         let (seen, base) = scripted_stub(vec![("HTTP/1.1 200 OK", "{}")]);
@@ -1388,15 +1526,17 @@ mod tests {
         assert_eq!(
             seen.lock().expect("lock").len(),
             0,
-            "被拒请求不进入执行——无边界请求"
+            "rejected request does not execute — no boundary request"
         );
     }
 
-    /// RIL-081 应用面：apply_config_change 恰一次打到 /config/apply；
-    /// owner 适配器固定 + 幂等键缺省确定性派生（同参重试领同一键——
-    /// 服务端按键回放同一回执，重复调用天然安全）。凭证（proposal_id/
-    /// approval_id）必须由操作员签发后经参数进入——工具面没有
-    /// 「自批准」入口。
+    /// RIL-081 apply surface: apply_config_change hits /config/apply exactly
+    /// once; owner fixed by the adapter + the default idempotency key is
+    /// derived deterministically (a same-args retry claims the same key — the
+    /// server replays the same receipt by key, so repeated calls are safe by
+    /// construction). Credentials (proposal_id/approval_id) must be issued by
+    /// the operator and enter via arguments — the tool surface has no
+    /// "self-approval" entry.
     #[test]
     fn apply_consumes_operator_credentials_with_derived_key() {
         let payload = r#"{"schema_version":1,"seq":7,"kind":"apply","proposal_id":"p1","approval_id":"a1","generation":"g2","label":"mcp-p1-a1"}"#;
@@ -1412,26 +1552,28 @@ mod tests {
         let replay =
             handle_line(&mut st, &call_line(48, "apply_config_change", args)).expect("answer");
         let requests = seen.lock().expect("lock").clone();
-        assert_eq!(requests.len(), 2, "两次调用各一次边界请求");
+        assert_eq!(requests.len(), 2, "one boundary request per call");
         for request in &requests {
             assert!(request.starts_with("POST /config/apply"), "{request}");
             assert!(
                 request.contains(r#""owner":"mcp""#),
-                "owner 适配器固定: {request}"
+                "owner fixed by the adapter: {request}"
             );
             assert!(
                 request.contains(r#""idempotency_key":"mcp-p1-a1""#),
-                "缺省幂等键确定性派生: {request}"
+                "default idempotency key derived deterministically: {request}"
             );
         }
         assert_eq!(first["result"]["isError"], false);
         assert_eq!(replay["result"]["structuredContent"]["label"], "mcp-p1-a1");
     }
 
-    /// RIL-081 回滚两阶段：无凭证 → /config/rollback-proposal（登记
-    /// 待批准提案，owner 固定 + 限制面 ttl）；双凭证 → /config/rollback
-    /// （回滚专用键前缀 mcp-rb-，drain 缺省不入体、显式值透传）。
-    /// 半凭证在参数校验面即拒——不产生边界请求。
+    /// RIL-081 two-phase rollback: no credential -> /config/rollback-proposal
+    /// (registers a pending-approval proposal, owner fixed + ttl limit
+    /// surface); two credentials -> /config/rollback (rollback-only key
+    /// prefix mcp-rb-, drain default not in body, explicit values pass
+    /// through). Half credentials are rejected at the argument-validation
+    /// surface — no boundary request is produced.
     #[test]
     fn rollback_two_phase_hits_distinct_endpoints() {
         let proposal = r#"{"schema_version":1,"id":"rb-p1","base_generation":"g2","base_hash":"h2","owner":"mcp","scope":[],"created_ms":1,"expires_ms":2,"preview":{"applicable":true,"diff":[],"diagnostics":[]}}"#;
@@ -1443,7 +1585,7 @@ mod tests {
         let mut st = state_with(GrantedScopes::parse("read,write").expect("parse"), 0);
         st.app = BlockingApp::new(&base, None).expect("app");
 
-        // 阶段一：准备（无凭证参数）
+        // Phase one: prepare (no credential arguments)
         let out = handle_line(
             &mut st,
             &call_line(49, "rollback_config", json!({"target_key": "k-1"})),
@@ -1452,7 +1594,8 @@ mod tests {
         assert_eq!(out["result"]["isError"], false);
         assert_eq!(out["result"]["structuredContent"]["id"], "rb-p1");
 
-        // 阶段二：执行（操作员批准后的双凭证 + 显式 drain）
+        // Phase two: execute (operator-approved two credentials + explicit
+        // drain)
         let out = handle_line(
             &mut st,
             &call_line(
@@ -1476,7 +1619,7 @@ mod tests {
         assert!(requests[0].contains(r#""owner":"mcp""#), "{}", requests[0]);
         assert!(
             requests[0].contains(r#""ttl_ms":60000"#),
-            "限制面与提案同口径: {}",
+            "limit surface consistent with the proposal: {}",
             requests[0]
         );
         assert!(
@@ -1487,18 +1630,18 @@ mod tests {
         assert!(requests[1].contains(r#""owner":"mcp""#), "{}", requests[1]);
         assert!(
             requests[1].contains(r#""idempotency_key":"mcp-rb-rb9-a7""#),
-            "回滚键专用前缀: {}",
+            "rollback-key dedicated prefix: {}",
             requests[1]
         );
         assert!(
             requests[1].contains(r#""drain_deadline_ms":1500"#),
-            "显式 drain 透传: {}",
+            "explicit drain passed through: {}",
             requests[1]
         );
     }
 
-    /// RIL-081 审计面：config_audit 是 Read 档——只读会话即可读回执链
-    /// （GET /config/receipts，恰一次请求）。
+    /// RIL-081 audit surface: config_audit is Read tier — a read-only session
+    /// can read the receipt chain (GET /config/receipts, exactly one request).
     #[test]
     fn config_audit_reads_receipts_under_read_scope() {
         let payload = r#"{"schema_version":1,"receipts":[{"seq":7,"kind":"apply","label":"mcp-p1-a1"}],"reconcile":{"in_sync":true}}"#;
@@ -1519,9 +1662,10 @@ mod tests {
         assert_eq!(sc["reconcile"]["in_sync"], true);
     }
 
-    /// RIL-081 稳定码贯通：服务端冲突（409 apply.base.conflict）→
-    /// isError 答复 + 稳定码进 structuredContent——失败理由不含敏感
-    /// 值（context 为守护进程侧稳定文案）。
+    /// RIL-081 stable-code pass-through: a server conflict (409
+    /// apply.base.conflict) -> an isError reply with the stable code inside
+    /// structuredContent — the failure reason carries no sensitive value
+    /// (context is a stable daemon-side text).
     #[test]
     fn apply_conflict_answers_stable_code() {
         let body = r#"{"error":{"code":"apply.base.conflict","context":"base generation moved"}}"#;
@@ -1545,8 +1689,10 @@ mod tests {
         );
     }
 
-    /// RIL-081 半凭证即拒：回滚只带一侧凭证不是授权面——参数校验面
-    /// 拒绝（mcp.input.invalid）且零边界请求。
+    /// RIL-081 half credentials rejected immediately: rollback with only
+    /// one side's credential is not an authorization surface — rejected at
+    /// the argument-validation surface (mcp.input.invalid) with zero boundary
+    /// requests.
     #[test]
     fn rollback_half_credentials_rejected_before_boundary() {
         let (seen, base) = scripted_stub(vec![("HTTP/1.1 200 OK", "{}")]);
@@ -1564,7 +1710,7 @@ mod tests {
         assert_eq!(
             seen.lock().expect("lock").len(),
             0,
-            "半凭证不产生任何边界请求"
+            "half credentials produce no boundary request at all"
         );
     }
 }

@@ -1,33 +1,48 @@
-//! TUN TCP 用户态终结栈（tun-dataplane.md §2.4 / §2.9，T4）
+//! TUN TCP user-space termination stack (tun-dataplane.md §2.4 / §2.9, T4)
 //!
-//! 模型（§2.4）：单 smoltcp `Interface`（phy = 包队列适配器）承载全部连接——
-//! smoltcp 对本机应用扮演"对端"（应答 SYN-ACK/ACK/窗口），应用的 SYN 即主动
-//! 接入。**连接归属唯一句柄**：smoltcp 被动开放须 `listen` 先行，而"每 TCP
-//! 五元组一个 TcpSocket"在实现上= 端口监听句柄接生——首 SYN 到即按目的端口建
-//! 监听（本端口唯一），SYN 绑定后该句柄即该五元组的连接 socket，同端口**立即
-//! 补位新监听**续接下一个 SYN；监听表只收 `state == Listen` 的句柄，句柄在
-//! 流表/监听表/退役列三者必居其一、互斥流转（详见 [`StackInner`]）。
+//! Model (§2.4): a single smoltcp `Interface` (phy = packet-queue adapter)
+//! carries all connections — smoltcp plays the "peer" for local applications
+//! (answering SYN-ACK/ACK/window), and an application's SYN is an active
+//! incoming connection. **Each connection owns exactly one handle**: smoltcp
+//! passive open requires `listen` first, and "one TcpSocket per TCP 5-tuple"
+//! is implemented as port-listener handle spawning — on the first SYN a
+//! listener is created for the destination port (unique per port); once the
+//! SYN binds, that handle becomes the connection socket for that 5-tuple, and
+//! the same port **immediately re-spawns a fresh listener** for the next SYN;
+//! the listener table only holds handles with `state == Listen`, and a handle
+//! is always in exactly one of flow table / listener table / retiring list
+//! with mutually exclusive transitions (see [`StackInner`]).
 //!
-//! 驱动（§2.9 单 poll 驱动点 + 事件驱动，不另起独立定时任务）：
-//! - 上行：run 循环读包 → [`TunTcpStack::ingest`]（喂 phy 队列 + `iface.poll` 一次）
-//!   → poll 产出的下行段经 run 循环写 tun；
-//! - 下行注入：egress 侧写 [`SmolTcpStream`] → 数据入 socket 发送缓冲 →
-//!   `kick`（`tokio::sync::Notify`）唤醒 run 循环补一次 poll 出段；
-//! - 定时推进（重传/延迟 ACK/关闭态收敛）：复用 run 循环既有 sweep 周期补 poll；
-//! - waker：[`SmolTcpStream`] 的 AsyncRead/AsyncWrite 在 socket 不可立即满足时
-//!   登记 tokio waker（smoltcp `register_*_waker`，cfg async），poll 推进状态后
-//!   唤醒对应任务——无忙轮询。
+//! Driving (§2.9 single poll drive point + event-driven, no separate timer
+//! tasks):
+//! - Uplink: run loop reads packets → [`TunTcpStack::ingest`] (feed phy queue
+//!   + one `iface.poll`) → downlink segments produced by poll are written to
+//!   tun by the run loop;
+//! - Downlink injection: egress writes [`SmolTcpStream`] → data enters the
+//!   socket send buffer → `kick` (`tokio::sync::Notify`) wakes the run loop
+//!   for one more poll to emit segments;
+//! - Timed advancement (retransmission / delayed ACK / close-state settling):
+//!   reuses the run loop's existing sweep period for extra polls;
+//! - Wakers: [`SmolTcpStream`]'s AsyncRead/AsyncWrite registers a tokio waker
+//!   when the socket cannot be satisfied immediately (smoltcp
+//!   `register_*_waker`, cfg async); after poll advances the state the
+//!   corresponding task is woken — no busy polling.
 //!
-//! 交接（§2.4）：握手完成（Established）→ `Flow{id, target, io: SmolTcpStream,
-//! metadata(+process 注解)}` → `output.forward(decision, flow)`，决策取自该流
-//! 首 SYN 的粘滞缓存（[`TcpFlow::decision`]）；缓存缺档（rillane 中途重启后接入）
-//! 时在交接点兜底路由。
+//! Handoff (§2.4): handshake complete (Established) →
+//! `Flow{id, target, io: SmolTcpStream, metadata(+process annotations)}` →
+//! `output.forward(decision, flow)`; the decision comes from the flow's first
+//! SYN sticky cache ([`TcpFlow::decision`]); when the cache has no entry
+//! (joined after a mid-run rillane restart), routing falls back at the
+//! handoff point.
 //!
-//! 与设计稿的实施偏差（§6 口径，已注明）：
-//! - 监听句柄接生代替字面"每五元组预建"——smoltcp 无按五元组预绑定 API，
-//!   监听+补位在语义上等价（句柄归属唯一）；
-//! - Nagle 关闭（低延迟面，游戏长连接敏感同 §2.4 keep-alive 关闭口径）；
-//! - `max_flows` 同口径限新连接接入（超限丢 SYN，防 SYN 洪泛无界膨胀）。
+//! Deviations from the design doc during implementation (§6 scope, noted):
+//! - Listener handle spawning replaces the literal "pre-create per 5-tuple" —
+//!   smoltcp has no per-5-tuple pre-binding API; listen + re-spawn is
+//!   semantically equivalent (handle ownership is unique);
+//! - Nagle disabled (low-latency face; game long-lived connections are
+//!   sensitive, same as the §2.4 keep-alive disabled policy);
+//! - `max_flows` limits new connection admission the same way (SYNs dropped
+//!   over the limit, preventing unbounded SYN flood growth).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -55,32 +70,38 @@ use tracing::debug;
 
 use crate::tun_process::ProcessInfo;
 
-/// 缓冲下限（§2.4：缓冲按 tun MTU−40−20；极小 MTU 时保底可用窗口）
+/// Buffer lower bound (§2.4: buffers sized as tun MTU−40−20; guarantees a
+/// usable window for very small MTUs)
 const MIN_SOCKET_BUF: usize = 512;
 
-/// TCP 流键（五元组的 app/server 两半——与 UDP 面同为全量键）
+/// TCP flow key (app/server halves of the 5-tuple — a full key, same as the UDP face)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TcpFlowKey {
-    /// 本机应用侧（首 SYN 源 = 归因/标注面）
+    /// Local application side (first SYN source = attribution/annotation face)
     pub app: SocketAddr,
-    /// 目标服务器侧（首 SYN 目的 = FlowTarget 面）
+    /// Target server side (first SYN destination = FlowTarget face)
     pub server: SocketAddr,
 }
 
-/// TCP 流条目（首 SYN 起册；句柄在流表期间归属唯一连接）
+/// TCP flow entry (registered on the first SYN; the handle belongs to exactly
+/// one connection while in the flow table)
 struct TcpFlow {
     key: TcpFlowKey,
-    /// 首 SYN 粘滞路由决策（None = 缺档，Established 交接时兜底路由）
+    /// First SYN sticky route decision (None = no entry, route falls back at
+    /// Established handoff)
     decision: Option<RouteDecision>,
-    /// 首 SYN 进程归因（has_process_rules=false 时恒 None）
+    /// First SYN process attribution (always None when has_process_rules=false)
     process: Option<ProcessInfo>,
-    /// 已交接（Established 检出即置位，防重复交接）
+    /// Already handed off (set on Established detection, prevents duplicate
+    /// handoffs)
     handed_off: bool,
-    /// 空闲触达（SYN 入册/交接检出/桥接读写续期；sweep 按此回收）
+    /// Last activity (SYN registration / handoff detection / bridge read-write
+    /// renewal; sweep reclaims by this)
     last_active: Instant,
 }
 
-/// Established 待交接（run 循环从栈内检出 → TunIngress 走 route/forward 面）
+/// Established and awaiting handoff (detected by the run loop from the stack →
+/// TunIngress goes through the route/forward face)
 pub struct EstablishedTcp {
     pub handle: SocketHandle,
     pub key: TcpFlowKey,
@@ -88,15 +109,16 @@ pub struct EstablishedTcp {
     pub process: Option<ProcessInfo>,
 }
 
-/// 一次 poll 的产物：下行段（→ run 循环写 tun）+ 新交接清单
+/// Output of one poll: downlink segments (→ run loop writes tun) + new handoff list
 #[derive(Default)]
 pub struct TcpOutcome {
     pub tx_packets: Vec<Bytes>,
     pub established: Vec<EstablishedTcp>,
 }
 
-/// phy 适配器（§2.9：包队列 → smoltcp RxToken/TxToken；TxToken 期间累积发信面，
-/// 由调用方在 await 环境出队——TxToken::consume 是同步回调，不能直写 tun）
+/// phy adapter (§2.9: packet queue → smoltcp RxToken/TxToken; during TxToken
+/// outgoing segments accumulate and are dequeued by the caller in an await
+/// context — TxToken::consume is a synchronous callback and cannot write tun directly)
 struct TunPhy {
     rx: VecDeque<Bytes>,
     tx: VecDeque<Bytes>,
@@ -159,14 +181,19 @@ impl Device for TunPhy {
     }
 }
 
-/// 栈内部状态（单把 std 互斥锁短持——全同步、不跨 await；桥接面与 run 循环共锁）
+/// Stack internal state (short-held single std mutex — fully synchronous,
+/// never across await; shared by the bridge face and the run loop)
 ///
-/// 句柄三态互斥流转：
-/// - `listeners`：端口 → 监听句柄（只收 `state == Listen`——离 Listen 即刻摘除）
-/// - `flows`：句柄 → 流条目（SYN 入册；Established 检出置 handed_off；
-///   撤条目后句柄进 `retiring`）
-/// - `retiring`：已关待收敛句柄（对端不 ACK FIN 的慢收敛跨 sweep 周期清；
-///   `!is_open()` 即从 SocketSet 移除——只有 GC 出口移除句柄，防悬垂 handle）
+/// Handle three-state mutually exclusive transitions:
+/// - `listeners`: port → listening handle (only holds `state == Listen` —
+///   removed immediately on leaving Listen)
+/// - `flows`: handle → flow entry (SYN registered; handed_off set on
+///   Established detection; after the entry is removed the handle moves to
+///   `retiring`)
+/// - `retiring`: closed handles awaiting settling (slow convergence where the
+///   peer does not ACK FIN is cleared across sweep periods; `!is_open()`
+///   removes it from the SocketSet — only the GC exit removes handles,
+///   preventing dangling ones)
 struct StackInner {
     iface: Interface,
     device: TunPhy,
@@ -174,12 +201,13 @@ struct StackInner {
     listeners: HashMap<u16, SocketHandle>,
     flows: HashMap<SocketHandle, TcpFlow>,
     retiring: Vec<SocketHandle>,
-    /// 每 socket 收发缓冲（§2.4 tun MTU−40−20，下限保底）
+    /// Per-socket send/recv buffers (§2.4 tun MTU−40−20, lower bound floor)
     buf_size: usize,
 }
 
 impl StackInner {
-    /// 端口监听接生：已有监听直取；否则新建（本端口唯一监听句柄）
+    /// Port-listener spawning: reuse an existing listener; otherwise create
+    /// one (unique listening handle per port)
     fn add_listener(&mut self, port: u16) -> Result<SocketHandle> {
         if let Some(h) = self.listeners.get(&port) {
             return Ok(*h);
@@ -188,17 +216,19 @@ impl StackInner {
             SocketBuffer::new(vec![0u8; self.buf_size]),
             SocketBuffer::new(vec![0u8; self.buf_size]),
         );
-        // 游戏低延迟面：小写立即出段；keep-alive 保持 smoltcp 默认关闭（§2.4）
+        // Game low-latency face: small writes emit segments immediately;
+        // keep-alive stays at the smoltcp default (disabled, §2.4)
         s.set_nagle_enabled(false);
         s.listen(port)
-            .map_err(|e| anyhow!("TCP listen({port}) 失败：{e:?}"))?;
+            .map_err(|e| anyhow!("TCP listen({port}) failed: {e:?}"))?;
         let h = self.sockets.add(s);
         self.listeners.insert(port, h);
         Ok(h)
     }
 
-    /// 撤条目 + 关 socket + 进退役列（句柄有效前提：条目在撤前存在——
-    /// 「had」口径防「sweep 先手 + GC 已收敛」的悬垂 get_mut）
+    /// Remove entry + close socket + enter the retiring list (handle validity
+    /// precondition: the entry existed before removal — the "had" check guards
+    /// against a dangling get_mut from "sweep acts first + GC already settled")
     fn teardown_handle(&mut self, handle: SocketHandle) -> bool {
         let had = self.flows.remove(&handle).is_some();
         if self.retiring.contains(&handle) || !had {
@@ -213,14 +243,16 @@ impl StackInner {
     }
 }
 
-/// 单 poll 驱动点（§2.9）：入栈包与定时器一次推进 → 监听离听检测 →
-/// Established 交接检出 → 退役收敛 → 发信面出队
+/// Single poll drive point (§2.9): ingested packets and timers advance once →
+/// listener-departure detection → Established handoff detection → retiring
+/// settling → outgoing segments dequeue
 fn run_locked(inner: &mut StackInner) -> TcpOutcome {
     inner
         .iface
         .poll(SmolInstant::now(), &mut inner.device, &mut inner.sockets);
 
-    // ① 监听句柄离 Listen → 归属连接（凭端点补建缺档条目）+ 同端口立即补位
+    // ① Listening handle leaves Listen → becomes a connection (rebuild missing
+    // entries from endpoints) + immediately re-spawn the listener on the same port
     let departed: Vec<(u16, SocketHandle)> = inner
         .listeners
         .iter()
@@ -230,13 +262,15 @@ fn run_locked(inner: &mut StackInner) -> TcpOutcome {
     for (port, h) in departed {
         inner.listeners.remove(&port);
         if let Err(e) = inner.add_listener(port) {
-            debug!(target: "rillane::tun", port, error = %e, "TCP 补位监听失败（本端口暂不可接新连接）");
+            debug!(target: "rillane::tun", port, error = %e, "TCP listener re-spawn failed (this port cannot accept new connections for now)");
         }
         if inner.flows.contains_key(&h) {
-            continue; // 首 SYN 已入册（正常路径）
+            continue; // first SYN already registered (normal path)
         }
-        // 中途接入（rillane 重启/首 SYN 缺档）：凭连接端点补建条目，决策空缺
-        // → Established 交接时兜底路由（§2.4 粘滞缓存的反向兜底）
+        // Joined mid-stream (rillane restart / first SYN entry missing): rebuild
+        // the entry from the connection endpoints with a missing decision
+        // → fallback routing at Established handoff (reverse fallback of the
+        // §2.4 sticky cache)
         let (local, remote) = {
             let s = inner.sockets.get::<tcp::Socket>(h);
             (s.local_endpoint(), s.remote_endpoint())
@@ -257,7 +291,7 @@ fn run_locked(inner: &mut StackInner) -> TcpOutcome {
                 },
             );
         } else {
-            // 无端点的异常态句柄：直接退役收敛
+            // Abnormal-state handle without endpoints: retire immediately
             let s = inner.sockets.get_mut::<tcp::Socket>(h);
             if s.is_open() {
                 s.close();
@@ -268,7 +302,7 @@ fn run_locked(inner: &mut StackInner) -> TcpOutcome {
         }
     }
 
-    // ② Established 未交接 → 交接清单（每句柄检出一次）
+    // ② Established not yet handed off → handoff list (detected once per handle)
     let now = Instant::now();
     let mut established = Vec::new();
     for (h, f) in inner.flows.iter_mut() {
@@ -284,7 +318,8 @@ fn run_locked(inner: &mut StackInner) -> TcpOutcome {
         }
     }
 
-    // ③ 退役句柄收敛（!is_open 含 Closed/TimeWait——GC 唯一移除出口）
+    // ③ Retiring handles settle (!is_open covers Closed/TimeWait — the GC's
+    // only removal exit)
     let mut keep = Vec::with_capacity(inner.retiring.len());
     for h in std::mem::take(&mut inner.retiring) {
         if inner.sockets.get::<tcp::Socket>(h).is_open() {
@@ -295,7 +330,7 @@ fn run_locked(inner: &mut StackInner) -> TcpOutcome {
     }
     inner.retiring = keep;
 
-    // ④ 发信面出队（调用方写 tun 或测试通道）
+    // ④ Dequeue outgoing segments (caller writes tun or the test channel)
     let mut tx_packets = Vec::new();
     while let Some(p) = inner.device.tx.pop_front() {
         tx_packets.push(p);
@@ -306,21 +341,24 @@ fn run_locked(inner: &mut StackInner) -> TcpOutcome {
     }
 }
 
-/// TUN TCP 用户态栈（§2.4/§2.9）：run 循环与转发桥接面（[`SmolTcpStream`]）
-/// 共享的句柄持有者
+/// TUN TCP user-space stack (§2.4/§2.9): shared handle holder for the run
+/// loop and the forwarding bridge face ([`SmolTcpStream`])
 pub struct TunTcpStack {
     inner: StdMutex<StackInner>,
     kick: Notify,
 }
 
 impl TunTcpStack {
-    /// 创建栈（纯用户态——不触碰 TUN 设备；I/O 在 TunIngress run 循环）
+    /// Create the stack (pure user space — does not touch the TUN device;
+    /// I/O happens in the TunIngress run loop)
     ///
-    /// `local`：tun 本端 (地址, 前缀)——回程路由此此查（应用源地址 on-link）；
-    /// 另恒压 `0.0.0.0/0` 兜底（任意源应用地址可达；栈只回客户端方向包）。
+    /// `local`: the tun local (address, prefix) — return routing checks this
+    /// (application source addresses are on-link); `0.0.0.0/0` is always added
+    /// as a fallback (any application source address is reachable; the stack
+    /// only replies toward the client direction).
     pub fn new(local: Option<(Ipv4Addr, u8)>, mtu: u16) -> Self {
         let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip; // TUN IFF_NO_PI：纯 IP 媒质无以太头
+        caps.medium = Medium::Ip; // TUN IFF_NO_PI: pure IP medium, no Ethernet header
         caps.max_transmission_unit = usize::from(mtu);
         let mut device = TunPhy {
             rx: VecDeque::new(),
@@ -328,11 +366,14 @@ impl TunTcpStack {
             caps,
         };
         let mut config = Config::new(HardwareAddress::Ip);
-        // ISN 随机种子（防端口/序号碰撞——Config 文档强烈建议）
+        // ISN random seed (prevents port/sequence collisions — strongly
+        // recommended by the Config docs)
         config.random_seed = uuid::Uuid::new_v4().as_u128() as u64;
         let mut iface = Interface::new(config, &mut device, SmolInstant::now());
-        // AnyIP：TUN 上行目的 = 应用原始连接目标（任意公网地址）→ 须全数
-        // 视作本机收包（has_ip_addr any_ip 恒真；§2.4 应用 SYN 即主动接入）
+        // AnyIP: TUN uplink destinations = applications' original connection
+        // targets (any public address) → all must be treated as packets
+        // received locally (has_ip_addr any_ip is always true; §2.4 application
+        // SYN is an active incoming connection)
         iface.set_any_ip(true);
         iface.update_ip_addrs(|ips| {
             if let Some((addr, prefix)) = local {
@@ -358,17 +399,19 @@ impl TunTcpStack {
         }
     }
 
-    /// 下行注入唤醒面（§2.9：SmolTcpStream 写入后唤醒 run 循环补 poll）
+    /// Downlink injection wake face (§2.9: after SmolTcpStream writes, wake the
+    /// run loop for an extra poll)
     pub fn kick_notify(&self) -> &Notify {
         &self.kick
     }
 
-    /// 活跃 TCP 流数（T5 rillane_tun_flows_active 源之一）
+    /// Number of active TCP flows (one source of T5 rillane_tun_flows_active)
     pub fn active_count(&self) -> usize {
         self.inner.lock().unwrap().flows.len()
     }
 
-    /// 五元组已有条目？（SYN 重传判定——决策粘滞不重路由）
+    /// Does the 5-tuple already have an entry? (SYN retransmission detection —
+    /// decision remains sticky, no re-routing)
     pub fn has_flow(&self, key: &TcpFlowKey) -> bool {
         self.inner
             .lock()
@@ -378,7 +421,8 @@ impl TunTcpStack {
             .any(|f| f.key == *key)
     }
 
-    /// 首 SYN 入栈：监听接生 + 粘滞决策入册 + 喂包 + poll（§2.4 决策取首 SYN）
+    /// Ingest the first SYN: listener spawning + sticky decision registration +
+    /// feed packet + poll (§2.4: decision comes from the first SYN)
     pub fn ingest_syn(
         &self,
         pkt: Bytes,
@@ -402,8 +446,10 @@ impl TunTcpStack {
         Ok(run_locked(&mut inner))
     }
 
-    /// 常规包入栈（SYN 重传 / 握手中途 / 中途接入）：防御性确保目的端口
-    /// 有监听——接不上连接的（无首 SYN 缓存）由 smoltcp 按 RFC 回 RST 收口
+    /// Ingest a regular packet (SYN retransmission / mid-handshake / joined
+    /// mid-stream): defensively ensure the destination port has a listener —
+    /// connections that cannot be established (no first SYN cache) are closed
+    /// by smoltcp replying with RST per RFC
     pub fn ingest(&self, pkt: Bytes, server_port: u16) -> Result<TcpOutcome> {
         let mut inner = self.inner.lock().unwrap();
         inner.add_listener(server_port)?;
@@ -411,14 +457,15 @@ impl TunTcpStack {
         Ok(run_locked(&mut inner))
     }
 
-    /// 补 poll（run 循环 TcpKick/Sweep 臂；测试直驱同路径）
+    /// Extra poll (run loop TcpKick/Sweep arms; direct test drive shares the path)
     pub fn drive(&self) -> TcpOutcome {
         let mut inner = self.inner.lock().unwrap();
         run_locked(&mut inner)
     }
 
-    /// 空闲清扫：超龄条目撤除 + 关 socket（已交接连接的桥接面随 EOF 退场，
-    /// forward 任务终局再走 retire 收敛句柄）
+    /// Idle sweep: remove aged-out entries + close sockets (the bridge face
+    /// of a handed-off connection exits on EOF, and the forward task's
+    /// teardown then settles the handle via retire)
     pub fn sweep(&self, idle: Duration) -> u64 {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
@@ -431,29 +478,34 @@ impl TunTcpStack {
         let n = expired.len() as u64;
         for h in expired {
             if inner.teardown_handle(h) {
-                debug!(target: "rillane::tun", handle = ?h, "TCP 流空闲过期回收");
+                debug!(target: "rillane::tun", handle = ?h, "TCP flow idle expiration reclaimed");
             }
         }
         n
     }
 
-    /// 交接夭折（兜底路由失败/输出未注入）：撤条目 + 关 socket（应用侧收 FIN/RST）
+    /// Handoff aborted (fallback routing failed / output not injected): remove
+    /// the entry + close the socket (application side receives FIN/RST)
     pub fn abort(&self, handle: SocketHandle) {
         let mut inner = self.inner.lock().unwrap();
         inner.teardown_handle(handle);
-        self.kick.notify_one(); // 关段需 poll 出队
+        self.kick.notify_one(); // close segments need a poll to dequeue
     }
 
-    /// forward 任务终局：撤条目 + 关 socket + 退役句柄（桥接面已随 Flow 消亡）
+    /// Forward task teardown: remove entry + close socket + retire handle (the
+    /// bridge face has died with the Flow)
     pub fn retire(&self, handle: SocketHandle) {
         let mut inner = self.inner.lock().unwrap();
         inner.teardown_handle(handle);
         self.kick.notify_one();
     }
 
-    /// 非阻塞 peek 接收缓冲首段（G0-3 sniff）：不消费数据，返回当前可读
-    /// 字节副本（≤`max`）。流已撤/无数据返回空。用于 Established 交接点
-    /// 读 TLS/HTTP 首包提取域名（数据保留在 socket 缓冲，forward 照常读）。
+    /// Non-blocking peek of the first segment of the receive buffer (G0-3
+    /// sniff): does not consume data, returns a copy of the currently
+    /// readable bytes (≤`max`). Empty when the flow is torn down / no data.
+    /// Used at the Established handoff point to read the first TLS/HTTP
+    /// packets for domain extraction (data stays in the socket buffer, forward
+    /// reads as usual).
     pub fn peek_socket(&self, handle: SocketHandle, max: usize) -> Vec<u8> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.flows.contains_key(&handle) {
@@ -470,10 +522,13 @@ impl TunTcpStack {
         }
     }
 
-    /// 异步等待首包到达再 peek（G0-3 sniff 交接竞态）：真实 TLS ClientHello
-    /// 常在 Established 检出后的独立分段才到达。先非阻塞 peek；为空则
-    /// 短眠重试（数据到达会由 run 循环 kick 驱动 poll 入缓冲，peek 即可见），
-    /// 直到 `wait` 耗尽。不消费数据；流已撤返回空。
+    /// Asynchronously wait for the first packet to arrive before peeking (G0-3
+    /// sniff handoff race): the real TLS ClientHello often arrives only in a
+    /// separate segment after Established detection. Peek non-blocking first;
+    /// if empty, sleep briefly and retry (arriving data is driven into the
+    /// buffer by run-loop kick polls, where peek can see it), until `wait`
+    /// is exhausted. Does not consume data; returns empty when the flow is
+    /// torn down.
     pub async fn peek_socket_with_wait(
         &self,
         handle: SocketHandle,
@@ -486,17 +541,20 @@ impl TunTcpStack {
             if !buf.is_empty() || tokio::time::Instant::now() >= deadline {
                 return buf;
             }
-            // 步长上限：等待窗口细分为多次重试，兼顾低延迟与不空转。
+            // Step-size cap: subdivide the wait window into retries, balancing
+            // low latency and no spinning.
             let step = std::cmp::min(wait / 6, Duration::from_millis(20));
             tokio::time::sleep(step).await;
         }
     }
 
-    /// teardown：全量关闭（应用连接随 EOF 退场；设备即将销毁不再出段）
+    /// Teardown: full close (application connections exit on EOF; the device is
+    /// about to be destroyed so no more segments are emitted)
     pub fn shutdown_all(&self) {
         let mut inner = self.inner.lock().unwrap();
-        // 句柄先收集：MutexGuard 不支持字段分裂借用，drain 迭代不可与
-        // sockets 变更并发（借用面收窄为语句内）
+        // Collect handles first: MutexGuard does not support split borrows of
+        // fields, and drain iteration cannot run concurrently with socket
+        // mutations (the borrow narrows to within a statement)
         let handles: Vec<SocketHandle> = inner.flows.drain().map(|(h, _)| h).collect();
         for h in handles {
             let s = inner.sockets.get_mut::<tcp::Socket>(h);
@@ -511,11 +569,15 @@ impl TunTcpStack {
     }
 }
 
-/// smoltcp socket ↔ tokio `IoStream` 适配（§2.4 SmolTcpStream：双缓冲 + waker）
+/// smoltcp socket ↔ tokio `IoStream` adapter (§2.4 SmolTcpStream: dual
+/// buffers + wakers)
 ///
-/// 桥接面在锁内短持访问 socket（读缓冲/写缓冲/登记 waker），不跨 await；
-/// 读方向数据到达/状态变化、写方向缓冲腾位由 smoltcp 在 poll 中唤醒登记的
-/// waker；写入后 `kick` 唤醒 run 循环补 poll 出段（§2.9 下行注入面）。
+/// The bridge face short-holds access to the socket under the lock (read
+/// buffer / write buffer / registering wakers), never across await; arriving
+/// data / state changes in the read direction and buffer space in the write
+/// direction wake the registered wakers during smoltcp polls; after writes
+/// `kick` wakes the run loop for a poll to emit segments (§2.9 downlink
+/// injection face).
 pub struct SmolTcpStream {
     stack: Arc<TunTcpStack>,
     handle: SocketHandle,
@@ -526,8 +588,8 @@ impl SmolTcpStream {
         Self { stack, handle }
     }
 
-    /// 条目已撤（sweep 回收/retire 收敛）= 该流已拆除——读侧视为 EOF、
-    /// 写侧视为管道破裂
+    /// Entry torn down (swept away / retire settled) = the flow is gone —
+    /// reads see EOF, writes see a broken pipe
     fn flow_live(&self, inner: &StackInner) -> bool {
         inner.flows.contains_key(&self.handle)
     }
@@ -542,7 +604,7 @@ impl AsyncRead for SmolTcpStream {
         let this = self.get_mut();
         let mut inner = this.stack.inner.lock().unwrap();
         if !this.flow_live(&inner) {
-            return TaskPoll::Ready(Ok(())); // 拆除 → EOF
+            return TaskPoll::Ready(Ok(())); // torn down → EOF
         }
         let s = inner.sockets.get_mut::<tcp::Socket>(this.handle);
         let n = {
@@ -551,7 +613,8 @@ impl AsyncRead for SmolTcpStream {
         };
         match n {
             Ok(0) => {
-                // 缓冲空 → 登记读 waker（数据到达/状态变化时 poll 唤醒）
+                // Buffer empty → register the read waker (poll wakes on data
+                // arrival / state change)
                 s.register_recv_waker(cx.waker());
                 TaskPoll::Pending
             }
@@ -562,7 +625,8 @@ impl AsyncRead for SmolTcpStream {
                 }
                 TaskPoll::Ready(Ok(()))
             }
-            // FIN 且缓冲已尽（recv 面保证先读完再报 Finished）→ EOF
+            // FIN and buffer drained (recv guarantees reading all data before
+            // reporting Finished) → EOF
             Err(tcp::RecvError::Finished) => TaskPoll::Ready(Ok(())),
             Err(e) => TaskPoll::Ready(Err(io::Error::other(e.to_string()))),
         }
@@ -583,7 +647,8 @@ impl AsyncWrite for SmolTcpStream {
         let s = inner.sockets.get_mut::<tcp::Socket>(this.handle);
         match s.send_slice(buf) {
             Ok(0) => {
-                // 发送缓冲满 → 登记写 waker + kick 补 poll（出段腾位后唤醒）
+                // Send buffer full → register write waker + kick for an extra
+                // poll (wakes once emitted segments free space)
                 s.register_send_waker(cx.waker());
                 drop(inner);
                 this.stack.kick.notify_one();
@@ -594,7 +659,8 @@ impl AsyncWrite for SmolTcpStream {
                     f.last_active = Instant::now();
                 }
                 drop(inner);
-                // 数据须经 poll 出段 → 唤醒 run 循环（§2.9 下行注入）
+                // Data must be emitted by a poll → wake the run loop (§2.9
+                // downlink injection)
                 this.stack.kick.notify_one();
                 TaskPoll::Ready(Ok(n))
             }
@@ -603,8 +669,9 @@ impl AsyncWrite for SmolTcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> TaskPoll<io::Result<()>> {
-        // 数据已入 smoltcp 发送缓冲（poll_write 内已 kick 出段）——出段/ACK
-        // 面不在此等（AsyncWrite flush 只要求应用缓冲排空）
+        // Data is in the smoltcp send buffer (poll_write already kicked for
+        // emission) — this does not wait for emission/ACK (AsyncWrite flush
+        // only requires draining the application buffer)
         TaskPoll::Ready(Ok(()))
     }
 
@@ -614,7 +681,7 @@ impl AsyncWrite for SmolTcpStream {
         if this.flow_live(&inner) {
             let s = inner.sockets.get_mut::<tcp::Socket>(this.handle);
             if s.is_open() {
-                s.close(); // 发 FIN（对端应用收到半关读侧 EOF）
+                s.close(); // sends FIN (peer application sees EOF on its read side)
             }
         }
         drop(inner);
@@ -625,8 +692,8 @@ impl AsyncWrite for SmolTcpStream {
 
 impl Drop for SmolTcpStream {
     fn drop(&mut self) {
-        // forward 终局（Flow 消亡）→ 关 socket 走 FIN 收敛；句柄移除归
-        // forward 任务的 retire（本 Drop 先于其执行）
+        // Forward teardown (Flow died) → close socket for FIN settling; handle
+        // removal belongs to the forward task's retire (this Drop runs first)
         let mut inner = self.stack.inner.lock().unwrap();
         if self.flow_live(&inner) {
             let s = inner.sockets.get_mut::<tcp::Socket>(self.handle);
@@ -669,8 +736,9 @@ mod tests {
         Bytes::from(pkt)
     }
 
-    /// §4.1 无特权栈面：首 SYN → 监听接生 + SYN-ACK 下行段；补位监听续接
-    /// 第二连接；ACK 完成握手 → Established 检出（只检出一次）
+    /// §4.1 unprivileged stack face: first SYN → listener spawning + SYN-ACK
+    /// downlink segment; re-spawned listener accepts the second connection;
+    /// ACK completes the handshake → Established detection (only once)
     #[test]
     fn stack_syn_handshake_and_established_detection() {
         let stack = TunTcpStack::new(None, 1500);
@@ -679,7 +747,7 @@ mod tests {
             server: "203.0.113.10:8080".parse().unwrap(),
         };
 
-        // ① 首 SYN：入册 + 下行 SYN-ACK
+        // ① First SYN: register + downlink SYN-ACK
         let out = stack
             .ingest_syn(
                 uplink(
@@ -697,15 +765,24 @@ mod tests {
                 None,
             )
             .expect("ingest_syn");
-        assert_eq!(out.established.len(), 0, "SYN 阶段不应检出 Established");
-        assert_eq!(out.tx_packets.len(), 1, "应有 SYN-ACK 下行段");
+        assert_eq!(
+            out.established.len(),
+            0,
+            "SYN stage should not detect Established"
+        );
+        assert_eq!(
+            out.tx_packets.len(),
+            1,
+            "should emit a SYN-ACK downlink segment"
+        );
         let synack = parse_tcp_segment(&out.tx_packets[0]).expect("parse");
         assert!(synack.syn && synack.ack);
         assert_eq!(synack.sport, 8080);
         assert_eq!(synack.dport, 40000);
-        assert_eq!(synack.ack_seq, 1001, "SYN 占 1 序号");
+        assert_eq!(synack.ack_seq, 1001, "SYN consumes one sequence number");
 
-        // ② 同端口第二 SYN：补位监听独立接生（句柄互不串）
+        // ② Second SYN on the same port: re-spawned listener spawns
+        // independently (handles do not cross)
         let key2 = TcpFlowKey {
             app: "10.66.0.1:40001".parse().unwrap(),
             server: "203.0.113.10:8080".parse().unwrap(),
@@ -728,9 +805,13 @@ mod tests {
             )
             .expect("ingest_syn 2");
         assert_eq!(out2.tx_packets.len(), 1);
-        assert_eq!(stack.active_count(), 2, "两条流独立在册");
+        assert_eq!(
+            stack.active_count(),
+            2,
+            "two flows registered independently"
+        );
 
-        // ③ 第一连接 ACK → Established 检出（且仅一次）
+        // ③ First connection ACK → Established detection (exactly once)
         let ack1 = uplink(
             "10.66.0.1",
             "203.0.113.10",
@@ -742,27 +823,35 @@ mod tests {
             b"",
         );
         let out3 = stack.ingest(ack1, 8080).expect("ingest ack");
-        assert_eq!(out3.established.len(), 1, "应检出一条 Established");
+        assert_eq!(out3.established.len(), 1, "should detect one Established");
         let est = &out3.established[0];
         assert_eq!(est.key, key1);
-        assert!(est.decision.is_some(), "首 SYN 粘滞决策应随行");
+        assert!(
+            est.decision.is_some(),
+            "first SYN sticky decision should travel with it"
+        );
         let out4 = stack.drive();
-        assert_eq!(out4.established.len(), 0, "重复 drive 不重复检出");
+        assert_eq!(
+            out4.established.len(),
+            0,
+            "repeated drive does not re-detect"
+        );
 
-        // ④ 已有条目判定（SYN 重传口径）
+        // ④ Existing-entry check (SYN retransmission policy)
         assert!(stack.has_flow(&key1));
         assert!(!stack.has_flow(&TcpFlowKey {
             app: "10.66.0.1:49999".parse().unwrap(),
             server: "203.0.113.10:8080".parse().unwrap(),
         }));
 
-        // ⑤ 清扫：ZERO 即全数超龄撤除（句柄退役收敛）
+        // ⑤ Sweep: ZERO ages everything out (handles retire and settle)
         assert_eq!(stack.sweep(Duration::ZERO), 2);
         assert_eq!(stack.active_count(), 0);
     }
 
-    /// G0-3 sniff 回归：peek_socket 读取接收缓冲不消费数据（连续两次同值），
-    /// 随后 AsyncRead 仍可读到完整 payload。
+    /// G0-3 sniff regression: peek_socket reads the receive buffer without
+    /// consuming data (two consecutive reads return the same value), and
+    /// AsyncRead can still read the full payload afterward.
     #[tokio::test]
     async fn peek_socket_returns_data_without_consuming() {
         use std::pin::pin;
@@ -805,7 +894,8 @@ mod tests {
         assert_eq!(est.len(), 1);
         let handle = est[0].handle;
 
-        // payload 段：peek 不消费——连续两次同值；AsyncRead 仍读完整。
+        // Payload segment: peek does not consume — two consecutive same reads;
+        // AsyncRead still reads the full data.
         let data = uplink(
             "10.66.0.1",
             "203.0.113.10",
