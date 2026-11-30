@@ -657,7 +657,7 @@ async fn upload_post_non_200_refused_by_name() {
     let err = connector.forward(flow).await.expect_err("403 必须失败");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("XHTTP 上行 POST #0 被拒：HTTP 403"),
+        msg.contains("XHTTP uplink POST #0 rejected: HTTP 403"),
         "应为具名 403 拒绝: {msg}"
     );
     assert_eq!(
@@ -680,7 +680,7 @@ async fn invalid_mode_dial_refused_by_name() {
     let err = connector.forward(flow).await.expect_err("非法模式必须失败");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("stream-up") && msg.contains("未交付"),
+        msg.contains("stream-up") && msg.contains("not delivered"),
         "应点名未交付载具: {msg}"
     );
 }

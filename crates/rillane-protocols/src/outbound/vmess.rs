@@ -1,37 +1,45 @@
-//! VMess 出站连接器实现（VMess AEAD 认证头 + AES-128-GCM / ChaCha20-Poly1305
-//! 数据面；tcp（可叠 TLS）/ ws（可叠 TLS）/ gRPC（恒叠 TLS）传输）
+//! VMess outbound connector (VMess AEAD auth header + AES-128-GCM /
+//! ChaCha20-Poly1305 data plane; tcp (optionally over TLS) / ws (optionally over
+//! TLS) / gRPC (always over TLS) transports)
 //!
-//! 依据 Xray-core 参考实现逐字段移植（proxy/vmess/aead/{kdf,authid,encrypt}.go、
-//! proxy/vmess/encoding/client.go、common/crypto/auth.go，main 与 v1.8.24 两版
-//! 逐字节比对一致）：
+//! Field-by-field port of the Xray-core reference implementation
+//! (proxy/vmess/aead/{kdf,authid,encrypt}.go, proxy/vmess/encoding/client.go,
+//! common/crypto/auth.go; byte-for-byte comparison of the main and v1.8.24
+//! versions matched):
 //!
-//! - **cmdKey** = MD5(uuid 字节 ‖ `c48619fe-8f02-49e0-b9e9-edf763e17e21`)
-//!   （v2ray/xray `NewID` 共同的经典常量，客户端侧自行推导）
-//! - **KDF**（`vmess_kdf`）：xray kdf.go 以 `hash2{prev}` 别名视图 + Go 1.27
-//!   crypto/hmac 的 Sum 语义（每次 Sum 前 outer Reset 级联、New 只写 ipad）
-//!   构造出一条对象链；展开后的闭式见函数注释——单测以 **xray kdf.go 原文
-//!   跑出的真值向量**钉死（V0–V11，Go 1.27.1 本机实跑）
-//! - **认证头**：authID = AES-128-ECB(KDF16(cmdKey, "AES Auth ID Encryption"),
-//!   unix 秒 ‖ 随机 4B ‖ CRC32-IEEE(前 12B))，服务端解块校验 CRC + 时间窗
-//!   (±120s) + 防重放；请求头（明文形见 `build_request_header_bytes`）经两级
-//!   AES-128-GCM 封装：KDF 路径序为 **[盐串, authID, connNonce] 三路径**，
-//!   两处 Seal 的 AAD 均为 authID（encrypt.go 原文；载荷块 AAD 并非长度块），
-//!   线形 authID(16) ‖ sealedLen(18) ‖ connNonce(8) ‖ sealedHeader
-//! - **响应头**：respKey/respIV = SHA256(reqKey/reqIV) 前 16B；18B 长度块 +
-//!   载荷块均为 AES-128-GCM（AAD 空，KDF 单路径），首字节必须回声客户端
-//!   shuffle 字节
-//! - **数据面**：分块流（option 0x0D = chunk-stream|chunk-masking|
-//!   global-padding，AEAD security 下 xray 客户端恒置全三位）；每块 =
-//!   [掩码后 2B 长度][AEAD(明文)][明文随机 padding]（padding 随机且服务端
-//!   不校验内容，防 SHAKE 内态泄漏）；块 nonce = [2B BE 计数器 ‖ IV[2..12]]
-//!   递增（GenerateChunkNonce 原文）；长度掩码与 padding 长度取自
-//!   SHAKE128(方向 IV)，**每块先抽 padding 再抽 mask**（AuthenticationWriter.seal
-//!   与 AuthenticationReader.readSize 同序）；空载荷块 = 半关闭终止块
-//!   （size == 16+padding）
+//! - **cmdKey** = MD5(uuid bytes || `c48619fe-8f02-49e0-b9e9-edf763e17e21`)
+//!   (the classic constant shared by v2ray/xray `NewID`, derived client-side)
+//! - **KDF** (`vmess_kdf`): xray kdf.go builds an object chain via the
+//!   `hash2{prev}` alias view + Go 1.27 crypto/hmac Sum semantics (outer Reset
+//!   chaining before each Sum, New only writes ipad); the expanded closed form
+//!   is in the function comment - unit tests pin it with **truth vectors generated
+//!   by xray kdf.go itself** (V0-V11, run locally on Go 1.27.1)
+//! - **Auth header**: authID = AES-128-ECB(KDF16(cmdKey, "AES Auth ID Encryption"),
+//!   unix seconds || random 4B || CRC32-IEEE(first 12B)); the server decrypts and
+//!   checks CRC + time window (±120s) + replay protection; the request header
+//!   (plaintext form in `build_request_header_bytes`) is wrapped in two stages of
+//!   AES-128-GCM: KDF path order is **[salt string, authID, connNonce] (three
+//!   paths)**, AAD for both Seal calls is authID (encrypt.go original; the payload
+//!   block's AAD is not the length block), wire form authID(16) ||
+//!   sealedLen(18) || connNonce(8) || sealedHeader
+//! - **Response header**: respKey/respIV = first 16B of SHA256(reqKey/reqIV);
+//!   the 18B length block and payload block are both AES-128-GCM (empty AAD,
+//!   single KDF path), and the first byte must echo the client's shuffle byte
+//! - **Data plane**: chunk stream (option 0x0D = chunk-stream|chunk-masking|
+//!   global-padding, always all three bits set by the xray client under AEAD
+//!   security); each chunk = [masked 2B length][AEAD(plaintext)][random plaintext
+//!   padding] (padding is random and its content is unchecked by the server, to
+//!   prevent SHAKE internal-state leakage); chunk nonce = [2B BE counter ||
+//!   IV[2..12]] incrementing (GenerateChunkNonce original); the length mask and
+//!   padding length come from SHAKE128(direction IV), **padding is drawn before
+//!   the mask for each chunk** (same order in AuthenticationWriter.seal and
+//!   AuthenticationReader.readSize); an empty payload chunk is the half-close
+//!   terminator (size == 16+padding)
 //!
-//! 边界：仅 AEAD 头（`alter_id > 0` 的 legacy 认证构建期即拒）；security 仅
-//! auto/aes-128-gcm/chacha20-poly1305（xray 同期口径，legacy/none 已删）；
-//! 仅 TCP 转发（UDP 在 runtime 构建期扫描即报错）。
+//! Scope: AEAD headers only (legacy auth with `alter_id > 0` is rejected at build
+//! time); security is only auto/aes-128-gcm/chacha20-poly1305 (same as xray at
+//! this version, legacy/none removed); TCP forwarding only (UDP is rejected by
+//! the runtime build-time scan).
 
 use std::fmt;
 use std::net::IpAddr;
@@ -68,11 +76,11 @@ use crate::pool::{TransportKey, TransportPool};
 use crate::tls::{create_tls_connector_with_profile, TlsConnectorFactory};
 
 // ---------------------------------------------------------------------------
-// 常量（Xray proxy/vmess/aead/consts.go + common/protocol/id.go）
+// Constants (Xray proxy/vmess/aead/consts.go + common/protocol/id.go)
 // ---------------------------------------------------------------------------
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
-/// `NewID` 的 cmdKey 盐（v2ray/xray 共同的经典常量）
+/// cmdKey salt for `NewID` (classic constant shared by v2ray/xray)
 const UUID_CMDKEY_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const S_AUTH_ID_KEY: &[u8] = b"AES Auth ID Encryption";
 const S_HDR_LEN_KEY: &[u8] = b"VMess Header AEAD Key_Length";
@@ -84,15 +92,16 @@ const S_RESP_LEN_IV: &[u8] = b"AEAD Resp Header Len IV";
 const S_RESP_PAY_KEY: &[u8] = b"AEAD Resp Header Key";
 const S_RESP_PAY_IV: &[u8] = b"AEAD Resp Header IV";
 
-/// 请求 option（ChunkStream|ChunkMasking|GlobalPadding = 0x01|0x04|0x08）：
-/// AEAD security 下 xray 客户端恒置全三位（shouldEnablePadding 恒真）
+/// Request option (ChunkStream|ChunkMasking|GlobalPadding = 0x01|0x04|0x08):
+/// the xray client always sets all three bits under AEAD security
+/// (shouldEnablePadding is always true)
 pub(crate) const REQUEST_OPTION: u8 = 0x01 | 0x04 | 0x08;
 
-/// AEAD 块/头的固定开销（GCM tag）
+/// Fixed overhead of an AEAD block/header (GCM tag)
 pub(crate) const AEAD_OVERHEAD: usize = 16;
 
 // ---------------------------------------------------------------------------
-// KDF（xray proxy/vmess/aead/kdf.go 的闭式展开）
+// KDF (closed-form expansion of xray proxy/vmess/aead/kdf.go)
 // ---------------------------------------------------------------------------
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -107,21 +116,23 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-/// xray `KDF(key, paths...)`：Go 对象链（`hash2{prev}` 别名 + Go 1.27
-/// fips140/hmac「New 只写 ipad、Sum 前 outer.Reset() 级联」语义）展开后的
-/// 闭式——
+/// xray `KDF(key, paths...)`: the closed form after expanding the Go object
+/// chain (`hash2{prev}` alias + Go 1.27 fips140/hmac semantics where "New only
+/// writes ipad and Sum performs an outer.Reset() cascade") -
 ///
 /// ```text
 /// H(M) = HMAC-SHA256("VMess AEAD KDF", M)
 /// sumk(k, M) = let d  = (k==1 ? H(M) : sumk(k-1, M))
-///                  M2 = ipad(v1..k-1) ‖ opad(vk) ‖ d
+///                  M2 = ipad(v1..k-1) || opad(vk) || d
 ///              k==1 ? H(M2) : sumk(k-1, M2)
-/// KDF(key, v1..vn) = sumk(n, ipad(v1) ‖ … ‖ ipad(vn) ‖ key)
+/// KDF(key, v1..vn) = sumk(n, ipad(v1) || ... || ipad(vn) || key)
 /// ```
 ///
-/// 与直觉相悖的点：消息里只出现各路径的 **ipad**——opad(vk) 经别名写回
-/// 在每层 Sum 的 outer 阶段进入下一层消息（`M2` 的 `opad(vk)` 项）。
-/// 正确性以 xray kdf.go 原文实跑的真值向量钉死（V0–V11，n=1..5 全覆盖）。
+/// Counterintuitive detail: only each path's **ipad** appears in the message -
+/// opad(vk) is written back through the alias and enters the next layer's
+/// message at the outer stage of each Sum (the `opad(vk)` term of `M2`).
+/// Correctness is pinned by truth vectors generated by running xray kdf.go
+/// itself (V0-V11, full n=1..5 coverage).
 fn vmess_kdf(key: &[u8], paths: &[&[u8]]) -> [u8; 32] {
     let n = paths.len();
     if n == 0 {
@@ -171,7 +182,8 @@ fn kdf_nonce12(key: &[u8], paths: &[&[u8]]) -> [u8; 12] {
     out
 }
 
-/// HMAC 分组填充（调用面均为短盐/16B 派生量，>64B 分支仅防御）
+/// HMAC block padding (all call sites pass short salts / 16B derived values; the
+/// >64B branch is purely defensive)
 fn pad_block(key: &[u8], pad: u8) -> [u8; 64] {
     let mut block = [pad; 64];
     let k: &[u8] = if key.len() > 64 {
@@ -186,10 +198,10 @@ fn pad_block(key: &[u8], pad: u8) -> [u8; 64] {
 }
 
 // ---------------------------------------------------------------------------
-// 认证头（aead/authid.go + aead/encrypt.go）
+// Auth header (aead/authid.go + aead/encrypt.go)
 // ---------------------------------------------------------------------------
 
-/// `NewID`：cmdKey = MD5(uuid 字节 ‖ 盐)
+/// `NewID`: cmdKey = MD5(uuid bytes || salt)
 pub(crate) fn cmd_key_from_uuid(uuid_bytes: &[u8; 16]) -> [u8; 16] {
     let mut h = Md5::new();
     h.update(uuid_bytes);
@@ -197,7 +209,8 @@ pub(crate) fn cmd_key_from_uuid(uuid_bytes: &[u8; 16]) -> [u8; 16] {
     h.finalize().into()
 }
 
-/// `CreateAuthID`：AES-128-ECB 单块加密 (unix 秒 ‖ 随机 4B ‖ CRC32-IEEE(前12B))
+/// `CreateAuthID`: AES-128-ECB single-block encryption of (unix seconds || random
+/// 4B || CRC32-IEEE(first 12B))
 fn build_auth_id(auth_id_key: &[u8; 16], unix_ts: i64, rand4: [u8; 4]) -> [u8; 16] {
     let mut block = [0u8; 16];
     block[..8].copy_from_slice(&unix_ts.to_be_bytes());
@@ -210,10 +223,11 @@ fn build_auth_id(auth_id_key: &[u8; 16], unix_ts: i64, rand4: [u8; 4]) -> [u8; 1
     b.into()
 }
 
-/// `SealVMessAEADHeader`（随机量注入的确定性核心，返回 (整封头, authID)）：
-/// authID(16) ‖ 长度块 AEAD(18，AAD=authID) ‖ connNonce(8) ‖ 头块 AEAD
-/// （AAD=authID，与长度块相同——encrypt.go 两处 Seal 的 AAD 均为 authID；
-/// KDF 路径序 [盐串, authID, connNonce]）
+/// `SealVMessAEADHeader` (deterministic core with injected randomness; returns
+/// (full sealed header, authID)):
+/// authID(16) || length-block AEAD(18, AAD=authID) || connNonce(8) || header-block
+/// AEAD (AAD=authID, same as the length block - encrypt.go uses authID as AAD in
+/// both Seal calls; KDF path order [salt string, authID, connNonce])
 fn seal_vmess_aead_header_det(
     cmd_key: &[u8; 16],
     data: &[u8],
@@ -222,16 +236,16 @@ fn seal_vmess_aead_header_det(
     conn_nonce: [u8; 8],
 ) -> Result<(Vec<u8>, [u8; 16])> {
     if data.len() > u16::MAX as usize {
-        return Err(anyhow!("VMess 请求头过大（>65535）"));
+        return Err(anyhow!("VMess request header too large (>65535)"));
     }
     let auth_id_key = vmess_kdf16(cmd_key, &[S_AUTH_ID_KEY]);
     let auth_id = build_auth_id(&auth_id_key, unix_ts, rand4);
 
-    // 长度块：AAD = authID
+    // Length block: AAD = authID
     let len_key = vmess_kdf16(cmd_key, &[S_HDR_LEN_KEY, &auth_id, &conn_nonce]);
     let len_nonce = kdf_nonce12(cmd_key, &[S_HDR_LEN_IV, &auth_id, &conn_nonce]);
-    let len_aead =
-        Aes128Gcm::new_from_slice(&len_key).map_err(|_| anyhow!("VMess 长度块密钥初始化失败"))?;
+    let len_aead = Aes128Gcm::new_from_slice(&len_key)
+        .map_err(|_| anyhow!("VMess length-block key init failed"))?;
     let len_sealed = len_aead
         .encrypt(
             Nonce::from_slice(&len_nonce),
@@ -240,13 +254,14 @@ fn seal_vmess_aead_header_det(
                 aad: &auth_id,
             },
         )
-        .map_err(|_| anyhow!("VMess 长度块加密失败"))?;
+        .map_err(|_| anyhow!("VMess length-block encryption failed"))?;
 
-    // 头块：AAD = authID（与长度块相同；encrypt.go 原文两处均为 authID）
+    // Header block: AAD = authID (same as the length block; encrypt.go uses
+    // authID in both places)
     let pay_key = vmess_kdf16(cmd_key, &[S_HDR_PAY_KEY, &auth_id, &conn_nonce]);
     let pay_nonce = kdf_nonce12(cmd_key, &[S_HDR_PAY_IV, &auth_id, &conn_nonce]);
-    let pay_aead =
-        Aes128Gcm::new_from_slice(&pay_key).map_err(|_| anyhow!("VMess 头块密钥初始化失败"))?;
+    let pay_aead = Aes128Gcm::new_from_slice(&pay_key)
+        .map_err(|_| anyhow!("VMess header-block key init failed"))?;
     let pay_sealed = pay_aead
         .encrypt(
             Nonce::from_slice(&pay_nonce),
@@ -255,7 +270,7 @@ fn seal_vmess_aead_header_det(
                 aad: &auth_id,
             },
         )
-        .map_err(|_| anyhow!("VMess 头块加密失败"))?;
+        .map_err(|_| anyhow!("VMess header-block encryption failed"))?;
 
     let mut out = Vec::with_capacity(16 + 18 + 8 + pay_sealed.len());
     out.extend_from_slice(&auth_id);
@@ -265,7 +280,7 @@ fn seal_vmess_aead_header_det(
     Ok((out, auth_id))
 }
 
-/// `SealVMessAEADHeader`：时间/随机量现场抽取
+/// `SealVMessAEADHeader`: draws time/randomness on the spot
 fn seal_vmess_aead_header(cmd_key: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
     let ts = unix_now()?;
     let mut rand4 = [0u8; 4];
@@ -276,41 +291,48 @@ fn seal_vmess_aead_header(cmd_key: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// 服务端面镜像（RIL-137，inbound/vmess.rs 复用——KDF/封头与客户端单源）
+// Server-side mirror (RIL-137, reused by inbound/vmess.rs - KDF/header sealing
+// shares a single source with the client)
 // ---------------------------------------------------------------------------
 
-/// authID 时间戳开面：AES-128-ECB 单块解密 → CRC32-IEEE 校验 → unix 秒
-/// （CRC 不过即非本 cmdKey 派生的 authID——GCM 开头失败的前置快筛）
+/// authID timestamp opening: AES-128-ECB single-block decrypt -> CRC32-IEEE check
+/// -> unix seconds (a CRC mismatch means the authID was not derived from this
+/// cmdKey - a fast pre-filter before GCM opening can fail)
 pub(crate) fn auth_id_timestamp(cmd_key: &[u8; 16], auth_id: &[u8; 16]) -> Result<i64> {
     let auth_id_key = vmess_kdf16(cmd_key, &[S_AUTH_ID_KEY]);
     let cipher = Aes128::new((&auth_id_key).into());
     let mut b = Block::clone_from_slice(auth_id);
     cipher.decrypt_block(&mut b);
     let block: [u8; 16] = b.into();
-    let crc = u32::from_be_bytes(block[12..].try_into().expect("CRC 段"));
+    let crc = u32::from_be_bytes(block[12..].try_into().expect("CRC segment"));
     if crc32fast::hash(&block[..12]) != crc {
-        return Err(anyhow!("VMess authID CRC 校验不过（非本凭据派生）"));
+        return Err(anyhow!(
+            "VMess authID CRC check failed (not derived from this credential)"
+        ));
     }
-    Ok(i64::from_be_bytes(block[..8].try_into().expect("时间戳段")))
+    Ok(i64::from_be_bytes(
+        block[..8].try_into().expect("timestamp segment"),
+    ))
 }
 
-/// `OpenVMessAEADHeader` 服务端流式第一段：长度块开面（AAD = authID），
-/// 返回 (头块明文长度, authID, connNonce)——调用方据此读齐头块再开
+/// `OpenVMessAEADHeader` server-side streaming first stage: open the length block
+/// (AAD = authID), returning (header-block plaintext length, authID, connNonce) -
+/// the caller reads the full header block before opening it
 pub(crate) fn open_vmess_header_len_block(
     cmd_key: &[u8; 16],
     sealed_head: &[u8],
 ) -> Result<(usize, [u8; 16], [u8; 8])> {
     if sealed_head.len() < 16 + 18 + 8 {
-        return Err(anyhow!("VMess AEAD 封头过短"));
+        return Err(anyhow!("VMess AEAD sealed header too short"));
     }
-    let auth_id: [u8; 16] = sealed_head[..16].try_into().expect("authID 段");
+    let auth_id: [u8; 16] = sealed_head[..16].try_into().expect("authID segment");
     let conn_nonce: [u8; 8] = sealed_head[16 + 18..16 + 18 + 8]
         .try_into()
-        .expect("connNonce 段");
+        .expect("connNonce segment");
     let len_key = vmess_kdf16(cmd_key, &[S_HDR_LEN_KEY, &auth_id, &conn_nonce]);
     let len_nonce = kdf_nonce12(cmd_key, &[S_HDR_LEN_IV, &auth_id, &conn_nonce]);
-    let len_aead =
-        Aes128Gcm::new_from_slice(&len_key).map_err(|_| anyhow!("VMess 长度块密钥初始化失败"))?;
+    let len_aead = Aes128Gcm::new_from_slice(&len_key)
+        .map_err(|_| anyhow!("VMess length-block key init failed"))?;
     let len_plain = len_aead
         .decrypt(
             Nonce::from_slice(&len_nonce),
@@ -319,16 +341,21 @@ pub(crate) fn open_vmess_header_len_block(
                 aad: &auth_id,
             },
         )
-        .map_err(|_| anyhow!("VMess 封头长度块解密失败（凭据不匹配）"))?;
+        .map_err(|_| {
+            anyhow!("VMess sealed-header length block failed to decrypt (credential mismatch)")
+        })?;
     if len_plain.len() != 2 {
-        return Err(anyhow!("VMess 封头长度块明文长度异常"));
+        return Err(anyhow!(
+            "VMess sealed-header length block plaintext length is invalid"
+        ));
     }
     let pay_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
     Ok((pay_len, auth_id, conn_nonce))
 }
 
-/// `OpenVMessAEADHeader` 服务端流式第二段：头块开面（AAD = authID，
-/// 与长度块相同）——`pay_sealed` = 头块 AEAD 全体（密文 ‖ tag）
+/// `OpenVMessAEADHeader` server-side streaming second stage: open the header
+/// block (AAD = authID, same as the length block) - `pay_sealed` = the full
+/// header-block AEAD (ciphertext || tag)
 pub(crate) fn open_vmess_header_pay_block(
     cmd_key: &[u8; 16],
     auth_id: &[u8; 16],
@@ -336,12 +363,12 @@ pub(crate) fn open_vmess_header_pay_block(
     pay_sealed: &[u8],
 ) -> Result<Vec<u8>> {
     if pay_sealed.len() < AEAD_OVERHEAD {
-        return Err(anyhow!("VMess 头块密文过短"));
+        return Err(anyhow!("VMess header-block ciphertext too short"));
     }
     let pay_key = vmess_kdf16(cmd_key, &[S_HDR_PAY_KEY, auth_id, conn_nonce]);
     let pay_nonce = kdf_nonce12(cmd_key, &[S_HDR_PAY_IV, auth_id, conn_nonce]);
-    let pay_aead =
-        Aes128Gcm::new_from_slice(&pay_key).map_err(|_| anyhow!("VMess 头块密钥初始化失败"))?;
+    let pay_aead = Aes128Gcm::new_from_slice(&pay_key)
+        .map_err(|_| anyhow!("VMess header-block key init failed"))?;
     pay_aead
         .decrypt(
             Nonce::from_slice(&pay_nonce),
@@ -350,25 +377,28 @@ pub(crate) fn open_vmess_header_pay_block(
                 aad: auth_id,
             },
         )
-        .map_err(|_| anyhow!("VMess 封头头块解密失败（凭据不匹配）"))
+        .map_err(|_| {
+            anyhow!("VMess sealed-header header block failed to decrypt (credential mismatch)")
+        })
 }
 
-/// 服务端响应头封形（客户端 `read_response_header` 镜像）：长度块
-/// AEAD([2B BE 4]) + 载荷块 AEAD([V][0x00][0x00][0x00])——载荷首字节
-/// 回声请求 V（响应认证字节），恒 4 字节
+/// Server-side response header seal shape (mirror of the client's
+/// `read_response_header`): length block AEAD([2B BE 4]) + payload block
+/// AEAD([V][0x00][0x00][0x00]) - the payload's first byte echoes the request V
+/// (response auth byte), always 4 bytes
 pub(crate) fn seal_response_header(keys: &RespHeaderKeys, expect_v: u8) -> Result<Vec<u8>> {
     let len_aead = Aes128Gcm::new_from_slice(&keys.len_key)
-        .map_err(|_| anyhow!("VMess 响应长度块密钥初始化失败"))?;
+        .map_err(|_| anyhow!("VMess response length-block key init failed"))?;
     let len_msg = [0u8, 4];
     let len_sealed = len_aead
         .encrypt(Nonce::from_slice(&keys.len_nonce), &len_msg[..])
-        .map_err(|_| anyhow!("VMess 响应长度块加密失败"))?;
+        .map_err(|_| anyhow!("VMess response length-block encryption failed"))?;
     let pay_aead = Aes128Gcm::new_from_slice(&keys.pay_key)
-        .map_err(|_| anyhow!("VMess 响应载荷块密钥初始化失败"))?;
+        .map_err(|_| anyhow!("VMess response payload-block key init failed"))?;
     let pay_msg = [expect_v, 0, 0, 0];
     let pay_sealed = pay_aead
         .encrypt(Nonce::from_slice(&keys.pay_nonce), &pay_msg[..])
-        .map_err(|_| anyhow!("VMess 响应载荷块加密失败"))?;
+        .map_err(|_| anyhow!("VMess response payload-block encryption failed"))?;
     let mut out = Vec::with_capacity(len_sealed.len() + pay_sealed.len());
     out.extend_from_slice(&len_sealed);
     out.extend_from_slice(&pay_sealed);
@@ -376,11 +406,11 @@ pub(crate) fn seal_response_header(keys: &RespHeaderKeys, expect_v: u8) -> Resul
 }
 
 // ---------------------------------------------------------------------------
-// 数据面（encoding/client.go + common/crypto/auth.go 的 AuthenticationWriter/Reader）
+// Data plane (AuthenticationWriter/Reader of encoding/client.go + common/crypto/auth.go)
 // ---------------------------------------------------------------------------
 
-/// 数据面安全类型（SecurityType 值 3/4；`auto` 按 xray 有 AES 硬件的分支
-/// 取 AES-128-GCM）
+/// Data-plane security type (SecurityType values 3/4; `auto` picks AES-128-GCM,
+/// matching xray's AES-hardware branch)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmessSecurity {
     Aes128Gcm,
@@ -388,13 +418,13 @@ pub enum VmessSecurity {
 }
 
 impl VmessSecurity {
-    /// 配置字符串 → 枚举
+    /// Config string -> enum
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" | "aes-128-gcm" | "aes128-gcm" => Ok(VmessSecurity::Aes128Gcm),
             "chacha20-poly1305" | "chacha20poly1305" => Ok(VmessSecurity::Chacha20Poly1305),
             other => Err(anyhow!(
-                "VMess security 仅支持 auto/aes-128-gcm/chacha20-poly1305（xray AEAD 口径），当前 `{other}`"
+                "VMess security only supports auto/aes-128-gcm/chacha20-poly1305 (xray AEAD scope), got `{other}`"
             )),
         }
     }
@@ -406,13 +436,14 @@ impl VmessSecurity {
         }
     }
 
-    /// security 头字节 → 枚举（服务端面解析；未知字节点名拒绝）
+    /// security header byte -> enum (server-side parsing; unknown bytes are
+    /// rejected by name)
     pub(crate) fn from_header_byte(b: u8) -> Result<Self> {
         match b {
             0x03 => Ok(VmessSecurity::Aes128Gcm),
             0x04 => Ok(VmessSecurity::Chacha20Poly1305),
             other => Err(anyhow!(
-                "vmess security 字节不支持（仅 AEAD 0x03/0x04，legacy 面未交付）: {other}"
+                "vmess security byte not supported (AEAD only, 0x03/0x04; legacy surface not delivered): {other}"
             )),
         }
     }
@@ -433,11 +464,11 @@ fn unix_now() -> Result<i64> {
         .map(|d| d.as_secs() as i64)?)
 }
 
-/// 请求头明文（EncodeRequestHeader，纯函数）：
+/// Request header plaintext (EncodeRequestHeader, pure function):
 /// [0x01][reqIV 16][reqKey 16][V][option][(pad<<4)|security][0x00][command]
-/// [port BE16][地址][padding][FNV1a32 BE]
+/// [port BE16][address][padding][FNV1a32 BE]
 ///
-/// `command`：RequestCommand 字节（0x01 TCP / 0x02 UDP，xray headers.go 口径）
+/// `command`: RequestCommand byte (0x01 TCP / 0x02 UDP, as in xray headers.go)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_request_header_bytes(
     req_iv: &[u8; 16],
@@ -450,7 +481,9 @@ pub(crate) fn build_request_header_bytes(
     command: u8,
 ) -> Result<Vec<u8>> {
     if padding.len() > 15 {
-        return Err(anyhow!("VMess 请求头 padding 过长（>15，4bit 位域）"));
+        return Err(anyhow!(
+            "VMess request-header padding too long (>15, 4-bit field)"
+        ));
     }
     let mut buf = Vec::with_capacity(128);
     buf.push(0x01); // Version
@@ -463,7 +496,7 @@ pub(crate) fn build_request_header_bytes(
     buf.push(command); // Command: 0x01 TCP / 0x02 UDP
     buf.extend_from_slice(&target_port.to_be_bytes());
 
-    // 地址（AddressType：1=IPv4 2=域名 3=IPv6）
+    // Address (AddressType: 1=IPv4 2=domain name 3=IPv6)
     match target_host.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => {
             buf.push(0x01);
@@ -476,7 +509,7 @@ pub(crate) fn build_request_header_bytes(
         Err(_) => {
             let host = target_host.as_bytes();
             if host.is_empty() || host.len() > 255 {
-                return Err(anyhow!("VMess 目标域名为空或过长（>255）"));
+                return Err(anyhow!("VMess target domain is empty or too long (>255)"));
             }
             buf.push(0x02);
             buf.push(host.len() as u8);
@@ -493,7 +526,7 @@ pub(crate) fn build_request_header_bytes(
     Ok(buf)
 }
 
-/// 响应头 AEAD 密钥组（DecodeResponseHeader；KDF 单路径）
+/// Response-header AEAD key set (DecodeResponseHeader; single KDF path)
 #[derive(Clone)]
 pub(crate) struct RespHeaderKeys {
     len_key: [u8; 16],
@@ -503,14 +536,15 @@ pub(crate) struct RespHeaderKeys {
 }
 
 impl RespHeaderKeys {
-    /// 由 reqKey/reqIV 派生（NewClientSession：SHA256 前 16B，而非 legacy MD5）
+    /// Derived from reqKey/reqIV (NewClientSession: first 16B of SHA256, not
+    /// legacy MD5)
     pub(crate) fn derive(req_key: &[u8; 16], req_iv: &[u8; 16]) -> Self {
         let resp_key: [u8; 16] = Sha256::digest(req_key)[..16]
             .try_into()
-            .expect("SHA256 截断");
+            .expect("SHA256 truncation");
         let resp_iv: [u8; 16] = Sha256::digest(req_iv)[..16]
             .try_into()
-            .expect("SHA256 截断");
+            .expect("SHA256 truncation");
         RespHeaderKeys {
             len_key: vmess_kdf16(&resp_key, &[S_RESP_LEN_KEY]),
             len_nonce: kdf_nonce12(&resp_iv, &[S_RESP_LEN_IV]),
@@ -528,10 +562,11 @@ struct VmessSession {
     resp_header_keys: RespHeaderKeys,
 }
 
-/// 一次会话的请求头 + 双向分块态（随机量现场抽取）
+/// Per-session request header + bidirectional chunk state (randomness drawn on
+/// the spot)
 ///
-/// `command`：0x01 TCP / 0x02 UDP（G0-4；UDP 数据面每数据报一块，见
-/// `VmessUdpRelay`）
+/// `command`: 0x01 TCP / 0x02 UDP (G0-4; one chunk per UDP datagram in the UDP
+/// data plane, see `VmessUdpRelay`)
 fn build_session(
     cmd_key: &[u8; 16],
     security: VmessSecurity,
@@ -544,7 +579,8 @@ fn build_session(
     OsRng.fill_bytes(&mut req_iv);
     OsRng.fill_bytes(&mut req_key);
     let expect_v = OsRng.next_u32() as u8;
-    // padding 走 crypto/rand（明文随路，防 SHAKE 掩码流内态泄漏；xray 同源）
+    // padding comes from crypto/rand (plaintext travels with the stream; prevents
+    // SHAKE mask-stream internal-state leakage; same source as xray)
     let pad_len = (OsRng.next_u32() % 16) as usize;
     let mut pad = vec![0u8; pad_len];
     OsRng.fill_bytes(&mut pad);
@@ -563,7 +599,7 @@ fn build_session(
     })
 }
 
-/// 逐块 AEAD 实例 + 块 nonce/掩码/padding 序列态
+/// Per-chunk AEAD instance + chunk nonce/mask/padding sequence state
 pub(crate) struct ChunkCrypt {
     aead: DataAead,
     iv: [u8; 16],
@@ -580,10 +616,10 @@ impl DataAead {
     fn new(security: VmessSecurity, key: &[u8; 16]) -> Result<Self> {
         match security {
             VmessSecurity::Aes128Gcm => Ok(DataAead::Aes(Box::new(
-                Aes128Gcm::new_from_slice(key).map_err(|_| anyhow!("VMess AEAD 密钥非法"))?,
+                Aes128Gcm::new_from_slice(key).map_err(|_| anyhow!("VMess AEAD key invalid"))?,
             ))),
             VmessSecurity::Chacha20Poly1305 => {
-                // GenerateChacha20Poly1305Key：md5(k) ‖ md5(md5(k))
+                // GenerateChacha20Poly1305Key: md5(k) || md5(md5(k))
                 let k1 = Md5::digest(key);
                 let k2 = Md5::digest(k1);
                 let mut k32 = [0u8; 32];
@@ -591,7 +627,7 @@ impl DataAead {
                 k32[16..].copy_from_slice(&k2);
                 Ok(DataAead::Chacha(Box::new(
                     ChaCha20Poly1305::new_from_slice(&k32)
-                        .map_err(|_| anyhow!("VMess AEAD 密钥非法"))?,
+                        .map_err(|_| anyhow!("VMess AEAD key invalid"))?,
                 )))
             }
         }
@@ -602,7 +638,7 @@ impl DataAead {
             DataAead::Aes(a) => a.encrypt(Nonce::from_slice(nonce), plain),
             DataAead::Chacha(a) => a.encrypt(Nonce::from_slice(nonce), plain),
         };
-        res.map_err(|_| anyhow!("VMess 数据块加密失败"))
+        res.map_err(|_| anyhow!("VMess data chunk encryption failed"))
     }
 
     fn open(&self, nonce: &[u8; 12], sealed: &[u8]) -> Result<Vec<u8>> {
@@ -610,7 +646,9 @@ impl DataAead {
             DataAead::Aes(a) => a.decrypt(Nonce::from_slice(nonce), sealed),
             DataAead::Chacha(a) => a.decrypt(Nonce::from_slice(nonce), sealed),
         };
-        res.map_err(|_| anyhow!("VMess 数据块解密失败（认证不匹配或流损坏）"))
+        res.map_err(|_| {
+            anyhow!("VMess data chunk decryption failed (auth mismatch or corrupted stream)")
+        })
     }
 }
 
@@ -620,8 +658,9 @@ impl ChunkCrypt {
             aead: DataAead::new(security, key)?,
             iv: *iv,
             shake: {
-                // XOF 无 Digest::new 面；灌数走 Update UFCS（该 trait 不入
-                // 作用域——与 sha2::Digest 的 update 双候选冲突）
+                // XOF has no Digest::new face; the update goes through the
+                // Update UFCS (the trait is not in scope here - it would collide
+                // with the sha2::Digest update candidates)
                 let mut shake = sha3::Shake128::default();
                 sha3::digest::Update::update(&mut shake, iv);
                 shake.finalize_xof()
@@ -630,7 +669,7 @@ impl ChunkCrypt {
         })
     }
 
-    /// 响应方向：respKey/respIV = SHA256(reqKey/reqIV)[:16]（NewClientSession）
+    /// Response direction: respKey/respIV = SHA256(reqKey/reqIV)[:16] (NewClientSession)
     pub(crate) fn derive_response(
         security: VmessSecurity,
         req_key: &[u8; 16],
@@ -638,15 +677,16 @@ impl ChunkCrypt {
     ) -> Result<Self> {
         let resp_key: [u8; 16] = Sha256::digest(req_key)[..16]
             .try_into()
-            .expect("SHA256 截断");
+            .expect("SHA256 truncation");
         let resp_iv: [u8; 16] = Sha256::digest(req_iv)[..16]
             .try_into()
-            .expect("SHA256 截断");
+            .expect("SHA256 truncation");
         Self::new(security, &resp_key, &resp_iv)
     }
 
-    /// 块 nonce = [2B BE 计数器 ‖ IV[2..12]]（GenerateChunkNonce：计数器写进
-    /// 16B IV 拷贝的前 2 字节后取前 12B），每次取用后自增
+    /// Chunk nonce = [2B BE counter || IV[2..12]] (GenerateChunkNonce: counter
+    /// written into the first 2 bytes of the 16B IV copy, then take the first 12B),
+    /// incremented after each draw
     fn next_nonce(&mut self) -> [u8; 12] {
         let mut nonce = [0u8; 12];
         nonce[..2].copy_from_slice(&self.counter.to_be_bytes());
@@ -655,27 +695,29 @@ impl ChunkCrypt {
         nonce
     }
 
-    /// ShakeSizeParser.next()：2B BE 原始抽取
+    /// ShakeSizeParser.next(): raw 2B BE draw
     fn shake_next(&mut self) -> u16 {
         let mut buf = [0u8; 2];
         self.shake.read(&mut buf);
         u16::from_be_bytes(buf)
     }
 
-    /// 长度掩码（Encode/Decode 的 `next()` 全 16bit——源码无 `& 0x3FFF`
-    /// 截断，官方客户端抓包解码证实；旧 `& 0x3FFF` 致互操作静默 stall）
+    /// Length mask (the `next()` of Encode/Decode is the full 16 bits - the
+    /// source has no `& 0x3FFF` truncation, confirmed by packet captures of the
+    /// official client decoding; the old `& 0x3FFF` caused silent interop stalls)
     fn next_mask(&mut self) -> u16 {
         self.shake_next()
     }
 
-    /// padding 长度（NextPaddingLen，`next() % 64`）——**每块先抽此项再抽掩码**
+    /// Padding length (NextPaddingLen, `next() % 64`) - **this is drawn before the
+    /// mask for each chunk**
     fn next_padding(&mut self) -> u16 {
         self.shake_next() % 64
     }
 }
 
 // ---------------------------------------------------------------------------
-// 分块流字节面（tcp 半流 / ws 读写器统一）
+// Chunk-stream byte face (unified for tcp half-streams / ws readers and writers)
 // ---------------------------------------------------------------------------
 
 #[async_trait]
@@ -683,8 +725,9 @@ pub(crate) trait ChunkRead: Send {
     async fn exact(&mut self, out: &mut [u8]) -> Result<()>;
 }
 
-/// gRPC 消息流 → 字节流适配：跨消息边界拼凑语义见 GrpcReader::read_exact
-/// （消息边界与 vmess 块边界无对齐保证，同 ws）
+/// gRPC message stream -> byte stream adapter: cross-message assembly semantics
+/// are in GrpcReader::read_exact (message boundaries and vmess chunk boundaries
+/// have no alignment guarantee, same as ws)
 #[async_trait]
 impl ChunkRead for super::grpc::GrpcReader {
     async fn exact(&mut self, out: &mut [u8]) -> Result<()> {
@@ -700,12 +743,14 @@ impl<R: AsyncRead + Unpin + Send> ChunkRead for tokio::io::ReadHalf<R> {
     }
 }
 
-/// ws 二进制消息流 → 字节流适配：消息边界与 vmess 块边界无对齐保证，
-/// 跨消息剩余经 stash 续接（与 vless `WsClient::read_exact` 同构）。
+/// ws binary message stream -> byte stream adapter: message boundaries and vmess
+/// chunk boundaries have no alignment guarantee, cross-message leftovers are
+/// stitched via the stash (isomorphic to vless `WsClient::read_exact`).
 ///
-/// 注意不能直接给 `WsReader` 实现 `ChunkRead`：其固有 `read_exact` 是帧级
-/// 原语（消费握手 leftover 后直读裸流），只在 `read_frame` 内正确；字节流
-/// 语义的消息重组必须走 `read_binary`（回环挂死即此因）。
+/// Note: `ChunkRead` cannot be implemented directly on `WsReader`: its inherent
+/// `read_exact` is a frame-level primitive (consumes handshake leftovers and then
+/// reads the raw stream), correct only within `read_frame`; byte-stream message
+/// reassembly must go through `read_binary` (a looping hang was caused by this).
 struct WsMsgReader<'a, R: AsyncRead + Unpin + Send> {
     inner: &'a mut WsReader<R>,
     stash: Vec<u8>,
@@ -723,7 +768,7 @@ impl<R: AsyncRead + Unpin + Send> ChunkRead for WsMsgReader<'_, R> {
         }
         while filled < out.len() {
             let Some(msg) = self.inner.read_binary().await? else {
-                return Err(anyhow!("WebSocket 连接已关闭"));
+                return Err(anyhow!("WebSocket connection closed"));
             };
             if msg.is_empty() {
                 continue;
@@ -739,8 +784,8 @@ impl<R: AsyncRead + Unpin + Send> ChunkRead for WsMsgReader<'_, R> {
     }
 }
 
-/// `&mut S`（S: AsyncRead）的 ChunkRead 面——测试侧回环服务端复用
-/// （产线读面为 ReadHalf/WsMsgReader 两 impl）
+/// `&mut S` (S: AsyncRead) ChunkRead face - reused by the test loopback server
+/// (production read faces are the two impls ReadHalf/WsMsgReader)
 #[cfg(test)]
 struct StreamSrc<'a, S: ?Sized>(&'a mut S);
 
@@ -778,7 +823,8 @@ impl<W: AsyncWrite + Unpin + Send> ChunkWrite for WsWriter<W> {
         WsWriter::write_binary(self, data).await
     }
 
-    /// ws 无半关闭面：终止块即信令，通道随 lease 释放关闭
+    /// ws has no half-close face: the terminator chunk is the signal; the
+    /// channel closes when the lease is released
     async fn finish(&mut self) -> Result<()> {
         Ok(())
     }
@@ -790,14 +836,15 @@ impl ChunkWrite for super::grpc::GrpcWriter {
         super::grpc::GrpcWriter::message(self, data).await
     }
 
-    /// 终止块为分块流信令；END_STREAM 面由上行 EOF 收尾处显式传播
+    /// The terminator chunk is the chunk-stream signal; END_STREAM is propagated
+    /// explicitly at the upstream EOF cleanup point
     async fn finish(&mut self) -> Result<()> {
         super::grpc::GrpcWriter::finish(self).await
     }
 }
 
-/// `&mut S`（S: AsyncWrite）的 ChunkWrite 面——测试侧回环服务端的直写复用
-/// （产线写面为 WriteHalf/WsWriter/GrpcWriter 多 impl）
+/// `&mut S` (S: AsyncWrite) ChunkWrite face - direct-write reuse for the test
+/// loopback server (production write faces are WriteHalf/WsWriter/GrpcWriter)
 #[cfg(test)]
 struct StreamSink<'a, S: ?Sized>(&'a mut S);
 
@@ -815,8 +862,9 @@ impl<S: AsyncWrite + Unpin + Send + ?Sized> ChunkWrite for StreamSink<'_, S> {
     }
 }
 
-/// 写一块：[掩码长度 2B][AEAD(明文)][明文随机 padding]；data 为空 = 终止块。
-/// 每块先抽 padding 再抽 mask（AuthenticationWriter.seal 同序）。
+/// Write one chunk: [masked length 2B][AEAD(plaintext)][random plaintext padding];
+/// empty data = terminator chunk. Padding is drawn before mask for each chunk
+/// (same order as AuthenticationWriter.seal).
 pub(crate) async fn write_chunk<W: ChunkWrite + ?Sized>(
     c: &mut ChunkCrypt,
     w: &mut W,
@@ -827,13 +875,14 @@ pub(crate) async fn write_chunk<W: ChunkWrite + ?Sized>(
     w.put(&out).await
 }
 
-/// 块构造的纯内存面（构造结果追加进 out）——ws 首条消息与请求头合帧复用。
-/// 每块先抽 padding 再抽 mask（AuthenticationWriter.seal 同序）。
+/// Pure in-memory chunk construction (appends the result to out) - reused for
+/// coalescing the first ws message with the request header. Padding is drawn
+/// before mask for each chunk (same order as AuthenticationWriter.seal).
 pub(crate) fn append_chunk(c: &mut ChunkCrypt, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let padding = c.next_padding();
     let mask = c.next_mask();
     if data.len() + AEAD_OVERHEAD > u16::MAX as usize {
-        return Err(anyhow!("VMess 数据块过大（>65535-64）"));
+        return Err(anyhow!("VMess data chunk too large (>65535-64)"));
     }
     let len_val = (data.len() + AEAD_OVERHEAD) as u16 + padding;
     let masked = len_val ^ mask;
@@ -843,7 +892,8 @@ pub(crate) fn append_chunk(c: &mut ChunkCrypt, data: &[u8], out: &mut Vec<u8>) -
     out.extend_from_slice(&masked.to_be_bytes());
     out.extend_from_slice(&sealed);
     if padding > 0 {
-        // 明文随机 padding（防 SHAKE 内态泄漏；xray 用 crypto/rand）
+        // Random plaintext padding (prevents SHAKE internal-state leakage;
+        // xray uses crypto/rand)
         let mut pad = vec![0u8; padding as usize];
         OsRng.fill_bytes(&mut pad);
         out.extend_from_slice(&pad);
@@ -851,8 +901,9 @@ pub(crate) fn append_chunk(c: &mut ChunkCrypt, data: &[u8], out: &mut Vec<u8>) -
     Ok(())
 }
 
-/// 读一块（独立返回明文；空 Vec = 终止块/半关闭）。
-/// 读写同序：先抽 padding 再抽 mask（AuthenticationReader.readSize 一致）。
+/// Read one chunk (returns plaintext separately; empty Vec = terminator /
+/// half-close). Same draw order as writing: padding first, then mask (matching
+/// AuthenticationReader.readSize).
 pub(crate) async fn read_chunk<R: ChunkRead + ?Sized>(
     c: &mut ChunkCrypt,
     r: &mut R,
@@ -866,7 +917,7 @@ pub(crate) async fn read_chunk<R: ChunkRead + ?Sized>(
         return Ok(Vec::new());
     }
     if (size as usize) < padding as usize + AEAD_OVERHEAD {
-        return Err(anyhow!("VMess 数据块长度异常: {size}"));
+        return Err(anyhow!("VMess data chunk length invalid: {size}"));
     }
     let mut body = vec![0u8; size as usize];
     r.exact(&mut body).await?;
@@ -876,10 +927,11 @@ pub(crate) async fn read_chunk<R: ChunkRead + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
-// 响应头（DecodeResponseHeader）
+// Response header (DecodeResponseHeader)
 // ---------------------------------------------------------------------------
 
-/// 18B 长度块（AAD 空）+ 载荷块，首字节必须回声客户端 shuffle 字节
+/// 18B length block (empty AAD) + payload block; the first byte must echo the
+/// client's shuffle byte
 async fn read_response_header<R: ChunkRead + ?Sized>(
     r: &mut R,
     expect_v: u8,
@@ -888,43 +940,46 @@ async fn read_response_header<R: ChunkRead + ?Sized>(
     let mut len_sealed = [0u8; 18];
     r.exact(&mut len_sealed)
         .await
-        .context("读取 VMess 响应头长度块失败")?;
+        .context("failed to read VMess response header length block")?;
 
     let len_aead = Aes128Gcm::new_from_slice(&keys.len_key)
-        .map_err(|_| anyhow!("VMess 响应长度块密钥初始化失败"))?;
+        .map_err(|_| anyhow!("VMess response length-block key init failed"))?;
     let len_plain = len_aead
         .decrypt(Nonce::from_slice(&keys.len_nonce), &len_sealed[..])
-        .map_err(|_| anyhow!("VMess 响应头长度块解密失败（认证不匹配）"))?;
+        .map_err(|_| {
+            anyhow!("VMess response header length block failed to decrypt (auth mismatch)")
+        })?;
     if len_plain.len() != 2 {
-        return Err(anyhow!("VMess 响应头长度块长度异常"));
+        return Err(anyhow!("VMess response header length block length invalid"));
     }
     let pay_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
 
     let mut pay_sealed = vec![0u8; pay_len + AEAD_OVERHEAD];
     r.exact(&mut pay_sealed)
         .await
-        .context("读取 VMess 响应头载荷失败")?;
+        .context("failed to read VMess response header payload")?;
     let pay_aead = Aes128Gcm::new_from_slice(&keys.pay_key)
-        .map_err(|_| anyhow!("VMess 响应头密钥初始化失败"))?;
+        .map_err(|_| anyhow!("VMess response header key init failed"))?;
     let payload = pay_aead
         .decrypt(Nonce::from_slice(&keys.pay_nonce), &pay_sealed[..])
-        .map_err(|_| anyhow!("VMess 响应头载荷解密失败（认证不匹配）"))?;
+        .map_err(|_| anyhow!("VMess response header payload failed to decrypt (auth mismatch)"))?;
     if payload.len() < 4 {
-        return Err(anyhow!("VMess 响应头过短"));
+        return Err(anyhow!("VMess response header too short"));
     }
     if payload[0] != expect_v {
         return Err(anyhow!(
-            "VMess 响应认证字节不匹配：期望 {} 实际 {}",
+            "VMess response auth byte mismatch: expected {}, got {}",
             expect_v,
             payload[0]
         ));
     }
-    // payload[1] = option、payload[2..] = 响应命令（当前均不消费）
+    // payload[1] = option, payload[2..] = response command (neither is consumed
+    // currently)
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// 连接器
+// Connector
 // ---------------------------------------------------------------------------
 
 pub struct VmessConnector {
@@ -941,20 +996,23 @@ pub struct VmessConnector {
     skip_cert_verify: bool,
     sni: Option<String>,
     alpn: Option<Vec<String>>,
-    /// 客户端 TLS 指纹形态（P2-5；None = rustls 缺省形态；仅 tls=true 时生效）
+    /// Client TLS fingerprint shape (P2-5; None = rustls default shape; only
+    /// active when tls=true)
     fingerprint: TlsFingerprint,
-    /// 出站连接池（P1-5 §4.2；None = 旧行为内联路径，D-9）
+    /// Outbound connection pool (P1-5 §4.2; None = legacy inline path, D-9)
     pool: Option<Arc<TransportPool>>,
-    /// 共享 ClientConfig 工厂：pool=None 且 tls 时使 TLS 会话恢复独立于池生效
+    /// Shared ClientConfig factory: when pool=None and tls, TLS session
+    /// resumption works independently of the pool
     factory: Option<Arc<TlsConnectorFactory>>,
-    /// gun 客户端（RIL-130）：本节点级 h2 连接复用面（池面；内联面仍
-    /// 逐流隧道，mihomo gun 客户端同位）
+    /// gun client (RIL-130): node-level h2 connection reuse surface (pool
+    /// surface; the inline path still tunnels per-stream, same as mihomo's gun
+    /// client)
     gun: Arc<GunClient>,
 }
 
 impl VmessConnector {
-    /// `security` 由调用方预解析（构建期非法值报错）；`alter_id != 0` 的
-    /// legacy 认证不支持
+    /// `security` is pre-parsed by the caller (invalid values error at build time);
+    /// legacy auth with `alter_id != 0` is not supported
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         server: String,
@@ -975,8 +1033,9 @@ impl VmessConnector {
         pool: Option<Arc<TransportPool>>,
         factory: Option<Arc<TlsConnectorFactory>>,
     ) -> Self {
-        // gun 客户端（RIL-130，mihomo gun.NewClient 口径）：旋钮缺省 = 单
-        // 连接全复用；authority = sni ∥ server（grpc 分支同源回退链）
+        // gun client (RIL-130, same as mihomo gun.NewClient): default knobs =
+        // full reuse on a single connection; authority = sni || server (same
+        // fallback chain as the grpc branch)
         let gun_authority = sni.clone().unwrap_or_else(|| server.clone());
         let gun_service = grpc_service_name.clone().unwrap_or_default();
         let (mc, ms, mx) = match &grpc_reuse {
@@ -1013,8 +1072,9 @@ impl VmessConnector {
         format!("{}:{}", self.server, self.port)
     }
 
-    /// 传输键（§4.2）：TLS 走五元组键（实际 SNI：tcp = sni ∥ server，
-    /// ws = sni ∥ host 首值 ∥ server），平文走 plain 键
+    /// Transport key (§4.2): TLS uses a five-tuple key (actual SNI: tcp = sni ||
+    /// server, ws = sni || first host value || server); plaintext uses the plain
+    /// key
     fn transport_key(&self, actual_sni: &str) -> TransportKey {
         if self.tls {
             TransportKey::tls(
@@ -1048,15 +1108,15 @@ impl VmessConnector {
         }
     }
 
-    /// gRPC 服务名（network=grpc 必填；缺省/空串构建期由 runtime_builder
-    /// 校验，此处运行期兜底）
+    /// gRPC service name (required when network=grpc; missing/empty is checked
+    /// at build time by runtime_builder, this is the runtime fallback)
     fn grpc_service_name(&self) -> Result<String> {
         self.grpc_service_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| anyhow!("VMess gRPC 缺少 grpc_service_name"))
+            .ok_or_else(|| anyhow!("VMess gRPC missing grpc_service_name"))
     }
 
     fn session(&self, target_host: &str, target_port: u16) -> Result<VmessSession> {
@@ -1071,10 +1131,10 @@ impl VmessConnector {
     ) -> Result<VmessSession> {
         if self.alter_id != 0 {
             return Err(anyhow!(
-                "VMess AEAD 仅支持 alter_id=0（legacy MD5 认证已不支持）"
+                "VMess AEAD only supports alter_id=0 (legacy MD5 auth is no longer supported)"
             ));
         }
-        let id = Uuid::parse_str(self.uuid.trim()).context("无效的 VMess uuid")?;
+        let id = Uuid::parse_str(self.uuid.trim()).context("invalid VMess uuid")?;
         let cmd_key = cmd_key_from_uuid(id.as_bytes());
         build_session(&cmd_key, self.security, target_host, target_port, command)
     }
@@ -1095,16 +1155,17 @@ impl EgressConnector for VmessConnector {
 }
 
 impl VmessConnector {
-    /// 池借出路径（§4.2）：acquire → 协议绑定（tcp = 请求头往返；ws = upgrade
-    /// 借出后进行）→ 双向转发；绑定失败 → stale 一次性重拨（D-11）。
+    /// Pool lease path (§4.2): acquire -> protocol binding (tcp = request-header
+    /// round-trip; ws = upgrade after lease) -> bidirectional relay; on binding
+    /// failure -> one-shot stale redial (D-11).
     async fn forward_pooled(&self, flow: Flow, pool: &Arc<TransportPool>) -> Result<FlowReport> {
         match flow.target.proto {
             TargetProto::Tcp => {}
-            _ => return Err(anyhow!("VMess 暂仅支持 TCP 转发")),
+            _ => return Err(anyhow!("VMess currently only supports TCP forwarding")),
         }
         if self.alter_id != 0 {
             return Err(anyhow!(
-                "VMess AEAD 仅支持 alter_id=0（legacy MD5 认证已不支持）"
+                "VMess AEAD only supports alter_id=0 (legacy MD5 auth is no longer supported)"
             ));
         }
 
@@ -1119,7 +1180,7 @@ impl VmessConnector {
             network = %self.network,
             security = ?self.security,
             pooled = true,
-            "通过 VMess 连接"
+            "connecting over VMess"
         );
 
         match self.network.as_str() {
@@ -1140,7 +1201,7 @@ impl VmessConnector {
                         })
                     })
                     .await
-                    .with_context(|| format!("连接 VMess 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VMess server: {server_addr}"))?;
 
                 let (rr, ww) = tokio::io::split(stream);
                 relay_vmess_stream(
@@ -1160,16 +1221,17 @@ impl VmessConnector {
                 let sni_actual = self.sni.clone().unwrap_or_else(|| ws_host.clone());
                 let key = self.transport_key(&sni_actual);
 
-                // 借出传输层（TLS 已由池侧建立）；ws upgrade 借出后进行（§4.2）
+                // Lease the transport (TLS already established pool-side); ws
+                // upgrade happens after the lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VMess 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VMess server: {server_addr}"))?;
                 let handshake = ws_client_handshake(boxed, &ws_host, &ws_path).await;
                 let (ws, _lease) = match handshake {
                     Ok(ws) => (ws, first_lease),
                     Err(_) => {
-                        // upgrade 首写首读失败 → stale 一次性重拨（D-11）
+                        // First upgrade write/read failed -> one-shot stale redial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
@@ -1180,22 +1242,24 @@ impl VmessConnector {
                 self.relay_session_over_ws(flow, ws).await
             }
             "httpupgrade" => {
-                // upgrade 头与 ws 同语义；101 后裸流直读直写（无帧）
+                // Upgrade headers share ws semantics; after 101 the raw stream is
+                // read/written directly (no frames)
                 let host_hdr = self.ws_host_header();
                 let path = self.ws_path();
                 let sni_actual = self.sni.clone().unwrap_or_else(|| host_hdr.clone());
                 let key = self.transport_key(&sni_actual);
 
-                // 借出传输层（TLS 已由池侧建立）；upgrade 握手借出后进行（§4.2）
+                // Lease the transport (TLS already established pool-side); upgrade
+                // handshake happens after the lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VMess 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VMess server: {server_addr}"))?;
                 let handshake = httpupgrade_client_handshake(boxed, &host_hdr, &path).await;
                 let (stream, _lease) = match handshake {
                     Ok(s) => (s, first_lease),
                     Err(_) => {
-                        // 握手首写首读失败 → stale 一次性重拨（D-11）
+                        // First handshake write/read failed -> one-shot stale redial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
@@ -1204,15 +1268,21 @@ impl VmessConnector {
                     }
                 };
 
-                // 裸字节流协议段：请求头直写后拆半，分块流读写与 tcp/h2 同构
+                // Raw byte-stream protocol stage: write the request header
+                // directly, then split halves; chunk-stream reads/writes are
+                // isomorphic to tcp/h2
                 self.relay_session_over_httpupgrade(flow, stream).await
             }
             "grpc" => {
-                // 服务名运行期兜底校验（gun 面服务名由客户端构造期持有）
+                // Runtime fallback check of the service name (the gun surface
+                // holds it from client construction)
                 self.grpc_service_name()?;
-                // grpc 恒叠 TLS + ALPN h2（gRPC over TLS 语义），SNI 回退 server
+                // grpc always wraps TLS + ALPN h2 (gRPC over TLS semantics); SNI
+                // falls back to server
                 if !self.tls {
-                    return Err(anyhow!("VMess network=grpc 需叠 TLS（gRPC over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VMess network=grpc requires TLS (gRPC over TLS semantics)"
+                    ));
                 }
                 let sni_actual = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let alpn_h2 = vec!["h2".to_string()];
@@ -1226,11 +1296,13 @@ impl VmessConnector {
                 );
                 let mut session = self.session(&flow.target.host, flow.target.port)?;
 
-                // gun 流复用面（RIL-130）：流级复用现役 h2 连接（每流仍是
-                // POST /{service}/Tun），无可复用面才经池借出新拨——连接
-                // 生命周期内持租借记账（§4.2 多路复用 = 共享资源）。池面
-                // stale 一次性重拨（D-11）口径保留：客户端握手失败 →
-                // note_stale + acquire_fresh 重试一次。
+                // gun stream-reuse surface (RIL-130): stream-level reuse of live
+                // h2 connections (each stream is still POST /{service}/Tun); only
+                // when no reusable surface exists does it lease a fresh dial from
+                // the pool - lease accounting is held for the connection's
+                // lifetime (§4.2 multiplexing = shared resource). The pool-surface
+                // one-shot stale redial (D-11) behavior is retained: client
+                // handshake failure -> note_stale + acquire_fresh retry once.
                 let tunnel = match self
                     .gun
                     .connect({
@@ -1243,7 +1315,7 @@ impl VmessConnector {
                             let server_addr = server_addr.clone();
                             async move {
                                 pool.acquire(&key).await.with_context(|| {
-                                    format!("连接 VMess 服务器失败: {server_addr}")
+                                    format!("failed to connect to VMess server: {server_addr}")
                                 })
                             }
                         }
@@ -1263,17 +1335,20 @@ impl VmessConnector {
                                 }
                             })
                             .await
-                            .with_context(|| "VMess over gRPC 隧道握手失败")?
+                            .with_context(|| "VMess over gRPC tunnel handshake failed")?
                     }
                 };
                 self.relay_session_over_grpc(flow, tunnel, &mut session)
                     .await
             }
             "h2" => {
-                // h2 恒叠 TLS + ALPN h2（mihomo 口径 h2 仅 TLS；authority/SNI
-                // 回退链与 ws 同源：host 首值 → sni → server）
+                // h2 always wraps TLS + ALPN h2 (in mihomo h2 is TLS-only;
+                // authority/SNI fallback chain is the same as ws: first host
+                // value -> sni -> server)
                 if !self.tls {
-                    return Err(anyhow!("VMess network=h2 需叠 TLS（h2 over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VMess network=h2 requires TLS (h2 over TLS semantics)"
+                    ));
                 }
                 let h2_host = self.ws_host_header();
                 let sni_actual = self.sni.clone().unwrap_or_else(|| h2_host.clone());
@@ -1288,27 +1363,30 @@ impl VmessConnector {
                 );
                 let mut session = self.session(&flow.target.host, flow.target.port)?;
 
-                // 借出传输层（TLS 已由池侧建立）；h2 隧道借出后进行（§4.2）
+                // Lease the transport (TLS already established pool-side); h2
+                // tunnel happens after the lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VMess 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VMess server: {server_addr}"))?;
                 let tunnel = h2_tunnel(boxed, &h2_host, &self.ws_path()).await;
                 let (stream, _lease) = match tunnel {
                     Ok(s) => (s, first_lease),
                     Err(_) => {
-                        // 隧道握手失败 → stale 一次性重拨（D-11）
+                        // Tunnel handshake failed -> one-shot stale redial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
                         let s = h2_tunnel(boxed, &h2_host, &self.ws_path())
                             .await
-                            .with_context(|| "VMess over h2 隧道握手失败")?;
+                            .with_context(|| "VMess over h2 tunnel handshake failed")?;
                         (s, lease)
                     }
                 };
 
-                // 裸字节流协议段：请求头直写后拆半，分块流读写与 tcp 同构
+                // Raw byte-stream protocol stage: write the request header
+                // directly, then split halves; chunk-stream reads/writes are
+                // isomorphic to tcp
                 let mut stream = stream;
                 stream.write_all(&session.sealed_header).await?;
                 stream.flush().await?;
@@ -1326,20 +1404,22 @@ impl VmessConnector {
                 )
                 .await
             }
-            other => Err(anyhow!("暂不支持的 VMess network: {other}")),
+            other => Err(anyhow!("unsupported VMess network: {other}")),
         }
     }
 
-    /// 内联路径（pool=None）：与既有实现逐 IO 序列同构（D-9）；factory=Some
-    /// 且 tls 时 TLS 连接器改取共享 ClientConfig（tls_resumption 独立于池生效）。
+    /// Inline path (pool=None): IO-sequence-isomorphic with the existing
+    /// implementation (D-9); when factory=Some and tls, the TLS connector uses
+    /// a shared ClientConfig instead (tls_resumption works independently of the
+    /// pool).
     async fn forward_inline(&self, flow: Flow) -> Result<FlowReport> {
         match flow.target.proto {
             TargetProto::Tcp => {}
-            _ => return Err(anyhow!("VMess 暂仅支持 TCP 转发")),
+            _ => return Err(anyhow!("VMess currently only supports TCP forwarding")),
         }
         if self.alter_id != 0 {
             return Err(anyhow!(
-                "VMess AEAD 仅支持 alter_id=0（legacy MD5 认证已不支持）"
+                "VMess AEAD only supports alter_id=0 (legacy MD5 auth is no longer supported)"
             ));
         }
 
@@ -1353,13 +1433,14 @@ impl VmessConnector {
             tls = %self.tls,
             network = %self.network,
             security = ?self.security,
-            "通过 VMess 连接"
+            "connecting over VMess"
         );
 
-        // net_mark 统一拨号（SO_MARK 逃逸面，networking.md §2；缺省 0 零差异）
+        // net_mark unified dialing (SO_MARK escape path, networking.md §2;
+        // default 0 is a no-op)
         let mut tcp = rillane_core::net_mark::connect_tcp(server_addr.clone())
             .await
-            .with_context(|| format!("连接 VMess 服务器失败: {server_addr}"))?;
+            .with_context(|| format!("failed to connect to VMess server: {server_addr}"))?;
         let _ = tcp.set_nodelay(true);
 
         match self.network.as_str() {
@@ -1380,7 +1461,7 @@ impl VmessConnector {
                         )?,
                     };
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let mut stream = connector.connect(server_name, tcp).await?;
                     stream.write_all(&session.sealed_header).await?;
                     stream.flush().await?;
@@ -1433,7 +1514,7 @@ impl VmessConnector {
                         )?,
                     };
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let tls_stream = connector.connect(server_name, tcp).await?;
                     let ws = ws_client_handshake(tls_stream, &ws_host, &ws_path).await?;
                     self.relay_session_over_ws_with(flow, ws, &mut session)
@@ -1445,7 +1526,8 @@ impl VmessConnector {
                 }
             }
             "httpupgrade" => {
-                // upgrade 头与 ws 同语义；101 后裸流直读直写（无帧）
+                // Upgrade headers share ws semantics; after 101 the raw stream is
+                // read/written directly (no frames)
                 let host_hdr = self.ws_host_header();
                 let path = self.ws_path();
                 let mut session = self.session(&flow.target.host, flow.target.port)?;
@@ -1465,7 +1547,7 @@ impl VmessConnector {
                         )?,
                     };
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let tls_stream = connector.connect(server_name, tcp).await?;
                     let stream = httpupgrade_client_handshake(tls_stream, &host_hdr, &path).await?;
                     self.relay_session_over_httpupgrade_with(flow, stream, &mut session)
@@ -1478,9 +1560,12 @@ impl VmessConnector {
             }
             "grpc" => {
                 let service = self.grpc_service_name()?;
-                // grpc 恒叠 TLS + ALPN h2（gRPC over TLS 语义），SNI 回退 server
+                // grpc always wraps TLS + ALPN h2 (gRPC over TLS semantics); SNI
+                // falls back to server
                 if !self.tls {
-                    return Err(anyhow!("VMess network=grpc 需叠 TLS（gRPC over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VMess network=grpc requires TLS (gRPC over TLS semantics)"
+                    ));
                 }
                 let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let mut session = self.session(&flow.target.host, flow.target.port)?;
@@ -1497,18 +1582,20 @@ impl VmessConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni.clone()).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni.clone()).context("invalid SNI")?;
                 let tls_stream = connector.connect(server_name, tcp).await?;
                 let tunnel = grpc_tunnel(tls_stream, &sni, &service)
                     .await
-                    .with_context(|| "VMess over gRPC 隧道握手失败")?;
+                    .with_context(|| "VMess over gRPC tunnel handshake failed")?;
                 self.relay_session_over_grpc(flow, tunnel, &mut session)
                     .await
             }
             "h2" => {
-                // h2 恒叠 TLS + ALPN h2（mihomo 口径 h2 仅 TLS）
+                // h2 always wraps TLS + ALPN h2 (in mihomo h2 is TLS-only)
                 if !self.tls {
-                    return Err(anyhow!("VMess network=h2 需叠 TLS（h2 over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VMess network=h2 requires TLS (h2 over TLS semantics)"
+                    ));
                 }
                 let h2_host = self.ws_host_header();
                 let sni = self.sni.clone().unwrap_or_else(|| h2_host.clone());
@@ -1526,13 +1613,15 @@ impl VmessConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let tls_stream = connector.connect(server_name, tcp).await?;
                 let mut stream = h2_tunnel(tls_stream, &h2_host, &self.ws_path())
                     .await
-                    .with_context(|| "VMess over h2 隧道握手失败")?;
+                    .with_context(|| "VMess over h2 tunnel handshake failed")?;
 
-                // 裸字节流协议段：请求头直写后拆半，分块流读写与 tcp 同构
+                // Raw byte-stream protocol stage: write the request header
+                // directly, then split halves; chunk-stream reads/writes are
+                // isomorphic to tcp
                 stream.write_all(&session.sealed_header).await?;
                 stream.flush().await?;
                 let (rr, ww) = tokio::io::split(stream);
@@ -1549,11 +1638,12 @@ impl VmessConnector {
                 )
                 .await
             }
-            other => Err(anyhow!("暂不支持的 VMess network: {other}")),
+            other => Err(anyhow!("unsupported VMess network: {other}")),
         }
     }
 
-    /// ws 传输（upgrade 完成后的协议段；池路径复用）——会话从 flow 现场构建
+    /// ws transport (protocol stage after upgrade completes; reused by the pool
+    /// path) - the session is built from the flow on the spot
     async fn relay_session_over_ws<R, W>(
         &self,
         flow: Flow,
@@ -1568,10 +1658,12 @@ impl VmessConnector {
             .await
     }
 
-    /// VMess over WS：头以首条 binary 消息上送，响应头在下发任务内自 ws
-    /// 字节流读取（xray 服务端响应头随下发链路落线，先行阻塞等待会与
-    /// 服务端等上行互挂——实测 Xray 1.8.24），随后分块流双向转发
-    /// （ping→pong 与上行同 select）
+    /// VMess over WS: the header goes up in the first binary message; the
+    /// response header is read from the ws byte stream inside the downstream
+    /// task (the xray server sends its response header along the downstream
+    /// path; blocking on it first would deadlock with the server waiting for
+    /// upstream - verified on Xray 1.8.24); then the chunk stream relays in both
+    /// directions (ping->pong is in the same select as upstream)
     async fn relay_session_over_ws_with<R, W>(
         &self,
         flow: Flow,
@@ -1598,9 +1690,11 @@ impl VmessConnector {
         let resp_crypt = &mut session.resp_crypt;
         let sealed_header = std::mem::take(&mut session.sealed_header);
 
-        // 请求头与首个数据块合入同一 binary 消息（xray 客户端同形——其 ws
-        // 写面按 flush 聚合；实测 Xray 1.8.24 服务端对「头独占一条消息」
-        // 的帧序不产出任何下行、上行分块也被弃读，头‖首块合帧即恢复）
+        // The request header and the first data chunk are coalesced into one
+        // binary message (same as the xray client, whose ws write side coalesces
+        // on flush; tested against Xray 1.8.24: with a header-only message the
+        // server produces no downstream data and discards upstream chunks;
+        // coalescing header || first chunk restores it)
         let up = async {
             let mut up: u64 = 0;
             let mut buf = vec![0u8; 16 * 1024];
@@ -1662,8 +1756,8 @@ impl VmessConnector {
         })
     }
 
-    /// HTTPUpgrade 传输（101 后裸流协议段；池路径复用）——会话从 flow
-    /// 现场构建
+    /// HTTPUpgrade transport (raw-stream protocol stage after 101; reused by the
+    /// pool path) - the session is built from the flow on the spot
     async fn relay_session_over_httpupgrade<S>(&self, flow: Flow, stream: S) -> Result<FlowReport>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1673,8 +1767,9 @@ impl VmessConnector {
             .await
     }
 
-    /// VMess over HTTPUpgrade：裸字节流协议段——请求头直写后拆半，分块
-    /// 流读写与 tcp/h2 同构（无 WS 帧收发）
+    /// VMess over HTTPUpgrade: raw byte-stream protocol stage - write the
+    /// request header directly, then split halves; chunk-stream reads/writes are
+    /// isomorphic to tcp/h2 (no WS frame exchange)
     async fn relay_session_over_httpupgrade_with<S>(
         &self,
         flow: Flow,
@@ -1701,7 +1796,8 @@ impl VmessConnector {
         .await
     }
 
-    /// gRPC 传输（隧道完成后的协议段；池/内联同参）——会话已由调用方构建
+    /// gRPC transport (protocol stage after tunnel setup; shared by pool/inline
+    /// paths) - the session is built by the caller
     async fn relay_session_over_grpc(
         &self,
         flow: Flow,
@@ -1712,10 +1808,13 @@ impl VmessConnector {
             .await
     }
 
-    /// VMess over gRPC：头‖首块合入首条 gRPC 消息（xray ws 同形语义——
-    /// 头独占一条消息服务端不产出下行，见 relay_session_over_ws_with 注）；
-    /// 响应头在下发任务内经跨消息 read_exact 抽取，随后分块流双向转发；
-    /// 上行 EOF → 终止块 + END_STREAM 收尾，下行至终止块关客户端写侧。
+    /// VMess over gRPC: header || first chunk are coalesced into the first gRPC
+    /// message (same semantics as xray ws - a header-only message makes the
+    /// server produce no downstream data, see the note in
+    /// relay_session_over_ws_with); the response header is extracted in the
+    /// downstream task via cross-message read_exact, then the chunk stream relays
+    /// in both directions; upstream EOF -> terminator chunk + END_STREAM cleanup,
+    /// downstream terminator chunk closes the client write side.
     async fn relay_session_over_grpc_with(
         &self,
         flow: Flow,
@@ -1738,7 +1837,8 @@ impl VmessConnector {
             loop {
                 let n = client_r.read(&mut buf).await?;
                 if n == 0 {
-                    // 终止块：无数据则头‖终止块合一条消息，否则独条
+                    // Terminator chunk: coalesce header || terminator into one
+                    // message when there is no data, otherwise send it alone
                     match first.take() {
                         Some(header) => {
                             let mut msg = header;
@@ -1791,16 +1891,18 @@ impl VmessConnector {
 }
 
 // ---------------------------------------------------------------------------
-// UDP 数据面（G0-4）：command 0x02 + 每数据报一块
+// UDP data plane (G0-4): command 0x02 + one chunk per datagram
 // ---------------------------------------------------------------------------
 
-/// VMess 明文/TLS over tcp 传输上的 UDP 出站连接器（udp-relay-path.md §3.1
-/// 能力表扩展）。数据面 = xray vmess `TransferTypePacket`：每个 UDP 数据报
-/// 经 `AuthenticationWriter.writePacket` 独立封一块（[掩码 2B len][AEAD][pad]），
-/// 即复用 `write_chunk`/`read_chunk` 的分块流原语——与 TCP 唯一差异是
-/// command=0x02 与"一块一报"语义。
+/// UDP outbound connector over VMess plaintext/TLS on tcp (extends the
+/// udp-relay-path.md §3.1 capability table). Data plane = xray vmess
+/// `TransferTypePacket`: each UDP datagram is sealed independently via
+/// `AuthenticationWriter.writePacket` ([masked 2B len][AEAD][pad]), reusing the
+/// `write_chunk`/`read_chunk` chunk-stream primitives - the only differences from
+/// TCP are command=0x02 and the "one chunk per datagram" semantics.
 ///
-/// 仅 network=tcp 注册（ws/grpc/h2 的 UDP 面构建期由 scan_udp_capability 判负）。
+/// Registered only for network=tcp (the UDP face of ws/grpc/h2 is rejected at
+/// build time by scan_udp_capability).
 pub struct VmessUdpConnector {
     server: String,
     port: u16,
@@ -1816,7 +1918,8 @@ pub struct VmessUdpConnector {
 }
 
 impl VmessUdpConnector {
-    /// 从已校验的 TCP 连接器复用节点配置（保证 UDP 面与 TCP 面同一份配置）
+    /// Reuse node settings from an already-validated TCP connector (guarantees the
+    /// UDP face uses the same settings as the TCP face)
     pub fn from_connector(conn: &VmessConnector) -> Self {
         Self {
             server: conn.server.clone(),
@@ -1837,11 +1940,14 @@ impl VmessUdpConnector {
         format!("{}:{}", self.server, self.port)
     }
 
-    /// 建立明文/TLS over tcp 的 boxed 传输（UDP 长连，不走连接池）
+    /// Establish a boxed transport over plaintext/TLS on tcp (long-lived UDP
+    /// connection, does not use the connection pool)
     async fn open_transport(&self) -> Result<BoxedIo> {
         let tcp = rillane_core::net_mark::connect_tcp(self.server_addr())
             .await
-            .with_context(|| format!("连接 VMess 服务器失败: {}", self.server_addr()))?;
+            .with_context(|| {
+                format!("failed to connect to VMess server: {}", self.server_addr())
+            })?;
         let _ = tcp.set_nodelay(true);
         if !self.tls {
             return Ok(Box::new(tcp));
@@ -1859,7 +1965,7 @@ impl VmessUdpConnector {
                 self.fingerprint,
             )?,
         };
-        let server_name = rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+        let server_name = rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
         Ok(Box::new(connector.connect(server_name, tcp).await?))
     }
 }
@@ -1877,15 +1983,16 @@ impl EgressUdpConnector for VmessUdpConnector {
     ) -> Result<Arc<dyn UdpRelay>> {
         if self.alter_id != 0 {
             return Err(anyhow!(
-                "VMess AEAD 仅支持 alter_id=0（legacy MD5 认证已不支持）"
+                "VMess AEAD only supports alter_id=0 (legacy MD5 auth is no longer supported)"
             ));
         }
         let mut stream = self.open_transport().await?;
         let session = self.session_udp_for(&ctx.target.host, ctx.target.port)?;
         stream.write_all(&session.sealed_header).await?;
         stream.flush().await?;
-        // 先拆半再读响应头：ReadHalf<BoxedIo> 有 ChunkRead 实现
-        // （BoxedIo 本体无——避免为 box 再添一层 impl）
+        // Split before reading the response header: ReadHalf<BoxedIo> has a
+        // ChunkRead impl (BoxedIo itself does not - avoids adding another impl
+        // layer for the box)
         let (mut rr, ww) = tokio::io::split(stream);
         read_response_header(&mut rr, session.expect_v, &session.resp_header_keys).await?;
         Ok(Arc::new(VmessUdpRelay {
@@ -1900,21 +2007,24 @@ impl EgressUdpConnector for VmessUdpConnector {
 
 impl VmessUdpConnector {
     fn session_udp_for(&self, host: &str, port: u16) -> Result<VmessSession> {
-        let id = Uuid::parse_str(self.uuid.trim()).context("无效的 VMess uuid")?;
+        let id = Uuid::parse_str(self.uuid.trim()).context("invalid VMess uuid")?;
         let cmd_key = cmd_key_from_uuid(id.as_bytes());
         build_session(&cmd_key, self.security, host, port, 0x02)
     }
 }
 
-/// 字节级 VMess UDP relay（G0-4）：每数据报一块（write_chunk/read_chunk）。
-/// send/recv 分属 forward_up/forwarder 两任务，读写半 + 分块态各持 tokio
-/// Mutex（async_trait 的 Send future 约束下不得跨 await 持 std MutexGuard）。
+/// Byte-level VMess UDP relay (G0-4): one chunk per datagram
+/// (write_chunk/read_chunk). send/recv belong to two tasks, forward_up and
+/// forwarder; the read/write halves and chunk state each hold a tokio Mutex
+/// (a std MutexGuard must not be held across await under async_trait's Send
+/// future bound).
 struct VmessUdpRelay {
     reader: AsyncMutex<tokio::io::ReadHalf<BoxedIo>>,
     writer: AsyncMutex<tokio::io::WriteHalf<BoxedIo>>,
     req_crypt: AsyncMutex<ChunkCrypt>,
     resp_crypt: AsyncMutex<ChunkCrypt>,
-    /// 会话绑定的目标（VMess 明文 UDP 单目标/单连接，映射目标即此）
+    /// Session-bound target (VMess plaintext UDP has a single target per
+    /// connection, so the mapped target is this one)
     target: FlowTarget,
 }
 
@@ -1944,11 +2054,14 @@ impl fmt::Debug for VmessUdpRelay {
     }
 }
 
-/// 分块流双向转发（tcp/tls 流路径）：上行至客户端 EOF 发终止块；下行至
-/// 终止块关客户端写侧。响应头在下发任务内先于首块读取——不得在上行
-/// 启动前单独阻塞等它：xray 服务端响应头经写缓冲随下发链路落线
-/// （inbound.Process 的 transferResponse），先读后发会与服务端等待
-/// 上行互相挂死（实测 Xray 1.8.24 vmess+ws+tls）。
+/// Bidirectional chunk-stream relay (tcp/tls stream path): upstream sends the
+/// terminator chunk at client EOF; downstream closes the client write side at the
+/// terminator chunk. The response header is read in the downstream task before the
+/// first chunk - it must not be waited on separately before upstream starts: the
+/// xray server sends its response header through the write buffer along the
+/// downstream path (inbound.Process's transferResponse), and reading before
+/// sending would deadlock with the server waiting for upstream (verified on
+/// Xray 1.8.24 vmess+ws+tls).
 async fn relay_vmess_stream<R, W>(
     flow: Flow,
     mut rr: R,
@@ -2003,7 +2116,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 测试
+// Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2015,8 +2128,9 @@ mod tests {
     use std::time::Duration;
     use tokio::{io::duplex, net::TcpListener};
 
-    // ---- Go 真值向量（/tmp/vmessvec/main.go：xray kdf.go 原文 + 确定性
-    //      seal，Go 1.27.1 本机实跑；路径序为真实协议调用形）----
+    // ---- Go truth vectors (/tmp/vmessvec/main.go: xray kdf.go original +
+    //      deterministic seal, run locally on Go 1.27.1; path order is the real
+    //      protocol call shape) ----
 
     const TEST_UUID: &str = "b831381d-6324-4d2a-b1e7-1bf75a1db7b3";
     const KEY16: &[u8; 16] = b"0123456789abcdef";
@@ -2040,15 +2154,15 @@ mod tests {
     #[test]
     fn kdf_vectors_match_go_truth() {
         let cmd_key = test_cmd_key();
-        // V0 cmdKey = MD5(uuid ‖ 盐)
+        // V0 cmdKey = MD5(uuid || salt)
         assert_eq!(hex(&cmd_key), "9c91b4f8b72c6adcc5e0009f2c2ffd2d");
-        // V1 authID 密钥（单路径）
+        // V1 authID key (single path)
         assert_eq!(
             hex(&vmess_kdf16(&cmd_key, &[S_AUTH_ID_KEY])),
             "9bc3d3b73e7b437cfd2ff43ba71d1e13"
         );
 
-        // V2–V5 头部三路径（盐串, authID, connNonce——真实调用序）
+        // V2-V5 header three-path (salt string, authID, connNonce - real call order)
         let auth_id = hx("0102030405060708090a0b0c0d0e0f10");
         let nonce = hx("f1f2f3f4f5f6f7f8");
         assert_eq!(
@@ -2068,7 +2182,7 @@ mod tests {
             "aaa977f0dd59af5f1ae636fa"
         );
 
-        // V6–V9 响应头单路径（respKey/respIV = SHA256 派生）
+        // V6-V9 response header single path (respKey/respIV = SHA256-derived)
         let rk: [u8; 16] = Sha256::digest(KEY16)[..16].try_into().unwrap();
         let riv_full = Sha256::digest(hx(IV16_HEX));
         let riv: [u8; 16] = riv_full[..16].try_into().unwrap();
@@ -2089,7 +2203,7 @@ mod tests {
             "d2ad5f9c9b1c978a01e96640"
         );
 
-        // V10 深递归（n=5）全 32 字节
+        // V10 deep recursion (n=5), all 32 bytes
         let out = vmess_kdf(KEY16, &[b"p1", b"p2", b"p3", b"p4", b"p5"]);
         assert_eq!(
             hex(&out),
@@ -2099,7 +2213,7 @@ mod tests {
 
     #[test]
     fn chacha_key_derivation_matches_go_truth() {
-        // V11 GenerateChacha20Poly1305Key：md5(k) ‖ md5(md5(k))
+        // V11 GenerateChacha20Poly1305Key: md5(k) || md5(md5(k))
         let k1 = Md5::digest(KEY16);
         let k2 = Md5::digest(k1);
         let mut k32 = [0u8; 32];
@@ -2113,8 +2227,9 @@ mod tests {
 
     #[test]
     fn shake_draws_match_go_truth() {
-        // V16 SHAKE128(方向 IV) 前 16B 原始抽取（2B BE × 8；xray
-        // NewShakeSizeParser 喂的是 bodyIV——旧向量误喂 key 作废）
+        // V16 first 16B raw draws of SHAKE128(direction IV) (2B BE x 8; xray's
+        // NewShakeSizeParser is fed the bodyIV - the old vector was invalidated
+        // for mistakenly feeding the key)
         let iv16 = hx(IV16_HEX);
         let mut iv = [0u8; 16];
         iv.copy_from_slice(&iv16);
@@ -2123,7 +2238,7 @@ mod tests {
         for pair in expected.chunks(2) {
             assert_eq!(c.shake_next(), u16::from_be_bytes([pair[0], pair[1]]));
         }
-        // 抽取序：padding（%64）在 mask（全 16bit、无截断）之前
+        // Draw order: padding (%64) comes before the mask (full 16 bits, no truncation)
         let mut c2 = ChunkCrypt::new(VmessSecurity::Aes128Gcm, KEY16, &iv).unwrap();
         assert_eq!(c2.next_padding(), 0x20c2 % 64);
         assert_eq!(c2.next_mask(), 0xbe80);
@@ -2131,7 +2246,7 @@ mod tests {
 
     #[test]
     fn request_header_bytes_match_go_truth() {
-        // V12 确定性请求头明文（domain 形）+ V13 FNV1a32
+        // V12 deterministic request header plaintext (domain form) + V13 FNV1a32
         let req_iv = hx("101112131415161718191a1b1c1d1e1f");
         let req_key = hx("202122232425262728292a2b2c2d2e2f");
         let iv: [u8; 16] = req_iv.clone().try_into().unwrap();
@@ -2156,7 +2271,7 @@ mod tests {
             "19e40474"
         );
 
-        // IPv4 地址形（偏移构造性检查：[40]=类型 [41..45]=八位组）
+        // IPv4 address form (offset-based structural check: [40]=type [41..45]=octets)
         let v4 = build_request_header_bytes(
             &iv,
             &key,
@@ -2173,9 +2288,10 @@ mod tests {
 
     #[test]
     fn sealed_header_matches_go_truth() {
-        // V14/V15：确定性 authID + 全 seal（钉 authID 构造 + KDF 路径序 +
-        // 两级 GCM 的 AAD 面——载荷块 AAD=authID，以 encrypt.go 原文移植的
-        // Go 程序输出为准，`aad=lenSealed` 的旧向量作废）
+        // V14/V15: deterministic authID + full seal (pins authID construction +
+        // KDF path order + the AAD face of both GCM stages - payload block
+        // AAD=authID; truth is the output of a Go program ported from encrypt.go,
+        // the old `aad=lenSealed` vectors are invalid)
         let req_iv = hx("101112131415161718191a1b1c1d1e1f");
         let req_key = hx("202122232425262728292a2b2c2d2e2f");
         let iv: [u8; 16] = req_iv.try_into().unwrap();
@@ -2227,7 +2343,8 @@ mod tests {
 
     #[tokio::test]
     async fn chunk_duplex_roundtrip() {
-        // 分块编解码回环（含终止块语义与 >16KiB 大块；两方向同 IV 独立态）
+        // Chunk codec round-trip (terminator semantics and >16KiB large chunks;
+        // both directions share the same IV with independent state)
         let (x, y) = duplex(256 * 1024);
         let (xr, mut xw) = tokio::io::split(x);
         let (mut yr, yw) = tokio::io::split(y);
@@ -2253,32 +2370,33 @@ mod tests {
             let plain = read_chunk(&mut cb, &mut yr).await.unwrap();
             assert_eq!(plain, *p);
         }
-        // 终止块
+        // Terminator chunk
         let plain = read_chunk(&mut cb, &mut yr).await.unwrap();
         assert!(plain.is_empty());
         writer.await.unwrap();
     }
 
-    // ---- 回环 echo 测试（测试侧独立实现 xray 服务端语义）----
+    // ---- Loopback echo tests (test-side standalone implementation of the xray
+    // server semantics) ----
 
     struct TestReqHeader {
         req_iv: [u8; 16],
         req_key: [u8; 16],
         expect_v: u8,
         option: u8,
-        /// 请求命令（0x01 TCP / 0x02 UDP；G0-4 UDP 测试断言）
+        /// Request command (0x01 TCP / 0x02 UDP; asserted in G0-4 UDP tests)
         command: u8,
         security: VmessSecurity,
     }
 
     fn parse_request_plain(plain: &[u8]) -> Result<TestReqHeader> {
         if plain.len() < 44 || plain[0] != 0x01 {
-            return Err(anyhow!("请求头明文形不合法"));
+            return Err(anyhow!("request header plaintext form invalid"));
         }
-        // FNV 校验（末 4B）
+        // FNV check (last 4B)
         let n = plain.len();
         let expect = u32::from_be_bytes([plain[n - 4], plain[n - 3], plain[n - 2], plain[n - 1]]);
-        assert_eq!(fnv1a32(&plain[..n - 4]), expect, "FNV 校验失败");
+        assert_eq!(fnv1a32(&plain[..n - 4]), expect, "FNV check failed");
 
         let mut req_iv = [0u8; 16];
         let mut req_key = [0u8; 16];
@@ -2289,18 +2407,18 @@ mod tests {
         let security = match sec_byte & 0x0f {
             0x03 => VmessSecurity::Aes128Gcm,
             0x04 => VmessSecurity::Chacha20Poly1305,
-            other => return Err(anyhow!("未知 security 字节: {other}")),
+            other => return Err(anyhow!("unknown security byte: {other}")),
         };
-        // 地址段跳过（[37]=cmd [38..40]=port [40]=addr type）
+        // Skip the address segment ([37]=cmd [38..40]=port [40]=addr type)
         let mut off = 40;
         match plain[off] {
             0x01 => off += 5,
             0x03 => off += 17,
             0x02 => off += 2 + plain[off + 1] as usize,
-            other => return Err(anyhow!("未知地址类型: {other}")),
+            other => return Err(anyhow!("unknown address type: {other}")),
         }
         off += pad_len;
-        assert_eq!(off, n - 4, "padding 段长度不符");
+        assert_eq!(off, n - 4, "padding segment length mismatch");
         Ok(TestReqHeader {
             req_iv,
             req_key,
@@ -2311,7 +2429,8 @@ mod tests {
         })
     }
 
-    /// 服务端响应头：[V 回声][option][cmd 回声][cmdLen=0] 两级 GCM（AAD 空）
+    /// Server response header: [V echo][option][cmd echo][cmdLen=0], two-stage
+    /// GCM (empty AAD)
     fn build_response_header(req: &TestReqHeader) -> Result<Vec<u8>> {
         let keys = RespHeaderKeys::derive(&req.req_key, &req.req_iv);
         let payload = [req.expect_v, req.option, req.command, 0x00];
@@ -2354,7 +2473,7 @@ mod tests {
                     aad: &auth_id,
                 },
             )
-            .map_err(|_| anyhow!("长度块开封失败"))?;
+            .map_err(|_| anyhow!("length block open failed"))?;
         let pay_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
 
         let mut pay_sealed = vec![0u8; pay_len + 16];
@@ -2370,7 +2489,7 @@ mod tests {
                     aad: &auth_id,
                 },
             )
-            .map_err(|_| anyhow!("头块开封失败"))?;
+            .map_err(|_| anyhow!("header block open failed"))?;
         parse_request_plain(&plain)
     }
 
@@ -2382,7 +2501,7 @@ mod tests {
         stream.write_all(&build_response_header(&req)?).await?;
         stream.flush().await?;
 
-        // 分块 echo（上行解密态 → 下行加密态）
+        // Chunk echo (upstream decrypt state -> downstream encrypt state)
         let mut up = ChunkCrypt::new(req.security, &req.req_key, &req.req_iv)?;
         let mut down = ChunkCrypt::derive_response(req.security, &req.req_key, &req.req_iv)?;
         loop {
@@ -2396,14 +2515,15 @@ mod tests {
         Ok(())
     }
 
-    /// UDP 回环服务端（G0-4）：断言请求命令 0x02，逐块 echo（每数据报一块；
-    /// 无终止块语义）。rounds 为 echo 次数，与服务端客户端约定一致。
+    /// UDP loopback server (G0-4): asserts the request command is 0x02 and echoes
+    /// chunk by chunk (one chunk per datagram; no terminator semantics). rounds
+    /// is the echo count, matching the server/client agreement.
     async fn serve_vmess_udp<S>(mut stream: S, cmd_key: [u8; 16], rounds: usize) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let req = open_request_header_stream(&mut stream, &cmd_key).await?;
-        assert_eq!(req.command, 0x02, "VMess UDP 请求命令应为 0x02");
+        assert_eq!(req.command, 0x02, "VMess UDP request command must be 0x02");
         stream.write_all(&build_response_header(&req)?).await?;
         stream.flush().await?;
 
@@ -2451,7 +2571,8 @@ mod tests {
         }
     }
 
-    /// 驱动端：写读两轮（小 + >16KiB）后 EOF；与 forward 并发跑
+    /// Driver side: two write/read rounds (small + >16KiB) then EOF; runs
+    /// concurrently with forward
     async fn drive_echo(mut io: tokio::io::DuplexStream) {
         io.write_all(b"hello vmess").await.unwrap();
         let mut buf = [0u8; 11];
@@ -2482,7 +2603,7 @@ mod tests {
                         serve_vmess_tcp(st, cmd_key).await
                     };
                     if let Err(e) = res {
-                        eprintln!("测试服务端错误: {e:#}");
+                        eprintln!("test server error: {e:#}");
                     }
                 });
             }
@@ -2495,9 +2616,9 @@ mod tests {
             tokio::join!(fwd, drive_echo(test_end))
         })
         .await
-        .expect("回环超时");
+        .expect("loopback timed out");
         let (report, ()) = outcome;
-        report.expect("forward 失败")
+        report.expect("forward failed")
     }
 
     #[tokio::test]
@@ -2514,9 +2635,10 @@ mod tests {
         assert!(report.downstream >= 40 * 1024 + 11);
     }
 
-    /// httpupgrade 传输回环服务端：upgrade 握手（复刻 xray httpupgrade
-    /// 语义——请求头与 ws 同形，复用 ws_srv_handshake 的 101+accept 形）
-    /// 后裸流直入 TCP 协议段（101 即通道移交，无帧）
+    /// httpupgrade transport loopback server: upgrade handshake (replicating
+    /// xray httpupgrade semantics - request headers shaped like ws, reusing the
+    /// 101+accept form of ws_srv_handshake), then straight into the raw-stream
+    /// TCP protocol stage (101 hands over the channel, no frames)
     async fn serve_vmess_httpupgrade<S>(stream: S, cmd_key: [u8; 16]) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -2541,15 +2663,16 @@ mod tests {
             while let Ok((st, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     if let Err(e) = serve_vmess_h2(st, cmd_key).await {
-                        eprintln!("测试服务端错误: {e:#}");
+                        eprintln!("test server error: {e:#}");
                     }
                 });
             }
         });
 
         let (client_io, test_end) = duplex(256 * 1024);
-        // 客户端侧复刻 h2 臂的隧道后序列（TLS 面由 pool_tls 集成测试覆盖，
-        // 此处以裸 h2 行使分块流读写语义）
+        // Client side replicates the post-tunnel sequence of the h2 arm (the TLS
+        // face is covered by the pool_tls integration tests; here bare h2
+        // exercises the chunk-stream read/write semantics)
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
@@ -2574,16 +2697,18 @@ mod tests {
             tokio::join!(fwd, drive_echo(test_end))
         })
         .await
-        .expect("回环超时");
+        .expect("loopback timed out");
         let (report, ()) = outcome;
-        let report = report.expect("forward 失败");
+        let report = report.expect("forward failed");
         assert!(report.upstream >= 40 * 1024 + 11);
         assert!(report.downstream >= 40 * 1024 + 11);
     }
 
-    /// G0-4：VMess 明文 UDP 回环（命令 0x02，每数据报一块，无终止块）。
-    /// 服务端复刻 xray `AuthenticationWriter.writePacket`：单目标/单连接，
-    /// 一块一数据报；客户端 `VmessUdpConnector::associate` + send_to/recv_from。
+    /// G0-4: VMess plaintext UDP loopback (command 0x02, one chunk per datagram,
+    /// no terminator chunk). The server replicates xray's
+    /// `AuthenticationWriter.writePacket`: single target per connection, one
+    /// chunk per datagram; client `VmessUdpConnector::associate` +
+    /// send_to/recv_from.
     #[tokio::test]
     async fn udp_loopback_command_02() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2593,7 +2718,7 @@ mod tests {
         tokio::spawn(async move {
             let (st, _) = listener.accept().await.unwrap();
             if let Err(e) = serve_vmess_udp(st, cmd_key, ROUNDS).await {
-                eprintln!("测试服务端错误: {e:#}");
+                eprintln!("test server error: {e:#}");
             }
         });
 
@@ -2610,13 +2735,14 @@ mod tests {
         let decision = RouteDecision::direct("test".to_string());
         let relay = connector.associate(ctx.clone(), &decision).await.unwrap();
 
-        // 小数据报 + >16KiB 大块（跨分块长度掩码/填充边界）
+        // Small datagram + >16KiB large chunk (crossing chunk length
+        // mask/padding boundaries)
         let msgs: Vec<Vec<u8>> = vec![b"hello udp vmess".to_vec(), vec![9u8; 40 * 1024]];
         for m in &msgs {
             relay.send_to(&ctx.target, m).await.unwrap();
             let mut buf = vec![0u8; m.len() + 64];
             let (tgt, n) = relay.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], &m[..], "UDP 回环载荷不一致");
+            assert_eq!(&buf[..n], &m[..], "UDP loopback payload mismatch");
             assert_eq!(tgt.host, "example.com");
             assert_eq!(tgt.port, 443);
             assert_eq!(tgt.proto, TargetProto::Udp);
@@ -2627,8 +2753,9 @@ mod tests {
     async fn wrong_uuid_rejected() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        // 服务端持另一把 uuid 的 cmdKey —— 客户端响应头开封必败；
-        // 服务端解密失败断连 → 客户端 bind 失败 → stale 重拨 → 二次失败 Err
+        // The server holds the cmdKey of a different uuid - the client's response
+        // header open must fail; server decrypt failure disconnects -> client bind
+        // fails -> stale redial -> second failure is Err
         let other = cmd_key_from_uuid(&[0xffu8; 16]);
         tokio::spawn(async move {
             while let Ok((st, _)) = listener.accept().await {
@@ -2646,8 +2773,8 @@ mod tests {
             connector.forward(test_flow(client_io)),
         )
         .await
-        .expect("回环超时");
-        assert!(res.is_err(), "错误 uuid 必须被拒绝");
+        .expect("loopback timed out");
+        assert!(res.is_err(), "wrong uuid must be rejected");
     }
 
     #[test]
@@ -2674,7 +2801,8 @@ mod tests {
         assert!(c.session("example.com", 443).is_err());
     }
 
-    // ---- 测试侧 ws 服务端（服务端帧不带掩码；独立消息缓冲解析）----
+    // ---- Test-side ws server (server frames are unmasked; parses into its own
+    // message buffer) ----
 
     async fn ws_srv_handshake<S>(mut s: S) -> Result<S>
     where
@@ -2685,7 +2813,7 @@ mod tests {
         loop {
             let n = s.read(&mut tmp).await?;
             if n == 0 {
-                anyhow::bail!("ws 握手中连接关闭");
+                anyhow::bail!("connection closed during ws handshake");
             }
             buf.extend_from_slice(&tmp[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -2701,7 +2829,7 @@ mod tests {
                     .eq_ignore_ascii_case("sec-websocket-key")
                     .then(|| v.trim().to_string())
             })
-            .ok_or_else(|| anyhow!("ws 握手缺 Sec-WebSocket-Key"))?;
+            .ok_or_else(|| anyhow!("ws handshake missing Sec-WebSocket-Key"))?;
         let mut hasher = Sha1::new();
         hasher.update(key.as_bytes());
         hasher.update(super::super::ws::WS_MAGIC.as_bytes());
@@ -2751,7 +2879,7 @@ mod tests {
         Ok(Some((fin, opcode, p)))
     }
 
-    /// 一条完整 binary 消息（continuation 拼接）；None = close
+    /// One full binary message (continuation frames stitched); None = close
     async fn ws_srv_read_message<S>(s: &mut S) -> Result<Option<Vec<u8>>>
     where
         S: AsyncRead + Unpin,
@@ -2822,13 +2950,13 @@ mod tests {
             while buf.len() < n {
                 match ws_srv_read_message(s).await? {
                     Some(m) => buf.extend_from_slice(&m),
-                    None => anyhow::bail!("ws 已关闭"),
+                    None => anyhow::bail!("ws closed"),
                 }
             }
             Ok(())
         }
 
-        // 请求头封套（16+18+8）从消息缓冲开封
+        // Open the sealed request header envelope (16+18+8) from the message buffer
         ensure(&mut s, &mut buf, 42).await?;
         let auth_id: [u8; 16] = buf[..16].try_into().unwrap();
         let len_sealed: [u8; 18] = buf[16..34].try_into().unwrap();
@@ -2845,7 +2973,7 @@ mod tests {
                     aad: &auth_id,
                 },
             )
-            .map_err(|_| anyhow!("长度块开封失败"))?;
+            .map_err(|_| anyhow!("length block open failed"))?;
         let pay_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
         ensure(&mut s, &mut buf, pay_len + 16).await?;
         let pay_sealed: Vec<u8> = buf.drain(..pay_len + 16).collect();
@@ -2860,13 +2988,14 @@ mod tests {
                     aad: &auth_id,
                 },
             )
-            .map_err(|_| anyhow!("头块开封失败"))?;
+            .map_err(|_| anyhow!("header block open failed"))?;
         let req = parse_request_plain(&plain)?;
 
-        // 响应头一帧写回
+        // Write the response header back in one frame
         ws_srv_write_frame(&mut s, 0x2, &build_response_header(&req)?).await?;
 
-        // 分块 echo（从消息缓冲独立解析——与客户端读序对拍）
+        // Chunk echo (parsed independently from the message buffer - cross-checked
+        // against the client's draw order)
         let mut up = ChunkCrypt::new(req.security, &req.req_key, &req.req_iv)?;
         let mut down = ChunkCrypt::derive_response(req.security, &req.req_key, &req.req_iv)?;
         loop {
@@ -2889,8 +3018,9 @@ mod tests {
         Ok(())
     }
 
-    // ---- 测试侧 h2 服务端（裸 TCP 回环；响应 200 后以 H2Stream 面复用
-    //      serve_vmess_tcp 协议段——与产线 h2 臂同构的裸字节流读序）----
+    // ---- Test-side h2 server (bare TCP loopback; after responding 200 it reuses
+    //      the serve_vmess_tcp protocol stage via the H2Stream face - the same
+    //      raw byte-stream read order as the production h2 arm) ----
     use crate::outbound::h2::H2Stream;
 
     async fn serve_vmess_h2<S>(stream: S, cmd_key: [u8; 16]) -> Result<()>
@@ -2898,9 +3028,10 @@ mod tests {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut conn = h2::server::handshake(stream).await?;
-        // h2 连接驱动须留在 accept 循环所在任务（await body.data() 期间须
-        // 有人推进连接，否则 socket 不再被读、双向挂死）；per-stream 独立
-        // spawn，流操作由连接任务唤醒
+        // The h2 connection driver must stay in the accept loop's task (while
+        // awaiting body.data() someone must keep advancing the connection,
+        // otherwise the socket stops being read and both directions hang);
+        // per-stream independent spawn, stream ops woken by the connection task
         while let Some(req) = conn.accept().await {
             let (req, mut respond) = req?;
             assert_eq!(req.method(), http::Method::POST);
@@ -2909,78 +3040,89 @@ mod tests {
                 let send = respond.send_response(response, false).unwrap();
                 let mut h2 = H2Stream::from_parts(send, req.into_body());
                 let res = serve_vmess_tcp(&mut h2, cmd_key).await;
-                // 协议段只写终止块不 shutdown（TCP 语境任务结束即关 socket）；
-                // h2 语境掉流缺 END_STREAM 会被 RST 连坐客户端读写半——完结后补发
+                // The protocol stage only writes the terminator chunk without
+                // shutdown (in the TCP context the socket closes when the task
+                // ends); in the h2 context a dropped stream missing END_STREAM
+                // would RST the client's read/write halves - send it after finishing
                 let _ = h2.shutdown().await;
                 if let Err(e) = res {
-                    eprintln!("h2 vmess 服务段错误: {e:#}");
+                    eprintln!("h2 vmess protocol stage error: {e:#}");
                 }
             });
         }
         Ok(())
     }
 
-    // ---------- 服务端面镜像原语（RIL-137，inbound/vmess.rs 复用面）----------
+    // ---------- Server-side mirror primitives (RIL-137, reused by
+    // inbound/vmess.rs) ----------
 
-    /// 封头开面回环：det 封装 → 流式两段开启（长度块 → 头块）逐字节一致；
-    /// authID 时间戳开面回读同窗
+    /// Sealed-header open round-trip: det seal -> streaming two-stage open
+    /// (length block -> header block) matches byte for byte; authID timestamp
+    /// opens and reads back in-window
     #[test]
     fn server_open_roundtrip_and_authid_timestamp() {
         let cmd_key = test_cmd_key();
         let plain = b"ril137 server open roundtrip header";
         let (sealed, auth_id) =
             seal_vmess_aead_header_det(&cmd_key, plain, 1_700_000_000, [1, 2, 3, 4], [5u8; 8])
-                .expect("det 封装");
+                .expect("det seal");
 
-        // 流式两段：42 字节头 → 长度 → 头块
+        // Streaming two stages: 42-byte header -> length -> header block
         let (pay_len, opened_auth_id, conn_nonce) =
-            open_vmess_header_len_block(&cmd_key, &sealed).expect("长度块开面");
-        assert_eq!(opened_auth_id, auth_id, "authID 一致");
-        assert_eq!(conn_nonce, [5u8; 8], "connNonce 一致");
-        assert_eq!(sealed.len(), 42 + pay_len + AEAD_OVERHEAD, "封头总长");
+            open_vmess_header_len_block(&cmd_key, &sealed).expect("length block open");
+        assert_eq!(opened_auth_id, auth_id, "authID match");
+        assert_eq!(conn_nonce, [5u8; 8], "connNonce match");
+        assert_eq!(
+            sealed.len(),
+            42 + pay_len + AEAD_OVERHEAD,
+            "sealed header total length"
+        );
         let plain2 =
             open_vmess_header_pay_block(&cmd_key, &opened_auth_id, &conn_nonce, &sealed[42..])
-                .expect("头块开面");
-        assert_eq!(plain2, plain, "明文头逐字节一致");
+                .expect("header block open");
+        assert_eq!(plain2, plain, "plaintext header matches byte for byte");
 
-        // authID 内容面：时间戳开读 + CRC 过
-        let ts = auth_id_timestamp(&cmd_key, &auth_id).expect("authID 开面");
-        assert_eq!(ts, 1_700_000_000, "时间戳回读");
+        // authID content face: timestamp open-read + CRC pass
+        let ts = auth_id_timestamp(&cmd_key, &auth_id).expect("authID open");
+        assert_eq!(ts, 1_700_000_000, "timestamp read back");
     }
 
-    /// 外凭据 authID 拒绝：CRC 快筛不过（他 cmdKey 派生的 authID 开不出）
+    /// Foreign-credential authID rejection: fails the CRC fast filter (an authID
+    /// derived from another cmdKey cannot be opened)
     #[test]
     fn authid_timestamp_refuses_foreign_key() {
         let auth_id = {
             let cmd_key = test_cmd_key();
             let (_, id) =
                 seal_vmess_aead_header_det(&cmd_key, b"x", 1_700_000_000, [0u8; 4], [0u8; 8])
-                    .expect("det 封装");
+                    .expect("det seal");
             id
         };
         let foreign: [u8; 16] = *b"foreign-key-16B!";
-        let err = auth_id_timestamp(&foreign, &auth_id).expect_err("外凭据须拒绝");
+        let err =
+            auth_id_timestamp(&foreign, &auth_id).expect_err("foreign credential must be rejected");
         assert!(format!("{err:#}").contains("CRC"), "{err:#}");
     }
 
-    /// 响应头封形可被客户端读面消费：V 回声过、错 V 点名
+    /// Response-header seal shape is consumable by the client read face: correct
+    /// V passes, wrong V is named in the rejection
     #[tokio::test]
     async fn response_header_seals_client_readable() {
         let req_key = *KEY16;
         let req_iv: [u8; 16] = hx(IV16_HEX).try_into().expect("IV16");
         let keys = RespHeaderKeys::derive(&req_key, &req_iv);
-        let sealed = seal_response_header(&keys, 0x2a).expect("响应头封装");
+        let sealed = seal_response_header(&keys, 0x2a).expect("response header seal");
 
-        // 客户端读面（StreamSrc 测试源）——正确 V 过
+        // Client read face (StreamSrc test source) - correct V passes
         let mut src = std::io::Cursor::new(sealed.clone());
         read_response_header(&mut StreamSrc(&mut src), 0x2a, &keys)
             .await
-            .expect("V 回声过");
-        // 错 V 点名拒绝
+            .expect("correct V echo passes");
+        // Wrong V named rejection
         let mut src = std::io::Cursor::new(sealed);
         let err = read_response_header(&mut StreamSrc(&mut src), 0x2b, &keys)
             .await
-            .expect_err("错 V 须拒绝");
-        assert!(format!("{err:#}").contains("响应认证字节"), "{err:#}");
+            .expect_err("wrong V must be rejected");
+        assert!(format!("{err:#}").contains("response auth byte"), "{err:#}");
     }
 }

@@ -1,33 +1,41 @@
-//! TrustTunnel 出口连接器（RIL-119）——TCP + UDP 客户端面。
+//! TrustTunnel egress connector (RIL-119) — TCP + UDP client faces.
 //!
-//! 线格式以官方规范（TrustTunnel/TrustTunnel `PROTOCOL.md` v1.0，
-//! 2025-12-24，取证 docs/protocol-backends.md#trusttunnel）为唯一实现
-//! 真源；实现家族（端点 Rust 应用 + C++ 客户端）无可用 Rust 库面
-//! （评估留证同上），自写梯子开启。验收对官方端点 linux-x86_64 预构建
-//! 二进制（Apache-2.0，黑盒对端）实机回环。规范钉定事实：
-//! - TCP 面：TLS ≥1.2（SNI 必发、证书校验必须）+ ALPN `h2` 的
-//!   HTTP/2 **CONNECT**——`:authority` = `host:port`（IPv6 加方括号，
-//!   IPv4/域名直拼）；必发 `user-agent`（平台 + 应用名）与
-//!   `proxy-authorization: Basic base64(user:pass)`；200 = 双向字节流、
-//!   407 = 认证失败（具名族）、其余非 200 = 连接失败；流关闭即连接
-//!   拆除（END_STREAM 优雅半关 / RST abrupt）。
-//! - UDP 面：CONNECT 保留伪主机 `_udp2` 单流复用。上行包 =
-//!   `[len u32 BE][src 16B][sport u16 BE][dst 16B][dport u16 BE]
-//!   [appname-len u8][appname][payload]`（len 不含长度字段自身；
-//!   IPv4 零填充 16B——首 12B 全零且非 ::1 判 v4）；下行包**无
-//!   appname 字段**；端点按 4 元组跟踪（闲置 120s）。
-//! - 保留伪主机：`_udp2`（UDP 复用）/ `_icmp`（ICMP——VPN 概念，
-//!   非代理出口面，不交付）/ `_check`（健康检查流——策略面，不交付）。
-//! - H3（QUIC，ALPN `h3`）载具另有规范——本仓不选（mihomo `quic: true`
-//!   导入具名拒绝，防静默降级）。
+//! The wire format follows the official spec (TrustTunnel/TrustTunnel `PROTOCOL.md`
+//! v1.0, 2025-12-24, evidence at docs/protocol-backends.md#trusttunnel) as the sole
+//! source of truth; the implementation family (endpoint Rust app + C++ client) has
+//! no usable Rust library face (evaluation on record), so a self-written ladder is
+//! used. Acceptance ran against the official endpoint's linux-x86_64 prebuilt
+//! binary (Apache-2.0, black-box peer). Facts pinned by the spec:
+//! - TCP face: TLS ≥1.2 (SNI required, cert verification required) + HTTP/2
+//!   **CONNECT** with ALPN `h2` — `:authority` = `host:port` (IPv6 in brackets,
+//!   IPv4/domain concatenated directly); `user-agent` (platform + app name) and
+//!   `proxy-authorization: Basic base64(user:pass)` are required; 200 = bidirectional
+//!   byte stream, 407 = named authentication-failure family, any other non-200 =
+//!   connection failure; stream close tears down the connection (END_STREAM graceful
+//!   half-close / RST abrupt).
+//! - UDP face: CONNECT to reserved pseudo-host `_udp2` for single-stream multiplexing.
+//!   Upstream packet = `[len u32 BE][src 16B][sport u16 BE][dst 16B][dport u16 BE]
+//!   [appname-len u8][appname][payload]` (len excludes the length field itself;
+//!   IPv4 zero-padded into 16B — first 12B all zero and not ::1 means v4);
+//!   downstream packets have **no appname field**; the endpoint tracks 4-tuples
+//!   (idle 120s).
+//! - Reserved pseudo-hosts: `_udp2` (UDP multiplexing) / `_icmp` (ICMP — a VPN
+//!   concept, not a proxy egress face, not delivered) / `_check` (health-check
+//!   stream — policy face, not delivered).
+//! - H3 (QUIC, ALPN `h3`) carrier has a separate spec — not selected here
+//!   (mihomo `quic: true` imports are rejected by name to prevent silent downgrade).
 //!
-//! 交付边界（评估记录具名）：复用旋钮（max-connections/min-streams/
-//! max-streams）与 health-check 键容忍读取不落行为；服务端面不交付
-//! （端点是独立应用，mita 口径同例）；HTTP/2 初始窗口取 h2 crate 缺省
-//! （spec 131072 是官方客户端取值，非线格式约束——流控自协商）。
-//! UDP 伪源地址：连接器为本进程伪造稳定伪源（127.0.0.1 + 逐关联递增
-//! 端口）——官方客户端发 TUN 接口地址，代理出口场景无 TUN，语义等价
-//! （端点仅以 4 元组回拼，不路由到 src）。
+//! Delivery boundary (named in the evaluation record): reuse knobs
+//! (max-connections/min-streams/max-streams) and tolerant reading of health-check
+//! keys do not affect behavior; the server face is not delivered (the endpoint is
+//! a standalone app, same stance as mita); the HTTP/2 initial window uses the h2
+//! crate default (spec's 131072 is the official client's value, not a wire-format
+//! constraint — flow control is negotiated).
+//! UDP pseudo-source address: the connector fabricates a stable pseudo-source for
+//! this process (127.0.0.1 + per-association incrementing port) — the official
+//! client sends its TUN interface address, but a proxy egress has no TUN, so the
+//! semantics are equivalent (the endpoint only reassembles by 4-tuple and does
+//! not route to src).
 
 use crate::fingerprint::TlsFingerprint;
 use crate::tls::{create_tls_connector_with_profile, TlsConnectorFactory};
@@ -50,33 +58,36 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 
-/// 分阶段拨号超时（TCP 连接——连接器面统一 15s 口径）
+/// Staged dial timeout (TCP connect — unified 15s convention at the connector face)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 隧道握手超时（TLS + h2 握手 + CONNECT 应答）
+/// Tunnel handshake timeout (TLS + h2 handshake + CONNECT response)
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// ALPN（spec §3.1：h2 载具必须协商 `h2`）
+/// ALPN (spec §3.1: the h2 carrier must negotiate `h2`)
 const ALPN_H2: [&str; 1] = ["h2"];
-/// user-agent（spec §5.1：必发，平台标识 + 应用名）
+/// user-agent (spec §5.1: required, platform ID + app name)
 fn user_agent() -> String {
     format!("{} rillane", std::env::consts::OS)
 }
-/// UDP 保留伪主机（spec §6.2 / Appendix A）
+/// UDP reserved pseudo-host (spec §6.2 / Appendix A)
 const PSEUDO_HOST_UDP: &str = "_udp2";
-/// 上行包 appname 字段值（应用标识——规范任意串，官方客户端发应用名）
+/// Upstream packet appname field value (app ID — any string per spec; the official
+/// client sends its application name)
 const APP_NAME: &str = "rillane";
-/// 伪源端口分配起点（逐关联递增，wrap 即回绕——进程内唯一即可）
+/// Starting point for pseudo-source port allocation (per-association increment;
+/// wraps around — only needs to be unique within the process)
 static UDP_PSEUDO_PORT: AtomicU16 = AtomicU16::new(40000);
 
 // ---------------------------------------------------------------------------
-// 线格式纯函数（向量测试钉定）
+// Pure wire-format functions (pinned by vector tests)
 // ---------------------------------------------------------------------------
 
-/// `:authority` 构造（spec §11.3）：IPv4 `ip:port`、IPv6 `[ip]:port`、
-/// 域名 `host:port`。host 含注入字符（CR/LF/控制/空格/authority 元字符）
-/// 具名拒绝——出口层最后防线口径（host_has_injection_chars 同源）。
+/// `:authority` construction (spec §11.3): IPv4 `ip:port`, IPv6 `[ip]:port`,
+/// domain `host:port`. A host containing injection characters (CR/LF/control/
+/// space/authority metacharacters) is rejected by name — the egress layer's
+/// last line of defense (same stance as host_has_injection_chars).
 fn trusttunnel_authority(host: &str, port: u16) -> Result<String> {
     if crate::host_has_injection_chars(host) {
-        bail!("TrustTunnel 目标 host 含非法字符: {host:?}");
+        bail!("TrustTunnel target host contains illegal characters: {host:?}");
     }
     if let Ok(v4) = host.parse::<Ipv4Addr>() {
         Ok(format!("{v4}:{port}"))
@@ -87,12 +98,12 @@ fn trusttunnel_authority(host: &str, port: u16) -> Result<String> {
     }
 }
 
-/// Basic 凭据（spec §9.1：`base64(username + ":" + password)`）
+/// Basic credentials (spec §9.1: `base64(username + ":" + password)`)
 fn basic_credentials(username: &str, password: &str) -> String {
     BASE64.encode(format!("{username}:{password}"))
 }
 
-/// 16 字节地址编码（spec §11.2）：IPv4 零填充 12B + 4B；IPv6 原样 16B
+/// 16-byte address encoding (spec §11.2): IPv4 zero-padded 12B + 4B; IPv6 verbatim 16B
 fn encode_addr16(host: &str) -> Result<[u8; 16]> {
     let mut out = [0u8; 16];
     if let Ok(v4) = host.parse::<Ipv4Addr>() {
@@ -100,12 +111,12 @@ fn encode_addr16(host: &str) -> Result<[u8; 16]> {
     } else if let Ok(v6) = host.parse::<Ipv6Addr>() {
         out = v6.octets();
     } else {
-        bail!("TrustTunnel UDP 面目标须为 IP（域名先经运行时解析）: {host:?}");
+        bail!("TrustTunnel UDP target must be an IP (resolve domains via runtime DNS first): {host:?}");
     }
     Ok(out)
 }
 
-/// 16 字节地址解码（spec §11.2）：首 12B 全零且非 ::1 判 IPv4
+/// 16-byte address decoding (spec §11.2): first 12B all zero and not ::1 means IPv4
 fn decode_addr16(b: &[u8; 16]) -> std::net::IpAddr {
     let is_v4 = b[..12] == [0u8; 12] && *b != Ipv6Addr::LOCALHOST.octets();
     if is_v4 {
@@ -115,15 +126,15 @@ fn decode_addr16(b: &[u8; 16]) -> std::net::IpAddr {
     }
 }
 
-/// 上行 UDP 包组帧（spec §6.3）：
+/// Upstream UDP packet framing (spec §6.3):
 /// `[len u32 BE][src 16][sport u16][dst 16][dport u16][alen u8][appname][payload]`
-/// （len 不含长度字段自身）
+/// (len excludes the length field itself)
 fn build_udp_upstream_frame(src: &SocketAddr, dst: &FlowTarget, payload: &[u8]) -> Result<Vec<u8>> {
     let src_ip = encode_addr16(&src.ip().to_string())?;
     let dst_ip = encode_addr16(&dst.host)?;
     let appname = APP_NAME.as_bytes();
     if appname.len() > u8::MAX as usize {
-        bail!("TrustTunnel UDP appname 超长");
+        bail!("TrustTunnel UDP appname too long");
     }
     let body_len = 16 + 2 + 16 + 2 + 1 + appname.len() + payload.len();
     let mut out = Vec::with_capacity(4 + body_len);
@@ -138,10 +149,10 @@ fn build_udp_upstream_frame(src: &SocketAddr, dst: &FlowTarget, payload: &[u8]) 
     Ok(out)
 }
 
-/// 下行 UDP 包解帧（spec §6.4，无 appname 字段）：
+/// Downstream UDP packet decoding (spec §6.4, no appname field):
 /// `[len u32 BE][src 16][sport u16][dst 16][dport u16][payload]`
-/// 返回（源 = 真实应答方、目标 = 我方伪源、载荷、消费字节数）；
-/// 半包返回 None（等下一段）。
+/// Returns (source = real responder, target = our pseudo-source, payload, bytes
+/// consumed); a partial packet returns None (wait for the next segment).
 fn parse_udp_downstream_frame(buf: &[u8]) -> Option<(FlowTarget, FlowTarget, Vec<u8>, usize)> {
     if buf.len() < 4 {
         return None;
@@ -172,17 +183,17 @@ fn parse_udp_downstream_frame(buf: &[u8]) -> Option<(FlowTarget, FlowTarget, Vec
 }
 
 // ---------------------------------------------------------------------------
-// 拨号核：TLS(ALPN h2) → h2 握手 → CONNECT（TCP 面 / _udp2 共用）
+// Dial core: TLS (ALPN h2) → h2 handshake → CONNECT (shared by TCP face / _udp2)
 // ---------------------------------------------------------------------------
 
-/// 拨号配置（TCP 连接器与 UDP 连接器共享的字段束）
+/// Dial configuration (field bundle shared by the TCP and UDP connectors)
 #[derive(Clone)]
 struct DialConfig {
     server: String,
     port: u16,
     username: String,
     password: String,
-    /// SNI（缺省回落 server；spec：SNI 必发）
+    /// SNI (defaults to server; spec: SNI required)
     sni: Option<String>,
     skip_cert_verify: bool,
     fingerprint: TlsFingerprint,
@@ -190,27 +201,27 @@ struct DialConfig {
 }
 
 impl DialConfig {
-    /// 构建期校验（配置错误装配期暴露）
+    /// Construction-time validation (config errors surface during assembly)
     fn validate(&self) -> Result<()> {
         if self.server.is_empty() {
-            bail!("TrustTunnel 缺少服务器地址");
+            bail!("TrustTunnel is missing the server address");
         }
         if self.username.is_empty() {
-            bail!("TrustTunnel 缺少用户名");
+            bail!("TrustTunnel is missing the username");
         }
         if self.password.is_empty() {
-            bail!("TrustTunnel 缺少密码");
+            bail!("TrustTunnel is missing the password");
         }
         Ok(())
     }
 
-    /// TLS(ALPN h2) → h2 客户端握手（连接驱动任务离场）
+    /// TLS (ALPN h2) → h2 client handshake (connection driver task detached)
     async fn dial_h2_client(&self) -> Result<h2::client::SendRequest<Bytes>> {
         let addr = format!("{}:{}", self.server, self.port);
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
-            .context("TrustTunnel 连接超时")?
-            .with_context(|| format!("TrustTunnel 端点连接失败: {addr}"))?;
+            .context("TrustTunnel connection timed out")?
+            .with_context(|| format!("failed to connect to TrustTunnel endpoint: {addr}"))?;
         let alpn: Vec<String> = ALPN_H2.iter().map(|s| s.to_string()).collect();
         let tls_connector = match &self.factory {
             Some(f) => f.connector(self.skip_cert_verify, &alpn, self.fingerprint)?,
@@ -222,29 +233,29 @@ impl DialConfig {
         };
         let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
         let server_name =
-            rustls::pki_types::ServerName::try_from(sni).context("TrustTunnel 无效的 SNI")?;
+            rustls::pki_types::ServerName::try_from(sni).context("TrustTunnel invalid SNI")?;
         let tls = tls_connector
             .connect(server_name, tcp)
             .await
-            .context("TrustTunnel TLS 握手失败")?;
+            .context("TrustTunnel TLS handshake failed")?;
         let (client, conn) = h2::client::handshake(tls)
             .await
-            .context("TrustTunnel h2 握手失败")?;
-        // 连接驱动：流全收尾/对端关闭即自然退出（h2.rs 同口径）
+            .context("TrustTunnel h2 handshake failed")?;
+        // Connection driver: exits naturally once all streams are done / the peer closes (same as h2.rs)
         tokio::spawn(async move {
             let _ = conn.await;
         });
         Ok(client)
     }
 
-    /// CONNECT 一条流并校验 200（authority = host:port 或保留伪主机）。
-    /// 407 = 认证具名失败族；其余非 200 = 连接失败（spec §5.2）。
+    /// CONNECT one stream and verify 200 (authority = host:port or reserved pseudo-host).
+    /// 407 = named authentication-failure family; any other non-200 = connection failure (spec §5.2).
     async fn connect_stream(&self, authority: &str) -> Result<(SendStream<Bytes>, RecvStream)> {
         let client = self.dial_h2_client().await?;
         let uri = Uri::builder()
             .authority(authority)
             .build()
-            .with_context(|| format!("TrustTunnel authority 构造失败: {authority:?}"))?;
+            .with_context(|| format!("failed to build TrustTunnel authority: {authority:?}"))?;
         let req = Request::builder()
             .method(Method::CONNECT)
             .uri(uri)
@@ -257,42 +268,43 @@ impl DialConfig {
                 ),
             )
             .body(())
-            .map_err(|e| anyhow!("TrustTunnel CONNECT 请求构造失败: {e}"))?;
+            .map_err(|e| anyhow!("failed to build TrustTunnel CONNECT request: {e}"))?;
         let (resp, send) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let mut ready = client.ready().await.context("TrustTunnel h2 就绪失败")?;
+            let mut ready = client.ready().await.context("TrustTunnel h2 not ready")?;
             ready
                 .send_request(req, false)
-                .context("TrustTunnel 流打开失败")
+                .context("TrustTunnel stream open failed")
         })
         .await
-        .context("TrustTunnel 流打开超时")??;
+        .context("TrustTunnel stream open timed out")??;
         let resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, resp)
             .await
-            .context("TrustTunnel CONNECT 应答超时")?
-            .context("TrustTunnel CONNECT 应答失败")?;
+            .context("TrustTunnel CONNECT response timed out")?
+            .context("TrustTunnel CONNECT response failed")?;
         match resp.status() {
             StatusCode::OK => {}
             StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
-                bail!("TrustTunnel 端点认证失败（HTTP 407）——用户名/密码被拒")
+                bail!("TrustTunnel endpoint authentication failed (HTTP 407) — username/password rejected")
             }
-            other => bail!("TrustTunnel 隧道握手失败：HTTP {other}"),
+            other => bail!("TrustTunnel tunnel handshake failed: HTTP {other}"),
         }
         Ok((send, resp.into_body()))
     }
 }
 
 // ---------------------------------------------------------------------------
-// TCP 客户端面
+// TCP client face
 // ---------------------------------------------------------------------------
 
-/// TrustTunnel TCP 出口连接器（RIL-119）：官方 PROTOCOL.md v1.0 自写——
-/// TLS(ALPN h2) + HTTP/2 CONNECT + Basic 认证，200 后流即纯目标字节面。
+/// TrustTunnel TCP egress connector (RIL-119): self-written from the official
+/// PROTOCOL.md v1.0 — TLS (ALPN h2) + HTTP/2 CONNECT + Basic auth; after 200 the
+/// stream is a pure target byte face.
 pub struct TrustTunnelConnector {
     dial: DialConfig,
 }
 
 impl TrustTunnelConnector {
-    /// 构建期校验：空用户名/密码/服务器具名拒绝（配置错误在装配期暴露）。
+    /// Construction-time validation: empty username/password/server rejected by name (config errors surface during assembly).
     pub fn new(
         server: String,
         port: u16,
@@ -316,7 +328,7 @@ impl TrustTunnelConnector {
         Ok(Self { dial })
     }
 
-    /// 共享 ClientConfig 工厂（池面/传输键组合；None = 每流配置）
+    /// Shared ClientConfig factory (pool face / transport key combos; None = per-stream config)
     pub fn with_factory(mut self, factory: Arc<TlsConnectorFactory>) -> Self {
         self.dial.factory = Some(factory);
         self
@@ -333,7 +345,7 @@ impl EgressConnector for TrustTunnelConnector {
         let authority =
             trusttunnel_authority(&flow.target.host, flow.target.port).with_context(|| {
                 format!(
-                    "TrustTunnel 目标非法: {}:{}",
+                    "invalid TrustTunnel target: {}:{}",
                     flow.target.host, flow.target.port
                 )
             })?;
@@ -347,7 +359,7 @@ impl EgressConnector for TrustTunnelConnector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("TrustTunnel 双向转发失败")?;
+        .context("TrustTunnel bidirectional forwarding failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -357,19 +369,21 @@ impl EgressConnector for TrustTunnelConnector {
 }
 
 // ---------------------------------------------------------------------------
-// UDP 客户端面（_udp2 伪主机单流复用）
+// UDP client face (_udp2 pseudo-host single-stream multiplexing)
 // ---------------------------------------------------------------------------
 
-/// TrustTunnel UDP 出口连接器（RIL-119）：每关联一条 `_udp2` CONNECT 流
-/// （spec 的「单流复用」按官方客户端全会话一条流表述——本仓按关联开流，
-/// 线格式不变：帧自携 4 元组，端点按元组跟踪，多流等价多关联）。
+/// TrustTunnel UDP egress connector (RIL-119): one `_udp2` CONNECT stream per
+/// association (the spec's "single-stream multiplexing" is phrased as one stream
+/// for the official client's whole session — this repo opens a stream per
+/// association; the wire format is unchanged: frames carry their own 4-tuple,
+/// the endpoint tracks by tuple, so multiple streams equal multiple associations).
 #[derive(Clone)]
 pub struct TrustTunnelUdpConnector {
     dial: Arc<DialConfig>,
 }
 
 impl TrustTunnelUdpConnector {
-    /// 构建期校验同 TCP 面。
+    /// Construction-time validation same as the TCP face.
     pub fn new(
         server: String,
         port: u16,
@@ -395,7 +409,7 @@ impl TrustTunnelUdpConnector {
         })
     }
 
-    /// 共享 ClientConfig 工厂（同 TCP 面；new 后单属主期调用）
+    /// Shared ClientConfig factory (same as the TCP face; called during the single-owner phase after new)
     pub fn with_factory(mut self, factory: Arc<TlsConnectorFactory>) -> Self {
         if let Some(d) = Arc::get_mut(&mut self.dial) {
             d.factory = Some(factory);
@@ -420,7 +434,7 @@ impl EgressUdpConnector for TrustTunnelUdpConnector {
             async move { dial.connect_stream(PSEUDO_HOST_UDP).await }
         })
         .await
-        .context("TrustTunnel _udp2 关联超时")??;
+        .context("TrustTunnel _udp2 association timed out")??;
 
         let pseudo_port = UDP_PSEUDO_PORT.fetch_add(1, Ordering::Relaxed);
         let pseudo = SocketAddr::from((Ipv4Addr::LOCALHOST, pseudo_port));
@@ -434,9 +448,10 @@ impl EgressUdpConnector for TrustTunnelUdpConnector {
     }
 }
 
-/// 每关联一条 `_udp2` 流的 relay：上行组帧（src = 进程伪源）发流；
-/// 下行 demux 任务按 dst == 伪源过滤后回拼（src = 真实应答方）。
-/// drop 即发 EOS 收流（端点释放 4 元组）。
+/// Relay over one `_udp2` stream per association: upstream it frames (src =
+/// process pseudo-source) and sends on the stream; the downstream demux task
+/// filters by dst == pseudo-source and reassembles (src = real responder).
+/// Dropping it sends EOS and closes the stream (the endpoint frees the 4-tuple).
 struct TrustTunnelUdpRelay {
     send: Mutex<SendStream<Bytes>>,
     rx: Mutex<mpsc::Receiver<(FlowTarget, Vec<u8>)>>,
@@ -451,7 +466,7 @@ impl TrustTunnelUdpRelay {
 
 impl Drop for TrustTunnelUdpRelay {
     fn drop(&mut self) {
-        // EOS = 流关闭即连接拆除（spec §5.4 graceful）——端点释放 4 元组
+        // EOS = stream close tears the connection down (spec §5.4 graceful) — the endpoint frees the 4-tuple
         if let Ok(mut send) = self.send.try_lock() {
             let _ = send.send_data(Bytes::new(), true);
         }
@@ -464,7 +479,7 @@ impl UdpRelay for TrustTunnelUdpRelay {
         let frame =
             build_udp_upstream_frame(&self.pseudo_addr(), target, buf).with_context(|| {
                 format!(
-                    "TrustTunnel UDP 上行组帧失败: {}:{}",
+                    "failed to frame TrustTunnel UDP upstream packet: {}:{}",
                     target.host, target.port
                 )
             })?;
@@ -479,33 +494,36 @@ impl UdpRelay for TrustTunnelUdpRelay {
             .await
             .recv()
             .await
-            .context("TrustTunnel UDP relay 已关闭")?;
+            .context("TrustTunnel UDP relay closed")?;
         let n = data.len().min(buf.len());
         buf[..n].copy_from_slice(&data[..n]);
         Ok((target, n))
     }
 }
 
-/// h2 流写全（按容量授予分帧——h2.rs H2Writer 语义的 async 形）
+/// Write the full payload to an h2 stream (chunked by capacity grants — the
+/// async form of h2.rs H2Writer semantics)
 async fn h2_send_all(send: &mut SendStream<Bytes>, mut data: Bytes) -> Result<()> {
     while !data.is_empty() {
         send.reserve_capacity(data.len());
         let granted = poll_fn(|cx| send.poll_capacity(cx))
             .await
-            .ok_or_else(|| anyhow!("TrustTunnel h2 流已关闭"))?
-            .map_err(|e| anyhow!("TrustTunnel h2 容量授予失败: {e}"))?;
+            .ok_or_else(|| anyhow!("TrustTunnel h2 stream closed"))?
+            .map_err(|e| anyhow!("TrustTunnel h2 capacity grant failed: {e}"))?;
         if granted == 0 {
             continue;
         }
         let n = granted.min(data.len());
         send.send_data(data.split_to(n), false)
-            .map_err(|e| anyhow!("TrustTunnel h2 写入失败: {e}"))?;
+            .map_err(|e| anyhow!("TrustTunnel h2 write failed: {e}"))?;
     }
     Ok(())
 }
 
-/// `_udp2` 下行 demux：攒包解帧（跨 DATA 帧粘包容容），dst == 本关联
-/// 伪源的帧回拼（其余 = 误路由/异关联残留——丢弃），通道关闭即收流。
+/// `_udp2` downstream demux: accumulate and decode frames (tolerating packet
+/// coalescing across DATA frames); frames with dst == this association's
+/// pseudo-source are reassembled (others = misrouting / residue from another
+/// association — dropped); a closed channel ends the stream.
 async fn demux_udp_stream(
     mut recv: RecvStream,
     pseudo: SocketAddr,
@@ -521,22 +539,23 @@ async fn demux_udp_stream(
                 while let Some((src, dst, payload, consumed)) = parse_udp_downstream_frame(&acc) {
                     acc.drain(..consumed);
                     if dst.host != pseudo.ip().to_string() || dst.port != pseudo.port() {
-                        continue; // 非本关联元组——丢弃
+                        continue; // not this association's tuple — drop
                     }
                     if tx.send((src, payload)).await.is_err() {
-                        // relay 已 drop（EOS 已随 Drop 发出）——收流
+                        // relay already dropped (EOS sent by Drop) — end the stream
                         return;
                     }
                 }
             }
-            _ => return, // None = 对端 EOS（流关闭即连接拆除）；Err = 流复位
+            _ => return, // None = peer EOS (stream close tears down connection); Err = stream reset
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 测试：向量钉定（真源 = 官方 PROTOCOL.md v1.0）+ 进程内 TLS 镜像对端
-// 全链回环 + 官方端点实机对端（缺席记名跳过）
+// Tests: vector pinning (source of truth = official PROTOCOL.md v1.0) + in-process
+// TLS mirror peer full-chain roundtrip + official endpoint real-machine peer
+// (skipped by name when absent)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -581,8 +600,8 @@ mod tests {
         )
     }
 
-    /// ring provider 一次性安装（pool_tls_integration 同法——客户端工厂
-    /// 侧 tls.rs 先到先装互尊重）
+    /// One-time ring provider install (same approach as pool_tls_integration —
+    /// respects the client-factory side in tls.rs on a first-install-wins basis)
     fn install_ring_provider() {
         static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALL.get_or_init(|| {
@@ -590,39 +609,41 @@ mod tests {
         });
     }
 
-    /// 镜像服务端 TLS acceptor（rcgen 自签 SAN=localhost + ALPN h2——
-    /// 客户端 skip_cert_verify 不校验链；ALPN 须协商 h2）
+    /// Mirror server TLS acceptor (rcgen self-signed SAN=localhost + ALPN h2 —
+    /// the client sets skip_cert_verify so the chain is not checked; ALPN must
+    /// negotiate h2)
     fn mirror_tls_acceptor() -> TlsAcceptor {
         use rustls::pki_types::pem::PemObject as _;
         install_ring_provider();
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("rcgen self-signed");
         let cert_pem = certified.cert.pem();
         let key_pem = certified.key_pair.serialize_pem();
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
             rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                 .collect::<Result<_, _>>()
-                .expect("证书 PEM 解析");
-        let key =
-            rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+                .expect("certificate PEM parse");
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .expect("private key read");
         let builder = rustls::ServerConfig::builder_with_provider(
             rustls::crypto::CryptoProvider::get_default()
-                .expect("provider 已装")
+                .expect("provider installed")
                 .clone(),
         )
         .with_safe_default_protocol_versions()
-        .expect("协议版本");
+        .expect("protocol versions");
         let mut config = builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端证书装配");
+            .expect("server certificate assembly");
         config.alpn_protocols = vec![b"h2".to_vec()];
         TlsAcceptor::from(Arc::new(config))
     }
 
-    /// 进程内 TLS 镜像端点：TLS(ALPN h2) → h2 → CONNECT（校验 method +
-    /// 必发头 + 可选 authority 钉定）→ 按 reply_status 应答；200 即裸
-    /// 字节回声至 EOS（spec §5 TCP 面镜像）；407/503 即应答后收流。
+    /// In-process TLS mirror endpoint: TLS (ALPN h2) → h2 → CONNECT (verify method +
+    /// required headers + optional authority pinning) → respond per reply_status;
+    /// on 200 it echoes raw bytes through EOS (spec §5 TCP-face mirror); on
+    /// 407/503 it closes the stream right after responding.
     async fn spawn_tls_connect_server(
         reply_status: http::StatusCode,
         want_authority: Option<&'static str>,
@@ -640,27 +661,30 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let mut conn = h2::server::handshake(tls).await.unwrap();
-                    // 连接驱动留 accept 任务（h2.rs 同口径：body.data()
-                    // await 期间须有人推进连接）
+                    // Connection driver stays in the accept task (h2.rs convention:
+                    // while body.data() awaits, someone must keep driving the connection)
                     while let Some(req) = conn.accept().await {
                         let (req, mut respond) = req.unwrap();
                         tokio::spawn(async move {
                             assert_eq!(req.method(), http::Method::CONNECT);
                             if let Some(want) = want_authority {
-                                // CONNECT 请求的 uri 即 :authority（authority 形）
+                                // A CONNECT request's uri is the :authority (authority-form)
                                 let got = req
                                     .uri()
                                     .authority()
                                     .map(|a| a.as_str().to_string())
                                     .unwrap_or_else(|| req.uri().to_string());
-                                assert_eq!(got, want, "CONNECT :authority 钉定");
+                                assert_eq!(got, want, "CONNECT :authority pinning");
                             }
-                            assert!(req.headers().get("user-agent").is_some(), "user-agent 必发");
+                            assert!(
+                                req.headers().get("user-agent").is_some(),
+                                "user-agent required"
+                            );
                             let auth = req.headers().get("proxy-authorization");
                             assert!(
                                 auth.is_some()
                                     && auth.unwrap().to_str().unwrap().starts_with("Basic "),
-                                "proxy-authorization: Basic 必发"
+                                "proxy-authorization: Basic required"
                             );
                             let response = http::Response::builder()
                                 .status(reply_status)
@@ -684,7 +708,7 @@ mod tests {
                                             }
                                             pending = chunk;
                                         }
-                                        Some(Err(e)) => panic!("镜像读数据失败: {e}"),
+                                        Some(Err(e)) => panic!("mirror read data failed: {e}"),
                                         None => break,
                                     }
                                 }
@@ -707,9 +731,10 @@ mod tests {
         addr
     }
 
-    /// TCP 面全链回环（TLS 镜像端点）：连接器 forward 全产线路径
-    /// （TLS+ALPN h2+h2+CONNECT+200+双向中继）——文本 + 10KB 越帧界
-    /// 逐字节还原 + FlowReport 计数对账。
+    /// TCP-face full-chain roundtrip (TLS mirror endpoint): the connector's forward
+    /// full production path (TLS+ALPN h2+h2+CONNECT+200+bidirectional relay) —
+    /// text + 10KB across frame boundaries restored byte for byte + FlowReport
+    /// count reconciliation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn connector_roundtrip_via_tls_mirror() {
         let addr = spawn_tls_connect_server(http::StatusCode::OK, Some("example.com:443")).await;
@@ -724,7 +749,7 @@ mod tests {
                 true,
                 TlsFingerprint::None,
             )
-            .expect("构造"),
+            .expect("constructed"),
         );
         let (flow, mut client) = make_flow("example.com", 443);
 
@@ -733,31 +758,44 @@ mod tests {
         let task = tokio::spawn(async move {
             let fw = connector.forward(flow);
             tokio::pin!(fw);
-            // join 并行（mieru 镜像回环口径）
+            // Parallel join (mieru mirror roundtrip convention)
             let (report, got) = tokio::join!(fw, async {
-                client.write_all(b"tls hello").await.expect("上行写");
-                client.write_all(&task_payload).await.expect("上行大块写");
+                client
+                    .write_all(b"tls hello")
+                    .await
+                    .expect("upstream write");
+                client
+                    .write_all(&task_payload)
+                    .await
+                    .expect("upstream bulk write");
                 let mut got = vec![0u8; 9 + task_payload.len()];
-                client.read_exact(&mut got).await.expect("下行读");
-                drop(client); // 半关（END_STREAM）→ 镜像回完 EOS → forward 收束
+                client.read_exact(&mut got).await.expect("downstream read");
+                drop(client); // half-close (END_STREAM) → mirror echoes to EOS → forward settles
                 got
             });
             (report, got)
         });
         let (report, got) = tokio::time::timeout(Duration::from_secs(20), task)
             .await
-            .expect("任务超时")
+            .expect("task timeout")
             .expect("join");
 
         let mut expected = b"tls hello".to_vec();
         expected.extend_from_slice(&payload);
-        assert_eq!(got, expected, "镜像回环逐字节还原（含 10KB 越帧界）");
-        let report = report.expect("forward 成功");
-        assert_eq!(report.upstream as usize, expected.len(), "上行计数");
-        assert_eq!(report.downstream as usize, expected.len(), "下行计数");
+        assert_eq!(
+            got, expected,
+            "mirror roundtrip restores bytes (including 10KB across frame boundaries)"
+        );
+        let report = report.expect("forward succeeded");
+        assert_eq!(report.upstream as usize, expected.len(), "upstream count");
+        assert_eq!(
+            report.downstream as usize,
+            expected.len(),
+            "downstream count"
+        );
     }
 
-    /// 407 认证具名失败族（spec §5.2）：镜像回 407 → forward 具名失败
+    /// 407 named authentication-failure family (spec §5.2): mirror replies 407 → forward fails by name
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn connect_407_fail_named() {
         let addr =
@@ -772,20 +810,21 @@ mod tests {
             true,
             TlsFingerprint::None,
         )
-        .expect("构造");
+        .expect("constructed");
         let (flow, _client) = make_flow("example.com", 443);
         let res = tokio::time::timeout(Duration::from_secs(15), connector.forward(flow))
             .await
-            .expect("任务超时（应快速失败而非悬挂）");
-        let err = res.expect_err("407 必须失败");
+            .expect("task timeout (should fail fast, not hang)");
+        let err = res.expect_err("407 must fail");
         assert!(
             format!("{err:#}").contains("407"),
-            "具名失败（认证族）: {err:#}"
+            "named failure (auth family): {err:#}"
         );
     }
 
-    /// 镜像对端专用：按上行形（§6.3 含 appname）解一条帧——产线只需
-    /// 下行形，上行解帧仅测试对端使用。
+    /// Mirror-peer only: decode one frame per the upstream shape (§6.3, with
+    /// appname) — production only needs the downstream shape; upstream decoding
+    /// is used by the test peer alone.
     fn parse_udp_upstream_probe(frame: &[u8]) -> Option<(FlowTarget, FlowTarget, Vec<u8>)> {
         if frame.len() < 4 {
             return None;
@@ -818,9 +857,9 @@ mod tests {
         Some((src, dst, b[37 + alen..].to_vec()))
     }
 
-    /// 进程内 TLS 镜像 `_udp2` 对端：CONNECT _udp2 校验 → 200 → 读一条
-    /// 上行帧 → 解析 → 先发异元组残留帧再发真应答帧（spec §6.4 无
-    /// appname 形）。
+    /// In-process TLS mirror `_udp2` peer: CONNECT _udp2 check → 200 → read one
+    /// upstream frame → parse → send a mismatched-tuple residue frame first, then
+    /// the real reply frame (spec §6.4 shape, no appname).
     async fn spawn_tls_udp_peer() -> String {
         let acceptor = mirror_tls_acceptor();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -835,8 +874,9 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     let mut conn = h2::server::handshake(tls).await.unwrap();
-                    // 外圈 accept 循环保持连接被并发推进（send_response 仅入队，
-                    // HEADERS 帧冲刷依赖连接被 poll——与 TCP 镜像同口径）
+                    // The outer accept loop keeps the connection being driven concurrently
+                    // (send_response only enqueues; the HEADERS frame flush depends on the
+                    // connection being polled — same convention as the TCP mirror)
                     while let Some(req) = conn.accept().await {
                         let (req, mut respond) = req.unwrap();
                         tokio::spawn(async move {
@@ -850,7 +890,7 @@ mod tests {
                                 body.flow_control().release_capacity(chunk.len()).unwrap();
                                 if let Some((src, dst, payload)) = parse_udp_upstream_probe(&chunk)
                                 {
-                                    // 异元组残留帧（dst ≠ 伪源端口）——demux 丢弃族
+                                    // Mismatched-tuple residue frame (dst ≠ pseudo-source port) — demux drop family
                                     let mut stray = Vec::new();
                                     stray.extend_from_slice(&(38u32).to_be_bytes());
                                     stray.extend_from_slice(&[0u8; 12]);
@@ -860,7 +900,7 @@ mod tests {
                                     stray.extend_from_slice(&[127, 0, 0, 1]);
                                     stray.extend_from_slice(&65001u16.to_be_bytes());
                                     stray.extend_from_slice(b"zz");
-                                    // 真应答帧：src = 应答方（原 dst）、dst = 伪源（原 src）
+                                    // Real reply frame: src = the responder (original dst), dst = pseudo-source (original src)
                                     let mut back = Vec::new();
                                     back.extend_from_slice(
                                         &((36 + payload.len()) as u32).to_be_bytes(),
@@ -875,7 +915,7 @@ mod tests {
                                     break;
                                 }
                             }
-                            // 连接驱动持续推进到对端收完
+                            // Keep driving the connection until the peer finishes receiving
                             while body.data().await.is_some() {}
                         });
                     }
@@ -885,8 +925,9 @@ mod tests {
         addr
     }
 
-    /// UDP 面全链回环（TLS 镜像 `_udp2` 对端）：连接器 associate 全产线
-    /// 路径——异元组帧丢弃 + 真应答回拼（src = 应答方、proto = Udp）
+    /// UDP-face full-chain roundtrip (TLS mirror `_udp2` peer): the connector's
+    /// associate full production path — mismatched-tuple frames dropped + real
+    /// reply reassembled (src = responder, proto = Udp)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn udp_relay_roundtrip_via_tls_mirror() {
         let addr = spawn_tls_udp_peer().await;
@@ -900,26 +941,33 @@ mod tests {
             true,
             TlsFingerprint::None,
         )
-        .expect("构造");
+        .expect("constructed");
         let (ctx, decision) = make_udp_ctx(udp_target("192.0.2.53", 53));
-        let relay = connector.associate(ctx, &decision).await.expect("关联");
+        let relay = connector
+            .associate(ctx, &decision)
+            .await
+            .expect("associated");
 
         relay
             .send_to(&udp_target("192.0.2.1", 53), b"dns-probe")
             .await
-            .expect("上行");
+            .expect("upstream");
         let mut buf = [0u8; 2048];
         let (src, n) = tokio::time::timeout(Duration::from_secs(10), relay.recv_from(&mut buf))
             .await
-            .expect("回拼超时")
-            .expect("relay 关闭");
-        assert_eq!(src.host, "192.0.2.1", "回拼 src = 真实应答方");
+            .expect("reassembly timeout")
+            .expect("relay closed");
+        assert_eq!(src.host, "192.0.2.1", "reassembled src = real responder");
         assert_eq!(src.port, 53);
         assert_eq!(src.proto, TP::Udp);
-        assert_eq!(&buf[..n], b"dns-probe", "异元组帧须已丢弃、真应答回拼");
+        assert_eq!(
+            &buf[..n],
+            b"dns-probe",
+            "mismatched-tuple frame must be dropped, real reply reassembled"
+        );
     }
 
-    /// authority 向量（spec §11.3 三形 + 注入拒绝）
+    /// Authority vectors (spec §11.3, three shapes + injection rejection)
     #[test]
     fn authority_format_vectors() {
         assert_eq!(
@@ -940,7 +988,7 @@ mod tests {
         assert!(trusttunnel_authority("user@host", 443).is_err());
     }
 
-    /// Basic 凭据向量（spec §9.1 形）
+    /// Basic credentials vectors (spec §9.1 shape)
     #[test]
     fn basic_credentials_vector() {
         assert_eq!(
@@ -950,7 +998,7 @@ mod tests {
         assert_eq!(basic_credentials("u", "p"), "dTpw");
     }
 
-    /// UDP 上行组帧向量（spec §6.3 字段逐字节：v4 零填充 + appname + 载荷）
+    /// UDP upstream framing vector (spec §6.3, field-by-field bytes: v4 zero-padding + appname + payload)
     #[test]
     fn udp_upstream_frame_vector() {
         let src = SocketAddr::from((Ipv4Addr::LOCALHOST, 40001));
@@ -969,7 +1017,7 @@ mod tests {
         assert_eq!(frame.len(), 4 + 49);
     }
 
-    /// UDP 下行解帧向量（spec §6.4 无 appname；半包容忍 + 粘包逐帧消费）
+    /// UDP downstream decoding vector (spec §6.4, no appname; partial-packet tolerance + coalesced packet consumption)
     #[test]
     fn udp_downstream_frame_vector() {
         let mut f = Vec::new();
@@ -991,9 +1039,9 @@ mod tests {
         assert_eq!(payload, b"abc");
         assert_eq!(consumed, f.len());
 
-        // 半包：截断载荷 → None
+        // Partial packet: truncated payload → None
         assert!(parse_udp_downstream_frame(&f[..f.len() - 1]).is_none());
-        // 粘包：两连帧逐帧消费
+        // Coalesced packets: consume frame by frame
         let mut two = f.clone();
         two.extend_from_slice(&f);
         let mut acc: &[u8] = &two;
@@ -1006,7 +1054,7 @@ mod tests {
         assert!(acc.is_empty());
     }
 
-    /// v6 判定（spec §11.2 detection：首 12B 全零且非 ::1 判 v4）
+    /// v6 detection (spec §11.2: first 12B all zero and not ::1 means v4)
     #[test]
     fn addr16_v6_detection() {
         let v6: [u8; 16] = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();
@@ -1016,14 +1064,14 @@ mod tests {
         assert_eq!(encode_addr16("2001:db8::1").unwrap(), v6);
     }
 
-    /// 构建期校验具名拒绝（空用户名/密码/服务器）
+    /// Construction-time validation named rejects (empty username/password/server)
     #[test]
     fn constructor_validations_named_rejects() {
         let fp = TlsFingerprint::None;
         let e = TrustTunnelConnector::new("".into(), 443, "u".into(), "p".into(), None, false, fp)
             .err()
             .unwrap();
-        assert!(e.to_string().contains("服务器"));
+        assert!(e.to_string().contains("server address"));
         let e = TrustTunnelConnector::new(
             "s.example.com".into(),
             443,
@@ -1035,7 +1083,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(e.to_string().contains("用户名"));
+        assert!(e.to_string().contains("username"));
         let e = TrustTunnelConnector::new(
             "s.example.com".into(),
             443,
@@ -1047,13 +1095,13 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(e.to_string().contains("密码"));
+        assert!(e.to_string().contains("password"));
     }
 
     // -------------------------------------------------------------------
-    // 官方端点实机对端（本席 /tmp/trusttunnelpeer 常驻，Apache-2.0 预构建
-    // 二进制）；缺席记名跳过（mieru mita / snell 同口径）——验收断言以
-    // 实机运行为准。
+    // Official endpoint real-machine peer (resident at this seat's /tmp/trusttunnelpeer,
+    // Apache-2.0 prebuilt binary); skipped by name when absent (same stance as mieru
+    // mita / snell) — acceptance asserts on the real-machine run.
     // -------------------------------------------------------------------
 
     const TT_PEER_ADDR: (&str, u16) = ("127.0.0.1", 23430);
@@ -1064,20 +1112,20 @@ mod tests {
             .is_ok()
     }
 
-    /// 官方端点回环（TCP + UDP）：连接器 → trusttunnel_endpoint
-    /// （127.0.0.1:23430，用户 ril119，自签证书 skip-cert-verify）→
-    /// 本席回声上游。TCP 文本 + 10KB 逐字节还原 + 计数对账；UDP 关联 +
-    /// 单数据报回环。
+    /// Official endpoint roundtrip (TCP + UDP): connector → trusttunnel_endpoint
+    /// (127.0.0.1:23430, user ril119, self-signed cert with skip-cert-verify) →
+    /// this seat's echo upstream. TCP text + 10KB restored byte for byte + count
+    /// reconciliation; UDP association + single-datagram roundtrip.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn real_official_endpoint_roundtrip() {
         if !tt_peer_ready().await {
-            eprintln!("跳过：官方 trusttunnel_endpoint 对端缺席 (127.0.0.1:23430，/tmp/trusttunnelpeer 常驻实例)");
+            eprintln!("skipped: official trusttunnel_endpoint peer absent (127.0.0.1:23430; resident instance at /tmp/trusttunnelpeer)");
             return;
         }
 
-        // ---- TCP 面 ----
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("回声绑定");
-        let echo_addr: SocketAddr = listener.local_addr().expect("回声地址");
+        // ---- TCP face ----
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("echo bind");
+        let echo_addr: SocketAddr = listener.local_addr().expect("echo address");
         let echo = tokio::spawn(async move {
             loop {
                 let Ok((mut s, _)) = listener.accept().await else {
@@ -1097,10 +1145,10 @@ mod tests {
                 "ril119".into(),
                 "ril119-pass-2026".into(),
                 Some("localhost".into()),
-                true, // 官方端点自签证书面
+                true, // official endpoint uses a self-signed cert
                 TlsFingerprint::None,
             )
-            .expect("构造"),
+            .expect("constructed"),
         );
         let (flow, mut client) = make_flow(&echo_addr.ip().to_string(), echo_addr.port());
 
@@ -1110,15 +1158,21 @@ mod tests {
             let fw = connector.forward(flow);
             tokio::pin!(fw);
             let (report, got) = tokio::join!(fw, async {
-                client.write_all(b"official hello").await.expect("上行写");
-                client.write_all(&task_payload).await.expect("上行大块写");
+                client
+                    .write_all(b"official hello")
+                    .await
+                    .expect("upstream write");
+                client
+                    .write_all(&task_payload)
+                    .await
+                    .expect("upstream bulk write");
                 let mut got = vec![0u8; 14 + task_payload.len()];
-                // 30s/45s：全仓并行 gate 载荷下外部进程 + TLS/h2 拨号链
-                // 的余量（mieru 10s/20s 同形，此链更重）
+                // 30s/45s: headroom for an external process + TLS/h2 dial chain under
+                // full-repo parallel gate load (mieru uses 10s/20s; this chain is heavier)
                 tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut got))
                     .await
-                    .expect("下行超时（官方对端回放面）")
-                    .expect("下行读");
+                    .expect("downstream timeout (official peer replay face)")
+                    .expect("downstream read");
                 drop(client);
                 got
             });
@@ -1126,18 +1180,25 @@ mod tests {
         });
         let (report, got) = tokio::time::timeout(Duration::from_secs(45), task)
             .await
-            .expect("任务超时（官方对端应答/中继面）")
+            .expect("task timeout (official peer response/relay face)")
             .expect("join");
         drop(echo);
 
         let mut expected = b"official hello".to_vec();
         expected.extend_from_slice(&payload);
-        assert_eq!(got, expected, "官方端点回环逐字节还原（含 10KB 越帧界）");
-        let report = report.expect("forward 成功");
-        assert_eq!(report.upstream as usize, expected.len(), "上行计数");
-        assert_eq!(report.downstream as usize, expected.len(), "下行计数");
+        assert_eq!(
+            got, expected,
+            "official endpoint roundtrip restores bytes (including 10KB across frame boundaries)"
+        );
+        let report = report.expect("forward succeeded");
+        assert_eq!(report.upstream as usize, expected.len(), "upstream count");
+        assert_eq!(
+            report.downstream as usize,
+            expected.len(),
+            "downstream count"
+        );
 
-        // ---- UDP 面 ----
+        // ---- UDP face ----
         let udp_conn = TrustTunnelUdpConnector::new(
             TT_PEER_ADDR.0.into(),
             TT_PEER_ADDR.1,
@@ -1147,7 +1208,7 @@ mod tests {
             true,
             TlsFingerprint::None,
         )
-        .expect("构造");
+        .expect("constructed");
         let echo_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_udp_addr = echo_udp.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1163,19 +1224,22 @@ mod tests {
             &echo_udp_addr.ip().to_string(),
             echo_udp_addr.port(),
         ));
-        let relay = udp_conn.associate(ctx, &decision).await.expect("UDP 关联");
+        let relay = udp_conn
+            .associate(ctx, &decision)
+            .await
+            .expect("UDP associated");
         relay
             .send_to(
                 &udp_target(&echo_udp_addr.ip().to_string(), echo_udp_addr.port()),
                 b"official-udp",
             )
             .await
-            .expect("UDP 上行");
+            .expect("UDP upstream");
         let mut buf = [0u8; 2048];
         let (src, n) = tokio::time::timeout(Duration::from_secs(30), relay.recv_from(&mut buf))
             .await
-            .expect("UDP 回拼超时")
-            .expect("UDP relay 关闭");
+            .expect("UDP reassembly timeout")
+            .expect("UDP relay closed");
         assert_eq!(src.host, echo_udp_addr.ip().to_string());
         assert_eq!(src.port, echo_udp_addr.port());
         assert_eq!(&buf[..n], b"official-udp");

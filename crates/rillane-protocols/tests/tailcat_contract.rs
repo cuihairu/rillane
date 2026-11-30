@@ -88,7 +88,10 @@ async fn udp_target_is_named_refused() {
     let c = TailcatConnector::new(valid_address(), None, false, None).expect("连接器");
     let flow = udp_flow(8080);
     let err = c.forward(flow).await.unwrap_err().to_string();
-    assert!(err.contains("仅交付 TCP 应用面"), "UDP 应具名拒绝：{err}");
+    assert!(
+        err.contains("delivers only the TCP application plane"),
+        "UDP should be named refused: {err}"
+    );
 }
 
 /// tc 地址建期具名拒绝：非法地址在构造期失败（载具 validate_address 离线
@@ -102,7 +105,7 @@ async fn bad_address_is_named_at_construction() {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("server_address") || err.contains("tc 地址非法"),
+            err.contains("server_address") || err.contains("tc address is invalid"),
             "建期具名拒绝（{bad:?}）：{err}"
         );
     }
@@ -118,7 +121,10 @@ async fn bad_private_key_is_named_at_construction() {
             .err()
             .unwrap()
             .to_string();
-        assert!(err.contains("私钥非法"), "建期具名拒绝（{key:?}）：{err}");
+        assert!(
+            err.contains("private key is invalid"),
+            "named refusal at construction ({key:?}): {err}"
+        );
     }
 }
 

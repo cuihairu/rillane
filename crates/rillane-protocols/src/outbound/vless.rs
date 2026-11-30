@@ -1,4 +1,4 @@
-//! VLESS 出口连接器实现（TCP/TLS/WS/gRPC）
+//! VLESS egress connector implementation (TCP/TLS/WS/gRPC)
 
 use std::fmt;
 use std::net::IpAddr;
@@ -31,57 +31,61 @@ use crate::fingerprint::TlsFingerprint;
 use crate::pool::{TransportKey, TransportPool};
 use crate::tls::{create_tls_connector_with_profile, profile_client_config, TlsConnectorFactory};
 
-/// REALITY 传输合法性门（TCP/UDP 面共用，RIL-107）：非法组合拨号期点名拒绝
-/// ——ws/grpc/h2/httpupgrade 叠加面未交付（宁缺毋滥），明文组合非法
-/// （REALITY 即 TLS 握手面）；拒绝静默降级。
+/// REALITY transport legality gate (shared by the TCP/UDP faces, RIL-107):
+/// illegal combos are rejected by name at dial time — the ws/grpc/h2/
+/// httpupgrade overlays are not delivered (quality over quantity) and
+/// plaintext combos are illegal (REALITY is a TLS handshake face); silent
+/// downgrade is refused.
 fn gate_reality_transport(reality: &Option<RealityConfig>, network: &str, tls: bool) -> Result<()> {
     if reality.is_none() {
         return Ok(());
     }
     if network != "tcp" {
         return Err(anyhow!(
-            "vless+reality 仅支持 network=tcp（ws/grpc/h2/httpupgrade 叠加面未交付）：拒绝静默降级"
+            "vless+reality only supports network=tcp (ws/grpc/h2/httpupgrade overlays not delivered): silent downgrade refused"
         ));
     }
     if !tls {
         return Err(anyhow!(
-            "vless+reality 需叠 TLS（REALITY 即 TLS 握手面）：拒绝静默降级为明文 VLESS——连接真实服务端必失败"
+            "vless+reality requires TLS (REALITY is a TLS handshake face): silent downgrade to plaintext VLESS refused — connecting to the real server would always fail"
         ));
     }
     Ok(())
 }
 
-/// Vision 流控门（RIL-108）：flow 仅接受精确 `xtls-rprx-vision`，且须
-/// network=tcp + 叠 TLS/REALITY（外层 TLS1.3 握手后再校验，xray 同口径）；
-/// 其余取值照旧点名拒绝——静默降级为普通 VLESS 连不上期望 Vision 分帧
-/// 的服务端且无报错。
+/// Vision flow gate (RIL-108): flow accepts only the exact `xtls-rprx-vision`
+/// and requires network=tcp + a TLS/REALITY overlay (verified after the outer
+/// TLS 1.3 handshake, matching xray); other values are rejected by name as
+/// before — silently downgrading to plain VLESS cannot reach a server that
+/// expects Vision framing and yields no error.
 fn gate_vless_flow(flow: &Option<String>, tls: bool, network: &str) -> Result<()> {
     let Some(f) = flow else {
         return Ok(());
     };
     if f != FLOW_VISION {
         return Err(anyhow!(
-            "VLESS flow {f} 未知（仅支持 {FLOW_VISION}）：拒绝静默降级——服务端期望对应分帧语义，连接将失败且无报错"
+            "VLESS flow {f} unknown (only {FLOW_VISION} supported): silent downgrade refused — the server expects matching framing semantics, the connection will fail without any error"
         ));
     }
     if network != "tcp" {
         return Err(anyhow!(
-            "VLESS flow={FLOW_VISION} 仅支持 network=tcp（ws/grpc/h2/httpupgrade 叠加面不承载分帧）：拒绝静默降级"
+            "VLESS flow={FLOW_VISION} only supports network=tcp (ws/grpc/h2/httpupgrade overlays do not carry framing): silent downgrade refused"
         ));
     }
     if !tls {
         return Err(anyhow!(
-            "VLESS flow={FLOW_VISION} 需叠 TLS/REALITY（分帧语义在外层 TLS 之上）：拒绝静默降级为明文 VLESS"
+            "VLESS flow={FLOW_VISION} requires a TLS/REALITY overlay (framing sits on top of the outer TLS): silent downgrade to plaintext VLESS refused"
         ));
     }
     Ok(())
 }
 
-/// 请求头字节（TCP/UDP 共用，G0-4）：Version(0x00) + UUID + OptLen(0) +
-/// Command（0x01 TCP / 0x02 UDP，xray RequestCommand）+ Port(BE) + Address。
-/// AddressType 用 xray 值（common/net/destination.go）：1=IPv4 2=域名 3=IPv6
-/// （RIL-107 合约对端实测纠偏：此前沿用 Trojan/SOCKS5 的 3=域名 4=IPv6 口径，
-/// 对真实 Xray 服务端域名目标必然串流）。
+/// Request header bytes (shared by TCP/UDP, G0-4): Version(0x00) + UUID +
+/// OptLen(0) + Command (0x01 TCP / 0x02 UDP, xray RequestCommand) + Port(BE)
+/// + Address. AddressType uses the xray values (common/net/destination.go):
+/// 1=IPv4 2=domain 3=IPv6 (corrected against the real peer in the RIL-107
+/// contract test: the previous Trojan/SOCKS5 convention of 3=domain 4=IPv6
+/// would always cross streams for domain targets on a real Xray server).
 fn build_vless_request_bytes(
     uuid: [u8; 16],
     target_host: &str,
@@ -95,8 +99,8 @@ fn build_vless_request_bytes(
     out.push(0x00);
     // UUID
     out.extend_from_slice(&uuid);
-    // OptLen = addons.len()（Vision 请求携 flow addons，xray Addons
-    // protobuf；其余流/无流 = 0）
+    // OptLen = addons.len() (Vision requests carry flow addons, xray Addons
+    // protobuf; other flows / no flow = 0)
     out.push(addons.len() as u8);
     out.extend_from_slice(addons);
     // Command: 0x01 TCP / 0x02 UDP
@@ -119,7 +123,7 @@ fn build_vless_request_bytes(
     } else {
         let host_bytes = target_host.as_bytes();
         if host_bytes.len() > 255 {
-            return Err(anyhow!("目标域名过长（>255）"));
+            return Err(anyhow!("target domain too long (>255)"));
         }
         out.push(0x02);
         out.push(host_bytes.len() as u8);
@@ -134,36 +138,40 @@ pub struct VlessConnector {
     port: u16,
     uuid: String,
     flow: Option<String>,
-    /// REALITY 选项（G1-6 配置保留面；Some = 拨号期点名拒绝——rustls 无
-    /// ClientHello 字节级控制，拒绝静默降级为普通 TLS）
+    /// REALITY options (G1-6 config-carried face; Some = rejected by name at
+    /// dial time — rustls has no byte-level ClientHello control, so silent
+    /// downgrade to plain TLS is refused)
     reality: Option<RealityConfig>,
     network: String,
     path: Option<String>,
     host: Option<Vec<String>>,
     grpc_service_name: Option<String>,
-    /// XHTTP 模式（RIL-129，network=xhttp 时有效；None/auto = packet-up）
+    /// XHTTP mode (RIL-129, effective when network=xhttp; None/auto = packet-up)
     xhttp_mode: Option<String>,
-    /// UDP 包编码（RIL-130，UDP 面；None = raw）。白名单构建期由
-    /// runtime_builder 校验，此处拨号期 parse 兜底具名拒绝
+    /// UDP packet encoding (RIL-130, UDP face; None = raw). The whitelist is
+    /// validated at build time by runtime_builder; this dial-time parse is the
+    /// fallback with a named rejection
     packet_encoding: Option<String>,
     tls: bool,
     skip_cert_verify: bool,
     sni: Option<String>,
     alpn: Option<Vec<String>>,
-    /// 客户端 TLS 指纹形态（P2-5；None = rustls 缺省形态；仅 tls=true 时生效）
+    /// Client TLS fingerprint profile (P2-5; None = rustls default shape; effective only when tls=true)
     fingerprint: TlsFingerprint,
-    /// 出站连接池（P1-5 §4.2；None = 旧行为内联路径，D-9）
+    /// Egress connection pool (P1-5 §4.2; None = legacy inline path, D-9)
     pool: Option<Arc<TransportPool>>,
-    /// 共享 ClientConfig 工厂：pool=None 且 tls 时使 TLS 会话恢复独立于池
-    /// 生效（§3.1「块存在即生效」；None = 既有每流 ClientConfig）
+    /// Shared ClientConfig factory: when pool=None and tls, makes TLS session
+    /// resumption work independently of the pool (§3.1 "block present means
+    /// active"; None = existing per-flow ClientConfig)
     factory: Option<Arc<TlsConnectorFactory>>,
-    /// gun 客户端（RIL-130）：本节点级 h2 连接复用面（池面；内联面仍
-    /// 逐流隧道，mihomo gun 客户端同位）
+    /// gun client (RIL-130): per-node h2 connection reuse face (pool path;
+    /// the inline path still tunnels per stream, matching the mihomo gun
+    /// client)
     gun: Arc<GunClient>,
 }
 
 impl VlessConnector {
-    /// 参数面镜像 `EgressConfig::Vless` 字段 1:1，不收敛 options 结构
+    /// Parameter face mirrors the `EgressConfig::Vless` fields 1:1; no consolidated options struct
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         server: String,
@@ -186,8 +194,9 @@ impl VlessConnector {
         pool: Option<Arc<TransportPool>>,
         factory: Option<Arc<TlsConnectorFactory>>,
     ) -> Self {
-        // gun 客户端（RIL-130，mihomo gun.NewClient 口径）：旋钮缺省 = 单
-        // 连接全复用；authority = sni ∥ server（grpc 分支同源回退链）
+        // gun client (RIL-130, per mihomo gun.NewClient): knob defaults =
+        // full reuse of a single connection; authority = sni || server
+        // (same fallback chain as the grpc branch)
         let gun_authority = sni.clone().unwrap_or_else(|| server.clone());
         let gun_service = grpc_service_name.clone().unwrap_or_default();
         let (mc, ms, mx) = match &grpc_reuse {
@@ -226,21 +235,24 @@ impl VlessConnector {
         format!("{}:{}", self.server, self.port)
     }
 
-    /// REALITY/Vision 不支持面点名拒绝（G1-6 配置保留面）：配置保留至拨号
-    /// 期在此拦——拒绝静默降级（普通 TLS 会被 REALITY 服务端回落伪装站点，
-    /// 普通 VLESS 连不上期望 Vision 分帧的服务端且无报错）。
+    /// Unsupported REALITY/Vision faces are rejected by name (G1-6
+    /// config-carried face): config is carried to dial time and intercepted
+    /// here — silent downgrade is refused (plain TLS would be redirected by
+    /// the REALITY server to its disguised site; plain VLESS cannot reach a
+    /// server expecting Vision framing and yields no error).
     fn gate_reality_and_flow(&self) -> Result<()> {
         gate_reality_transport(&self.reality, &self.network, self.tls)?;
         gate_vless_flow(&self.flow, self.tls, &self.network)
     }
 
-    /// Vision 精确流（flow == xtls-rprx-vision）
+    /// Exact Vision flow (flow == xtls-rprx-vision)
     fn is_vision(&self) -> bool {
         self.flow.as_deref() == Some(FLOW_VISION)
     }
 
-    /// 传输键（§4.2）：TLS 走五元组键（sni = 实际握手 SNI，tcp/ws 分支各异），
-    /// 平文走 plain 键；alpn 规一化入键（D-2）。
+    /// Transport key (§4.2): TLS uses the tuple key (sni = actual handshake
+    /// SNI, differs between the tcp/ws branches), plaintext uses the plain
+    /// key; alpn is normalized into the key (D-2).
     fn transport_key(&self, actual_sni: &str) -> TransportKey {
         if self.tls {
             TransportKey::tls(
@@ -274,19 +286,20 @@ impl VlessConnector {
         }
     }
 
-    /// gRPC 服务名（network=grpc 必填；缺省/空串构建期由 runtime_builder
-    /// 校验，此处运行期兜底）
+    /// gRPC service name (required when network=grpc; missing/empty is
+    /// validated at build time by runtime_builder, this is the runtime
+    /// fallback)
     fn grpc_service_name(&self) -> Result<String> {
         self.grpc_service_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| anyhow!("VLESS gRPC 缺少 grpc_service_name"))
+            .ok_or_else(|| anyhow!("VLESS gRPC is missing grpc_service_name"))
     }
 
     fn uuid_bytes(&self) -> Result<[u8; 16]> {
-        let id = Uuid::parse_str(self.uuid.trim()).context("无效的 VLESS uuid")?;
+        let id = Uuid::parse_str(self.uuid.trim()).context("invalid VLESS uuid")?;
         Ok(*id.as_bytes())
     }
 
@@ -294,14 +307,15 @@ impl VlessConnector {
         build_vless_request_bytes(self.uuid_bytes()?, target_host, target_port, 0x01, &[])
     }
 
-    /// Vision 请求头：Opt 携 flow addons（`0x0A 0x10 "xtls-rprx-vision"`，
-    /// xray Addons protobuf 口径）
+    /// Vision request header: Opt carries the flow addons (`0x0A 0x10
+    /// "xtls-rprx-vision"`, per the xray Addons protobuf)
     fn build_vless_vision_request(&self, target_host: &str, target_port: u16) -> Result<Vec<u8>> {
         let addons = vision_flow_addons(Some(FLOW_VISION))?;
         build_vless_request_bytes(self.uuid_bytes()?, target_host, target_port, 0x01, &addons)
     }
 
-    /// Vision 面读 VLESS 响应头（外层 TLS 明文通道，跨记录边界拼齐）
+    /// Read the VLESS response header on the Vision face (outer TLS plaintext
+    /// channel, reassembled across record boundaries)
     async fn read_vless_response_header_face(face: &mut VisionTlsFace) -> Result<()> {
         let mut hdr = [0u8; 2];
         Self::read_exact_tls(face, &mut hdr).await?;
@@ -318,7 +332,7 @@ impl VlessConnector {
         while pos < buf.len() {
             let n = face.read_tls_into(&mut buf[pos..]).await?;
             if n == 0 {
-                return Err(anyhow!("读取 VLESS 响应头失败：对端 EOF"));
+                return Err(anyhow!("failed to read VLESS response header: peer EOF"));
             }
             pos += n;
         }
@@ -333,14 +347,14 @@ impl VlessConnector {
         stream
             .read_exact(&mut hdr)
             .await
-            .context("读取 VLESS 响应头失败")?;
+            .context("failed to read VLESS response header")?;
         let opt_len = hdr[1] as usize;
         if opt_len > 0 {
             let mut opt = vec![0u8; opt_len];
             stream
                 .read_exact(&mut opt)
                 .await
-                .context("读取 VLESS 响应 Opt 失败")?;
+                .context("failed to read VLESS response Opt")?;
         }
         Ok(())
     }
@@ -354,10 +368,13 @@ impl EgressConnector for VlessConnector {
 
     async fn forward(&self, flow: Flow) -> Result<FlowReport> {
         match &self.pool {
-            // REALITY 每连接一次完整握手、fork 侧禁 resumption——不进传输池
-            //（RIL-107；per-connection 握手是 REALITY 认证面 essence）；
-            // Vision 同走内联——Direct 直传切换（交出裸 TCP）与池借出语义
-            // 不相容（protocol-backends.md vless-xtls-vision 角色边界）
+            // REALITY performs a full handshake per connection and the fork
+            // side forbids resumption — it does not enter the transport pool
+            // (RIL-107; the per-connection handshake is the essence of the
+            // REALITY authentication face); Vision also goes inline — the
+            // Direct passthrough switch (handing over the bare TCP) is
+            // incompatible with pool lease semantics
+            // (protocol-backends.md vless-xtls-vision role boundary)
             Some(pool) if self.reality.is_none() && !self.is_vision() => {
                 self.forward_pooled(flow, pool).await
             }
@@ -367,8 +384,9 @@ impl EgressConnector for VlessConnector {
 }
 
 impl VlessConnector {
-    /// 池借出路径（§4.2）：acquire → 协议绑定（tcp = 请求头往返；ws = upgrade
-    /// 借出后进行）→ 双向转发；绑定失败 → stale 一次性重拨（D-11）。
+    /// Pool lease path (§4.2): acquire -> protocol binding (tcp = request
+    /// header round trip; ws = upgrade after lease) -> bidirectional relay;
+    /// binding failure -> one stale re-dial (D-11).
     async fn forward_pooled(
         &self,
         mut flow: Flow,
@@ -376,7 +394,7 @@ impl VlessConnector {
     ) -> Result<FlowReport> {
         match flow.target.proto {
             TargetProto::Tcp => {}
-            _ => return Err(anyhow!("VLESS 暂仅支持 TCP 转发")),
+            _ => return Err(anyhow!("VLESS currently supports TCP forwarding only")),
         }
         self.gate_reality_and_flow()?;
 
@@ -391,7 +409,7 @@ impl VlessConnector {
             tls = %self.tls,
             network = %self.network,
             pooled = true,
-            "通过 VLESS 连接"
+            "connecting via VLESS"
         );
 
         match self.network.as_str() {
@@ -409,7 +427,7 @@ impl VlessConnector {
                         })
                     })
                     .await
-                    .with_context(|| format!("连接 VLESS 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VLESS server: {server_addr}"))?;
 
                 let (up, down) = tokio::io::copy_bidirectional_with_sizes(
                     &mut flow.io,
@@ -429,16 +447,17 @@ impl VlessConnector {
                 let sni_actual = self.sni.clone().unwrap_or_else(|| ws_host.clone());
                 let key = self.transport_key(&sni_actual);
 
-                // 借出传输层（TLS 已由池侧建立）；ws upgrade 借出后进行（§4.2）
+                // Lease the transport (TLS was established by the pool side);
+                // the ws upgrade happens after lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VLESS 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VLESS server: {server_addr}"))?;
                 let handshake = ws_client_handshake(boxed, &ws_host, &ws_path).await;
                 let (ws, _lease) = match handshake {
                     Ok(ws) => (ws, first_lease),
                     Err(_) => {
-                        // upgrade 首写首读失败 → stale 一次性重拨（D-11）
+                        // upgrade first write/read failure -> one stale re-dial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
@@ -449,22 +468,23 @@ impl VlessConnector {
                 self.relay_vless_over_ws(flow, ws).await
             }
             "httpupgrade" => {
-                // upgrade 头与 ws 同语义；101 后裸流直读直写（无帧）
+                // upgrade headers share ws semantics; after 101 the bare stream is read/written directly (no frames)
                 let host_hdr = self.ws_host_header();
                 let path = self.ws_path();
                 let sni_actual = self.sni.clone().unwrap_or_else(|| host_hdr.clone());
                 let key = self.transport_key(&sni_actual);
 
-                // 借出传输层（TLS 已由池侧建立）；upgrade 握手借出后进行（§4.2）
+                // Lease the transport (TLS was established by the pool side);
+                // the upgrade handshake happens after lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VLESS 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VLESS server: {server_addr}"))?;
                 let handshake = httpupgrade_client_handshake(boxed, &host_hdr, &path).await;
                 let (stream, _lease) = match handshake {
                     Ok(s) => (s, first_lease),
                     Err(_) => {
-                        // 握手首写首读失败 → stale 一次性重拨（D-11）
+                        // handshake first write/read failure -> one stale re-dial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
@@ -473,7 +493,7 @@ impl VlessConnector {
                     }
                 };
 
-                // 裸字节流协议段与 tcp/h2 同序：请求头直写、响应头直读、双向泵
+                // bare byte-stream protocol segment in the same order as tcp/h2: write request header directly, read response header directly, bidirectional pump
                 let mut stream = stream;
                 let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
                 stream.write_all(&req).await?;
@@ -493,11 +513,13 @@ impl VlessConnector {
                 })
             }
             "grpc" => {
-                // 服务名运行期兜底校验（gun 面服务名由客户端构造期持有）
+                // runtime fallback validation for service name (the gun face holds the service name from client construction)
                 self.grpc_service_name()?;
-                // grpc 恒叠 TLS + ALPN h2（gRPC over TLS 语义），SNI 回退 server
+                // grpc always overlays TLS + ALPN h2 (gRPC over TLS semantics), SNI falls back to server
                 if !self.tls {
-                    return Err(anyhow!("VLESS network=grpc 需叠 TLS（gRPC over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VLESS network=grpc requires TLS (gRPC over TLS semantics)"
+                    ));
                 }
                 let sni_actual = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let alpn_h2 = vec!["h2".to_string()];
@@ -510,11 +532,7 @@ impl VlessConnector {
                     self.fingerprint,
                 );
 
-                // gun 流复用面（RIL-130）：流级复用现役 h2 连接（每流仍是
-                // POST /{service}/Tun），无可复用面才经池借出新拨——连接
-                // 生命周期内持租借记账（§4.2 多路复用 = 共享资源）。池面
-                // stale 一次性重拨（D-11）口径保留：客户端握手失败 →
-                // note_stale + acquire_fresh 重试一次。
+                // gun stream reuse face (RIL-130): stream-level reuse of the live h2 connection (each stream is still POST /{service}/Tun); only when there is no reusable face does it dial anew through the pool — the lease is held for the connection lifetime (§4.2 multiplexing = shared resource). The pool-side one stale re-dial (D-11) convention is kept: client handshake failure -> note_stale + acquire_fresh retry once.
                 let tunnel = match self
                     .gun
                     .connect({
@@ -527,7 +545,7 @@ impl VlessConnector {
                             let server_addr = server_addr.clone();
                             async move {
                                 pool.acquire(&key).await.with_context(|| {
-                                    format!("连接 VLESS 服务器失败: {server_addr}")
+                                    format!("failed to connect to VLESS server: {server_addr}")
                                 })
                             }
                         }
@@ -547,16 +565,17 @@ impl VlessConnector {
                                 }
                             })
                             .await
-                            .with_context(|| "VLESS over gRPC 隧道握手失败")?
+                            .with_context(|| "VLESS over gRPC tunnel handshake failed")?
                     }
                 };
                 self.relay_vless_over_grpc(flow, tunnel).await
             }
             "h2" => {
-                // h2 恒叠 TLS + ALPN h2（mihomo 口径 h2 仅 TLS；authority/SNI
-                // 回退链与 ws 同源：host 首值 → sni → server）
+                // h2 always overlays TLS + ALPN h2 (per mihomo, h2 is TLS only; authority/SNI fallback chain same source as ws: first host value -> sni -> server)
                 if !self.tls {
-                    return Err(anyhow!("VLESS network=h2 需叠 TLS（h2 over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VLESS network=h2 requires TLS (h2 over TLS semantics)"
+                    ));
                 }
                 let h2_host = self.ws_host_header();
                 let sni_actual = self.sni.clone().unwrap_or_else(|| h2_host.clone());
@@ -570,27 +589,27 @@ impl VlessConnector {
                     self.fingerprint,
                 );
 
-                // 借出传输层（TLS 已由池侧建立）；h2 隧道借出后进行（§4.2）
+                // Lease the transport (TLS was established by the pool side); h2 tunnel happens after lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VLESS 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VLESS server: {server_addr}"))?;
                 let tunnel = h2_tunnel(boxed, &h2_host, &self.ws_path()).await;
                 let (mut stream, _lease) = match tunnel {
                     Ok(s) => (s, first_lease),
                     Err(_) => {
-                        // 隧道握手失败 → stale 一次性重拨（D-11）
+                        // tunnel handshake failure -> one stale re-dial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
                         let s = h2_tunnel(boxed, &h2_host, &self.ws_path())
                             .await
-                            .with_context(|| "VLESS over h2 隧道握手失败")?;
+                            .with_context(|| "VLESS over h2 tunnel handshake failed")?;
                         (s, lease)
                     }
                 };
 
-                // 裸字节流协议段与 tcp 同序：请求头直写、响应头直读、双向泵
+                // bare byte-stream protocol segment in the same order as tcp: write request header directly, read response header directly, bidirectional pump
                 let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
                 stream.write_all(&req).await?;
                 stream.flush().await?;
@@ -609,13 +628,11 @@ impl VlessConnector {
                 })
             }
             "xhttp" => {
-                // XHTTP 传输面（RIL-129）：TLS+ALPN h2 之上的 HTTP/2 请求族
-                // （评估留证 protocol-backends.md#xhttp——crates.io 无库面、
-                // GitHub rust-xhttp 仅服务端守护进程）；模式拨号期解析
-                // （stream-up/H3/H1.1 载具点名拒绝），恒叠 TLS，SNI 回退链
-                // 与 h2 同源：host 首值 → sni → server
+                // XHTTP transport face (RIL-129): a family of HTTP/2 requests over TLS+ALPN h2 (evaluation evidence in protocol-backends.md#xhttp — no library on crates.io, GitHub rust-xhttp is server-daemon only); mode is parsed at dial time (stream-up/H3/H1.1 carriers rejected by name), always overlays TLS, SNI fallback chain same source as h2: first host value -> sni -> server
                 if !self.tls {
-                    return Err(anyhow!("VLESS network=xhttp 需叠 TLS（h2-over-TLS 语义）"));
+                    return Err(anyhow!(
+                        "VLESS network=xhttp requires TLS (h2-over-TLS semantics)"
+                    ));
                 }
                 let mode = XhttpMode::parse(&self.xhttp_mode)?;
                 let xh_host = self.ws_host_header();
@@ -630,27 +647,27 @@ impl VlessConnector {
                     self.fingerprint,
                 );
 
-                // 借出传输层（TLS 已由池侧建立）；XHTTP 隧道借出后进行（§4.2）
+                // Lease the transport (TLS was established by the pool side); XHTTP tunnel happens after lease (§4.2)
                 let (boxed, first_lease) = pool
                     .acquire(&key)
                     .await
-                    .with_context(|| format!("连接 VLESS 服务器失败: {server_addr}"))?;
+                    .with_context(|| format!("failed to connect to VLESS server: {server_addr}"))?;
                 let tunnel = xhttp_tunnel(boxed, &xh_host, &self.ws_path(), mode).await;
                 let (mut stream, _lease) = match tunnel {
                     Ok(s) => (s, first_lease),
                     Err(_) => {
-                        // 隧道握手失败 → stale 一次性重拨（D-11）
+                        // tunnel handshake failure -> one stale re-dial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
                         let s = xhttp_tunnel(boxed, &xh_host, &self.ws_path(), mode)
                             .await
-                            .with_context(|| "VLESS over XHTTP 隧道握手失败")?;
+                            .with_context(|| "VLESS over XHTTP tunnel handshake failed")?;
                         (s, lease)
                     }
                 };
 
-                // 裸字节流协议段与 tcp 同序：请求头直写、响应头直读、双向泵
+                // bare byte-stream protocol segment in the same order as tcp: write request header directly, read response header directly, bidirectional pump
                 let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
                 stream.write_all(&req).await?;
                 stream.flush().await?;
@@ -668,35 +685,40 @@ impl VlessConnector {
                     downstream: down,
                 })
             }
-            other => Err(anyhow!("暂不支持的 VLESS network: {}", other)),
+            other => Err(anyhow!("unsupported VLESS network: {}", other)),
         }
     }
 
-    /// Vision 路径（flow=xtls-rprx-vision，RIL-108）：外层 REALITY/普通 TLS
-    /// 握手 → 外层 TLS1.3 校验（xray 同口径，命名错误拒绝）→ 请求（带 flow
-    /// addons）/响应头（外层 TLS 明文通道）→ Vision 分帧双向中继（上行 8 包
-    /// 过滤窗内边填充边嗅探内层 TLS；TLS1.3 内层记录完整即发 Direct 切裸
-    /// TCP 直传，TLS1.2/非 TLS 以 End 收束留在外层 TLS 之内）。
+    /// Vision path (flow=xtls-rprx-vision, RIL-108): outer REALITY/plain TLS
+    /// handshake -> outer TLS 1.3 verification (matching xray, mismatched
+    /// naming is rejected) -> request (carrying flow addons) / response header
+    /// (outer TLS plaintext channel) -> Vision framed bidirectional relay
+    /// (uplink padding and inner TLS sniffing within an 8-packet filter
+    /// window; a complete inner TLS 1.3 record is sent immediately and
+    /// switched to Direct bare TCP passthrough, while TLS 1.2 / non-TLS ends
+    /// with End inside the outer TLS).
     ///
-    /// TLS 面经逐记录精确喂入（VisionTlsFace）：rustls 只见记录边界，
-    /// Direct 切换时把裸 TCP 原样交出、零字节损失（xray 以
-    /// `AccessTLSBuffers` 排干内部缓冲解决同一问题）。
+    /// The TLS face is fed record by record (VisionTlsFace): rustls only sees
+    /// record boundaries, and the Direct switch hands over the bare TCP
+    /// unchanged with zero byte loss (xray solves the same problem by
+    /// draining internal buffers with `AccessTLSBuffers`).
     async fn forward_vision(&self, flow: Flow, tcp: tokio::net::TcpStream) -> Result<FlowReport> {
         let uuid = self.uuid_bytes()?;
 
-        // 外层面：REALITY（fork ClientConnection）或普通 TLS（共享/形态配置），
-        // 握手完成后拆出裸 TCP + rustls 连接交 VisionTlsFace
+        // outer face: REALITY (fork ClientConnection) or plain TLS
+        // (shared/shaped config); after handshake split out the bare TCP +
+        // rustls connection and hand them to VisionTlsFace
         let (tcp, conn) = match &self.reality {
             Some(reality) => {
                 let dial = RealityDial::new(&reality.public_key, reality.short_id.as_deref())
-                    .context("REALITY 配置无效")?;
+                    .context("invalid REALITY config")?;
                 let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let stream = dial
                     .connect(tcp, server_name)
                     .await
-                    .context("VLESS Vision REALITY 握手失败")?;
+                    .context("VLESS Vision REALITY handshake failed")?;
                 stream.into_parts()
             }
             None => {
@@ -714,32 +736,32 @@ impl VlessConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let conn = rustls::ClientConnection::new(Arc::clone(&config), server_name)
-                    .map_err(|e| anyhow!("TLS 客户端连接构造失败: {e}"))?;
+                    .map_err(|e| anyhow!("failed to construct TLS client connection: {e}"))?;
                 reality::handshake(tcp, conn)
                     .await
-                    .context("VLESS Vision TLS 握手失败")?
+                    .context("VLESS Vision TLS handshake failed")?
                     .into_parts()
             }
         };
         let mut face = VisionTlsFace::new(tcp, conn);
 
-        // 外层 TLS 须 TLS1.3（xray 同口径：握手后校验，命名错误不静默）
+        // the outer TLS must be TLS 1.3 (matching xray: verify after handshake, no silent acceptance of mismatches)
         if face.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3) {
             return Err(anyhow!(
-                "VLESS Vision 需外层 TLS1.3（实测 {:?}）：拒绝静默降级",
+                "VLESS Vision requires outer TLS 1.3 (observed {:?}): silent downgrade refused",
                 face.protocol_version()
             ));
         }
 
-        // 请求（Opt 携 flow addons）→ 响应头——均在外层 TLS 明文通道内
+        // request (Opt carries flow addons) -> response header, both inside the outer TLS plaintext channel
         let req = self.build_vless_vision_request(&flow.target.host, flow.target.port)?;
         face.write_tls_all(&req).await?;
         face.flush_tls().await?;
         Self::read_vless_response_header_face(&mut face).await?;
 
-        // 分帧双向中继直至双向收束（统计 = 应用内容字节，不含填充与分帧头）
+        // framed bidirectional relay until both sides close (stats = application content bytes, excluding padding and frame headers)
         let stats = super::vision::relay(flow.io, face, uuid).await?;
         Ok(FlowReport {
             upstream: stats.upstream,
@@ -747,12 +769,14 @@ impl VlessConnector {
         })
     }
 
-    /// 内联路径（pool=None）：与既有实现逐 IO 序列同构（D-9）；factory=Some
-    /// 且 tls 时 TLS 连接器改取共享 ClientConfig（tls_resumption 独立于池生效）。
+    /// Inline path (pool=None): IO-by-IO sequence isomorphic to the existing
+    /// implementation (D-9); when factory=Some and tls, the TLS connector takes
+    /// the shared ClientConfig instead (tls_resumption works independently of
+    /// the pool).
     async fn forward_inline(&self, mut flow: Flow) -> Result<FlowReport> {
         match flow.target.proto {
             TargetProto::Tcp => {}
-            _ => return Err(anyhow!("VLESS 暂仅支持 TCP 转发")),
+            _ => return Err(anyhow!("VLESS currently supports TCP forwarding only")),
         }
         self.gate_reality_and_flow()?;
 
@@ -766,32 +790,35 @@ impl VlessConnector {
             server = %server_addr,
             tls = %self.tls,
             network = %self.network,
-            "通过 VLESS 连接"
+            "connecting via VLESS"
         );
 
-        // net_mark 统一拨号（SO_MARK 逃逸面，networking.md §2；缺省 0 零差异）
+        // unified dial via net_mark (SO_MARK escape face, networking.md §2; default 0 is behavior-neutral)
         let mut tcp = rillane_core::net_mark::connect_tcp(server_addr.clone())
             .await
-            .with_context(|| format!("连接 VLESS 服务器失败: {}", server_addr))?;
+            .with_context(|| format!("failed to connect to VLESS server: {}", server_addr))?;
         let _ = tcp.set_nodelay(true);
 
         match self.network.as_str() {
             "tcp" => {
-                // RIL-108：Vision 分帧路径（flow=xtls-rprx-vision；门已拦
-                // 非 tcp/未叠 TLS 组合）——外层 REALITY/TLS 握手后 Vision
-                // 分帧双向中继，Direct 时切裸 TCP 直传
+                // RIL-108: the Vision framing path (flow=xtls-rprx-vision; the
+                // gate already blocked non-tcp / no-TLS combos) — after the
+                // outer REALITY/TLS handshake, Vision framed bidirectional
+                // relay, switching to bare TCP passthrough on Direct
                 if self.is_vision() {
                     return self.forward_vision(flow, tcp).await;
                 }
                 if let Some(reality) = &self.reality {
-                    // RIL-107：REALITY 传输面（rustls fork pin，认证面自装配）：
-                    // x25519 认证 ECDH + session-id seal/open + HMAC 证书绑定，
-                    // 见 outbound/reality.rs；门已拦非法组合（仅 tcp、恒叠 TLS）
+                    // RIL-107: the REALITY transport face (rustls fork pin,
+                    // auth face self-assembled): x25519 auth ECDH + session-id
+                    // seal/open + HMAC certificate binding, see
+                    // outbound/reality.rs; the gate already blocked illegal
+                    // combos (tcp only, always over TLS)
                     let dial = RealityDial::new(&reality.public_key, reality.short_id.as_deref())
-                        .context("REALITY 配置无效")?;
+                        .context("invalid REALITY config")?;
                     let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let mut stream = dial.connect(tcp, server_name).await?;
 
                     let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
@@ -825,7 +852,7 @@ impl VlessConnector {
                         )?,
                     };
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let mut stream = connector.connect(server_name, tcp).await?;
 
                     let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
@@ -882,7 +909,7 @@ impl VlessConnector {
                         )?,
                     };
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let tls_stream = connector.connect(server_name, tcp).await?;
                     self.forward_vless_over_ws(flow, tls_stream, ws_host, ws_path)
                         .await
@@ -892,7 +919,7 @@ impl VlessConnector {
                 }
             }
             "httpupgrade" => {
-                // upgrade 头与 ws 同语义；101 后裸流直读直写（无帧）
+                // upgrade headers share ws semantics; after 101 the bare stream is read/written directly (no frames)
                 let host_hdr = self.ws_host_header();
                 let path = self.ws_path();
 
@@ -911,7 +938,7 @@ impl VlessConnector {
                         )?,
                     };
                     let server_name =
-                        rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                        rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                     let tls_stream = connector.connect(server_name, tcp).await?;
                     self.forward_vless_over_httpupgrade(flow, tls_stream, host_hdr, path)
                         .await
@@ -922,9 +949,11 @@ impl VlessConnector {
             }
             "grpc" => {
                 let service = self.grpc_service_name()?;
-                // grpc 恒叠 TLS + ALPN h2（gRPC over TLS 语义），SNI 回退 server
+                // grpc always overlays TLS + ALPN h2 (gRPC over TLS semantics), SNI falls back to server
                 if !self.tls {
-                    return Err(anyhow!("VLESS network=grpc 需叠 TLS（gRPC over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VLESS network=grpc requires TLS (gRPC over TLS semantics)"
+                    ));
                 }
                 let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let connector = match &self.factory {
@@ -940,18 +969,20 @@ impl VlessConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni.clone()).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni.clone()).context("invalid SNI")?;
                 let tls_stream = connector.connect(server_name, tcp).await?;
 
                 let tunnel = grpc_tunnel(tls_stream, &sni, &service)
                     .await
-                    .with_context(|| "VLESS over gRPC 隧道握手失败")?;
+                    .with_context(|| "VLESS over gRPC tunnel handshake failed")?;
                 self.relay_vless_over_grpc(flow, tunnel).await
             }
             "h2" => {
-                // h2 恒叠 TLS + ALPN h2（mihomo 口径 h2 仅 TLS）
+                // h2 always overlays TLS + ALPN h2 (per mihomo, h2 is TLS only)
                 if !self.tls {
-                    return Err(anyhow!("VLESS network=h2 需叠 TLS（h2 over TLS 语义）"));
+                    return Err(anyhow!(
+                        "VLESS network=h2 requires TLS (h2 over TLS semantics)"
+                    ));
                 }
                 let h2_host = self.ws_host_header();
                 let sni = self.sni.clone().unwrap_or_else(|| h2_host.clone());
@@ -968,12 +999,12 @@ impl VlessConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let tls_stream = connector.connect(server_name, tcp).await?;
 
                 let mut stream = h2_tunnel(tls_stream, &h2_host, &self.ws_path())
                     .await
-                    .with_context(|| "VLESS over h2 隧道握手失败")?;
+                    .with_context(|| "VLESS over h2 tunnel handshake failed")?;
                 let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
                 stream.write_all(&req).await?;
                 stream.flush().await?;
@@ -992,10 +1023,11 @@ impl VlessConnector {
                 })
             }
             "xhttp" => {
-                // XHTTP 传输面（RIL-129）：恒叠 TLS + ALPN h2，模式拨号期解析
-                // （stream-up/H3/H1.1 载具点名拒绝）；SNI 回退链与 h2 同源
+                // XHTTP transport face (RIL-129): always overlays TLS + ALPN h2, mode parsed at dial time (stream-up/H3/H1.1 carriers rejected by name); SNI fallback chain same source as h2
                 if !self.tls {
-                    return Err(anyhow!("VLESS network=xhttp 需叠 TLS（h2-over-TLS 语义）"));
+                    return Err(anyhow!(
+                        "VLESS network=xhttp requires TLS (h2-over-TLS semantics)"
+                    ));
                 }
                 let mode = XhttpMode::parse(&self.xhttp_mode)?;
                 let xh_host = self.ws_host_header();
@@ -1013,12 +1045,12 @@ impl VlessConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let tls_stream = connector.connect(server_name, tcp).await?;
 
                 let mut stream = xhttp_tunnel(tls_stream, &xh_host, &self.ws_path(), mode)
                     .await
-                    .with_context(|| "VLESS over XHTTP 隧道握手失败")?;
+                    .with_context(|| "VLESS over XHTTP tunnel handshake failed")?;
                 let req = self.build_vless_tcp_request(&flow.target.host, flow.target.port)?;
                 stream.write_all(&req).await?;
                 stream.flush().await?;
@@ -1036,29 +1068,32 @@ impl VlessConnector {
                     downstream: down,
                 })
             }
-            other => Err(anyhow!("暂不支持的 VLESS network: {}", other)),
+            other => Err(anyhow!("unsupported VLESS network: {}", other)),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// UDP 数据面（G0-4）：command 0x02 + 每报 [2B BE len][payload]
+// UDP data plane (G0-4): command 0x02 + per-datagram [2B BE len][payload]
 // ---------------------------------------------------------------------------
 
-/// VLESS 明文/TLS over tcp 传输上的 UDP 出站连接器（udp-relay-path.md §3.1
-/// 能力表扩展）。数据面 = xray vless `MultiLengthPacketWriter`/`LengthPacketReader`
-/// （proxy/vless/encoding/addons.go）：每个 UDP 数据报 = [2B BE 载荷长度][载荷]，
-/// 单目标单连接（会话目标即请求头目标）。
+/// VLESS UDP egress connector over the plaintext/TLS tcp transport
+/// (udp-relay-path.md §3.1 capability table extension). Data plane = xray
+/// vless `MultiLengthPacketWriter`/`LengthPacketReader`
+/// (proxy/vless/encoding/addons.go): each UDP datagram = [2B BE payload
+/// length][payload], single target per connection (the session target is the
+/// request-header target).
 ///
-/// 仅 network=tcp 注册（ws/grpc/h2 与 flow=XTLS-Vision 的 UDP 面构建期由
-/// scan_udp_capability 判负）。
+/// Registered only when network=tcp (the UDP faces of ws/grpc/h2 and
+/// flow=XTLS-Vision are judged negative at build time by
+/// scan_udp_capability).
 pub struct VlessUdpConnector {
     server: String,
     port: u16,
     uuid: String,
     flow: Option<String>,
     reality: Option<RealityConfig>,
-    /// UDP 包编码（RIL-130；None = raw）
+    /// UDP packet encoding (RIL-130; None = raw)
     packet_encoding: Option<String>,
     tls: bool,
     skip_cert_verify: bool,
@@ -1069,7 +1104,7 @@ pub struct VlessUdpConnector {
 }
 
 impl VlessUdpConnector {
-    /// 从已校验的 TCP 连接器复用节点配置（保证 UDP 面与 TCP 面同一份配置）
+    /// Reuse node config from the already-validated TCP connector (guarantees the UDP face uses the same config as the TCP face)
     pub fn from_connector(conn: &VlessConnector) -> Self {
         Self {
             server: conn.server.clone(),
@@ -1091,18 +1126,21 @@ impl VlessUdpConnector {
         format!("{}:{}", self.server, self.port)
     }
 
-    /// 建立明文/TLS over tcp 的 boxed 传输（UDP 长连，不走连接池）
+    /// Establish a boxed plaintext/TLS over tcp transport (long-lived UDP connection, bypassing the connection pool)
     async fn open_transport(&self) -> Result<BoxedIo> {
         let tcp = rillane_core::net_mark::connect_tcp(self.server_addr())
             .await
-            .with_context(|| format!("连接 VLESS 服务器失败: {}", self.server_addr()))?;
+            .with_context(|| {
+                format!("failed to connect to VLESS server: {}", self.server_addr())
+            })?;
         let _ = tcp.set_nodelay(true);
         if let Some(reality) = &self.reality {
-            // RIL-107：UDP 面同叠 REALITY 握手（VLESS UDP command 0x02 不变）
+            // RIL-107: the UDP face likewise overlays the REALITY handshake (the VLESS UDP command 0x02 is unchanged)
             let dial = RealityDial::new(&reality.public_key, reality.short_id.as_deref())
-                .context("REALITY 配置无效")?;
+                .context("invalid REALITY config")?;
             let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
-            let server_name = rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+            let server_name =
+                rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
             return Ok(Box::new(dial.connect(tcp, server_name).await?));
         }
         if !self.tls {
@@ -1121,7 +1159,7 @@ impl VlessUdpConnector {
                 self.fingerprint,
             )?,
         };
-        let server_name = rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+        let server_name = rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
         Ok(Box::new(connector.connect(server_name, tcp).await?))
     }
 }
@@ -1138,24 +1176,26 @@ impl EgressUdpConnector for VlessUdpConnector {
         _decision: &RouteDecision,
     ) -> Result<Arc<dyn UdpRelay>> {
         gate_reality_transport(&self.reality, "tcp", self.tls)?;
-        // Vision 分帧仅 TCP 承载：UDP 命令拒绝（xray 同口径）；其余 flow
-        // 照旧点名拒绝
+        // Vision framing is carried by TCP only: the UDP command is rejected
+        // (matching xray); other flows are rejected by name as before
         if let Some(f) = &self.flow {
             if f == FLOW_VISION {
                 return Err(anyhow!(
-                    "VLESS flow={FLOW_VISION} 仅 TCP 承载（UDP 命令拒绝，xray 同口径）"
+                    "VLESS flow={FLOW_VISION} is carried by TCP only (UDP command rejected, matching xray)"
                 ));
             }
             return Err(anyhow!(
-                "VLESS flow {f} 未知（仅支持 {FLOW_VISION}）：拒绝静默降级"
+                "VLESS flow {f} unknown (only {FLOW_VISION} supported): silent downgrade refused"
             ));
         }
         let mut stream = self.open_transport().await?;
-        // RIL-130：编码分派——raw = 原生命令 0x02 单目标（vless.rs G0-4）；
-        // packetaddr = 命令 0x02 + magic 地址 `sp.packet-addr.v2fly.arpa`:443
-        // （mihomo adapter 口径）；xudp = 命令 0x03 头不带地址段（mihomo
-        // transport/vless/conn.go Mux 分支）。下行帧逐报携源地址（xudp/
-        // packetaddr 均 family/port 序见 vless_packet.rs 真源注）
+        // RIL-130: encoding dispatch — raw = native command 0x02 single target
+        // (vless.rs G0-4); packetaddr = command 0x02 + magic address
+        // `sp.packet-addr.v2fly.arpa`:443 (per mihomo adapter); xudp = command
+        // 0x03 header without an address segment (mihomo
+        // transport/vless/conn.go Mux branch). Downstream frames carry the
+        // source address per datagram (for the family/port ordering of both
+        // xudp/packetaddr see the source-of-truth note in vless_packet.rs)
         let encoding = PacketEncoding::parse(self.packet_encoding.as_deref())?;
         let req = match encoding {
             PacketEncoding::Raw => {
@@ -1187,23 +1227,24 @@ impl EgressUdpConnector for VlessUdpConnector {
 }
 
 impl VlessUdpConnector {
-    /// UDP 请求（G0-4）：command 0x02（xray vless RequestCommandUDP）
+    /// UDP request (G0-4): command 0x02 (xray vless RequestCommandUDP)
     fn build_vless_udp_request(&self, target_host: &str, target_port: u16) -> Result<Vec<u8>> {
         build_vless_request_bytes(self.uuid_bytes()?, target_host, target_port, 0x02, &[])
     }
 
     fn uuid_bytes(&self) -> Result<[u8; 16]> {
-        let id = Uuid::parse_str(self.uuid.trim()).context("无效的 VLESS uuid")?;
+        let id = Uuid::parse_str(self.uuid.trim()).context("invalid VLESS uuid")?;
         Ok(*id.as_bytes())
     }
 }
 
-/// 字节级 VLESS UDP relay（G0-4）：每报 [2B BE len][payload]。
-/// send/recv 分属 forward_up/forwarder 两任务，读写半各持 tokio Mutex。
+/// Byte-level VLESS UDP relay (G0-4): per-datagram [2B BE len][payload].
+/// send/recv belong to the forward_up/forwarder tasks; the read/write halves
+/// each hold a tokio Mutex.
 struct VlessUdpRelay {
     reader: AsyncMutex<tokio::io::ReadHalf<BoxedIo>>,
     writer: AsyncMutex<tokio::io::WriteHalf<BoxedIo>>,
-    /// 会话绑定的目标（VLESS 明文 UDP 单目标/单连接，映射目标即此）
+    /// Target bound to the session (plaintext VLESS UDP is one target per connection; this is the mapped target)
     target: FlowTarget,
 }
 
@@ -1212,7 +1253,7 @@ impl UdpRelay for VlessUdpRelay {
     async fn send_to(&self, _target: &FlowTarget, buf: &[u8]) -> Result<()> {
         let mut w = self.writer.lock().await;
         if buf.len() > u16::MAX as usize {
-            return Err(anyhow!("VLESS UDP 数据报过大（>65535）"));
+            return Err(anyhow!("VLESS UDP datagram too large (>65535)"));
         }
         let len = buf.len() as u16;
         w.write_all(&len.to_be_bytes()).await?;
@@ -1228,7 +1269,7 @@ impl UdpRelay for VlessUdpRelay {
         let len = u16::from_be_bytes(len_b) as usize;
         let n = len.min(buf.len());
         r.read_exact(&mut buf[..n]).await?;
-        // 上游长度超出调用方缓冲：丢弃余量，保流对齐
+        // upstream length exceeds the caller buffer: discard the excess to keep stream alignment
         if len > n {
             let mut skip = vec![0u8; len - n];
             r.read_exact(&mut skip).await?;
@@ -1260,8 +1301,10 @@ impl VlessConnector {
         self.relay_vless_over_ws(flow, ws).await
     }
 
-    /// VLESS over HTTPUpgrade：upgrade 握手后协议段走裸字节流（与 tcp
-    /// 同序：请求头直写、响应头直读、双向泵——无 WS 帧收发）
+    /// VLESS over HTTPUpgrade: after the upgrade handshake the protocol
+    /// segment uses a bare byte stream (same order as tcp: write request
+    /// header directly, read response header directly, bidirectional pump —
+    /// no WS frame send/receive)
     async fn forward_vless_over_httpupgrade<S>(
         &self,
         mut flow: Flow,
@@ -1291,8 +1334,9 @@ impl VlessConnector {
         })
     }
 
-    /// VLESS over WS 双向转发（upgrade 完成后的协议段；池路径复用——
-    /// `WsClient<ReadHalf<BoxedIo>, WriteHalf<BoxedIo>>` 同型可用）。
+    /// VLESS over WS bidirectional relay (the protocol segment after the
+    /// upgrade; reused by the pooled path — `WsClient<ReadHalf<BoxedIo>,
+    /// WriteHalf<BoxedIo>>` is type-compatible).
     async fn relay_vless_over_ws<R, W>(
         &self,
         flow: Flow,
@@ -1342,8 +1386,10 @@ impl VlessConnector {
                     }
                 }
             }
-            // 客户端半关 → 向服务端传播 ws Close（服务端对目标侧收尾后
-            // 回 Close/关 TLS，下行侧经 read_binary None 语义同步收敛）
+            // client half-close -> propagate ws Close to the server (after
+            // wrapping up the target side, the server replies with Close /
+            // closes TLS; the downstream side converges via read_binary's
+            // None semantics)
             let _ = ws_w.write_close().await;
             Result::<u64>::Ok(up)
         });
@@ -1361,8 +1407,8 @@ impl VlessConnector {
             Result::<u64>::Ok(down)
         });
 
-        let (up, down) =
-            tokio::try_join!(up_task, down_task).context("VLESS over WS 双向转发任务失败")?;
+        let (up, down) = tokio::try_join!(up_task, down_task)
+            .context("VLESS over WS bidirectional relay task failed")?;
         let up = up?;
         let down = down?;
 
@@ -1372,9 +1418,11 @@ impl VlessConnector {
         })
     }
 
-    /// VLESS over gRPC 双向转发（请求头 = 首条 gRPC 消息；响应头 [ver][opt_len]
-    /// [+opt] 经跨消息 read_exact 抽取；客户端 EOF → 零长 DATA + END_STREAM
-    /// 收尾——服务端按流对目标侧收尾，下行侧经 message None 语义同步收敛）。
+    /// VLESS over gRPC bidirectional relay (request header = first gRPC
+    /// message; response header [ver][opt_len][+opt] extracted with
+    /// read_exact across messages; client EOF -> zero-length DATA +
+    /// END_STREAM wrap-up — the server wraps up the target side per stream,
+    /// and the downstream side converges via message's None semantics).
     async fn relay_vless_over_grpc(
         &self,
         flow: Flow,
@@ -1384,7 +1432,7 @@ impl VlessConnector {
         let (mut grpc_r, mut grpc_w) = tunnel.split();
         grpc_w.message(&req).await?;
 
-        // 响应头：Version(1) + OptLen(1) + Opt(OptLen)（跨消息边界拼凑）
+        // response header: Version(1) + OptLen(1) + Opt(OptLen) (reassembled across message boundaries)
         let mut hdr = [0u8; 2];
         grpc_r.read_exact(&mut hdr).await?;
         let opt_len = hdr[1] as usize;
@@ -1423,8 +1471,8 @@ impl VlessConnector {
             Result::<u64>::Ok(down)
         });
 
-        let (up, down) =
-            tokio::try_join!(up_task, down_task).context("VLESS over gRPC 双向转发任务失败")?;
+        let (up, down) = tokio::try_join!(up_task, down_task)
+            .context("VLESS over gRPC bidirectional relay task failed")?;
         let up = up?;
         let down = down?;
 
@@ -1447,24 +1495,24 @@ mod tests {
 
     const TEST_UUID: &str = "b831381d-6324-4d2a-b1e7-1bf75a1db7b3";
 
-    /// AddressType 字节口径（xray common/net/destination.go）：域名=2、IPv6=3
+    /// AddressType byte convention (xray common/net/destination.go): domain=2, IPv6=3
     #[test]
     fn vless_request_address_type_bytes() {
         let uuid = [0xa7u8; 16];
-        let domain =
-            build_vless_request_bytes(uuid, "echo.example", 443, 0x01, &[]).expect("domain 请求");
+        let domain = build_vless_request_bytes(uuid, "echo.example", 443, 0x01, &[])
+            .expect("domain request");
         assert_eq!(
             &domain[18..23],
             &[0x01, 0x01, 0xbb, 0x02, 12],
             "cmd+port+atype=2+len"
         );
         assert_eq!(&domain[23..], b"echo.example");
-        let v6 = build_vless_request_bytes(uuid, "::1", 443, 0x01, &[]).expect("v6 请求");
-        assert_eq!(v6[21], 0x03, "IPv6 atype 应为 3");
-        assert_eq!(v6.len(), 38, "IPv6 请求长度");
-        let v4 = build_vless_request_bytes(uuid, "127.0.0.1", 443, 0x01, &[]).expect("v4 请求");
-        assert_eq!(v4[21], 0x01, "IPv4 atype 应为 1");
-        assert_eq!(v4.len(), 26, "IPv4 请求长度");
+        let v6 = build_vless_request_bytes(uuid, "::1", 443, 0x01, &[]).expect("v6 request");
+        assert_eq!(v6[21], 0x03, "IPv6 atype should be 3");
+        assert_eq!(v6.len(), 38, "IPv6 request length");
+        let v4 = build_vless_request_bytes(uuid, "127.0.0.1", 443, 0x01, &[]).expect("v4 request");
+        assert_eq!(v4[21], 0x01, "IPv4 atype should be 1");
+        assert_eq!(v4.len(), 26, "IPv4 request length");
     }
 
     fn test_connector(port: u16) -> VlessConnector {
@@ -1505,20 +1553,21 @@ mod tests {
         (ctx, decision)
     }
 
-    /// 读取 VLESS 请求头（version + uuid + opt + cmd + port + address），返回
-    /// (uuid, command, host, port)。校验 version=0、optlen=0。
+    /// Read the VLESS request header (version + uuid + opt + cmd + port +
+    /// address) and return (uuid, command, host, port). Verifies version=0 and
+    /// optlen=0.
     async fn parse_vless_request<S>(stream: &mut S) -> Result<([u8; 16], u8, String, u16)>
     where
         S: AsyncRead + Unpin,
     {
         let mut ver = [0u8; 1];
         stream.read_exact(&mut ver).await?;
-        assert_eq!(ver[0], 0x00, "VLESS 请求版本应为 0");
+        assert_eq!(ver[0], 0x00, "VLESS request version should be 0");
         let mut uuid = [0u8; 16];
         stream.read_exact(&mut uuid).await?;
         let mut optlen = [0u8; 1];
         stream.read_exact(&mut optlen).await?;
-        assert_eq!(optlen[0], 0x00, "VLESS 请求 OptLen 应为 0");
+        assert_eq!(optlen[0], 0x00, "VLESS request OptLen should be 0");
         let mut cmd = [0u8; 1];
         stream.read_exact(&mut cmd).await?;
         let mut port_b = [0u8; 2];
@@ -1544,25 +1593,26 @@ mod tests {
                 stream.read_exact(&mut h).await?;
                 String::from_utf8_lossy(&h).into_owned()
             }
-            other => anyhow::bail!("VLESS 未知地址类型: {other}"),
+            other => anyhow::bail!("unknown VLESS address type: {other}"),
         };
         Ok((uuid, cmd[0], host, port))
     }
 
-    /// VLESS UDP 回环服务端（G0-4）：断言命令 0x02 + 目标；应答头
-    /// [0x00][0x00]；逐报 [2B len][payload] echo（rounds 次）。
+    /// VLESS UDP loopback server (G0-4): asserts command 0x02 + target;
+    /// response header [0x00][0x00]; per-datagram [2B len][payload] echo
+    /// (rounds times).
     async fn serve_vless_udp<S>(mut stream: S, rounds: usize) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let (uuid, cmd, host, port) = parse_vless_request(&mut stream).await?;
-        assert_eq!(cmd, 0x02, "VLESS UDP 请求命令应为 0x02");
+        assert_eq!(cmd, 0x02, "VLESS UDP request command should be 0x02");
         assert_eq!(host, "example.com");
         assert_eq!(port, 443);
         let expect_uuid: [u8; 16] = *Uuid::parse_str(TEST_UUID).unwrap().as_bytes();
-        assert_eq!(uuid, expect_uuid, "UUID 不匹配");
+        assert_eq!(uuid, expect_uuid, "UUID mismatch");
 
-        // 响应头：version=0 + optlen=0
+        // response header: version=0 + optlen=0
         stream.write_all(&[0x00, 0x00]).await?;
         stream.flush().await?;
 
@@ -1579,7 +1629,7 @@ mod tests {
         Ok(())
     }
 
-    /// G0-4：VLESS 明文 UDP 回环（command 0x02，[2B len][payload] 帧）。
+    /// G0-4: VLESS plaintext UDP loopback (command 0x02, [2B len][payload] frames).
     #[tokio::test]
     async fn udp_loopback_command_02() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1588,7 +1638,7 @@ mod tests {
         tokio::spawn(async move {
             let (st, _) = listener.accept().await.unwrap();
             if let Err(e) = serve_vless_udp(st, ROUNDS).await {
-                eprintln!("测试服务端错误: {e:#}");
+                eprintln!("test server error: {e:#}");
             }
         });
 
@@ -1601,16 +1651,18 @@ mod tests {
             relay.send_to(&ctx.target, m).await.unwrap();
             let mut buf = vec![0u8; m.len() + 64];
             let (tgt, n) = relay.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], &m[..], "VLESS UDP 回环载荷不一致");
+            assert_eq!(&buf[..n], &m[..], "VLESS UDP loopback payload mismatch");
             assert_eq!(tgt.host, "example.com");
             assert_eq!(tgt.port, 443);
             assert_eq!(tgt.proto, TargetProto::Udp);
         }
     }
 
-    /// httpupgrade 传输回环服务端（G2-15/G3-16）：upgrade 握手（请求头
-    /// 与 ws 同语义，101+accept 复刻 xray httpupgrade 服务端形）→ 101 后
-    /// 裸流直入协议段：VLESS 头（与 tcp 同序）+ 原样 echo。
+    /// httpupgrade transport loopback server (G2-15/G3-16): upgrade handshake
+    /// (request headers share ws semantics, 101+accept mirrors the xray
+    /// httpupgrade server shape) -> after 101 the bare stream goes straight
+    /// into the protocol segment: VLESS header (same order as tcp) + verbatim
+    /// echo.
     async fn serve_vless_httpupgrade<S>(mut stream: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1620,7 +1672,7 @@ mod tests {
         loop {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                anyhow::bail!("httpupgrade 握手中连接关闭");
+                anyhow::bail!("connection closed during httpupgrade handshake");
             }
             buf.extend_from_slice(&tmp[..n]);
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1628,12 +1680,15 @@ mod tests {
             }
         }
         let text = String::from_utf8_lossy(&buf);
-        assert!(text.starts_with("GET /hp HTTP/1.1"), "请求行不符: {text}");
-        assert!(text.contains("Host: h.test"), "缺 Host 头: {text}");
+        assert!(
+            text.starts_with("GET /hp HTTP/1.1"),
+            "request line mismatch: {text}"
+        );
+        assert!(text.contains("Host: h.test"), "missing Host header: {text}");
         for expect in ["upgrade: websocket", "connection: upgrade"] {
             assert!(
                 text.to_ascii_lowercase().contains(expect),
-                "缺头 {expect}: {text}"
+                "missing header {expect}: {text}"
             );
         }
         let key = text
@@ -1644,7 +1699,7 @@ mod tests {
                     .eq_ignore_ascii_case("sec-websocket-key")
                     .then(|| v.trim().to_string())
             })
-            .ok_or_else(|| anyhow!("缺 Sec-WebSocket-Key"))?;
+            .ok_or_else(|| anyhow!("missing Sec-WebSocket-Key"))?;
         let mut hasher = Sha1::new();
         hasher.update(key.as_bytes());
         hasher.update(super::super::ws::WS_MAGIC.as_bytes());
@@ -1655,9 +1710,9 @@ mod tests {
         stream.write_all(resp.as_bytes()).await?;
         stream.flush().await?;
 
-        // 协议段：VLESS 请求头（tcp 同序）→ 响应头 → 原样 echo
+        // protocol segment: VLESS request header (same order as tcp) -> response header -> verbatim echo
         let (_uuid, cmd, host, port) = parse_vless_request(&mut stream).await?;
-        assert_eq!(cmd, 0x01, "应为 TCP 命令");
+        assert_eq!(cmd, 0x01, "should be the TCP command");
         assert_eq!(host, "example.com");
         assert_eq!(port, 443);
         stream.write_all(&[0x00, 0x00]).await?;
@@ -1675,8 +1730,9 @@ mod tests {
         Ok(())
     }
 
-    /// G2-15/G3-16：VLESS over httpupgrade 回环（明文；101 后裸流直读直写，
-    /// 请求头直写/响应头直读与 tcp 同序）。
+    /// G2-15/G3-16: VLESS over httpupgrade loopback (plaintext; after 101 the
+    /// bare stream is read/written directly, request/response headers in the
+    /// same order as tcp).
     #[tokio::test]
     async fn echo_loopback_httpupgrade() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1684,7 +1740,7 @@ mod tests {
         tokio::spawn(async move {
             let (st, _) = listener.accept().await.unwrap();
             if let Err(e) = serve_vless_httpupgrade(st).await {
-                eprintln!("测试服务端错误: {e:#}");
+                eprintln!("test server error: {e:#}");
             }
         });
 
@@ -1737,28 +1793,32 @@ mod tests {
                 test_end.read_exact(&mut rb).await.unwrap();
                 assert_eq!(rb, big);
 
-                // 半关写侧：裸流转发的双向泵以 EOF 收敛（vless 无帧
-                // 协议的带内终止语义，EOF 即收尾信号）
+                // half-close the write side: the bare-stream relay's
+                // bidirectional pump converges on EOF (in-band termination
+                // semantics of the frameless vless protocol; EOF is the
+                // wrap-up signal)
                 test_end.shutdown().await.unwrap();
             })
         })
         .await
-        .expect("回环超时");
+        .expect("loopback timed out");
         let (report, ()) = outcome;
-        let report = report.expect("forward 失败");
+        let report = report.expect("forward failed");
         assert!(report.upstream >= 40 * 1024 + 23);
         assert!(report.downstream >= 40 * 1024 + 23);
     }
 
-    /// RIL-107 拨号期门（非法组合点名拒绝，宁缺毋滥）：vless+reality+ws
-    /// 叠加面未交付——若静默降级为 ws 裸 VLESS，流量不走向 REALITY 通道。
-    /// duplex io 足以证明门先于 connect 触发（端口不可达，真 connect 必报
-    /// 连接错而非点名组合）。
+    /// RIL-107 dial-time gate (illegal combos rejected by name, quality over
+    /// quantity): the vless+reality+ws overlay is not delivered — a silent
+    /// downgrade to ws bare VLESS would bypass the REALITY channel. Duplex io
+    /// suffices to prove the gate fires before connect (unreachable port; a
+    /// real connect would report a connection error rather than naming the
+    /// combo).
     #[tokio::test]
     async fn forward_rejects_reality_with_ws_before_io() {
         let connector = VlessConnector::new(
             "127.0.0.1".to_string(),
-            1, // 不可达端口：门未先拦时必然是连接失败而非点名组合
+            1, // unreachable port: if the gate did not block first this would be a connection failure, not a named combo
             TEST_UUID.to_string(),
             None,
             Some(RealityConfig {
@@ -1774,7 +1834,7 @@ mod tests {
             None,
             None,
             true,
-            true, // skip_cert_verify 亦不绕过门
+            true, // skip_cert_verify does not bypass the gate either
             None,
             None,
             TlsFingerprint::None,
@@ -1796,12 +1856,13 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("network=tcp"),
-            "应点名仅支持 network=tcp: {msg}"
+            "should name that network=tcp is the only supported mode: {msg}"
         );
     }
 
-    /// RIL-107 拨号期门：vless+reality+tls=false 非法组合点名拒绝——
-    /// REALITY 即 TLS 握手面，明文组合无意义且必失败。
+    /// RIL-107 dial-time gate: vless+reality+tls=false is an illegal combo
+    /// rejected by name — REALITY is a TLS handshake face; the plaintext combo
+    /// is meaningless and must fail.
     #[tokio::test]
     async fn forward_rejects_reality_without_tls_before_io() {
         let connector = VlessConnector::new(
@@ -1821,7 +1882,7 @@ mod tests {
             None,
             None,
             None,
-            false, // tls=false：门必拦
+            false, // tls=false: the gate must block
             true,
             None,
             None,
@@ -1842,15 +1903,21 @@ mod tests {
         };
         let err = connector.forward(flow).await.unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("需叠 TLS"), "应点名需叠 TLS: {msg}");
+        assert!(
+            msg.contains("requires TLS"),
+            "should name the required TLS overlay: {msg}"
+        );
     }
 
-    /// G1-6 拨号期门：flow（XTLS-Vision）连接器 forward 点名报错——
-    /// 静默降级为普通 VLESS 连不上期望 Vision 分帧的服务端且无报错。
+    /// G1-6 dial-time gate: the flow (XTLS-Vision) connector's forward rejects
+    /// by name — silently downgrading to plain VLESS cannot reach a server
+    /// expecting Vision framing and yields no error.
     #[tokio::test]
     async fn forward_rejects_flow_named_before_io() {
-        // RIL-108 门矩阵：Vision 仅 network=tcp + 叠 TLS 合法；非法组合
-        // 拨号期点名拒绝（不可达端口——门未先拦时必然是连接失败而非点名）
+        // RIL-108 gate matrix: Vision is legal only as network=tcp + TLS
+        // overlay; illegal combos are rejected by name at dial time
+        // (unreachable port — if the gate did not block first this would be a
+        // connection failure, not a named rejection)
         let mk = |flow: Option<&str>, network: &str, tls: bool| {
             VlessConnector::new(
                 "127.0.0.1".to_string(),
@@ -1888,7 +1955,7 @@ mod tests {
             }
         };
 
-        // Vision + ws → 点名拒绝（ws 叠加面不承载分帧）
+        // Vision + ws -> named rejection (the ws overlay does not carry framing)
         let err = mk(Some("xtls-rprx-vision"), "ws", true)
             .forward(mk_flow())
             .await
@@ -1896,10 +1963,10 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("xtls-rprx-vision") && msg.contains("network=tcp"),
-            "Vision+ws 应点名拒绝: {msg}"
+            "Vision+ws should be rejected by name: {msg}"
         );
 
-        // Vision + 明文 → 点名拒绝（分帧语义在外层 TLS 之上）
+        // Vision + plaintext -> named rejection (the framing semantics sit above the outer TLS)
         let err = mk(Some("xtls-rprx-vision"), "tcp", false)
             .forward(mk_flow())
             .await
@@ -1907,28 +1974,30 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("xtls-rprx-vision") && msg.contains("TLS"),
-            "Vision 明文应点名拒绝: {msg}"
+            "Vision over plaintext should be rejected by name: {msg}"
         );
 
-        // 未知 flow → 点名拒绝
+        // unknown flow -> named rejection
         let err = mk(Some("some-other-flow"), "tcp", true)
             .forward(mk_flow())
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("some-other-flow") && msg.contains("未知"),
-            "未知 flow 应点名拒绝: {msg}"
+            msg.contains("some-other-flow") && msg.contains("unknown"),
+            "unknown flow should be rejected by name: {msg}"
         );
     }
 
-    /// RIL-108：Vision 合法组合（flow+tcp+tls）过门后进入拨号（不可达端口
-    /// = 连接失败而非点名 flow）——分帧本体由合约测试真实对端覆盖。
+    /// RIL-108: a legal Vision combo (flow+tcp+tls) passes the gate into
+    /// dialing (unreachable port = connection failure rather than a named flow
+    /// rejection) — the framing itself is covered by contract tests against
+    /// the real peer.
     #[tokio::test]
     async fn forward_vision_legal_combo_passes_gate_to_dial() {
         let connector = VlessConnector::new(
             "127.0.0.1".to_string(),
-            1, // 不可达端口
+            1, // unreachable port
             TEST_UUID.to_string(),
             Some("xtls-rprx-vision".to_string()),
             None,
@@ -1961,18 +2030,19 @@ mod tests {
         let err = connector.forward(flow).await.unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("Connection refused") || msg.contains("连接 VLESS 服务器失败"),
-            "Vision 合法组合应走到拨号（连接失败）而非点名 flow: {msg}"
+            msg.contains("Connection refused") || msg.contains("failed to connect to VLESS server"),
+            "the legal Vision combo should reach dialing (connection failure) rather than name the flow: {msg}"
         );
     }
 
-    /// RIL-107 UDP 关联门：reality+tls=false 非法组合在 associate 期点名拒绝
-    /// （合法 reality UDP 面由合约测试真实对端 e2e 覆盖）。
+    /// RIL-107 UDP associate gate: the reality+tls=false illegal combo is
+    /// rejected by name at associate time (the legal reality UDP face is
+    /// covered e2e by contract tests against the real peer).
     #[tokio::test]
     async fn udp_associate_rejects_reality_without_tls() {
         let conn = VlessConnector::new(
             "127.0.0.1".to_string(),
-            1, // 不可达端口：门未先拦时必然是连接失败而非点名
+            1, // unreachable port: if the gate did not block first this would be a connection failure, not a named rejection
             TEST_UUID.to_string(),
             None,
             Some(RealityConfig {
@@ -1987,7 +2057,7 @@ mod tests {
             None,
             None,
             None,
-            false, // tls=false：门必拦
+            false, // tls=false: the gate must block
             false,
             None,
             None,
@@ -2001,8 +2071,11 @@ mod tests {
             .associate(ctx, &decision)
             .await
             .err()
-            .expect("reality+tls=false 应被点名拒绝");
+            .expect("reality+tls=false should be rejected by name");
         let msg = format!("{err:#}");
-        assert!(msg.contains("需叠 TLS"), "应点名需叠 TLS: {msg}");
+        assert!(
+            msg.contains("requires TLS"),
+            "should name the required TLS overlay: {msg}"
+        );
     }
 }

@@ -1,23 +1,23 @@
-//! Tailscale 出口连接器实现（RIL-123）。
+//! Tailscale egress connector implementation (RIL-123).
 //!
-//! 三层 mesh 客户端面（库承载——`tailscale` 0.7.1，tailscale-rs，BSD-3-Clause；
-//! 评估留证 protocol-backends.md#tailscale：自托管协调 + 官方 Go 客户端为真机
-//! 对端）。本模块嵌入载具 `tailscale::Device`：`Device::new(&Config,
-//! Some(auth_key))` 完成噪音控制面握手 + tailnet 授权（`is_authorized`），
-//! 数据面 = 载具 WireGuard 数据通道（直连或 DERP 中继）经
-//! `ts_netstack_smoltcp` 用户态栈，`Device::tcp_connect` 给出已解封的
-//! `netstack::TcpStream`（tokio AsyncRead + AsyncWrite）——与
-//! OpenConnect/OpenVPN 同构的三层桥，但目标寻址为 tailnet 地址（对端
-//! tailnet IP 字面量或 peer 主机名，经 `peer_by_name`）。一节点一个共享
-//! `Device`（一条 tailnet 身份），全部流多路复用其上。
+//! Layer-3 mesh client face (library-backed -- `tailscale` 0.7.1, tailscale-rs, BSD-3-Clause;
+//! evaluation evidence protocol-backends.md#tailscale: self-hosted coordination + official Go client
+//! as real-machine peer). This module embeds the carrier `tailscale::Device`: `Device::new(&Config,
+//! Some(auth_key))` completes the Noise control-plane handshake + tailnet authorization (`is_authorized`),
+//! the data plane is the carrier WireGuard data channel (direct or DERP relay) through the
+//! `ts_netstack_smoltcp` user-space stack, and `Device::tcp_connect` yields an unwrapped
+//! `netstack::TcpStream` (tokio AsyncRead + AsyncWrite) -- a layer-3 bridge isomorphic to
+//! OpenConnect/OpenVPN, except targets are addressed as tailnet addresses (peer
+//! tailnet IP literal or peer hostname via `peer_by_name`). One shared `Device` per node
+//! (one tailnet identity), with all flows multiplexed over it.
 //!
-//! 安全姿态与具名边界（见 protocol-backends.md#tailscale）：载具为 pre-1.0
-//! （自述无兼容保证），NAT 穿透在研——数据面可能回退 DERP 中继（验收须
-//! 标注）；不支持出口节点/MagicDNS/子网路由器/私有 DERP/taildrop。UDP/QUIC
-//! 应用面不交付（catalog udp=false）；服务端面不交付；系统 TUN 路线未走
-//! （用户态栈）。`control_url` 必填非空（不静默指官方协调端点）；`auth_key`
-//! 必填非空（preauth key）；`key_file` 为节点身份持久路径（载具
-//! `load_or_init`：缺失即新建身份）。
+//! Security posture and named boundary (see protocol-backends.md#tailscale): the carrier is pre-1.0
+//! (self-declared no compatibility guarantees), NAT traversal is in progress -- the data plane may fall back to
+//! DERP relay (acceptance must note this); exit nodes/MagicDNS/subnet routers/private DERP/taildrop are unsupported. UDP/QUIC
+//! application plane is not delivered (catalog udp=false); no server-side plane; the system TUN route is not
+//! taken (user-space stack). `control_url` must be non-empty (never silently point at the official coordination endpoint); `auth_key`
+//! must be non-empty (preauth key); `key_file` is the persistent node identity path (carrier
+//! `load_or_init`: a missing file creates a new identity).
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::net::{IpAddr, SocketAddr};
@@ -26,28 +26,28 @@ use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
 
-/// 控制面握手 + 授权超时上限
+/// Control-plane handshake + authorization timeout ceiling
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 目标拨出超时
+/// Target dial timeout
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 节点身份配置（IR `EgressConfig::Tailscale` 展开后的私有形态）
+/// Node identity config (private form after expanding IR `EgressConfig::Tailscale`)
 #[derive(Debug, Clone)]
 struct TailscaleConfig {
-    /// 控制面 URL（自托管 headscale 或 Tailscale 协调端点）
+    /// Control-plane URL (self-hosted headscale or the Tailscale coordination endpoint)
     control_url: String,
     /// preauth key
     auth_key: String,
-    /// 请求主机名（tailnet 内名称；None → 载具用系统主机名）
+    /// Requested hostname (name within the tailnet; None -> carrier uses the system hostname)
     hostname: Option<String>,
-    /// 是否临时节点（注销即清）
+    /// Whether this is an ephemeral node (cleared on logout)
     ephemeral: bool,
-    /// 节点身份持久文件（载具 `load_or_init`：缺失即新建身份）
+    /// Persistent node identity file (carrier `load_or_init`: a missing file creates a new identity)
     key_file: String,
 }
 
-/// Tailscale 连接器：一节点一个共享 `tailscale::Device`（一条 tailnet 身份），
-/// 全部流多路复用其上（与 OpenVPN 每节点一会话同口径）。
+/// Tailscale connector: one shared `tailscale::Device` per node (one tailnet identity),
+/// with all flows multiplexed over it (same model as OpenVPN's one session per node).
 pub struct TailscaleConnector {
     cfg: TailscaleConfig,
     device: OnceCell<Arc<tailscale::Device>>,
@@ -64,18 +64,20 @@ impl TailscaleConnector {
     ) -> Result<Self> {
         if control_url.trim().is_empty() {
             return Err(anyhow!(
-                "tailscale 控制面地址为空（control_url 必填，不静默指官方协调端点）"
+                "tailscale control URL is empty (control_url is required; never silently point at the official coordination endpoint)"
             ));
         }
-        // 控制面 URL 建期解析校验（具名非法，不落任何身份文件）
+        // Control-plane URL parse validation at build time (named as invalid, no identity file written)
         if url::Url::parse(&control_url).is_err() {
-            return Err(anyhow!("tailscale 控制面 URL 非法：{control_url}"));
+            return Err(anyhow!("tailscale control URL is invalid: {control_url}"));
         }
         if auth_key.trim().is_empty() {
-            return Err(anyhow!("tailscale auth_key 必填非空（preauth key）"));
+            return Err(anyhow!(
+                "tailscale auth_key is required and must be non-empty (preauth key)"
+            ));
         }
         if key_file.trim().is_empty() {
-            return Err(anyhow!("tailscale key_file 必填非空（节点身份持久路径）"));
+            return Err(anyhow!("tailscale key_file is required and must be non-empty (persistent node identity path)"));
         }
         Ok(Self {
             cfg: TailscaleConfig {
@@ -89,17 +91,17 @@ impl TailscaleConnector {
         })
     }
 
-    /// 惰性建立共享 Device（载具控制面握手 + 授权；一次性，超时具名）。
+    /// Lazily establish the shared Device (carrier control-plane handshake + authorization; one-shot, timeout surfaces by name).
     async fn device(&self) -> Result<Arc<tailscale::Device>> {
         let dev =
             self.device
                 .get_or_try_init(|| async {
                     let mut config = tailscale::Config::default_with_key_file(&self.cfg.key_file)
                         .await
-                        .context("载具密钥文件初始化失败")?;
+                        .context("carrier key file initialization failed")?;
                     config.control_server_url =
                         self.cfg.control_url.parse().with_context(|| {
-                            format!("控制面 URL 非法：{}", self.cfg.control_url)
+                            format!("control URL is invalid: {}", self.cfg.control_url)
                         })?;
                     if let Some(h) = self.cfg.hostname.clone() {
                         config.requested_hostname = Some(h);
@@ -110,15 +112,15 @@ impl TailscaleConnector {
                         tailscale::Device::new(&config, Some(self.cfg.auth_key.clone())),
                     )
                     .await
-                    .context("tailscale 控制面连接超时（控制服务不可达）")?
-                    .context("载具启动失败")?;
+                    .context("tailscale control-plane connection timed out (control server unreachable)")?
+                    .context("carrier startup failed")?;
                     match timeout(CONNECT_TIMEOUT, dev.is_authorized()).await {
                         Ok(Ok(tailscale::AuthState::Authorized)) => {}
                         Ok(Ok(tailscale::AuthState::NotAuthorized(url))) => {
-                            bail!("tailscale 未授权（preauth key 失效，须重新申请）：{url}");
+                            bail!("tailscale not authorized (preauth key expired, request a new one): {url}");
                         }
-                        Ok(Err(e)) => bail!("tailscale 授权失败：{e}"),
-                        Err(_) => bail!("tailscale 授权超时（控制面不可达）"),
+                        Ok(Err(e)) => bail!("tailscale authorization failed: {e}"),
+                        Err(_) => bail!("tailscale authorization timed out (control plane unreachable)"),
                     }
                     Ok(Arc::new(dev))
                 })
@@ -126,7 +128,7 @@ impl TailscaleConnector {
         dev.cloned()
     }
 
-    /// 目标解析：字面量 IP 直用；主机名经 `peer_by_name` 取对端 tailnet IPv4。
+    /// Target resolution: IP literals pass through; hostnames go through `peer_by_name` for the peer tailnet IPv4.
     async fn resolve(&self, dev: &tailscale::Device, host: &str, port: u16) -> Result<SocketAddr> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
@@ -134,8 +136,8 @@ impl TailscaleConnector {
         let node = dev
             .peer_by_name(host)
             .await
-            .context("tailnet 对端查询失败")?
-            .ok_or_else(|| anyhow!("tailnet 无此对端：{host}"))?;
+            .context("tailnet peer lookup failed")?
+            .ok_or_else(|| anyhow!("no such tailnet peer: {host}"))?;
         Ok(SocketAddr::new(
             node.tailnet_address.ipv4.addr().into(),
             port,
@@ -153,7 +155,7 @@ impl rillane_core::EgressConnector for TailscaleConnector {
         use rillane_core::{FlowReport, TargetProto};
         if !matches!(flow.target.proto, TargetProto::Tcp) {
             return Err(anyhow!(
-                "Tailscale 仅交付 TCP 应用面（UDP/QUIC 应用面不交付）"
+                "Tailscale delivers only the TCP application plane (the UDP/QUIC application plane is not delivered)"
             ));
         }
         let dev = self.device().await?;
@@ -162,11 +164,11 @@ impl rillane_core::EgressConnector for TailscaleConnector {
             .await?;
         let mut stream = timeout(DIAL_TIMEOUT, dev.tcp_connect(remote))
             .await
-            .context("tailnet 目标连接超时")?
-            .context("tailnet 目标连接失败")?;
+            .context("tailnet target connection timed out")?
+            .context("tailnet target connection failed")?;
         let (up, down) = tokio::io::copy_bidirectional(&mut flow.io, &mut stream)
             .await
-            .map_err(|e| anyhow!("relay 失败：{e}"))?;
+            .map_err(|e| anyhow!("relay failed: {e}"))?;
         Ok(FlowReport {
             upstream: up,
             downstream: down,
@@ -190,7 +192,7 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(err.contains("control_url"), "具名拒绝：{err}");
+        assert!(err.contains("control_url"), "named refusal: {err}");
     }
 
     #[test]
@@ -205,7 +207,7 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(err.contains("auth_key"), "具名拒绝：{err}");
+        assert!(err.contains("auth_key"), "named refusal: {err}");
     }
 
     #[test]
@@ -220,7 +222,7 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(err.contains("key_file"), "具名拒绝：{err}");
+        assert!(err.contains("key_file"), "named refusal: {err}");
     }
 
     #[test]
@@ -235,7 +237,10 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(err.contains("控制面 URL 非法"), "具名拒绝：{err}");
+        assert!(
+            err.contains("control URL is invalid"),
+            "named refusal: {err}"
+        );
     }
 
     #[test]

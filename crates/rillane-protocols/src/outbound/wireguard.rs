@@ -1,17 +1,20 @@
-//! WireGuard 出口连接器实现（系统级接口）
+//! WireGuard egress connector implementation (system-level interface)
 //!
-//! 说明：
-//! - 该实现会创建/配置 WireGuard 接口并注入路由（wg-quick 风格），依赖系统权限。
-//! - 转发阶段走 `net_mark::connect_tcp`（SO_MARK 统一拨号面），由系统路由将流量导入 WireGuard 接口。
+//! Notes:
+//! - This implementation creates/configures a WireGuard interface and injects routes
+//!   (wg-quick style); it depends on system privileges.
+//! - The forwarding stage dials via `net_mark::connect_tcp` (unified SO_MARK dial face);
+//!   system routing then directs traffic into the WireGuard interface.
 
 use std::{net::IpAddr, str::FromStr, sync::Arc};
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use defguard_wireguard_rs::{net::IpAddrMask, Userspace, WGApi};
-// Windows：defguard_wireguard_rs（0.8 起至今）`mod wgapi_userspace` 仅 #[cfg(unix)]——
-// `WGApi<Userspace>` 无 `WireguardInterfaceApi` impl（windows 侧仅 `WGApi<Kernel>`
-// 面向 wireguard-windows 服务），接口配置面符号仅 unix 编译（ensure_interface 门见下）
+// Windows: defguard_wireguard_rs (0.8 through now) gates `mod wgapi_userspace` behind
+// #[cfg(unix)] — `WGApi<Userspace>` has no `WireguardInterfaceApi` impl (the windows
+// side only ships `WGApi<Kernel>` targeting the wireguard-windows service), so the
+// interface-configuration symbols compile on unix only (see the ensure_interface gate below)
 #[cfg(not(windows))]
 use defguard_wireguard_rs::{key::Key, peer::Peer, InterfaceConfiguration, WireguardInterfaceApi};
 use rillane_core::{
@@ -21,7 +24,7 @@ use rillane_core::{
 use sha1::{Digest, Sha1};
 use tokio::sync::OnceCell;
 
-// windows 侧 ensure_interface 走 Err 门，接口配置字段不再被读
+// on windows, ensure_interface takes the Err gate and interface-config fields are never read
 #[cfg_attr(windows, allow(dead_code))]
 pub struct WireguardConnector {
     egress_name: String,
@@ -107,12 +110,12 @@ impl WireguardConnector {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
         if parts.is_empty() {
-            return Err(anyhow!("WireGuard address 不能为空"));
+            return Err(anyhow!("WireGuard address must not be empty"));
         }
         let mut out = Vec::new();
         for p in parts {
             let m =
-                IpAddrMask::from_str(p).map_err(|_| anyhow!("无效的 WireGuard address: {p}"))?;
+                IpAddrMask::from_str(p).map_err(|_| anyhow!("invalid WireGuard address: {p}"))?;
             out.push(m);
         }
         Ok(out)
@@ -122,18 +125,18 @@ impl WireguardConnector {
     fn parse_allowed_ips(&self) -> Result<Vec<IpAddrMask>> {
         let Some(ips) = self.allowed_ips.clone() else {
             return Err(anyhow!(
-                "WireGuard 缺少 allowed_ips（例如 [\"10.0.0.0/24\"] 或 [\"0.0.0.0/0\", \"::/0\"]）"
+                "WireGuard is missing allowed_ips (e.g. [\"10.0.0.0/24\"] or [\"0.0.0.0/0\", \"::/0\"])"
             ));
         };
         if ips.is_empty() {
             return Err(anyhow!(
-                "WireGuard allowed_ips 不能为空（例如 [\"0.0.0.0/0\", \"::/0\"]）"
+                "WireGuard allowed_ips must not be empty (e.g. [\"0.0.0.0/0\", \"::/0\"])"
             ));
         };
         let mut out = Vec::new();
         for s in ips {
             let m = IpAddrMask::from_str(s.trim())
-                .map_err(|_| anyhow!("无效的 WireGuard allowed_ips: {s}"))?;
+                .map_err(|_| anyhow!("invalid WireGuard allowed_ips: {s}"))?;
             out.push(m);
         }
         Ok(out)
@@ -143,19 +146,20 @@ impl WireguardConnector {
     fn parse_dns(&self) -> Result<Vec<IpAddr>> {
         let mut out = Vec::new();
         for s in self.dns.clone().unwrap_or_default() {
-            let ip: IpAddr = s.parse().with_context(|| format!("无效的 DNS IP: {s}"))?;
+            let ip: IpAddr = s.parse().with_context(|| format!("invalid DNS IP: {s}"))?;
             out.push(ip);
         }
         Ok(out)
     }
 
-    /// Windows 侧（编译期门 + 运行期 Err，口径同 network 四工厂非 Linux 恒 Err）：
-    /// `WGApi<Userspace>` 在 windows 无平台 impl，本连接器围绕 Userspace（wg-quick
-    /// 风格）实现，Windows 支持随平台面（V2）另落。
+    /// Windows side (compile-time gate + runtime Err, same stance as the four network
+    /// factories that always Err off Linux): `WGApi<Userspace>` has no platform impl on
+    /// windows; this connector is built around Userspace (wg-quick style), and Windows
+    /// support will land with the platform face (V2).
     #[cfg(windows)]
     async fn ensure_interface(&self) -> Result<()> {
         Err(anyhow!(
-            "WireGuard 出站暂不支持 Windows（WGApi<Userspace> 无平台 impl）"
+            "WireGuard egress is not yet supported on Windows (WGApi<Userspace> has no platform impl)"
         ))
     }
 
@@ -180,20 +184,20 @@ impl WireguardConnector {
                         let mut last_err: Option<anyhow::Error> = None;
                         for ifname in candidates {
                             let mut wgapi = WGApi::<Userspace>::new(ifname.clone())
-                                .context("创建 WGApi 失败")?;
+                                .context("failed to create WGApi")?;
                             match wgapi.create_interface() {
                                 Ok(()) => {
                                     let mut peer = Peer::new(
                                         Key::try_from(public_key.as_str())
-                                            .context("无效的 WireGuard public_key")?,
+                                            .context("invalid WireGuard public_key")?,
                                     );
                                     peer.set_endpoint(&endpoint)
-                                        .context("无效的 WireGuard endpoint")?;
+                                        .context("invalid WireGuard endpoint")?;
                                     peer.set_allowed_ips(allowed_ips.clone());
                                     if let Some(psk) = &preshared_key {
                                         peer.preshared_key = Some(
                                             Key::try_from(psk.as_str())
-                                                .context("无效的 WireGuard preshared_key")?,
+                                                .context("invalid WireGuard preshared_key")?,
                                         );
                                     }
                                     peer.persistent_keepalive_interval = persistent_keepalive;
@@ -205,46 +209,48 @@ impl WireguardConnector {
                                         port: listen_port,
                                         peers: vec![peer.clone()],
                                         mtu,
-                                        // 0.11 起新增字段：None = 不动系统当前 FwMark
+                                        // New field since 0.11: None = leave the system FwMark untouched
                                         fwmark: None,
                                     };
 
                                     wgapi.configure_interface(&iface).map_err(|e| {
-                                        anyhow!("配置 WireGuard interface 失败: {e}")
+                                        anyhow!("failed to configure WireGuard interface: {e}")
                                     })?;
 
                                     // Add routes for AllowedIPs (wg-quick style).
                                     wgapi.configure_peer_routing(&iface.peers).map_err(|e| {
-                                        anyhow!("配置 WireGuard peer routing 失败: {e}")
+                                        anyhow!("failed to configure WireGuard peer routing: {e}")
                                     })?;
 
                                     if !dns.is_empty() {
-                                        wgapi
-                                            .configure_dns(&dns, &[])
-                                            .map_err(|e| anyhow!("配置 WireGuard DNS 失败: {e}"))?;
+                                        wgapi.configure_dns(&dns, &[]).map_err(|e| {
+                                            anyhow!("failed to configure WireGuard DNS: {e}")
+                                        })?;
                                     }
 
                                     tracing::info!(
                                         target: "rillane::wireguard",
                                         ifname = %ifname,
                                         endpoint = %endpoint,
-                                        "WireGuard 接口已初始化"
+                                        "WireGuard interface initialized"
                                     );
 
                                     return Ok(tokio::sync::Mutex::new(wgapi));
                                 }
                                 Err(e) => {
-                                    last_err =
-                                        Some(anyhow!("创建 WireGuard 接口失败({ifname}): {e}"));
+                                    last_err = Some(anyhow!(
+                                        "failed to create WireGuard interface ({ifname}): {e}"
+                                    ));
                                     continue;
                                 }
                             }
                         }
-                        Err(last_err.unwrap_or_else(|| anyhow!("无法创建 WireGuard 接口")))
+                        Err(last_err
+                            .unwrap_or_else(|| anyhow!("unable to create WireGuard interface")))
                     },
                 )
                 .await
-                .context("WireGuard 初始化任务失败")?
+                .context("WireGuard initialization task failed")?
             })
             .await?;
 
@@ -261,16 +267,20 @@ impl EgressConnector for WireguardConnector {
     async fn forward(&self, mut flow: Flow) -> Result<FlowReport> {
         match flow.target.proto {
             TargetProto::Tcp => {}
-            _ => return Err(anyhow!("WireGuard connector 暂仅支持 TCP 转发")),
+            _ => {
+                return Err(anyhow!(
+                    "WireGuard connector currently supports TCP forwarding only"
+                ))
+            }
         }
 
         self.ensure_interface().await?;
 
         let target = format!("{}:{}", flow.target.host, flow.target.port);
-        // net_mark 统一拨号（SO_MARK 逃逸面，networking.md §2；缺省 0 零差异）
+        // Unified dial via net_mark (SO_MARK escape face, networking.md §2; default 0 = no difference)
         let mut outbound = rillane_core::net_mark::connect_tcp(target.clone())
             .await
-            .with_context(|| format!("连接目标 {} 失败", target))?;
+            .with_context(|| format!("failed to connect to target {target}"))?;
 
         let (up, down) = tokio::io::copy_bidirectional_with_sizes(
             &mut flow.io,
@@ -279,7 +289,7 @@ impl EgressConnector for WireguardConnector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("双向转发失败")?;
+        .context("bidirectional forwarding failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -299,14 +309,17 @@ fn hex8(bytes: &[u8; 8]) -> String {
     out
 }
 
-/// WireGuard UDP 出站连接器（udp-relay-path.md §3.5 注记）。
+/// WireGuard UDP egress connector (see udp-relay-path.md §3.5 notes).
 ///
-/// 与 TCP 面同一架构：本实现是系统接口（wg-quick 风格），UDP 面不手工构造
-/// IP 包 —— 本地 UDP socket `connect` 目标，由内核路由导入 wg 接口。
-/// - `allowed_ips` 预检：目标 IP 不在任何网段 → Route 类错误（§3.6：关映射+清决策）；
-///   网段在构建期解析，配置错误启动即报。
-/// - MTU 上限：wg 封装开销按 80B 预留（IPv6 最坏值），超限包丢弃（R8），
-///   错误归类 Timeout（映射保留待空闲回收，丢弃计入 send_failed）。
+/// Same architecture as the TCP face: this is a system interface (wg-quick style); the
+/// UDP face does not build IP packets by hand — the local UDP socket `connect`s to the
+/// target and kernel routing steers traffic into the wg interface.
+/// - `allowed_ips` precheck: target IP outside every subnet → Route-class error
+///   (§3.6: close mapping + clear decision); subnets are parsed at construction, so
+///   config errors surface at startup.
+/// - MTU cap: 80B is reserved for wg encapsulation overhead (worst-case IPv6);
+///   oversized packets are dropped (R8) and classified as Timeout (mapping kept
+///   until idle reclamation, drop counted as send_failed).
 pub struct WireguardUdpConnector {
     allowed_ips: Vec<IpAddrMask>,
     mtu_cap: usize,
@@ -318,14 +331,14 @@ impl WireguardUdpConnector {
         if let Some(ips) = &allowed_ips {
             for s in ips {
                 let m = IpAddrMask::from_str(s.trim())
-                    .map_err(|_| anyhow!("无效的 WireGuard allowed_ips: {s}"))?;
+                    .map_err(|_| anyhow!("invalid WireGuard allowed_ips: {s}"))?;
                 parsed.push(m);
             }
         }
-        // 界面 MTU 减去 wg 封装开销（最坏 80B）；未配置用保守 1400
+        // interface MTU minus wg encapsulation overhead (worst case 80B); default to a conservative 1400
         let mtu_cap = match mtu {
             Some(m) if m >= 100 => (m as usize) - 80,
-            Some(m) => return Err(anyhow!("WireGuard mtu 过小: {m}")),
+            Some(m) => return Err(anyhow!("WireGuard mtu is too small: {m}")),
             None => 1400,
         };
         Ok(Self {
@@ -337,15 +350,15 @@ impl WireguardUdpConnector {
     async fn resolve_target(&self, target: &FlowTarget) -> Result<std::net::SocketAddr> {
         let addr = tokio::net::lookup_host((target.host.as_str(), target.port))
             .await
-            .with_context(|| format!("目标解析失败: {}:{}", target.host, target.port))?
+            .with_context(|| format!("failed to resolve target {}:{}", target.host, target.port))?
             .next()
-            .ok_or_else(|| anyhow!("目标解析失败: {}:{}", target.host, target.port))?;
+            .ok_or_else(|| anyhow!("failed to resolve target {}:{}", target.host, target.port))?;
         Ok(addr)
     }
 
     fn allowed_ips_contain(&self, ip: std::net::IpAddr) -> bool {
         if self.allowed_ips.is_empty() {
-            return true; // 未配置网段：不预检，交内核路由判定
+            return true; // no subnets configured: skip precheck, let kernel routing decide
         }
         self.allowed_ips.iter().any(|m| cidr_contains(m, ip))
     }
@@ -371,7 +384,7 @@ impl rillane_core::udp::EgressUdpConnector for WireguardUdpConnector {
         let addr = self.resolve_target(&ctx.target).await?;
         if !self.allowed_ips_contain(addr.ip()) {
             return Err(anyhow!(
-                "路由不可达: 目标 {addr} 不在 wireguard allowed_ips 网段内"
+                "route unreachable: target {addr} is not within wireguard allowed_ips subnets"
             ));
         }
         let bind = if addr.is_ipv4() {
@@ -394,12 +407,12 @@ impl rillane_core::udp::UdpRelay for WgUdpRelay {
     async fn send_to(&self, _target: &FlowTarget, buf: &[u8]) -> Result<()> {
         if buf.len() > self.mtu_cap {
             return Err(anyhow!(
-                "wireguard MTU 超限: {} 字节 > 上限 {}（超出部分按 R8 丢弃）",
+                "wireguard MTU limit exceeded: {} bytes > cap {} (excess dropped per R8)",
                 buf.len(),
                 self.mtu_cap
             ));
         }
-        // 已 connect：内核路由导入 wg 接口（target 参数与构造时一致）
+        // already connected: kernel routing steers into the wg interface (target arg matches construction)
         Ok(self.socket.send(buf).await.map(|_| ())?)
     }
 
@@ -409,8 +422,9 @@ impl rillane_core::udp::UdpRelay for WgUdpRelay {
     }
 }
 
-/// CIDR 网段包含判定（defguard_wireguard_rs 0.8 的 IpAddrMask 无 contains）。
-/// 地址族不匹配视为不包含（v4 网段不含 v6 目标，反之亦然）。
+/// CIDR subnet containment check (IpAddrMask in defguard_wireguard_rs 0.8 has no contains).
+/// Address-family mismatch counts as not contained (a v4 subnet never contains a v6
+/// target, and vice versa).
 fn cidr_contains(m: &IpAddrMask, ip: std::net::IpAddr) -> bool {
     match (m.address, ip) {
         (IpAddr::V4(net), IpAddr::V4(a)) => {

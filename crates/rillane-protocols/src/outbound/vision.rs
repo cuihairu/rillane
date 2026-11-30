@@ -1,85 +1,90 @@
-//! XTLS Vision（xtls-rprx-vision）分帧状态机（RIL-108 自写）。
+//! XTLS Vision (xtls-rprx-vision) framing state machine (self-written, RIL-108).
 //!
-//! 语义以 Xray-core 源码为准（2026-11-16 浅克隆精读，见
-//! docs/protocol-backends.md#vless-xtls-vision）：`proxy/proxy.go`
+//! Semantics follow the Xray-core sources (close reading of a shallow clone on
+//! 2026-11-16, see docs/protocol-backends.md#vless-xtls-vision): `proxy/proxy.go`
 //! TrafficState/VisionReader/VisionWriter/XtlsFilterTls/XtlsPadding/
-//! XtlsUnpadding、`proxy/vless/encoding/{encoding,addons}.go`、
-//! `proxy/vless/outbound/outbound.go`。要点：
+//! XtlsUnpadding, `proxy/vless/encoding/{encoding,addons}.go`, and
+//! `proxy/vless/outbound/outbound.go`. Key points:
 //!
-//! - 请求 addons 以 protobuf `Addons{Flow=1}` 携带 flow 串
-//!   （`0x0A 0x10 "xtls-rprx-vision"`，OptLen=18）。
-//! - 填充帧：每方向首帧前置一次 16 字节用户 UUID，随后
-//!   `[command(1) contentLen(2 BE) paddingLen(2 BE)] + content + padding`。
-//! - 命令：Continue=0x00 / End=0x01 / Direct=0x02。End 后流量留在外层
-//!   TLS 之内；Direct 后双侧停帧，切换到外层 TLS 之下的裸 TCP。
-//! - 填充预算（testseed 缺省 `[900, 500, 900, 256]`）：content < 900 且
-//!   长填充 → `rand(0..500) + 900 - content`，否则 `rand(0..256)`；
-//!   上限 `2048 - 21 - content`。
-//! - 内层 TLS 嗅探（XtlsFilterTls）：过滤窗 8 包；ServerHello 携带
-//!   TLS1.3 supported_versions 扩展（`00 2b 00 02 03 04`）置位
-//!   EnableXtls；首个完整内层 ApplicationData 记录发出 Direct。
-//!   非 TLS / TLS1.2 内层流量以 End 收束，全程留在外层 TLS 之内。
+//! - Request addons carry the flow string in protobuf `Addons{Flow=1}`
+//!   (`0x0A 0x10 "xtls-rprx-vision"`, OptLen=18).
+//! - Padding frames: the first frame in each direction is prefixed once with the
+//!   16-byte user UUID, followed by
+//!   `[command(1) contentLen(2 BE) paddingLen(2 BE)] + content + padding`.
+//! - Commands: Continue=0x00 / End=0x01 / Direct=0x02. After End, traffic stays
+//!   inside the outer TLS; after Direct, framing stops in both directions and
+//!   the connection switches to bare TCP beneath the outer TLS.
+//! - Padding budget (default testseed `[900, 500, 900, 256]`): content < 900 and
+//!   long padding → `rand(0..500) + 900 - content`, otherwise `rand(0..256)`;
+//!   capped at `2048 - 21 - content`.
+//! - Inner TLS sniffing (XtlsFilterTls): an 8-packet filter window; a ServerHello
+//!   carrying the TLS1.3 supported_versions extension (`00 2b 00 02 03 04`)
+//!   sets EnableXtls; the first complete inner ApplicationData record emits
+//!   Direct. Non-TLS / TLS1.2 inner traffic is closed with End and stays inside
+//!   the outer TLS throughout.
 
 use anyhow::Result;
 use rand::Rng;
 
-/// Vision 流控名（xray `vless.XRV`）
+/// Vision flow name (xray `vless.XRV`)
 pub const FLOW_VISION: &str = "xtls-rprx-vision";
-/// 填充命令：后续还有帧（xray CommandPaddingContinue）
+/// Padding command: more frames follow (xray CommandPaddingContinue)
 pub const COMMAND_PADDING_CONTINUE: u8 = 0x00;
-/// 填充命令：填充收束，流量留在外层 TLS 之内（xray CommandPaddingEnd）
+/// Padding command: padding closes, traffic stays inside the outer TLS (xray CommandPaddingEnd)
 pub const COMMAND_PADDING_END: u8 = 0x01;
-/// 填充命令：双侧停帧，切换裸 TCP 直传（xray CommandPaddingDirect）
+/// Padding command: framing stops on both sides, switch to bare TCP passthrough (xray CommandPaddingDirect)
 pub const COMMAND_PADDING_DIRECT: u8 = 0x02;
 
-/// 填充预算缺省种子（xray NewVisionWriter testseed 缺省）
+/// Default padding-budget seed (xray NewVisionWriter testseed default)
 pub const DEFAULT_TESTSEED: [u32; 4] = [900, 500, 900, 256];
 
 const FRAME_HEAD: usize = 5;
 const UUID_LEN: usize = 16;
-/// 首帧 UUID 门控最小长度（xray XtlsUnpadding：`b.Len() >= 21`）
+/// Minimum length for the first-frame UUID gate (xray XtlsUnpadding: `b.Len() >= 21`)
 const GATE_MIN: usize = UUID_LEN + FRAME_HEAD;
-/// xray buf.Size（单帧上限基数）
+/// xray buf.Size (per-frame cap base)
 const CHUNK_CAP: usize = 2048;
-/// 内层 TLS 过滤窗（xray NewTrafficState NumberOfPacketToFilter）
+/// Inner TLS filter window (xray NewTrafficState NumberOfPacketToFilter)
 const PACKETS_TO_FILTER: i32 = 8;
-/// 首载荷前的伪装填充帧时限（xray ReadMultiBufferTimeout 500ms）
+/// Deadline for the decoy padding frame before the first payload (xray ReadMultiBufferTimeout 500ms)
 pub const MARKER_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 const TLS_APPLICATION_DATA_START: [u8; 3] = [0x17, 0x03, 0x03];
 const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 
 // ---------------------------------------------------------------------------
-// 请求 addons：flow 字段的 protobuf 面（xray EncodeHeaderAddons）
+// Request addons: the protobuf face of the flow field (xray EncodeHeaderAddons)
 // ---------------------------------------------------------------------------
 
-/// VLESS 请求 addons 字节（Opt 段）：flow=None/空 → OptLen=0（空段）；
-/// Vision → protobuf `Addons{Flow=1}`（tag 0x0A + len + 串）；其余取值
-/// 点名拒绝（不走静默降级——服务端按名期望分帧）。
+/// VLESS request addons bytes (Opt section): flow=None/empty → OptLen=0 (empty
+/// section); Vision → protobuf `Addons{Flow=1}` (tag 0x0A + len + string); any
+/// other value is rejected by name (no silent downgrade — the server expects
+/// framing by name).
 pub fn vision_flow_addons(flow: Option<&str>) -> Result<Vec<u8>> {
     let Some(f) = flow.filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
     };
     if f != FLOW_VISION {
         return Err(anyhow::anyhow!(
-            "VLESS flow {f} 未实现（仅支持 {FLOW_VISION}，RIL-108）；拒绝静默降级为普通 VLESS——服务端期望的分帧与实际不符，连接将失败且无报错"
+            "VLESS flow {f} not implemented (only {FLOW_VISION} supported, RIL-108); refusing silent downgrade to plain VLESS — the framing the server expects would not match, the connection would fail with no error"
         ));
     }
     let flow_bytes = f.as_bytes();
     let mut out = Vec::with_capacity(2 + flow_bytes.len());
-    out.push(0x0a); // protobuf field 1（Flow），wire type 2（length-delimited）
+    out.push(0x0a); // protobuf field 1 (Flow), wire type 2 (length-delimited)
     out.push(flow_bytes.len() as u8);
     out.extend_from_slice(flow_bytes);
     Ok(out)
 }
 
 // ---------------------------------------------------------------------------
-// 填充帧构建（xray XtlsPadding）
+// Padding-frame construction (xray XtlsPadding)
 // ---------------------------------------------------------------------------
 
-/// 单帧填充长度（xray XtlsPadding 预算）：content < seed[0] 且长填充 →
-/// `rand(0..seed[1]) + seed[2] - content`，否则 `rand(0..seed[3])`；
-/// 上限 `2048 - 21 - content`（ReshapeMultiBuffer 保证 content 不越限）。
+/// Per-frame padding length (xray XtlsPadding budget): content < seed[0] and
+/// long padding → `rand(0..seed[1]) + seed[2] - content`, otherwise
+/// `rand(0..seed[3])`; capped at `2048 - 21 - content` (ReshapeMultiBuffer keeps
+/// content within the cap).
 pub fn padding_len(content_len: usize, long_padding: bool, seed: &[u32; 4]) -> usize {
     let mut rng = rand::rngs::OsRng;
     let raw: i64 = if (content_len as u64) < seed[0] as u64 && long_padding {
@@ -98,7 +103,7 @@ pub fn padding_len(content_len: usize, long_padding: bool, seed: &[u32; 4]) -> u
     (raw.max(0) as usize).min(cap)
 }
 
-/// 填充帧构建器：持有每方向一次性的 UUID 前置（xray writeOnceUserUUID）
+/// Padding-frame builder: holds the one-time per-direction UUID prefix (xray writeOnceUserUUID)
 #[derive(Debug)]
 pub struct FrameBuilder {
     uuid_once: Option<[u8; UUID_LEN]>,
@@ -111,9 +116,9 @@ impl FrameBuilder {
         }
     }
 
-    /// 构建一帧：`[UUID(首帧一次)] + [command, contentLen(2), paddingLen(2)]
-    /// + content + padding`（xray XtlsPadding 序；padding 零填充，同
-    /// `buf.Extend` 口径）。
+    /// Build one frame: `[UUID(first frame once)] + [command, contentLen(2), paddingLen(2)]
+    /// + content + padding` (xray XtlsPadding order; padding is zero-filled, same
+    /// `buf.Extend` convention).
     pub fn frame(&mut self, command: u8, content: &[u8], long_padding: bool) -> Vec<u8> {
         let plen = padding_len(content.len(), long_padding, &DEFAULT_TESTSEED);
         let mut out = Vec::with_capacity(21 + content.len() + plen);
@@ -130,11 +135,12 @@ impl FrameBuilder {
 }
 
 // ---------------------------------------------------------------------------
-// 填充帧解析（xray XtlsUnpadding）
+// Padding-frame parsing (xray XtlsUnpadding)
 // ---------------------------------------------------------------------------
 
-/// 读面指令：Continue 继续逐帧；End 后流量留在外层 TLS 之内（Plain）；
-/// Direct 后切换裸 TCP（剩余字节即裸流量）。
+/// Read-side signal: Continue keeps decoding frame by frame; after End traffic
+/// stays inside the outer TLS (Plain); after Direct the connection switches to
+/// bare TCP (all remaining bytes are raw traffic).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionSignal {
     Frames,
@@ -142,9 +148,10 @@ pub enum VisionSignal {
     Direct,
 }
 
-/// 增量填充帧解析器（下行读面；xray XtlsUnpadding 状态机）。
-/// 首块 UUID 门控：首段 ≥21B 且前缀匹配 → 进帧解析；否则整段按裸流量
-/// 放行（xray 同口径：门控失败即 plain 直通）。
+/// Incremental padding-frame decoder (downstream read side; xray XtlsUnpadding
+/// state machine). First-chunk UUID gate: if the first segment is ≥21B and the
+/// prefix matches → enter frame parsing; otherwise pass the whole segment
+/// through as raw traffic (xray convention: failed gate means plain passthrough).
 #[derive(Debug)]
 pub struct FrameDecoder {
     uuid: [u8; UUID_LEN],
@@ -184,12 +191,13 @@ impl FrameDecoder {
         self.direct
     }
 
-    /// 取走已解码内容（Continue 链的 content 段 + Done 后的裸流量）
+    /// Take the decoded content (content segments of a Continue chain plus raw
+    /// traffic after Done).
     pub fn take(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.content)
     }
 
-    /// 推入一段外层 TLS 解密后的字节；信号在帧边界推进时更新。
+    /// Push a chunk of outer-TLS-decrypted bytes; the signal advances at frame boundaries.
     pub fn push(&mut self, chunk: &[u8]) -> VisionSignal {
         let mut cursor = 0usize;
         match self.stage {
@@ -203,7 +211,7 @@ impl FrameDecoder {
             }
             ReadStage::UuidGate => {
                 if chunk.len() < GATE_MIN {
-                    // xray 口径：首段不足 21B 或前缀不符 → 整段裸流量放行
+                    // xray convention: first segment under 21B or prefix mismatch → pass whole segment through as raw
                     self.content.extend_from_slice(chunk);
                     self.stage = ReadStage::Done;
                     return VisionSignal::Plain;
@@ -219,8 +227,9 @@ impl FrameDecoder {
             _ => {}
         }
 
-        // 恰在块边界收束的零填充帧也要推进（Padding 无需字节即可完成），
-        // 否则 Direct 信号延拍到下一推入（验收面暴露的边界缺陷）
+        // A zero-padding frame closing exactly at a chunk boundary must still advance
+        // (Padding needs no bytes to finish); otherwise the Direct signal is delayed
+        // until the next push (boundary bug found in acceptance testing).
         while cursor < chunk.len() || (self.stage == ReadStage::Padding && self.padding_need == 0) {
             match self.stage {
                 ReadStage::Head => {
@@ -257,20 +266,20 @@ impl FrameDecoder {
                     self.padding_need -= take;
                     cursor += take;
                     if self.padding_need == 0 {
-                        // 帧收束：Continue → 下一帧头；End/Direct → 收束
+                        // Frame closed: Continue → next frame head; End/Direct → settle
                         match self.head[0] {
                             COMMAND_PADDING_CONTINUE => self.stage = ReadStage::Head,
                             cmd => {
                                 self.stage = ReadStage::Done;
                                 self.direct = cmd == COMMAND_PADDING_DIRECT;
-                                // 剩余字节即裸流量（xray：`newbuffer.Write(b.Bytes())`）
+                                // Remaining bytes are raw traffic (xray: `newbuffer.Write(b.Bytes())`)
                                 self.content.extend_from_slice(&chunk[cursor..]);
                                 cursor = chunk.len();
                             }
                         }
                     }
                 }
-                ReadStage::UuidGate | ReadStage::Done => unreachable!("stage 已前置处理"),
+                ReadStage::UuidGate | ReadStage::Done => unreachable!("stage handled before loop"),
             }
         }
 
@@ -287,13 +296,15 @@ impl FrameDecoder {
 }
 
 // ---------------------------------------------------------------------------
-// 内层 TLS 嗅探（xray XtlsFilterTls）与完整记录判定（IsCompleteRecord）
+// Inner TLS sniffing (xray XtlsFilterTls) and complete-record detection (IsCompleteRecord)
 // ---------------------------------------------------------------------------
 
-/// 内层 TLS 状态过滤窗（xray XtlsFilterTls 子集：EnableXtls 判定所需面）。
-/// ServerHello → TLS1.2+；SH 内含 TLS1.3 supported_versions 扩展 →
-/// EnableXtls（CCM_8 套件例外在 xray 依赖套件表——本实现按 supported
-/// versions 扩展即置位，xray 对非 CCM_8 全部置位，等价面）。
+/// Inner TLS state filter window (subset of xray XtlsFilterTls: the face needed
+/// for the EnableXtls decision). ServerHello → TLS1.2+; a TLS1.3
+/// supported_versions extension inside the SH → EnableXtls (the CCM_8 cipher-suite
+/// exception in xray depends on its suite table — this implementation sets the
+/// flag on the supported_versions extension alone; xray sets it for all non-CCM_8
+/// suites, an equivalent face).
 #[derive(Debug, Default)]
 pub struct InnerTlsFilter {
     remaining_packets: i32,
@@ -323,12 +334,12 @@ impl InnerTlsFilter {
         self.enable_xtls
     }
 
-    /// 过滤窗耗尽（xray `NumberOfPacketToFilter <= 1` 收束面）
+    /// Filter window exhausted (xray `NumberOfPacketToFilter <= 1` closing face)
     pub fn exhausted(&self) -> bool {
         self.remaining_packets <= 1
     }
 
-    /// 观察一段上行应用流量（xray 每包递减过滤窗）
+    /// Observe a chunk of upstream application traffic (xray decrements the filter window per packet)
     pub fn observe(&mut self, packet: &[u8]) {
         if self.remaining_packets <= 0 {
             return;
@@ -337,12 +348,12 @@ impl InnerTlsFilter {
         if packet.len() >= 6 {
             let s = &packet[..6];
             if s[0] == 0x16 && s[1] == 0x03 && s[5] == 0x02 {
-                // ServerHello：TLS1.2+，跟踪 SH 总长扫 TLS1.3 扩展
+                // ServerHello: TLS1.2+; track total SH length to scan for TLS1.3 extensions
                 self.is_tls = true;
                 self.is_tls12_or_above = true;
                 self.remaining_server_hello = ((s[3] as i64) << 8 | s[4] as i64) + 5;
             } else if s[0] == 0x16 && s[1] == 0x03 && s[5] == 0x01 {
-                // ClientHello：内层确为 TLS
+                // ClientHello: inner layer is indeed TLS
                 self.is_tls = true;
             }
         }
@@ -357,15 +368,15 @@ impl InnerTlsFilter {
                 self.remaining_packets = 0;
                 self.remaining_server_hello = 0;
             } else if self.remaining_server_hello <= 0 {
-                // TLS1.2：EnableXtls 不置位（Direct 不启用）
+                // TLS1.2: EnableXtls not set (Direct disabled)
                 self.remaining_packets = 0;
             }
         }
     }
 }
 
-/// 是否为完整的内层 TLS 记录序列（xray IsCompleteRecord：`17 03 03` 起，
-/// 逐记录长度自洽恰好耗尽）
+/// Whether a complete inner TLS record sequence (xray IsCompleteRecord: starts
+/// with `17 03 03`, record lengths self-consistent and exactly exhausted)
 pub fn is_complete_tls_record(bytes: &[u8]) -> bool {
     const HEADER: usize = 5;
     let mut i = 0usize;
@@ -407,21 +418,21 @@ pub fn is_complete_tls_record(bytes: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 上行写策略（xray VisionWriter::WriteMultiBuffer 决策面）
+// Upstream write policy (xray VisionWriter::WriteMultiBuffer decision face)
 // ---------------------------------------------------------------------------
 
-/// 上行一次写入的动作
+/// One upstream write action
 #[derive(Debug)]
 pub enum VisionWriteAction {
-    /// 经外层 TLS 写出该填充帧
+    /// Write the padded frame out via the outer TLS
     PaddedFrame(Vec<u8>),
-    /// 填充已收束：字节原样经外层 TLS 写（End 面）
+    /// Padding closed: bytes written through the outer TLS as-is (End face)
     PlainTls(Vec<u8>),
-    /// Direct 已切换：字节经裸 TCP 直写
+    /// Direct switched: bytes written straight through bare TCP
     Raw(Vec<u8>),
 }
 
-/// 上行写策略：过滤窗嗅探 + 帧决策（xray VisionWriter 同构）。
+/// Upstream write policy: filter-window sniffing plus frame decisions (isomorphic to xray VisionWriter).
 #[derive(Debug)]
 pub struct VisionWritePolicy {
     filter: InnerTlsFilter,
@@ -442,7 +453,7 @@ impl VisionWritePolicy {
         }
     }
 
-    /// 是否已发出 Direct（切换裸 TCP 直传）
+    /// Whether Direct has been emitted (switched to bare TCP passthrough)
     pub fn direct_switched(&self) -> bool {
         self.direct_switched
     }
@@ -455,14 +466,15 @@ impl VisionWritePolicy {
         self.padding_active
     }
 
-    /// 首载荷前的伪装填充帧（xray `MultiBuffer{nil}`：空内容 Continue
-    /// 长填充，藏 VLESS 头时序）；只发一次。
+    /// Decoy padding frame before the first payload (xray `MultiBuffer{nil}`:
+    /// empty-content Continue with long padding, hiding VLESS header timing);
+    /// emitted only once.
     pub fn on_marker(&mut self) -> Option<VisionWriteAction> {
         if !self.padding_active || self.marker_sent {
             return None;
         }
         self.marker_sent = true;
-        // xray：空内容帧恒用长填充
+        // xray: empty-content frames always use long padding
         Some(VisionWriteAction::PaddedFrame(self.builder.frame(
             COMMAND_PADDING_CONTINUE,
             &[],
@@ -470,25 +482,25 @@ impl VisionWritePolicy {
         )))
     }
 
-    /// 上行一段应用流量 → 决策（xray WriteMultiBuffer 主路径）
+    /// Upstream application chunk → decision (xray WriteMultiBuffer main path)
     pub fn on_payload(&mut self, chunk: &[u8]) -> VisionWriteAction {
         if !self.padding_active {
-            // End 面：留在外层 TLS 之内；Direct 面：裸 TCP 直写
+            // End face: stays inside outer TLS; Direct face: bare TCP passthrough
             return if self.direct_switched {
                 VisionWriteAction::Raw(chunk.to_vec())
             } else {
                 VisionWriteAction::PlainTls(chunk.to_vec())
             };
         }
-        // xray：过滤先于填充决策（XtlsFilterTls 在 isPadding 块之前）
+        // xray: filtering precedes the padding decision (XtlsFilterTls runs before the isPadding block)
         self.filter.observe(chunk);
         if self.filter.is_tls()
             && chunk.len() >= 6
             && chunk[..3] == TLS_APPLICATION_DATA_START
             && is_complete_tls_record(chunk)
         {
-            // 内层 ApplicationData 完整记录：TLS1.3 → Direct（切换裸传）；
-            // TLS1.2 → End（留在外层 TLS 之内）。xray 同口径。
+            // Complete inner ApplicationData record: TLS1.3 → Direct (switch to raw);
+            // TLS1.2 → End (stays inside outer TLS). Same as xray.
             self.padding_active = false;
             let command = if self.filter.enable_xtls() {
                 self.direct_switched = true;
@@ -496,11 +508,11 @@ impl VisionWritePolicy {
             } else {
                 COMMAND_PADDING_END
             };
-            // xray：该帧 longPadding=false
+            // xray: this frame has longPadding=false
             return VisionWriteAction::PaddedFrame(self.builder.frame(command, chunk, false));
         }
         if !self.filter.is_tls12_or_above() && self.filter.exhausted() {
-            // 内层非 TLS：过滤窗将尽，提前一包收束（xray 兼容面）
+            // Inner layer is not TLS: close one packet early as the filter window runs out (xray compatibility)
             self.padding_active = false;
             let long = self.filter.is_tls();
             return VisionWriteAction::PaddedFrame(self.builder.frame(
@@ -515,8 +527,9 @@ impl VisionWritePolicy {
 }
 
 // ---------------------------------------------------------------------------
-// Vision TLS 面：逐记录精确喂入的 rustls 客户端连接（direct 直传无损切换
-// 的关键——裸流量绝不会误入 rustls 内部缓冲）
+// Vision TLS face: a rustls client connection fed record by record (the key to
+// lossless Direct passthrough switching — raw traffic can never sneak into
+// rustls internal buffers)
 // ---------------------------------------------------------------------------
 
 use std::future::Future as _;
@@ -530,24 +543,25 @@ use tokio::net::TcpStream;
 
 use crate::outbound::reality::SyncWriteAdapter;
 
-/// 记录头长度（type 1 + version 2 + length 2）
+/// Record header length (type 1 + version 2 + length 2)
 const RECORD_HEAD: usize = 5;
-/// TLS 记录体上限（2^14 + 加密膨胀 2048）
+/// TLS record body cap (2^14 + 2048 crypto expansion)
 const RECORD_BODY_CAP: usize = (1 << 14) + 2048;
 
-/// 逐记录精确喂入的 rustls 客户端连接面。
+/// rustls client connection fed precisely record by record.
 ///
-/// 与 TlsAdapter（rustls 自驱读循环）不同：本面自己从裸 TCP 拆出完整
-/// TLS 记录再喂 `read_tls`——rustls 永远只见到记录边界内的字节，
-/// Direct 切换时把 TCP socket 原样交出，零字节损失（xray 以
-/// AccessTLSBuffers 排干 Go TLS 内部缓冲解决同一问题；rustls 无此
-/// 排出面，精确喂入是等价的正解）。
+/// Unlike TlsAdapter (rustls' self-driven read loop), this face splits complete
+/// TLS records off the bare TCP stream itself before calling `read_tls` —
+/// rustls only ever sees bytes within record boundaries. When Direct switches,
+/// the TCP socket is handed over as-is with zero byte loss (xray solves the same
+/// problem by draining Go TLS internal buffers via AccessTLSBuffers; rustls has
+/// no such drain face, so precise feeding is the equivalent correct answer).
 pub struct VisionTlsFace {
     tcp: TcpStream,
     conn: rustls::ClientConnection,
-    /// 已从 TCP 读入、尚未构成完整记录的字节（记录边界保持面）
+    /// Bytes read from TCP that do not yet form a complete record (record-boundary preservation face)
     feed: Vec<u8>,
-    /// 0 = 收记录头；否则为该记录总长（头 + 体）
+    /// 0 = collecting the record header; otherwise the record's total length (header + body)
     feed_body: usize,
     eof: bool,
 }
@@ -563,12 +577,12 @@ impl VisionTlsFace {
         }
     }
 
-    /// 协商版本（外层 TLS 须 TLS1.3 方可用 Vision——xray 同口径）
+    /// Negotiated version (outer TLS must be TLS1.3 for Vision — same as xray)
     pub fn protocol_version(&self) -> Option<rustls::ProtocolVersion> {
         self.conn.protocol_version()
     }
 
-    /// 从裸 TCP 精确拆一条记录喂入 rustls；返回喂入字节数（0 = EOF）
+    /// Split exactly one record off bare TCP and feed it to rustls; returns fed byte count (0 = EOF)
     fn poll_feed_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         loop {
             let need = if self.feed_body == 0 {
@@ -583,7 +597,7 @@ impl VisionTlsFace {
                     if !matches!(rec_type, 20..=23) || body > RECORD_BODY_CAP {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "Vision 外层 TLS 记录头非法",
+                            "invalid Vision outer TLS record header",
                         )));
                     }
                     self.feed_body = RECORD_HEAD + body;
@@ -598,7 +612,7 @@ impl VisionTlsFace {
                 self.conn.process_new_packets().map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("Vision 外层记录处理失败: {e}"),
+                        format!("failed to process Vision outer record: {e}"),
                     )
                 })?;
                 return Poll::Ready(Ok(n));
@@ -606,7 +620,7 @@ impl VisionTlsFace {
             if self.eof {
                 return Poll::Ready(Ok(0));
             }
-            // TCP 补给（只要不满一条记录就继续读）
+            // Refill from TCP (keep reading until a full record is available)
             let mut tmp = [0u8; 16 * 1024];
             let mut rb = ReadBuf::new(&mut tmp);
             ready!(Pin::new(&mut self.tcp).poll_read(cx, &mut rb))?;
@@ -618,8 +632,9 @@ impl VisionTlsFace {
         }
     }
 
-    /// 已解密明文是否可读（借用不跨语句：`into_first_chunk` 的切片
-    /// 借用 conn，持有时不得再触碰连接面）
+    /// Whether decrypted plaintext is readable (borrow does not cross statements: the
+    /// `into_first_chunk` slice borrows conn — while held, the connection face must
+    /// not be touched again)
     fn has_plaintext(&mut self) -> bool {
         matches!(
             self.conn.reader().into_first_chunk(),
@@ -628,9 +643,11 @@ impl VisionTlsFace {
     }
 
     fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
-        // 已解密明文优先返回（逐记录喂入边界保持面）：喂完一条记录即停
-        // ——Direct 切换后 TCP 后续字节是裸流量，超前喂入会把它误判为
-        // 外层 TLS 记录（xray 以排干内部缓冲解决同一问题）
+        // Return decrypted plaintext first (record-by-record feeding preserves
+        // boundaries): stop after feeding one record — after a Direct switch the
+        // subsequent TCP bytes are raw traffic, and feeding ahead would misread
+        // them as outer TLS records (xray solves the same problem by draining
+        // internal buffers)
         if self.has_plaintext() {
             return match self.conn.reader().into_first_chunk() {
                 Ok(data) => Poll::Ready(Ok(data)),
@@ -660,13 +677,14 @@ impl VisionTlsFace {
             }
         }
         match self.conn.reader().into_first_chunk() {
-            // Ok(空) = 干净关闭面（close_notify 已处理）——上层按 EOF 口径
+            // Ok(empty) = clean close face (close_notify already handled) — upper layer treats it as EOF
             Ok(data) => Poll::Ready(Ok(data)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if self.eof {
-                    // TCP 已 EOF 但对端未发 close_notify：明文已排空，面级收束
-                    // 即 EOF 口径（返回空明文，上层读 0 字节按对端 EOF 处理；
-                    // 否则 rustls 恒 WouldBlock，本分支 wake 自旋烧 CPU）
+                    // TCP hit EOF but the peer never sent close_notify: plaintext is drained,
+                    // so settling at face level is the EOF convention (return empty plaintext;
+                    // the upper layer reads 0 bytes and treats it as peer EOF; otherwise rustls
+                    // stays WouldBlock forever and this branch wake-spins, burning CPU)
                     return Poll::Ready(Ok(&[][..]));
                 }
                 if !io_pending {
@@ -678,7 +696,7 @@ impl VisionTlsFace {
         }
     }
 
-    /// 读明文（帧态下行路径）
+    /// Read plaintext (framed downstream path)
     pub fn poll_read_tls(
         &mut self,
         cx: &mut Context<'_>,
@@ -697,7 +715,7 @@ impl VisionTlsFace {
         Ok(rb.filled().len())
     }
 
-    /// 写明文并即时冲记录出站（帧态上行路径）
+    /// Write plaintext and flush records out immediately (framed upstream path)
     pub fn poll_write_tls(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let mut pos = 0;
         loop {
@@ -765,7 +783,7 @@ impl VisionTlsFace {
         .await
     }
 
-    /// TLS 半关（close_notify + 冲队 + TCP 写半边 shutdown）
+    /// TLS half-close (close_notify + flush + TCP write-side shutdown)
     pub async fn close_tls(&mut self) -> io::Result<()> {
         std::future::poll_fn(|cx| self.poll_close_tls(cx)).await
     }
@@ -787,7 +805,7 @@ impl VisionTlsFace {
         Pin::new(&mut self.tcp).poll_shutdown(cx)
     }
 
-    // ---- Direct 切换后的裸 TCP 面（poll 面：中继单任务循环用）----
+    // ---- Bare TCP face after a Direct switch (poll face: used by the relay single-task loop) ----
 
     pub fn poll_read_raw(
         &mut self,
@@ -805,59 +823,62 @@ impl VisionTlsFace {
         Pin::new(&mut self.tcp).poll_shutdown(cx)
     }
 
-    /// 切换时带走记录边界之外的预读字节（帧态构造下应为空；防御面：
-    /// 万一有残留直接按裸流量放行，不丢失）
+    /// On switch, take any bytes read ahead beyond a record boundary (should be
+    /// empty in framed construction; defensive face: if residue exists, pass it
+    /// through as raw traffic rather than losing it)
     pub fn take_leftover(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.feed)
     }
 }
 
 // ---------------------------------------------------------------------------
-// 双向中继：单任务 poll 循环（上行填充策略 + 下行解帧 + Direct 双面切换）
+// Bidirectional relay: single-task poll loop (upstream padding policy +
+// downstream decoding + Direct switching on both sides)
 //
-// 两向共享一个 VisionTlsFace（rustls 连接读写态一体，不可拆分）——
-// 全部以非阻塞 poll 驱动，半途进度都在结构体内：relay 任务整体取消
-// （abort）即全量丢弃、TCP 随之关闭；select 级取消不存在（单任务
-// 无 await 竞争点）。
+// Both directions share one VisionTlsFace (rustls connection read/write state is
+// one piece and cannot be split) — everything is driven by non-blocking polls,
+// with in-progress state kept in the struct: aborting the whole relay task drops
+// it all and closes the TCP connection along with it; there is no select-level
+// cancellation (a single task has no competing await points).
 // ---------------------------------------------------------------------------
 
 use rillane_core::BoxedIo;
 
-/// Vision 中继统计（FlowReport 字节口径：上行/下行均为应用内容字节，
-/// 不含填充与分帧头）
+/// Vision relay stats (FlowReport byte convention: upstream/downstream count
+/// application content bytes only, excluding padding and frame headers)
 #[derive(Debug, Clone, Copy)]
 pub struct VisionRelayStats {
     pub upstream: u64,
     pub downstream: u64,
 }
 
-/// 上行应用读宽（xray buf.Size 口径拆帧：单帧 content ≤ 2027，
-/// 保证填充预算上限不为负）
+/// Upstream application read width (xray buf.Size framing: per-frame content ≤ 2027,
+/// so the padding cap never goes negative)
 const UPLINK_READ_CAP: usize = 2027;
 
-/// 单向步进结果
+/// One-direction step result
 #[derive(PartialEq)]
 enum Step {
-    /// 本轮推进了一单元（继续轮询）
+    /// Advanced one unit this round (keep polling)
     Progress,
-    /// 无事可做（waker 已由内层 poll 注册）
+    /// Nothing to do (the waker was registered by the inner poll)
     Pending,
 }
 
-/// 中继状态机（全部字段跨轮次持久）
+/// Relay state machine (all fields persist across rounds)
 struct RelayCore {
     policy: VisionWritePolicy,
     decoder: FrameDecoder,
-    /// 待写上行字节（已消费 app 字节，必须写完才可再读）
-    up_pending: Option<(Vec<u8>, bool)>, // (字节, raw?)
+    /// Upstream bytes awaiting write (app bytes already consumed; must finish writing before reading again)
+    up_pending: Option<(Vec<u8>, bool)>, // (bytes, raw?)
     up_offset: usize,
-    /// 待写下行解码字节
+    /// Decoded downstream bytes awaiting write
     down_pending: Option<Vec<u8>>,
     down_offset: usize,
-    /// 上行首载荷前伪装帧（xray 500ms）
+    /// Decoy frame before the first upstream payload (xray 500ms)
     marker: Pin<Box<tokio::time::Sleep>>,
     down_raw: bool,
-    /// 上行半关中（Some(raw?) = 关闭面已启动，待收束）
+    /// Upstream half-closing (Some(raw?) = close face started, awaiting completion)
     closing: Option<bool>,
     up_done: bool,
     down_done: bool,
@@ -884,15 +905,17 @@ impl RelayCore {
         }
     }
 
-    /// 上行一步：残留帧 → 首载荷伪装窗 → 读 app → 决策 → 存帧即写
+    /// Upstream step: residual frame → first-payload decoy window → read app →
+    /// decide → store frame and write
     fn poll_up(
         &mut self,
         cx: &mut Context<'_>,
         app_rd: &mut tokio::io::ReadHalf<BoxedIo>,
         face: &mut VisionTlsFace,
     ) -> Poll<io::Result<Step>> {
-        // 半关收束（跨轮次）；up_done 先判——shutdown 幂等 Ready 会与
-        // closing 分支叠成忙旋（验收面暴露的循环缺陷）
+        // Half-close completion (across rounds); check up_done first — an
+        // idempotent-Ready shutdown would spin busy together with the closing
+        // branch (loop bug found in acceptance testing)
         if self.up_done {
             return Poll::Ready(Ok(Step::Pending));
         }
@@ -906,7 +929,7 @@ impl RelayCore {
             self.up_done = true;
             return Poll::Ready(Ok(Step::Progress));
         }
-        // 残留帧先行
+        // Flush the residual frame first
         if let Some((bytes, raw)) = &self.up_pending {
             let chunk = &bytes[self.up_offset..];
             let n = ready!(if *raw {
@@ -937,7 +960,8 @@ impl RelayCore {
         };
         if let Some(n) = app_ready {
             if n == 0 {
-                // 上行半关启动：Direct 面裸 shutdown；End 面 TLS close_notify
+                // Start upstream half-close: raw shutdown on the Direct face;
+                // TLS close_notify on the End face
                 self.closing = Some(self.policy.direct_switched());
                 return Poll::Ready(Ok(Step::Progress));
             }
@@ -945,7 +969,8 @@ impl RelayCore {
             let action = self.policy.on_payload(rb.filled());
             match action {
                 VisionWriteAction::PaddedFrame(frame) => {
-                    // Direct 帧本身仍经外层 TLS（切换自下一帧起，xray 同序）
+                    // The Direct frame itself still goes out over the outer TLS (the switch
+                    // starts from the next frame, same order as xray)
                     self.up_pending = Some((frame, false));
                 }
                 VisionWriteAction::PlainTls(bytes) => self.up_pending = Some((bytes, false)),
@@ -955,8 +980,9 @@ impl RelayCore {
             return Poll::Ready(Ok(Step::Progress));
         }
 
-        // 首载荷伪装窗：app 未就绪时让 500ms 定时器先到 → 空内容 Continue
-        // 长填充藏 VLESS 头时序（xray ReadMultiBufferTimeout 口径）
+        // First-payload decoy window: if the app is not ready, let the 500ms timer
+        // fire first → empty-content Continue with long padding hides VLESS header
+        // timing (xray ReadMultiBufferTimeout convention)
         if !self.policy.marker_sent() {
             match self.marker.as_mut().poll(cx) {
                 Poll::Ready(()) => {
@@ -972,14 +998,15 @@ impl RelayCore {
         Poll::Ready(Ok(Step::Pending))
     }
 
-    /// 下行一步：残留解码字节 → 读（TLS 帧态 / 裸态）→ 解帧 → 存即写
+    /// Downstream step: residual decoded bytes → read (TLS framed / raw) →
+    /// decode frame → store and write
     fn poll_down(
         &mut self,
         cx: &mut Context<'_>,
         app_wr: &mut tokio::io::WriteHalf<BoxedIo>,
         face: &mut VisionTlsFace,
     ) -> Poll<io::Result<Step>> {
-        // 残留解码字节先行
+        // Flush residual decoded bytes first
         if let Some(bytes) = &self.down_pending {
             let n = ready!(Pin::new(&mut *app_wr).poll_write(cx, &bytes[self.down_offset..]))?;
             if n == 0 {
@@ -1007,7 +1034,7 @@ impl RelayCore {
             rb.filled().len()
         };
         if n == 0 {
-            // 下行收束：关 app 写半边（ingress 客户端见 EOF）
+            // Downstream closed: shut the app write half (the ingress client sees EOF)
             self.down_done = true;
             ready!(Pin::new(&mut *app_wr).poll_shutdown(cx))?;
             return Poll::Ready(Ok(Step::Progress));
@@ -1021,14 +1048,15 @@ impl RelayCore {
                 self.down_pending = Some(decoded);
             }
             if signal == VisionSignal::Direct && !self.down_raw {
-                // 下行切换裸读（帧态构造下记录边界外无残留；防御面照解帧放行）
+                // Switch downstream to raw reads (in framed construction nothing is left beyond a
+                // record boundary; defensive face passes it through the decoder as raw)
                 self.down_raw = true;
                 let leftover = face.take_leftover();
                 if !leftover.is_empty() {
                     self.decoder.push(&leftover);
                     let decoded = self.decoder.take();
                     if !decoded.is_empty() {
-                        // 并入待写（解码流保序：追加到现有 pending 尾部）
+                        // Merge into pending writes (decoded stream keeps order: append to the tail of any existing pending)
                         match &mut self.down_pending {
                             Some(p) => p.extend_from_slice(&decoded),
                             None => self.down_pending = Some(decoded),
@@ -1042,10 +1070,11 @@ impl RelayCore {
     }
 }
 
-/// Vision 双向中继：单任务 poll 循环直至双向收束。app EOF 半关（上行
-/// TLS close_notify / 裸 shutdown），下行 EOF 关 app 写半边（ingress
-/// 客户端见 EOF）；取消面：任务丢弃即全量丢弃，TCP 随之关闭（真实
-/// 对端可见连接结束）。
+/// Vision bidirectional relay: single-task poll loop until both sides settle.
+/// An app EOF half-closes (TLS close_notify / raw shutdown upstream); a downstream
+/// EOF shuts the app write half (the ingress client sees EOF); cancellation:
+/// dropping the task drops everything and closes the TCP connection (the real
+/// peer observes the connection end).
 pub async fn relay(
     app: BoxedIo,
     face: VisionTlsFace,
@@ -1067,7 +1096,7 @@ pub async fn relay(
                 Poll::Ready(Ok(Step::Progress)) => progressed = true,
                 Poll::Ready(Ok(Step::Pending)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                // 该向内层 IO 未就绪（waker 已注册）；不阻塞另一向
+                // This direction's inner IO is not ready (waker registered); do not block the other direction
                 Poll::Pending => {}
             }
             match core.poll_up(cx, &mut app_rd, &mut face) {
@@ -1077,7 +1106,7 @@ pub async fn relay(
                 Poll::Pending => {}
             }
             if !progressed {
-                // 双向皆待内层 IO（waker 已由各 poll 注册）
+                // Both directions are waiting on inner IO (wakers registered by each poll)
                 return Poll::Pending;
             }
         }
@@ -1086,7 +1115,7 @@ pub async fn relay(
 }
 
 // ---------------------------------------------------------------------------
-// 单元测试
+// Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1097,53 +1126,64 @@ mod tests {
 
     #[test]
     fn vision_flow_addons_bytes() {
-        // Vision：protobuf Addons{Flow=1} —— 0x0A 0x10 + 16 字节串
+        // Vision: protobuf Addons{Flow=1} — 0x0A 0x10 + 16-byte string
         let addons = vision_flow_addons(Some(FLOW_VISION)).expect("vision addons");
         assert_eq!(addons.len(), 18);
         assert_eq!(&addons[..2], &[0x0a, 0x10]);
         assert_eq!(&addons[2..], FLOW_VISION.as_bytes());
-        // 无 flow：OptLen=0（空段）
+        // No flow: OptLen=0 (empty section)
         assert!(vision_flow_addons(None).unwrap().is_empty());
         assert!(vision_flow_addons(Some("")).unwrap().is_empty());
-        // 其他取值点名拒绝（不静默降级）
+        // Other values are rejected by name (no silent downgrade)
         let err = vision_flow_addons(Some("xtls-rprx-direct")).unwrap_err();
-        assert!(format!("{err:#}").contains("未实现"), "{err:#}");
+        assert!(format!("{err:#}").contains("not implemented"), "{err:#}");
     }
 
     #[test]
     fn padding_len_bounds() {
-        // 长填充（content < 900）：rand(0..500)+900-content ≥ 1
+        // Long padding (content < 900): rand(0..500)+900-content ≥ 1
         for content in [0usize, 1, 500, 899] {
             let p = padding_len(content, true, &DEFAULT_TESTSEED);
-            assert!(p >= 1, "content={content} 长填充下限");
-            assert!(p <= 900 + 500 - content, "content={content} 长填充上限");
+            assert!(p >= 1, "content={content} long padding lower bound");
+            assert!(
+                p <= 900 + 500 - content,
+                "content={content} long padding upper bound"
+            );
         }
-        // 短填充（非长路径）：rand(0..256)
+        // Short padding (non-long path): rand(0..256)
         for content in [900usize, 1024, 2000] {
             let p = padding_len(content, false, &DEFAULT_TESTSEED);
-            assert!(p < 256, "content={content} 短填充上限");
+            assert!(p < 256, "content={content} short padding upper bound");
         }
-        // 上限收束：2048 - 21 - content
+        // Cap: 2048 - 21 - content
         let p = padding_len(2027, false, &DEFAULT_TESTSEED);
-        assert!(p == 0, "content=2027 时上限为 0");
+        assert!(p == 0, "content=2027 cap is 0");
     }
 
     #[test]
     fn frame_roundtrip_single() {
         let mut b = FrameBuilder::new(UUID);
         let frame = b.frame(COMMAND_PADDING_CONTINUE, b"hello vision", true);
-        // 首帧前置 UUID（前缀断言而非定长切片：次帧短填充路径帧长
-        // 9+rand(0..256)，rand < 7 时不足 16B，[..16] 切片会越界）
-        assert!(frame.starts_with(&UUID), "首帧前置 UUID");
+        // First frame is prefixed with the UUID (prefix assertion instead of a fixed
+        // slice: the second frame's short-padding path has frame length 9+rand(0..256);
+        // when rand < 7 it is under 16B and a [..16] slice would go out of bounds)
+        assert!(frame.starts_with(&UUID), "first frame prefixed with UUID");
         let mut d = FrameDecoder::new(UUID);
         let signal = d.push(&frame);
-        assert_eq!(signal, VisionSignal::Frames, "Continue 帧后仍在帧态");
+        assert_eq!(
+            signal,
+            VisionSignal::Frames,
+            "still framed after a Continue frame"
+        );
         assert_eq!(d.take(), b"hello vision");
-        // 次帧不再前置 UUID
+        // The second frame is no longer prefixed with the UUID
         let frame2 = b.frame(COMMAND_PADDING_END, b"tail", false);
-        assert!(!frame2.starts_with(&UUID), "次帧无 UUID 前置");
+        assert!(
+            !frame2.starts_with(&UUID),
+            "second frame has no UUID prefix"
+        );
         let signal = d.push(&frame2);
-        assert_eq!(signal, VisionSignal::Plain, "End 后收束");
+        assert_eq!(signal, VisionSignal::Plain, "closed after End");
         assert_eq!(d.take(), b"tail");
         assert!(!d.direct());
     }
@@ -1153,13 +1193,17 @@ mod tests {
         let mut b = FrameBuilder::new(UUID);
         let head = b.frame(COMMAND_PADDING_DIRECT, b"begin", false);
         let mut frame = head;
-        frame.extend_from_slice(b"raw-stream"); // Direct 帧后同段裸流量
+        frame.extend_from_slice(b"raw-stream"); // raw traffic in the same segment after a Direct frame
         let mut d = FrameDecoder::new(UUID);
         let signal = d.push(&frame);
         assert_eq!(signal, VisionSignal::Direct);
         assert!(d.direct());
-        assert_eq!(d.take(), b"beginraw-stream", "Direct 帧内容 + 剩余裸流量");
-        // 后续推送全部按裸流量放行
+        assert_eq!(
+            d.take(),
+            b"beginraw-stream",
+            "Direct frame content + remaining raw traffic"
+        );
+        // Subsequent pushes all pass through as raw traffic
         let signal = d.push(b"more-raw");
         assert_eq!(signal, VisionSignal::Direct);
         assert_eq!(d.take(), b"more-raw");
@@ -1178,8 +1222,9 @@ mod tests {
 
         let mut d = FrameDecoder::new(UUID);
         let mut decoded = Vec::new();
-        // 首帧整段推送（UUID 门控要求首段 ≥21B，xray 同口径）；
-        // 余下按 3 字节撕开推送（状态机跨段续拼）
+        // Push the whole first frame at once (the UUID gate requires the first
+        // segment to be ≥21B, same as xray); tear the rest into 3-byte pieces
+        // (the state machine reassembles across segments)
         let gate = all.len().min(f1.len());
         let mut signal = d.push(&all[..gate]);
         decoded.extend_from_slice(&d.take());
@@ -1195,11 +1240,11 @@ mod tests {
     #[test]
     fn frame_uuid_gate_mismatch_is_plain() {
         let mut d = FrameDecoder::new(UUID);
-        let payload = [0u8; 40]; // ≥21B 但前缀非本 UUID
+        let payload = [0u8; 40]; // ≥21B but the prefix is not this UUID
         let signal = d.push(&payload);
         assert_eq!(signal, VisionSignal::Plain);
         assert_eq!(d.take(), payload);
-        // 后续照旧直通
+        // Subsequent pushes keep passing through
         let signal = d.push(b"x");
         assert_eq!(signal, VisionSignal::Plain);
         assert_eq!(d.take(), b"x");
@@ -1208,22 +1253,22 @@ mod tests {
     #[test]
     fn frame_uuid_gate_short_first_chunk_is_plain() {
         let mut d = FrameDecoder::new(UUID);
-        let signal = d.push(&UUID[..8]); // <21B：xray 同口径整段放行
+        let signal = d.push(&UUID[..8]); // <21B: xray convention passes the whole segment through
         assert_eq!(signal, VisionSignal::Plain);
         assert_eq!(d.take(), &UUID[..8]);
     }
 
     #[test]
     fn filter_tls13_arms_xtls() {
-        // 内层 ClientHello → ServerHello(带 TLS1.3 supported_versions) →
-        // ApplicationData 完整记录 → Direct
+        // Inner ClientHello → ServerHello (with TLS1.3 supported_versions) →
+        // complete ApplicationData record → Direct
         let mut f = InnerTlsFilter::new();
         let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x50, 0x01];
         ch.resize(0x55, 0u8);
         f.observe(&ch);
         assert!(f.is_tls());
         assert!(!f.is_tls12_or_above());
-        // ServerHello：24B 记录（len=0x0018），体含 supported_versions 扩展
+        // ServerHello: 24B record (len=0x0018), body carries the supported_versions extension
         let mut sh = vec![0x16, 0x03, 0x03, 0x00, 0x18, 0x02];
         sh.extend_from_slice(&[0u8; 9]);
         sh.extend_from_slice(&TLS13_SUPPORTED_VERSIONS);
@@ -1231,7 +1276,7 @@ mod tests {
         f.observe(&sh);
         assert!(f.is_tls12_or_above());
         assert!(f.enable_xtls());
-        // 完整 ApplicationData 记录
+        // Complete ApplicationData record
         let app = {
             let body = vec![0u8; 100];
             let mut r = vec![0x17, 0x03, 0x03];
@@ -1246,10 +1291,10 @@ mod tests {
     fn filter_tls12_does_not_arm() {
         let mut f = InnerTlsFilter::new();
         let mut sh = vec![0x16, 0x03, 0x03, 0x00, 0x20, 0x02];
-        sh.resize(0x25, 0u8); // 无 supported_versions TLS1.3 扩展
+        sh.resize(0x25, 0u8); // no TLS1.3 supported_versions extension
         f.observe(&sh);
         assert!(f.is_tls12_or_above());
-        assert!(!f.enable_xtls(), "TLS1.2 不置位 EnableXtls");
+        assert!(!f.enable_xtls(), "TLS1.2 does not set EnableXtls");
     }
 
     #[test]
@@ -1259,46 +1304,50 @@ mod tests {
             f.observe(&[0xde, 0xad, 0xbe, 0xef]);
         }
         assert!(!f.is_tls());
-        assert!(f.exhausted(), "7 包后窗口将尽（<=1）");
+        assert!(
+            f.exhausted(),
+            "after 7 packets the window is nearly done (<=1)"
+        );
     }
 
     #[test]
     fn complete_record_check() {
         let mut rec = vec![0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4];
         assert!(is_complete_tls_record(&rec));
-        // 两记录相接
+        // Two records back to back
         let second = rec.clone();
         rec.extend_from_slice(&second);
         assert!(is_complete_tls_record(&rec));
-        // 非应用数据首字节
+        // First byte is not application data
         assert!(!is_complete_tls_record(&[0x16, 0x03, 0x03, 0x00, 0x00]));
-        // 截断（长度越界）
+        // Truncated (length runs past the end)
         rec.truncate(7);
         assert!(!is_complete_tls_record(&rec));
-        // 空输入：无记录
+        // Empty input: no records
         assert!(!is_complete_tls_record(&[]));
     }
 
     #[test]
     fn policy_marker_once_then_payload_path() {
         let mut p = VisionWritePolicy::new(UUID);
-        // 伪装帧：空内容 Continue 长填充，只发一次
-        let m1 = p.on_marker().expect("首标记帧");
+        // Decoy frame: empty-content Continue with long padding, emitted once
+        let m1 = p.on_marker().expect("first marker frame");
         let VisionWriteAction::PaddedFrame(f) = m1 else {
-            panic!("标记应为填充帧");
+            panic!("marker should be a padded frame");
         };
         assert_eq!(&f[..16], &UUID);
         assert_eq!(f[16], COMMAND_PADDING_CONTINUE);
-        assert_eq!(&f[17..19], &0u16.to_be_bytes(), "空内容");
-        assert!(p.on_marker().is_none(), "标记只发一次");
+        assert_eq!(&f[17..19], &0u16.to_be_bytes(), "empty content");
+        assert!(p.on_marker().is_none(), "marker emitted only once");
 
-        // 非 TLS 上行：Continue……直到过滤窗尽 → End
-        //（标记帧已消耗一次性 UUID，载荷帧无前置 → 命令在 [0]）
+        // Non-TLS upstream: Continue... until the filter window runs out → End
+        // (the marker frame consumed the one-time UUID, so payload frames have no
+        // prefix → command is at [0])
         let mut saw_end = false;
         for i in 0..10 {
             let action = p.on_payload(&[0x42; 100]);
             let VisionWriteAction::PaddedFrame(frame) = action else {
-                panic!("帧 {i} 应为填充帧");
+                panic!("frame {i} should be a padded frame");
             };
             if frame[0] == COMMAND_PADDING_END {
                 saw_end = true;
@@ -1307,8 +1356,11 @@ mod tests {
             }
             assert_eq!(frame[0], COMMAND_PADDING_CONTINUE);
         }
-        assert!(saw_end, "非 TLS 流量应在过滤窗尽时以 End 收束");
-        // 收束后 End 面：字节留在外层 TLS 之内（PlainTls，非裸传）
+        assert!(
+            saw_end,
+            "non-TLS traffic should close with End once the filter window runs out"
+        );
+        // After closing, the End face: bytes stay inside the outer TLS (PlainTls, not raw)
         assert!(!p.padding_active());
         assert!(matches!(
             p.on_payload(b"tail"),
@@ -1319,7 +1371,7 @@ mod tests {
     #[test]
     fn policy_tls13_direct_switch() {
         let mut p = VisionWritePolicy::new(UUID);
-        // 内层 TLS1.3 握手面喂入过滤窗
+        // Feed an inner TLS1.3 handshake into the filter window
         let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x50, 0x01];
         ch.resize(0x55, 0u8);
         let a = p.on_payload(&ch);
@@ -1330,7 +1382,7 @@ mod tests {
         sh.resize(0x1d, 0u8);
         let a = p.on_payload(&sh);
         assert!(matches!(a, VisionWriteAction::PaddedFrame(_)));
-        // 完整 ApplicationData 记录 → Direct 帧
+        // Complete ApplicationData record → Direct frame
         let mut app_body = vec![0x99u8; 100];
         app_body.insert(0, 0x17);
         let mut app = vec![0x17, 0x03, 0x03];
@@ -1338,13 +1390,13 @@ mod tests {
         app.extend_from_slice(&app_body[1..]);
         let action = p.on_payload(&app);
         let VisionWriteAction::PaddedFrame(frame) = action else {
-            panic!("应发出收束填充帧");
+            panic!("should emit the closing padded frame");
         };
-        // 第二帧（UUID 已随首帧消耗）→ 命令在 [0]
-        assert_eq!(frame[0], COMMAND_PADDING_DIRECT, "TLS1.3 内层 → Direct");
+        // Second frame (UUID consumed with the first frame) → command at [0]
+        assert_eq!(frame[0], COMMAND_PADDING_DIRECT, "TLS1.3 inner → Direct");
         assert!(!p.padding_active());
         assert!(p.direct_switched());
-        // 切换后裸传
+        // Raw passthrough after the switch
         assert!(matches!(p.on_payload(b"raw"), VisionWriteAction::Raw(_)));
     }
 
@@ -1355,14 +1407,14 @@ mod tests {
         sh.resize(0x25, 0u8);
         let a = p.on_payload(&sh);
         assert!(matches!(a, VisionWriteAction::PaddedFrame(_)));
-        // TLS1.2 的 ApplicationData 完整记录 → End（留在外层 TLS 内）
+        // Complete ApplicationData record from TLS1.2 → End (stays inside the outer TLS)
         let app = vec![0x17, 0x03, 0x03, 0x00, 0x02, 1, 2];
         let action = p.on_payload(&app);
         let VisionWriteAction::PaddedFrame(frame) = action else {
-            panic!("应发出收束填充帧");
+            panic!("should emit the closing padded frame");
         };
-        // 第二帧（UUID 已随首帧消耗）→ 命令在 [0]
-        assert_eq!(frame[0], COMMAND_PADDING_END, "TLS1.2 内层 → End");
+        // Second frame (UUID consumed with the first frame) → command at [0]
+        assert_eq!(frame[0], COMMAND_PADDING_END, "TLS1.2 inner → End");
         assert!(!p.padding_active());
         assert!(!p.direct_switched());
         assert!(matches!(
@@ -1371,9 +1423,10 @@ mod tests {
         ));
     }
 
-    /// 面级 EOF 收束：对端握手后直接丢弃连接（不发 close_notify）——
-    /// read_tls_into 须在时限内返回 Ok(0)（对端 EOF 口径）；此前实现
-    /// 在「TCP 已 EOF、rustls 恒 WouldBlock」态下 wake 自旋烧 CPU 悬挂。
+    /// Face-level EOF settlement: the peer drops the connection right after the
+    /// handshake (no close_notify) — read_tls_into must return Ok(0) within the
+    /// deadline (peer EOF convention); the previous implementation wake-spun,
+    /// burning CPU and hanging in the "TCP at EOF, rustls always WouldBlock" state.
     #[tokio::test]
     async fn face_surfaces_eof_when_peer_closes_without_close_notify() {
         use std::time::Duration;
@@ -1386,49 +1439,54 @@ mod tests {
         use crate::outbound::reality::handshake;
         use crate::tls::{profile_client_config, tls_crypto_provider};
 
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("自签");
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("self-signed cert");
         let certs: Vec<CertificateDer<'static>> =
             rustls::pki_types::CertificateDer::pem_slice_iter(certified.cert.pem().as_bytes())
                 .collect::<Result<_, _>>()
-                .expect("证书 PEM");
+                .expect("certificate PEM");
         let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(
             certified.key_pair.serialize_pem().as_bytes(),
         )
-        .expect("私钥");
+        .expect("private key");
         let server_config = rustls::ServerConfig::builder_with_provider(tls_crypto_provider())
             .with_safe_default_protocol_versions()
-            .expect("版本")
+            .expect("versions")
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .expect("服务端装配");
+            .expect("server config");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().unwrap();
-        // 服务端：握手完成后立即丢弃（无 close_notify——TCP FIN 直接收束）
+        // Server: drop the connection immediately after the handshake (no close_notify —
+        // a TCP FIN closes it outright)
         tokio::spawn(async move {
             if let Ok((tcp, _)) = listener.accept().await {
                 let conn = rustls::ServerConnection::new(std::sync::Arc::new(server_config))
-                    .expect("服务端连接");
+                    .expect("server connection");
                 let _tls = handshake(tcp, conn).await;
-                // drop：不发 close_notify
+                // drop: no close_notify sent
             }
         });
 
         let tcp = TcpStream::connect(addr).await.expect("dial");
-        let config = profile_client_config(true, None, TlsFingerprint::None).expect("客户端装配");
+        let config =
+            profile_client_config(true, None, TlsFingerprint::None).expect("client config");
         let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("SNI");
-        let conn = rustls::ClientConnection::new(config, server_name).expect("客户端连接");
-        let (tcp, conn) = handshake(tcp, conn).await.expect("TLS 握手").into_parts();
+        let conn = rustls::ClientConnection::new(config, server_name).expect("client connection");
+        let (tcp, conn) = handshake(tcp, conn)
+            .await
+            .expect("TLS handshake")
+            .into_parts();
         let mut face = VisionTlsFace::new(tcp, conn);
 
         let mut buf = [0u8; 16];
         let n = timeout(Duration::from_secs(2), face.read_tls_into(&mut buf))
             .await
-            .expect("面读须收束（不得 WouldBlock 自旋悬挂）")
-            .expect("面读不报错");
-        assert_eq!(n, 0, "对端 EOF 面须以 0 字节呈现");
+            .expect("face read must settle (no WouldBlock spin/hang)")
+            .expect("face read must not error");
+        assert_eq!(n, 0, "peer EOF must surface as 0 bytes at the face");
     }
 }

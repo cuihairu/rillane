@@ -1,4 +1,4 @@
-//! TLS 辅助模块
+//! TLS helper module
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,12 +12,14 @@ use tokio_rustls::TlsConnector;
 
 use crate::fingerprint::TlsFingerprint;
 
-/// 工厂缓存键 = (skip_cert_verify, 规一化 alpn)——与 pool::normalize_alpn 同规整
+/// Factory cache key = (skip_cert_verify, normalized alpn) — normalized the same way as pool::normalize_alpn
 type FactoryConfigKey = (bool, Vec<String>, TlsFingerprint);
 type FactoryConfigCache = HashMap<FactoryConfigKey, Arc<ClientConfig>>;
 
-/// 创建指定指纹形态的 TLS 连接器（P2-5 §4-1 单漏斗：每流路径变形入口，
-/// M1 起由连接器透传配置面指纹；`None` 形态 = 存量逐字节行为）
+/// Create a TLS connector with the given fingerprint profile (P2-5 §4-1
+/// single funnel: the per-flow path shaping entry point; from M1 the
+/// connector passes the config-face fingerprint through; `None` profile =
+/// legacy byte-for-byte behavior)
 pub fn create_tls_connector_with_profile(
     skip_cert_verify: bool,
     alpn: Option<&[String]>,
@@ -28,8 +30,9 @@ pub fn create_tls_connector_with_profile(
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-/// 按形态构造共享 ClientConfig（Vision 面：需自驱 rustls 连接以做
-/// 逐记录精确喂入，不走 tokio-rustls 适配）。单漏斗同口径。
+/// Build a shared ClientConfig by profile (Vision face: needs to drive the
+/// rustls connection itself for exact record-by-record feeding, bypassing the
+/// tokio-rustls adapter). Same convention as the single funnel.
 pub fn profile_client_config(
     skip_cert_verify: bool,
     alpn: Option<&[String]>,
@@ -40,7 +43,7 @@ pub fn profile_client_config(
     Ok(Arc::new(config))
 }
 
-/// ALPN 列表规整（trim + 滤空；对齐既有行为：全空则不设 ALPN）
+/// ALPN list normalization (trim + filter empties; matches existing behavior: no ALPN set when all empty)
 fn filter_alpn(alpn: &[String]) -> Vec<Vec<u8>> {
     let mut protos = Vec::new();
     for p in alpn {
@@ -53,19 +56,25 @@ fn filter_alpn(alpn: &[String]) -> Vec<Vec<u8>> {
     protos
 }
 
-/// 进程级 TLS 密码套件提供方（一次性显式安装）。
+/// Process-wide TLS crypto provider (installed explicitly once).
 ///
-/// 依赖图特征统一后 rustls 同持 `ring` 与 `aws_lc_rs` 两特征（本仓直依赖
-/// 默认 aws-lc-rs，reqwest→hyper-rustls 引入 ring），`ClientConfig::builder()`
-/// 在双提供方歧义下直接 panic（rustls crypto/mod.rs）——既有出站 TLS 首拨即崩
-/// 的潜在缺陷。此处显式选 ring 并安装为进程默认（已装则尊重既有安装），
-/// `build_client_config` 经 `builder_with_provider` 走显式提供方构造。
+/// After dependency feature unification rustls holds both the `ring` and
+/// `aws_lc_rs` features (this repo directly depends on aws-lc-rs by default,
+/// while reqwest -> hyper-rustls brings in ring), and `ClientConfig::builder()`
+/// panics outright under the two-provider ambiguity (rustls crypto/mod.rs) —
+/// a latent defect that would crash the first egress TLS dial. Here ring is
+/// explicitly selected and installed as the process default (an already
+/// installed provider is respected), and `build_client_config` constructs via
+/// `builder_with_provider` with the explicit provider.
 pub(crate) fn tls_crypto_provider() -> Arc<CryptoProvider> {
     static INSTALL: OnceLock<()> = OnceLock::new();
     INSTALL.get_or_init(|| {
-        // install_default Err = 已有默认 provider（本仓其他线程/他库已装），
-        // 尊重既有安装，不视为失败（忽略返回值）。install Ok 后 get_default
-        // 必 Some——本函数不再对 None 取 expect，改为下方回退。
+        // install_default Err = a default provider already exists (installed
+        // by another thread or another library in this repo); respect the
+        // existing installation and do not treat it as failure (ignore the
+        // return value). After a successful install get_default is guaranteed
+        // to be Some — this function no longer calls expect on None, using the
+        // fallback below instead.
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     CryptoProvider::get_default()
@@ -73,8 +82,9 @@ pub(crate) fn tls_crypto_provider() -> Arc<CryptoProvider> {
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
 }
 
-/// 按形态构造 ClientConfig（P2-5 §4-1 单漏斗）：none = 缺省路径逐字节
-/// 不动（E2 零差异），其余形态经变形漏斗（fingerprint.rs）。
+/// Build ClientConfig by profile (P2-5 §4-1 single funnel): none = the default
+/// path is byte-for-byte unchanged (E2 zero difference); other profiles go
+/// through the shaping funnel (fingerprint.rs).
 fn build_client_config(
     skip_cert_verify: bool,
     alpn_protos: Vec<Vec<u8>>,
@@ -116,16 +126,21 @@ fn default_client_config(
 }
 
 // ---------------------------------------------------------------------------
-// TlsConnectorFactory（P1-5 D-5，egress-connection-pool.md §2.4）
+// TlsConnectorFactory (P1-5 D-5, egress-connection-pool.md §2.4)
 // ---------------------------------------------------------------------------
 
-/// 进程级共享 `ClientConfig` 工厂：同键（skip_cert_verify + 规一化 alpn）
-/// 返回共享 `Arc<ClientConfig>` 的连接器——共享实例上 rustls 默认恢复策略
-/// （`Resumption::in_memory_sessions`）的会话缓存跨流存活，TLS 会话恢复
-/// 由此生效（每流新建 `ClientConfig` 是恢复失效根因，§2.4 源码核对）。
+/// Process-wide shared `ClientConfig` factory: the same key
+/// (skip_cert_verify + normalized alpn) returns connectors sharing an
+/// `Arc<ClientConfig>` — on the shared instance the rustls default resumption
+/// policy (`Resumption::in_memory_sessions`) keeps the session cache alive
+/// across flows, making TLS session resumption effective (creating a new
+/// `ClientConfig` per flow was the root cause of resumption failure, verified
+/// against source in §2.4).
 ///
-/// `HandshakeKind` 观测（`rillane_tls_handshakes_total{type}` 数据源）：
-/// 拨号完成侧（池/连接器）读 `handshake_kind()` 后回填 [`Self::note_handshake`]。
+/// `HandshakeKind` observation (data source for
+/// `rillane_tls_handshakes_total{type}`): the dial-completion side (pool /
+/// connector) reads `handshake_kind()` and backfills via
+/// [`Self::note_handshake`].
 pub struct TlsConnectorFactory {
     session_cache_size: usize,
     configs: Mutex<FactoryConfigCache>,
@@ -153,8 +168,9 @@ impl TlsConnectorFactory {
         }
     }
 
-    /// 同键共享的 `Arc<ClientConfig>`（异键异实例；`Arc::ptr_eq` 可断言，
-    /// §8.1 工厂测试）。显式钉会话缓存容量（§2.4）。
+    /// `Arc<ClientConfig>` shared for the same key (different keys yield
+    /// different instances; assertable with `Arc::ptr_eq`, §8.1 factory tests).
+    /// Explicitly pins the session cache size (§2.4).
     pub fn shared_config(
         &self,
         skip_cert_verify: bool,
@@ -177,8 +193,8 @@ impl TlsConnectorFactory {
         Ok(arc)
     }
 
-    /// 同键返回共享 `Arc` 的连接器（`TlsConnector::from(Arc<ClientConfig>)`
-    /// 为廉价克隆）。
+    /// Returns a connector sharing the `Arc` for the same key
+    /// (`TlsConnector::from(Arc<ClientConfig>)` is a cheap clone).
     pub fn connector(
         &self,
         skip_cert_verify: bool,
@@ -192,7 +208,8 @@ impl TlsConnectorFactory {
         )?))
     }
 
-    /// 拨号完成侧回填握手形态（HandshakeKind 三变体直映，§6.1）
+    /// Backfill the handshake kind from the dial-completion side (direct
+    /// mapping of the three HandshakeKind variants, §6.1)
     pub fn note_handshake(&self, kind: Option<HandshakeKind>) {
         match kind {
             Some(HandshakeKind::Full) => {
@@ -208,7 +225,7 @@ impl TlsConnectorFactory {
         }
     }
 
-    /// `(full, full_hrr, resumed)` 快照
+    /// `(full, full_hrr, resumed)` snapshot
     pub fn handshake_snapshot(&self) -> (u64, u64, u64) {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         (
@@ -219,8 +236,9 @@ impl TlsConnectorFactory {
     }
 }
 
-/// 全量签名方案清单（NoVerifier 广告面；P2-5 预设子集的取值域，
-/// §5-E5——子集只从此清单收缩，不引入清单外方案）
+/// Full signature scheme list (NoVerifier advertisement face; the value
+/// domain for P2-5 preset subsets, §5-E5 — subsets only shrink from this
+/// list, and no schemes outside it are introduced)
 pub(crate) const FULL_VERIFY_SCHEMES: &[rustls::SignatureScheme] = &[
     rustls::SignatureScheme::RSA_PKCS1_SHA256,
     rustls::SignatureScheme::RSA_PKCS1_SHA384,
@@ -234,7 +252,7 @@ pub(crate) const FULL_VERIFY_SCHEMES: &[rustls::SignatureScheme] = &[
     rustls::SignatureScheme::ED25519,
 ];
 
-/// 跳过证书验证的验证器
+/// Verifier that skips certificate validation
 #[derive(Debug)]
 pub(crate) struct NoVerifier;
 
@@ -273,8 +291,10 @@ impl ServerCertVerifier for NoVerifier {
     }
 }
 
-/// 指纹形态验证器包装（P2-5 D-3）：委托全部校验语义，仅收缩 hello
-/// 广告面 `supported_verify_schemes`（清单是广告面非校验面）。
+/// Fingerprint-profile verifier wrapper (P2-5 D-3): delegates all validation
+/// semantics, only shrinking the hello advertisement face
+/// `supported_verify_schemes` (the list is an advertisement face, not a
+/// validation face).
 pub(crate) struct ShapedVerifier {
     inner: Arc<dyn ServerCertVerifier>,
     schemes: Vec<rustls::SignatureScheme>,
@@ -289,8 +309,9 @@ impl std::fmt::Debug for ShapedVerifier {
 }
 
 impl ShapedVerifier {
-    /// 按预设子集排序装配（表值必须 ⊆ [`FULL_VERIFY_SCHEMES`]——构造
-    /// 期不查，§7-1 纯函数测试钉住）。
+    /// Assemble in the preset subset's order (table values must be a subset
+    /// of [`FULL_VERIFY_SCHEMES`] — not checked at construction time, pinned
+    /// by the §7-1 pure-function test).
     pub(crate) fn new(
         inner: Arc<dyn ServerCertVerifier>,
         schemes: &[rustls::SignatureScheme],

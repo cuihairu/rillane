@@ -1,36 +1,45 @@
-//! SSH-2 出站客户端面（RIL-113）。
+//! SSH-2 outbound client face (RIL-113).
 //!
-//! 载具 = russh 0.65.2（评估记录 docs/protocol-backends.md#ssh——唯一
-//! 纯 Rust 异步 SSH-2 可嵌入流库，thrussh 前身无维护、ssh2/async-ssh2-lite
-//! 为 libssh2 C 绑定、openssh 包系统二进制，均落选留证）：
-//! - 主机钥钉扎（`Handler::check_server_key`）：服务器公钥 SHA256 指纹
-//!   对照配置 `host_key`（`SHA256:` 前缀可带可不带，比对先剥前缀）。
-//!   **钉扎必填**——不钉扎的客户端首用即信是本面按名拒绝的降级面；
-//!   不符时观测指纹具名透出（期望/实际）。
-//! - 认证恰一选一：`password`（`authenticate_password`）或
-//!   `private_key`（OpenSSH 格式文件路径，`authenticate_publickey` 携
-//!   `PrivateKeyWithHashAlg`——恒显式 `HashAlg::Sha256`，RSA 缺省 None
-//!   会落回 legacy SHA-1 签名族；非 RSA 键该参数被忽略）。
-//!   加密私钥（OpenSSH KDF）须携口令解码，无口令具名拒绝。
-//! - 数据面：`channel_open_direct_tcpip(target_host, target_port,
-//!   "127.0.0.1", 0)` → `into_stream()`——通道流即统一 EgressConnector
-//!   面的流 IO；目标寻址用 host 字符串原样（由 sshd 解析），本面不查
-//!   fake-ip 池。
-//! - 平台旁路拨号面（RIL-113 验收「平台旁路」项）：`forward_over` 以
-//!   调用方既建底层流建立 SSH 会话（russh `client::connect_stream`）
-//!   ——底传输由平台/前置建立（经代理跳板、既有连接、fd 注入），
-//!   本面不做底拨号；`forward`（trait 面）= 自拨 TCP → 复用同一会话
-//!   逻辑，两路行为一致。
-//! - keepalive（连接生命周期）：`keepalive_interval` 30s +
-//!   `keepalive_max` 3（russh 缺省 None——长空闲流的收束面原本依
-//!   服务端 sshd 策略；配置后客户端主动探测，连续 3 次无回应即收束，
-//!   死连接不悬挂）。
+//! Vehicle = russh 0.65.2 (evaluation record docs/protocol-backends.md#ssh —
+//! the only embeddable pure-Rust async SSH-2 stream library; the thrussh
+//! predecessor is unmaintained, ssh2/async-ssh2-lite are libssh2 C bindings,
+//! and the openssh package is a system binary; all rejected with evidence):
+//! - Host key pinning (`Handler::check_server_key`): the server public key's
+//!   SHA256 fingerprint is compared against the configured `host_key`
+//!   (the `SHA256:` prefix is optional and stripped before comparison).
+//!   **Pinning is mandatory** — an unpinned client that trusts on first use
+//!   is an explicitly rejected downgrade for this face; on mismatch the
+//!   observed fingerprint is surfaced by name (expected/actual).
+//! - Exactly one auth method: `password` (`authenticate_password`) or
+//!   `private_key` (path to an OpenSSH-format key file, passed to
+//!   `authenticate_publickey` as `PrivateKeyWithHashAlg` — `HashAlg::Sha256`
+//!   is always set explicitly, since the RSA default of None falls back to
+//!   the legacy SHA-1 signature family; the parameter is ignored for
+//!   non-RSA keys). An encrypted private key (OpenSSH KDF) requires a
+//!   passphrase to decrypt; without one it is rejected by name.
+//! - Data plane: `channel_open_direct_tcpip(target_host, target_port,
+//!   "127.0.0.1", 0)` → `into_stream()` — the channel stream is the stream IO
+//!   of the unified EgressConnector face; the target host string is passed
+//!   through verbatim (parsed by sshd), with no fake-ip pool lookup here.
+//! - Platform-bypass dialing face (RIL-113 "platform bypass" acceptance
+//!   item): `forward_over` establishes the SSH session over a caller-supplied
+//!   bottom stream (russh `client::connect_stream`) — the underlying
+//!   transport is set up by the platform/fronting layer (proxy hop, existing
+//!   connection, fd injection) and this face does no bottom dialing;
+//!   `forward` (trait face) dials TCP itself and reuses the same session
+//!   logic, so both paths behave identically.
+//! - keepalive (connection lifecycle): `keepalive_interval` 30s +
+//!   `keepalive_max` 3 (russh defaults to None — long-idle stream teardown
+//!   originally depended on the server sshd policy; when configured the
+//!   client probes proactively and tears down after 3 consecutive misses,
+//!   so dead connections do not hang).
 //!
-//! 交付边界（评估记录具名）：每流一条 SSH 连接（协议内建通道复用属
-//! 优化面，不在本项「出站隧道」交付口径）；UDP 面不交付（direct-tcpip
-//! 仅 TCP，catalog udp=false）；服务端面不交付（交付口径即出站隧道）；
-//! keepalive 探测的长空闲行为未在套件内行使（需 >90s 空闲窗口，配置
-//! 值有密闭断言）。
+//! Delivery boundary (named in the evaluation record): one SSH connection
+//! per stream (built-in channel multiplexing is an optimization and outside
+//! this item's "outbound tunnel" scope); no UDP (direct-tcpip is TCP-only,
+//! catalog udp=false); no server face (the scope is outbound tunneling);
+//! the long-idle behavior of keepalive probes is not exercised in the suite
+//! (needs a >90s idle window; the config values have hermetic assertions).
 
 use std::{
     sync::{Arc, Mutex},
@@ -47,19 +56,20 @@ use tokio::{
     net::TcpStream,
 };
 
-/// 拨号超时（与 hysteria/hysteria2/snell 同口径）
+/// Dial timeout (same convention as hysteria/hysteria2/snell)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 认证超时（在 SSH 握手之后，独立给闸防悬挂）
+/// Auth timeout (after the SSH handshake, independently gated to prevent hangs)
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
-/// 开通道超时（direct-tcpip 请求往返）
+/// Channel-open timeout (direct-tcpip request round trip)
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-/// keepalive 探测间隔（连接生命周期：长空闲流不依服务端 sshd 策略）
+/// keepalive probe interval (connection lifecycle: long-idle streams no longer depend on the server sshd policy)
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// keepalive 连续无回应上限（超过即收束死连接；russh 缺省 3）
+/// keepalive consecutive-miss limit (exceeded => tear down the dead connection; russh default 3)
 const KEEPALIVE_MAX: usize = 3;
 
-/// 客户端配置：缺省档 + keepalive（30s 探测 / 3 次无回应收束）。
-/// 抽出为函数供密闭测试断言配置值（探测的长空闲行为不入套件）。
+/// Client config: defaults + keepalive (30s probe / tear down after 3 misses).
+/// Extracted into a function so hermetic tests can assert the config values
+/// (the long-idle behavior of probing is not part of the suite).
 fn client_config() -> Arc<client::Config> {
     Arc::new(client::Config {
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -68,31 +78,32 @@ fn client_config() -> Arc<client::Config> {
     })
 }
 
-/// 认证面（恰一选一，构造期强制）
+/// Auth face (exactly one, enforced at construction)
 #[derive(Debug, Clone)]
 enum SshAuth {
     Password(String),
-    /// OpenSSH 格式私钥文件路径 + 可选解密口令
+    /// Path to an OpenSSH-format private key + optional decryption passphrase
     PrivateKey {
         path: String,
         passphrase: Option<String>,
     },
 }
 
-/// SSH-2 出站连接器（RIL-113，russh 承载）
+/// SSH-2 outbound connector (RIL-113, carried by russh)
 #[derive(Debug)]
 pub struct SshConnector {
     server: String,
     port: u16,
     username: String,
     auth: SshAuth,
-    /// 主机钥 SHA256 指纹（比对口径：剥 `SHA256:` 前缀的裸 base64）
+    /// Host key SHA256 fingerprint (comparison form: bare base64 with the `SHA256:` prefix stripped)
     host_key: String,
 }
 
 impl SshConnector {
-    /// 构造期校验：主机钥钉扎必填、认证恰一选一（缺一/双带均具名拒绝，
-    /// 不静默取一边）
+    /// Construction-time validation: host key pinning mandatory, exactly one
+    /// auth method (missing both or providing both are rejected by name,
+    /// never silently picking one side)
     pub fn new(
         server: impl Into<String>,
         port: u16,
@@ -106,29 +117,31 @@ impl SshConnector {
         let username = username.into();
         let host_key = host_key.into();
         if server.is_empty() {
-            bail!("SSH 缺少服务器地址");
+            bail!("SSH server address missing");
         }
         if username.is_empty() {
-            bail!("SSH 缺少用户名");
+            bail!("SSH username missing");
         }
         let bare = host_key.trim_start_matches("SHA256:").trim().to_string();
         if bare.is_empty() {
-            bail!("SSH 缺少 host_key 钉扎（不钉扎首用即信是具名拒绝的降级面）");
+            bail!("SSH missing host_key pin (unpinned trust-on-first-use is an explicitly rejected downgrade)");
         }
         let auth = match (password, private_key) {
             (Some(_), Some(_)) => {
-                bail!("SSH 认证须 password 与 private-key 恰一选一，不得双带");
+                bail!("SSH auth requires exactly one of password or private-key, not both");
             }
-            (None, None) => bail!("SSH 认证须 password 与 private-key 恰一选一，二者皆缺"),
+            (None, None) => {
+                bail!("SSH auth requires exactly one of password or private-key, neither provided")
+            }
             (Some(p), None) => {
                 if p.is_empty() {
-                    bail!("SSH 密码认证面为空");
+                    bail!("SSH password auth is empty");
                 }
                 SshAuth::Password(p)
             }
             (None, Some(path)) => {
                 if path.is_empty() {
-                    bail!("SSH 私钥路径为空");
+                    bail!("SSH private key path is empty");
                 }
                 SshAuth::PrivateKey {
                     path,
@@ -145,28 +158,32 @@ impl SshConnector {
         })
     }
 
-    /// 加载 OpenSSH 格式私钥（文件路径）；加密键须携口令解码——
-    /// 无口令具名拒绝（不静默在认证期炸出不可读错误）。
+    /// Load an OpenSSH-format private key (file path); an encrypted key
+    /// requires a passphrase — without one it is rejected by name (never
+    /// blowing up with an unreadable error during the auth phase).
     fn load_private_key(path: &str, passphrase: Option<&str>) -> Result<PrivateKey> {
         let content = std::fs::read_to_string(path)
-            .with_context(|| format!("SSH 私钥文件读取失败: {path}"))?;
-        let key = PrivateKey::from_openssh(&content)
-            .with_context(|| format!("SSH 私钥解析失败（须 OpenSSH 格式）: {path}"))?;
+            .with_context(|| format!("SSH private key file read failed: {path}"))?;
+        let key = PrivateKey::from_openssh(&content).with_context(|| {
+            format!("SSH private key parse failed (OpenSSH format required): {path}")
+        })?;
         if key.is_encrypted() {
             let Some(p) = passphrase else {
-                bail!("SSH 私钥已加密但未提供口令: {path}");
+                bail!("SSH private key is encrypted but no passphrase was provided: {path}");
             };
-            key.decrypt(p)
-                .context("SSH 私钥口令解码失败（口令不符或键损坏）")
+            key.decrypt(p).context(
+                "SSH private key passphrase decryption failed (wrong passphrase or damaged key)",
+            )
         } else {
             Ok(key)
         }
     }
 }
 
-/// 主机钥钉扎 Handler：`check_server_key` 对照钉扎指纹，观测值写入
-/// 共享槽（Arc 所有制在 handler 被 `client::connect` 消费后仍留存），
-/// 连接失败路径据此具名透出期望/实际。
+/// Host key pinning Handler: `check_server_key` compares against the pinned
+/// fingerprint and records the observed value into a shared slot (the Arc
+/// survives after the handler is consumed by `client::connect`); the
+/// connection failure path uses it to surface expected/actual by name.
 struct HostKeyPin {
     pin: String,
     observed: Arc<Mutex<Option<String>>>,
@@ -179,21 +196,26 @@ impl Handler for HostKeyPin {
         &mut self,
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // 证书形态取其内层公钥（本面不做证书策略，指纹按公钥比对）
+        // For the certificate form take its inner public key (this face does
+        // no certificate policy; fingerprinting is over the public key)
         let fingerprint = key
             .public_key()
             .fingerprint(HashAlg::Sha256)
             .to_string()
             .trim_start_matches("SHA256:")
             .to_string();
-        *self.observed.lock().expect("主机钥观测槽不可 poisoned") = Some(fingerprint.clone());
+        *self
+            .observed
+            .lock()
+            .expect("host key observed slot must not be poisoned") = Some(fingerprint.clone());
         Ok(fingerprint == self.pin)
     }
 }
 
-/// 连接错误→具名错误：主机钥已见且不符时点名期望/实际，其余保留
-/// russh 错误链并冠以地址（`client::connect` 的错误型即 `H::Error`，
-/// 本 Handler 为 anyhow）。
+/// Connection error → named error: when the host key was observed and
+/// mismatched, name expected/actual; otherwise keep the russh error chain
+/// and prefix the address (the `client::connect` error type is `H::Error`,
+/// which is anyhow for this Handler).
 fn named_connect_error(
     err: anyhow::Error,
     observed: &Arc<Mutex<Option<String>>>,
@@ -202,28 +224,33 @@ fn named_connect_error(
 ) -> anyhow::Error {
     if let Some(seen) = observed
         .lock()
-        .expect("主机钥观测槽不可 poisoned")
+        .expect("host key observed slot must not be poisoned")
         .as_deref()
     {
         if seen != pin {
-            return anyhow!("SSH 主机钥不符: 期望 SHA256:{pin}, 实际 SHA256:{seen} ({addr})");
+            return anyhow!(
+                "SSH host key mismatch: expected SHA256:{pin}, actual SHA256:{seen} ({addr})"
+            );
         }
     }
-    err.context(format!("SSH 连接失败: {addr}"))
+    err.context(format!("SSH connection failed: {addr}"))
 }
 
 impl SshConnector {
-    /// 平台旁路拨号面：以调用方既建底层流建立 SSH 会话（russh
-    /// `client::connect_stream`）——底传输由平台/前置建立，本面不做底
-    /// 拨号。`forward`（trait 面）自拨 TCP 后复用本方法，两路行为一致。
+    /// Platform-bypass dialing face: establish the SSH session over a
+    /// caller-supplied bottom stream (russh `client::connect_stream`) —
+    /// the underlying transport is set up by the platform/fronting layer;
+    /// this face does no bottom dialing. `forward` (trait face) dials TCP
+    /// itself then reuses this method, so both paths behave identically.
     pub async fn forward_over<B>(&self, mut flow: Flow, bottom: B) -> Result<FlowReport>
     where
         B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let addr = format!("{}:{}", self.server, self.port);
 
-        // 握手 + 主机钥钉扎（15s 闸）；观测槽 Arc 在 handler 被
-        // connect_stream 消费后留存，错误路径据此对名
+        // Handshake + host key pinning (15s gate); the observed-slot Arc
+        // survives after the handler is consumed by connect_stream, so
+        // the error path can name the mismatch
         let observed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let mut handle: Handle<HostKeyPin> = tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -237,10 +264,10 @@ impl SshConnector {
             ),
         )
         .await
-        .context("SSH 连接超时")?
+        .context("SSH connection timed out")?
         .map_err(|e| named_connect_error(e, &observed, &self.host_key, &addr))?;
 
-        // 认证（恰一面，构造期已强制）
+        // Auth (exactly one, enforced at construction)
         match &self.auth {
             SshAuth::Password(p) => {
                 let authed = tokio::time::timeout(
@@ -248,10 +275,10 @@ impl SshConnector {
                     handle.authenticate_password(self.username.clone(), p.clone()),
                 )
                 .await
-                .context("SSH 认证超时")?
-                .context("SSH 认证失败")?;
+                .context("SSH auth timed out")?
+                .context("SSH authentication failed")?;
                 if !authed.success() {
-                    bail!("SSH 密码认证被拒: {}@{addr}", self.username);
+                    bail!("SSH password auth rejected: {}@{addr}", self.username);
                 }
             }
             SshAuth::PrivateKey { path, passphrase } => {
@@ -262,15 +289,18 @@ impl SshConnector {
                     handle.authenticate_publickey(self.username.clone(), key),
                 )
                 .await
-                .context("SSH 认证超时")?
-                .context("SSH 认证失败")?;
+                .context("SSH auth timed out")?
+                .context("SSH authentication failed")?;
                 if !authed.success() {
-                    bail!("SSH 公钥认证被拒: {}@{addr} (key={path})", self.username);
+                    bail!(
+                        "SSH public key auth rejected: {}@{addr} (key={path})",
+                        self.username
+                    );
                 }
             }
         }
 
-        // direct-tcpip 通道（目标 host 字符串原样，sshd 解析）
+        // direct-tcpip channel (target host string verbatim, resolved by sshd)
         let channel = tokio::time::timeout(
             CHANNEL_OPEN_TIMEOUT,
             handle.channel_open_direct_tcpip(
@@ -281,10 +311,10 @@ impl SshConnector {
             ),
         )
         .await
-        .context("SSH 开通道超时")?
+        .context("SSH channel open timed out")?
         .with_context(|| {
             format!(
-                "SSH direct-tcpip 被拒: {}:{}@{addr}",
+                "SSH direct-tcpip rejected: {}:{}@{addr}",
                 flow.target.host, flow.target.port
             )
         })?;
@@ -297,7 +327,7 @@ impl SshConnector {
             rillane_core::performance::relay_buffer(),
         )
         .await
-        .context("SSH 通道双向转发失败")?;
+        .context("SSH channel bidirectional relay failed")?;
 
         Ok(FlowReport {
             upstream: up,
@@ -312,14 +342,15 @@ impl EgressConnector for SshConnector {
         "ssh"
     }
 
-    /// 自拨号面：底传输由本连接器拨（`server:port`），其余同
-    /// `forward_over`（平台旁路拨号面）。
+    /// Self-dialing face: the bottom transport is dialed by this connector
+    /// (`server:port`); the rest is the same as `forward_over` (the
+    /// platform-bypass dialing face).
     async fn forward(&self, flow: Flow) -> Result<FlowReport> {
         let addr = format!("{}:{}", self.server, self.port);
         let socket = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
-            .context("SSH 拨号超时")?
-            .with_context(|| format!("SSH 底层 TCP 拨号失败: {addr}"))?;
+            .context("SSH dial timed out")?
+            .with_context(|| format!("SSH bottom TCP dial failed: {addr}"))?;
         self.forward_over(flow, socket).await
     }
 }

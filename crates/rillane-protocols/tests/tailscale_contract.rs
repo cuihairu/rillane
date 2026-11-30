@@ -75,7 +75,10 @@ async fn udp_target_is_named_refused() {
     let c = connector();
     let flow = udp_flow("100.64.0.2", 8080);
     let err = c.forward(flow).await.unwrap_err().to_string();
-    assert!(err.contains("仅交付 TCP 应用面"), "UDP 应具名拒绝：{err}");
+    assert!(
+        err.contains("delivers only the TCP application plane"),
+        "UDP should be named refused: {err}"
+    );
 }
 
 /// 控制面 URL 建期具名拒绝：非法 URL 在构造期失败，不落身份文件、不触达
@@ -93,7 +96,10 @@ async fn bad_control_url_is_named_at_construction() {
     .err()
     .unwrap()
     .to_string();
-    assert!(err.contains("控制面 URL 非法"), "建期具名拒绝：{err}");
+    assert!(
+        err.contains("control URL is invalid"),
+        "named refusal at construction: {err}"
+    );
 }
 
 /// 真机对端：自托管 headscale 协调面 + 官方 tailscaled Go 客户端（tailnet

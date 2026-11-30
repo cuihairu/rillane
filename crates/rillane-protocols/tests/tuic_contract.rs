@@ -756,13 +756,14 @@ async fn wrong_token_refused_by_name() {
         Ok(_) => panic!("错误 token 必须失败"),
         Err(e) => e,
     };
-    // v5 无认证响应面：拒绝由收束承载——失败须落在 TUIC 具名面
-    // （双向流开启失败链带收束帧 reason，或中继传输失败链带流停止）
+    // v5 has no auth response face: refusal surfaces via teardown - the failure must
+    // land on a TUIC named face (the bidirectional-stream open-failure chain carries
+    // the close-frame reason, or the relay-transfer-failure chain carries the stream stop)
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("token mismatch")
-            || rendered.contains("TUIC 中继传输失败")
-            || rendered.contains("TUIC 双向流"),
+            || rendered.contains("TUIC relay transfer failed")
+            || rendered.contains("TUIC bidirectional stream"),
         "认证拒绝须具名浮出: {rendered}"
     );
     assert!(
@@ -874,7 +875,7 @@ async fn tcp_dial_failure_teardown() {
     };
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("TUIC 中继传输失败"),
+        rendered.contains("TUIC relay transfer failed"),
         "拨号失败须由流收束浮出: {rendered}"
     );
     assert!(

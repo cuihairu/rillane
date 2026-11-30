@@ -448,7 +448,7 @@ async fn vision_outer_tls12_named_refusal() {
     let result = connector.forward(flow).await;
 
     let msg = format!("{:#}", result.expect_err("TLS1.2 外层应命名拒绝"));
-    assert!(msg.contains("TLS1.3"), "应点名需外层 TLS1.3: {msg}");
+    assert!(msg.contains("TLS 1.3"), "应点名需外层 TLS1.3: {msg}");
     drop(app);
     // 服务端连接收束（拒绝后客户端断开，服务面退出）
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

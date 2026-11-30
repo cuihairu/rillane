@@ -191,7 +191,7 @@ async fn wg_invalid_cidr_rejected_at_construction() {
         Ok(_) => panic!("无效 allowed_ips 应构建失败"),
     };
     assert!(
-        format!("{err:#}").contains("无效的 WireGuard allowed_ips"),
+        format!("{err:#}").contains("invalid WireGuard allowed_ips"),
         "{err:#}"
     );
 }

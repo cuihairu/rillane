@@ -1,20 +1,26 @@
-//! VLESS UDP 包编码面（RIL-130）：raw（vless.rs G0-4 原生 [2B 长度] 分帧、
-//! 命令 0x02 单目标）之外的两种逐报寻址编码——`xudp` 与 `packetaddr`。
-//! 真源对照逐字节核验（2026-11-16，见 docs/zh/protocol-backends.md「公共
-//! 传输与复用矩阵」）：sing-vmess v0.2.4 xudp.go（帧读写）+ protocol.go
-//! AddressSerializer（port-first 地址）、mihomo transport/vless/conn.go
-//! （Mux 分支命令 0x03 头**不带目标地址**）与 adapter/outbound/vless.go
-//! （编码判定、packetaddr magic 地址）。
+//! VLESS UDP packet encoding faces (RIL-130): two per-datagram addressing
+//! encodings besides raw (native [2B length] framing of vless.rs G0-4, command
+//! 0x02 with a single target) — `xudp` and `packetaddr`.
+//! Verified byte-by-byte against the source of truth (2026-11-16, see
+//! docs/zh/protocol-backends.md "Public Transport and Multiplexing Matrix"): sing-vmess v0.2.4
+//! xudp.go (frame read/write) + protocol.go AddressSerializer (port-first
+//! addresses), mihomo transport/vless/conn.go (Mux branch, command 0x03
+//! header **without a target address**) and adapter/outbound/vless.go
+//! (encoding selection, packetaddr magic address).
 //!
-//! - xudp：vless 请求头 = 版本+uuid+addons 长(0)+命令 0x03（无地址段）；
-//!   首报 New 帧（类型 1、opt 1、网络 2、目标地址、GlobalID 零则省），
-//!   后续 Keep 帧（类型 2）逐报携目标；下行同构（元长==4 时目标即会话
-//!   目标；sing 表 3=End/xray 表 4=End——客户端按「2=数据、3/4=会话收束」
-//!   容忍面收束；opt 位 0x01 有载荷、0x02 对端故障）。
-//! - packetaddr：vless 请求头 = 命令 0x02 + magic 地址
-//!   `sp.packet-addr.v2fly.arpa`:443；每报在 vless [2B 长度] 分帧内再带
-//!   family-first 地址前缀（0x01 v4 / 0x02 v6，无域名面——
-//!   ErrFqdnUnsupported 同口径，域名目标具名拒绝）。
+//! - xudp: vless request header = version+uuid+addons len(0)+command 0x03
+//!   (no address segment); first datagram uses a New frame (type 1, opt 1,
+//!   network 2, target address, GlobalID omitted when zero), later datagrams
+//!   use Keep frames (type 2) carrying the target per datagram; downstream is
+//!   analogous (when meta_len==4 the target is the session target; sing's
+//!   table has 3=End / xray's has 4=End — the client tolerates either as
+//!   "2=data, 3/4=session close"; opt bit 0x01 has payload, 0x02 means peer
+//!   failure).
+//! - packetaddr: vless request header = command 0x02 + magic address
+//!   `sp.packet-addr.v2fly.arpa`:443; each datagram carries a family-first
+//!   address prefix inside the vless [2B length] frame (0x01 v4 / 0x02 v6;
+//!   no domain face — matching ErrFqdnUnsupported, domain targets are
+//!   rejected by name).
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -25,14 +31,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 
-/// xudp/packetaddr 编码白名单与解析：其余取值具名拒绝（不静默当 raw 用）
+/// xudp/packetaddr encoding whitelist and parsing: other values are rejected by name (not silently treated as raw)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketEncoding {
-    /// 缺省：Xray 原生 UDP 面（vless.rs G0-4）
+    /// Default: the native Xray UDP face (vless.rs G0-4)
     Raw,
-    /// 命令 0x03 + XUDP 帧（逐报寻址）
+    /// Command 0x03 + XUDP frames (per-datagram addressing)
     Xudp,
-    /// 命令 0x02 + magic 地址 + family-first 逐报寻址
+    /// Command 0x02 + magic address + family-first per-datagram addressing
     Packetaddr,
 }
 
@@ -44,24 +50,24 @@ impl PacketEncoding {
             Some("xudp") => Ok(Self::Xudp),
             Some("packetaddr") => Ok(Self::Packetaddr),
             Some(other) => Err(anyhow!(
-                "VLESS packet-encoding 仅支持 raw/xudp/packetaddr（缺省 raw），当前： {other}"
+                "VLESS packet-encoding only supports raw/xudp/packetaddr (default raw), got: {other}"
             )),
         }
     }
 }
 
-/// packetaddr 会话 magic 地址（sing-vmess packetaddr.SeqPacketMagicAddress；
-/// mihomo adapter 侧 SeqPacketMagicAddress + 端口 443）
+/// packetaddr session magic address (sing-vmess
+/// packetaddr.SeqPacketMagicAddress; the mihomo adapter side uses
+/// SeqPacketMagicAddress + port 443)
 pub const PACKETADDR_MAGIC_HOST: &str = "sp.packet-addr.v2fly.arpa";
 pub const PACKETADDR_MAGIC_PORT: u16 = 443;
 
 // ---------------------------------------------------------------------------
-// 地址序列化
+// Address serialization
 // ---------------------------------------------------------------------------
 
-/// xudp 地址（port-first，sing-vmess protocol.go AddressSerializer，与
-/// Xray PortThenAddress 同）：`[2B BE port][0x01 v4 | 0x02 域名(1B 长+串) |
-/// 0x03 v6][地址]`
+/// xudp address (port-first, per sing-vmess protocol.go AddressSerializer,
+/// same as Xray PortThenAddress): `[2B BE port][0x01 v4 | 0x02 domain (1B len + string) | 0x03 v6][address]`
 pub(crate) fn xudp_encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(19);
     out.extend_from_slice(&port.to_be_bytes());
@@ -77,7 +83,7 @@ pub(crate) fn xudp_encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
         Err(_) => {
             let bytes = host.as_bytes();
             if bytes.is_empty() || bytes.len() > 255 {
-                return Err(anyhow!("XUDP 域名目标长度越界（1..=255）"));
+                return Err(anyhow!("XUDP domain target length out of range (1..=255)"));
             }
             out.push(0x02);
             out.push(bytes.len() as u8);
@@ -87,17 +93,17 @@ pub(crate) fn xudp_encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// xudp 地址逆序列化：返回 (host, port) 与消耗字节数
+/// xudp address deserialization: returns (host, port) and the number of bytes consumed
 pub(crate) fn xudp_decode_addr(buf: &[u8]) -> Result<(FlowTarget, usize)> {
     if buf.len() < 3 {
-        return Err(anyhow!("XUDP 地址段越界（<3B）"));
+        return Err(anyhow!("XUDP address segment out of bounds (<3B)"));
     }
     let port = u16::from_be_bytes([buf[0], buf[1]]);
     let atype = buf[2];
     let (host, consumed) = match atype {
         0x01 => {
             if buf.len() < 7 {
-                return Err(anyhow!("XUDP IPv4 地址段越界"));
+                return Err(anyhow!("XUDP IPv4 address segment out of bounds"));
             }
             (
                 std::net::Ipv4Addr::new(buf[3], buf[4], buf[5], buf[6]).to_string(),
@@ -107,21 +113,22 @@ pub(crate) fn xudp_decode_addr(buf: &[u8]) -> Result<(FlowTarget, usize)> {
         0x02 => {
             let len = buf[3] as usize;
             if buf.len() < 4 + len {
-                return Err(anyhow!("XUDP 域名地址段越界"));
+                return Err(anyhow!("XUDP domain address segment out of bounds"));
             }
             (
-                String::from_utf8(buf[4..4 + len].to_vec()).context("XUDP 域名目标非 UTF-8")?,
+                String::from_utf8(buf[4..4 + len].to_vec())
+                    .context("XUDP domain target is not UTF-8")?,
                 4 + len,
             )
         }
         0x03 => {
             if buf.len() < 19 {
-                return Err(anyhow!("XUDP IPv6 地址段越界"));
+                return Err(anyhow!("XUDP IPv6 address segment out of bounds"));
             }
-            let octets: [u8; 16] = buf[3..19].try_into().expect("16B 切片已核长");
+            let octets: [u8; 16] = buf[3..19].try_into().expect("16B slice length checked");
             (std::net::Ipv6Addr::from(octets).to_string(), 3 + 16)
         }
-        other => return Err(anyhow!("XUDP 未知地址族： {other:#04x}")),
+        other => return Err(anyhow!("XUDP unknown address family: {other:#04x}")),
     };
     Ok((
         FlowTarget {
@@ -133,12 +140,12 @@ pub(crate) fn xudp_decode_addr(buf: &[u8]) -> Result<(FlowTarget, usize)> {
     ))
 }
 
-/// packetaddr 地址（family-first，sing-vmess packetaddr AddressSerializer，
-/// 无域名面）：`[0x01 v4 | 0x02 v6][地址][2B BE port]`
+/// packetaddr address (family-first, per sing-vmess packetaddr
+/// AddressSerializer, no domain face): `[0x01 v4 | 0x02 v6][address][2B BE port]`
 pub(crate) fn packetaddr_encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|_| anyhow!("packetaddr 不承载域名目标（ErrFqdnUnsupported 同口径）： {host}"))?;
+    let ip: IpAddr = host.parse().map_err(|_| {
+        anyhow!("packetaddr does not carry domain targets (matching ErrFqdnUnsupported): {host}")
+    })?;
     let mut out = Vec::with_capacity(19);
     match ip {
         IpAddr::V4(v4) => {
@@ -154,15 +161,15 @@ pub(crate) fn packetaddr_encode_addr(host: &str, port: u16) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// packetaddr 地址逆序列化：返回 (target, 消耗字节数)
+/// packetaddr address deserialization: returns (target, bytes consumed)
 pub(crate) fn packetaddr_decode_addr(buf: &[u8]) -> Result<(FlowTarget, usize)> {
     if buf.is_empty() {
-        return Err(anyhow!("packetaddr 地址段越界（空）"));
+        return Err(anyhow!("packetaddr address segment out of bounds (empty)"));
     }
     let (host, consumed) = match buf[0] {
         0x01 => {
             if buf.len() < 5 {
-                return Err(anyhow!("packetaddr IPv4 地址段越界"));
+                return Err(anyhow!("packetaddr IPv4 address segment out of bounds"));
             }
             (
                 std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]).to_string(),
@@ -171,15 +178,15 @@ pub(crate) fn packetaddr_decode_addr(buf: &[u8]) -> Result<(FlowTarget, usize)> 
         }
         0x02 => {
             if buf.len() < 17 {
-                return Err(anyhow!("packetaddr IPv6 地址段越界"));
+                return Err(anyhow!("packetaddr IPv6 address segment out of bounds"));
             }
-            let octets: [u8; 16] = buf[1..17].try_into().expect("16B 切片已核长");
+            let octets: [u8; 16] = buf[1..17].try_into().expect("16B slice length checked");
             (std::net::Ipv6Addr::from(octets).to_string(), 17)
         }
-        other => return Err(anyhow!("packetaddr 未知地址族： {other:#04x}")),
+        other => return Err(anyhow!("packetaddr unknown address family: {other:#04x}")),
     };
     if buf.len() < consumed + 2 {
-        return Err(anyhow!("packetaddr 地址段缺端口"));
+        return Err(anyhow!("packetaddr address segment missing port"));
     }
     let port = u16::from_be_bytes([buf[consumed], buf[consumed + 1]]);
     Ok((
@@ -193,16 +200,17 @@ pub(crate) fn packetaddr_decode_addr(buf: &[u8]) -> Result<(FlowTarget, usize)> 
 }
 
 // ---------------------------------------------------------------------------
-// XUDP 帧
+// XUDP frames
 // ---------------------------------------------------------------------------
 
-/// XUDP 首报 New 帧（sing-vmess v0.2.4 xudp.go WritePacket 首分支；GlobalID
-/// 零则省——仓内会话无本地源地址，恒省略）：`[2B BE 元长][0x00 0x00][0x01]
-/// [0x01][0x02][地址][2B BE 载荷长][载荷]`；元长 = 会话段(2)+类型+opt+网络(3)
-/// +地址，不含载荷长字段
+/// XUDP first-datagram New frame (per sing-vmess v0.2.4 xudp.go WritePacket
+/// first branch; GlobalID is zero and thus omitted — in-repo sessions have no
+/// local source address, always omitted): `[2B BE meta_len][0x00 0x00][0x01]
+/// [0x01][0x02][address][2B BE payload_len][payload]`; meta_len = session
+/// segment(2)+type+opt+network(3)+address, excluding the payload length field
 pub(crate) fn xudp_frame_new(target: &FlowTarget, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > u16::MAX as usize {
-        return Err(anyhow!("XUDP 数据报过大（>65535）"));
+        return Err(anyhow!("XUDP datagram too large (>65535)"));
     }
     let addr = xudp_encode_addr(&target.host, target.port)?;
     let meta_len = 5 + addr.len();
@@ -215,11 +223,11 @@ pub(crate) fn xudp_frame_new(target: &FlowTarget, payload: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
-/// XUDP 后续 Keep 帧（逐报携目标）：`[2B BE 元长][0x00 0x00][0x02][0x01]
-/// [0x02][地址][2B BE 载荷长][载荷]`
+/// XUDP subsequent Keep frames (target per datagram): `[2B BE meta_len][0x00 0x00][0x02][0x01]
+/// [0x02][address][2B BE payload_len][payload]`
 pub(crate) fn xudp_frame_keep(target: &FlowTarget, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > u16::MAX as usize {
-        return Err(anyhow!("XUDP 数据报过大（>65535）"));
+        return Err(anyhow!("XUDP datagram too large (>65535)"));
     }
     let addr = xudp_encode_addr(&target.host, target.port)?;
     let meta_len = 5 + addr.len();
@@ -232,13 +240,16 @@ pub(crate) fn xudp_frame_keep(target: &FlowTarget, payload: &[u8]) -> Result<Vec
     Ok(out)
 }
 
-/// XUDP 下行帧（sing-vmess v0.2.4 xudp.go ReadPacket 同构）：读
-/// `[2B BE 元长][2B 会话][状态][opt]`；状态 2=Keep（元长>4 时元段 =
-/// `[1B 网络][地址][2B BE 载荷长]`——载荷长在元段尾部，与 sing
-/// length-2 读面一致；==4 时目标即会话目标、载荷长在流上）、
-/// 3/4=会话收束（sing 表 End/KeepAlive 与 xray 表互换，按收束容忍）；
-/// opt 0x02=对端故障具名、0x01=有载荷。无载荷帧跳过续读下一帧
-/// （sing 递归同口径）。返回 None = 会话收束（EOF 语义）。
+/// XUDP downstream frame (mirror of sing-vmess v0.2.4 xudp.go ReadPacket):
+/// reads `[2B BE meta_len][2B session][status][opt]`; status 2=Keep (when
+/// meta_len>4 the meta segment = `[1B network][address][2B BE payload_len]` —
+/// payload length at the tail of the meta segment, matching sing's length-2
+/// read face; when ==4 the target is the session target and the payload
+/// length is on the stream), 3/4=session close (sing's End/KeepAlive table is
+/// swapped vs xray's; tolerantly treated as close);
+/// opt 0x02 = peer failure named error, 0x01 = has payload. Payload-less
+/// frames are skipped and the next frame continues reading (mirroring sing's
+/// recursion). Returns None = session close (EOF semantics).
 pub(crate) async fn xudp_read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     session: &FlowTarget,
@@ -250,12 +261,12 @@ pub(crate) async fn xudp_read_frame<R: AsyncRead + Unpin>(
         let meta_len = u16::from_be_bytes([head[0], head[1]]) as usize;
         let status = head[4];
         let opt = head[5];
-        // opt 0x02 = 对端故障（sing：remote closed）
+        // opt 0x02 = peer failure (sing: remote closed)
         if opt & 0x02 == 0x02 {
-            return Err(anyhow!("XUDP 对端故障收束（opt error）"));
+            return Err(anyhow!("XUDP peer failure close (opt error)"));
         }
         match status {
-            // Keep 带寻址（下行常规）：元段尾 2B 即载荷长
+            // Keep with addressing (downstream common): tail 2B of the meta segment is the payload length
             2 if meta_len > 4 => {
                 let mut meta = vec![0u8; meta_len - 2];
                 r.read_exact(&mut meta).await?;
@@ -266,14 +277,14 @@ pub(crate) async fn xudp_read_frame<R: AsyncRead + Unpin>(
                 let len = u16::from_be_bytes([meta[meta.len() - 2], meta[meta.len() - 1]]) as usize;
                 let n = len.min(buf.len());
                 r.read_exact(&mut buf[..n]).await?;
-                // 上游长度超出调用方缓冲：丢弃余量，保流对齐
+                // upstream length exceeds caller buffer: discard the excess to keep stream alignment
                 if len > n {
                     let mut skip = vec![0u8; len - n];
                     r.read_exact(&mut skip).await?;
                 }
                 return Ok(Some((target, n)));
             }
-            // Keep 无寻址（元长==4）：载荷长在流上
+            // Keep without addressing (meta_len==4): payload length on the stream
             2 => {
                 if opt & 0x01 != 0x01 {
                     continue;
@@ -289,26 +300,28 @@ pub(crate) async fn xudp_read_frame<R: AsyncRead + Unpin>(
                 }
                 return Ok(Some((session.clone(), n)));
             }
-            // 3/4 = 会话收束（sing End / xray discard 表互换容忍面）
+            // 3/4 = session close (sing End / xray discard tables swapped, tolerated)
             3 | 4 => return Ok(None),
-            other => return Err(anyhow!("XUDP 未知帧状态： {other:#04x}")),
+            other => return Err(anyhow!("XUDP unknown frame status: {other:#04x}")),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Relay 面
+// Relay faces
 // ---------------------------------------------------------------------------
 
-/// XUDP relay：send/recv 分属 forward_up/forwarder 两任务，读写半各持
-/// tokio Mutex（与 raw 面 VlessUdpRelay 同构）。send 首报 New、后续 Keep
-/// 逐报携目标（逐报寻址 = 全锥能力面）；recv 返回帧内源地址。
+/// XUDP relay: send/recv belong to the forward_up/forwarder tasks; read/write
+/// halves each hold a tokio Mutex (mirrors the raw-face VlessUdpRelay). send
+/// writes New on the first datagram, then Keep per datagram carrying the
+/// target (per-datagram addressing = full-cone capability); recv returns the
+/// source address from within the frame.
 pub struct XudpRelay {
     reader: AsyncMutex<tokio::io::ReadHalf<crate::BoxedIo>>,
     writer: AsyncMutex<tokio::io::WriteHalf<crate::BoxedIo>>,
-    /// 会话目标（元长==4 的下行帧回落此目标）
+    /// Session target (downstream frames with meta_len==4 fall back to this target)
     session: FlowTarget,
-    /// 首报 New 已写（AtomicBool：send 路径单写者，仅作「首报一次」判定）
+    /// First datagram New written (AtomicBool: the send path is single-writer; only used to decide "write New once")
     new_written: AtomicBool,
 }
 
@@ -345,7 +358,7 @@ impl UdpRelay for XudpRelay {
         let mut r = self.reader.lock().await;
         match xudp_read_frame(&mut *r, &self.session, buf).await? {
             Some(pair) => Ok(pair),
-            None => Err(anyhow!("XUDP 会话收束（End/KeepAlive 帧）")),
+            None => Err(anyhow!("XUDP session closed (End/KeepAlive frame)")),
         }
     }
 }
@@ -358,13 +371,14 @@ impl std::fmt::Debug for XudpRelay {
     }
 }
 
-/// packetaddr relay：send 每报 = vless [2B 长度] 分帧内携 family-first
-/// 地址前缀；recv 剥前缀返回帧内源地址（域名目标发送具名拒绝——
-/// ErrFqdnUnsupported 同口径）。
+/// packetaddr relay: each send datagram carries a family-first address prefix
+/// inside the vless [2B length] frame; recv strips the prefix and returns the
+/// source address from within the frame (sending to a domain target is
+/// rejected by name — matching ErrFqdnUnsupported).
 pub struct PacketAddrRelay {
     reader: AsyncMutex<tokio::io::ReadHalf<crate::BoxedIo>>,
     writer: AsyncMutex<tokio::io::WriteHalf<crate::BoxedIo>>,
-    /// 会话目标（保留供 Debug；分帧内逐报寻址不依赖）
+    /// Session target (kept for Debug; per-datagram addressing within frames does not depend on it)
     target: FlowTarget,
 }
 
@@ -388,7 +402,7 @@ impl UdpRelay for PacketAddrRelay {
         let addr = packetaddr_encode_addr(&target.host, target.port)?;
         let inner = addr.len() + buf.len();
         if inner > u16::MAX as usize {
-            return Err(anyhow!("packetaddr 数据报过大（>65535）"));
+            return Err(anyhow!("packetaddr datagram too large (>65535)"));
         }
         let mut w = self.writer.lock().await;
         w.write_all(&(inner as u16).to_be_bytes()).await?;
@@ -421,8 +435,9 @@ impl std::fmt::Debug for PacketAddrRelay {
     }
 }
 
-/// vless Mux 请求头（xudp 载具，mihomo transport/vless/conn.go Mux 分支）：
-/// 版本+uuid+addons 长(0)+命令 0x03——**不带端口/地址段**
+/// vless Mux request header (xudp carrier, per mihomo transport/vless/conn.go
+/// Mux branch): version+uuid+addons len(0)+command 0x03 — **no port/address
+/// segment**
 pub(crate) fn build_vless_mux_request(uuid: [u8; 16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(19);
     out.push(0x00);
@@ -438,7 +453,7 @@ mod tests {
 
     #[test]
     fn packet_encoding_parse_whitelist() {
-        // anyhow::Error 不实现 PartialEq：以 matches!/expect 逐支断言
+        // anyhow::Error does not implement PartialEq: assert branch-by-branch with matches!/expect
         let raw = |v: Option<&str>| matches!(PacketEncoding::parse(v), Ok(PacketEncoding::Raw));
         assert!(raw(None));
         assert!(raw(Some("")));
@@ -451,59 +466,61 @@ mod tests {
             PacketEncoding::parse(Some("packetaddr")),
             Ok(PacketEncoding::Packetaddr)
         ));
-        let err = PacketEncoding::parse(Some("smux")).expect_err("白名单外必须拒绝");
+        let err =
+            PacketEncoding::parse(Some("smux")).expect_err("must reject outside the whitelist");
         assert!(err.to_string().contains("smux"));
         assert!(err.to_string().contains("raw/xudp/packetaddr"));
     }
 
     #[test]
     fn xudp_addr_port_first_roundtrip() {
-        // IPv4：[2B port][0x01][4B]
-        let v4 = xudp_encode_addr("10.1.2.3", 0x1f90).expect("编码");
+        // IPv4: [2B port][0x01][4B]
+        let v4 = xudp_encode_addr("10.1.2.3", 0x1f90).expect("encode");
         assert_eq!(
             v4,
             vec![0x1f, 0x90, 0x01, 10, 1, 2, 3],
-            "port-first + 0x01 + 地址"
+            "port-first + 0x01 + address"
         );
-        let (t, n) = xudp_decode_addr(&v4).expect("解码");
+        let (t, n) = xudp_decode_addr(&v4).expect("decode");
         assert_eq!((t.host.as_str(), t.port, n), ("10.1.2.3", 0x1f90, 7));
 
-        // 域名：[2B port][0x02][1B len][域名]
-        let dom = xudp_encode_addr("echo.example", 53).expect("编码");
+        // domain: [2B port][0x02][1B len][domain]
+        let dom = xudp_encode_addr("echo.example", 53).expect("encode");
         assert_eq!(dom[2], 0x02);
         assert_eq!(dom[3] as usize, "echo.example".len());
-        let (t, n) = xudp_decode_addr(&dom).expect("解码");
+        let (t, n) = xudp_decode_addr(&dom).expect("decode");
         assert_eq!(
             (t.host.as_str(), t.port, n),
             ("echo.example", 53, dom.len())
         );
 
-        // IPv6：[2B port][0x03][16B]
-        let v6 = xudp_encode_addr("2001:db8::1", 443).expect("编码");
+        // IPv6: [2B port][0x03][16B]
+        let v6 = xudp_encode_addr("2001:db8::1", 443).expect("encode");
         assert_eq!(v6[2], 0x03);
         assert_eq!(v6.len(), 19);
-        let (t, _) = xudp_decode_addr(&v6).expect("解码");
+        let (t, _) = xudp_decode_addr(&v6).expect("decode");
         assert_eq!(t.host, "2001:db8::1");
     }
 
     #[test]
     fn packetaddr_addr_family_first_no_domain() {
-        // IPv4：[0x01][4B][2B port]（family-first）
-        let v4 = packetaddr_encode_addr("10.1.2.3", 0x1f90).expect("编码");
+        // IPv4: [0x01][4B][2B port] (family-first)
+        let v4 = packetaddr_encode_addr("10.1.2.3", 0x1f90).expect("encode");
         assert_eq!(v4, vec![0x01, 10, 1, 2, 3, 0x1f, 0x90]);
-        let (t, n) = packetaddr_decode_addr(&v4).expect("解码");
+        let (t, n) = packetaddr_decode_addr(&v4).expect("decode");
         assert_eq!((t.host.as_str(), t.port, n), ("10.1.2.3", 0x1f90, 7));
 
-        // IPv6：[0x02][16B][2B port]
-        let v6 = packetaddr_encode_addr("2001:db8::1", 443).expect("编码");
+        // IPv6: [0x02][16B][2B port]
+        let v6 = packetaddr_encode_addr("2001:db8::1", 443).expect("encode");
         assert_eq!(v6[0], 0x02);
-        let (t, _) = packetaddr_decode_addr(&v6).expect("解码");
+        let (t, _) = packetaddr_decode_addr(&v6).expect("decode");
         assert_eq!(t.host, "2001:db8::1");
 
-        // 域名：具名拒绝（ErrFqdnUnsupported 同口径）
-        let err = packetaddr_encode_addr("echo.example", 53).expect_err("域名必须拒绝");
+        // domain: named rejection (matches ErrFqdnUnsupported)
+        let err = packetaddr_encode_addr("echo.example", 53)
+            .expect_err("domain targets must be rejected");
         assert!(err.to_string().contains("packetaddr"));
-        assert!(err.to_string().contains("域名"));
+        assert!(err.to_string().contains("domain"));
     }
 
     #[test]
@@ -513,24 +530,28 @@ mod tests {
             port: 0x1f90,
             proto: TargetProto::Udp,
         };
-        // New 帧：元长 = 5+addrLen = 5+7 = 12；[0x000c][0000][01][01][02][addr][2B len][载荷]
-        let new = xudp_frame_new(&target, b"ping").expect("New 帧");
+        // New frame: meta_len = 5+addrLen = 5+7 = 12; [0x000c][0000][01][01][02][addr][2B len][payload]
+        let new = xudp_frame_new(&target, b"ping").expect("New frame");
         let mut want = Vec::new();
         want.extend_from_slice(&12u16.to_be_bytes());
         want.extend_from_slice(&[0x00, 0x00, 0x01, 0x01, 0x02]);
         want.extend_from_slice(&xudp_encode_addr("10.1.2.3", 0x1f90).expect("addr"));
         want.extend_from_slice(&4u16.to_be_bytes());
         want.extend_from_slice(b"ping");
-        assert_eq!(new, want, "New 帧逐字节");
+        assert_eq!(new, want, "New frame byte-exact");
 
-        // Keep 帧：同构但类型 0x02
-        let keep = xudp_frame_keep(&target, b"pong").expect("Keep 帧");
-        assert_eq!(keep[4], 0x02, "Keep 帧类型位");
-        assert_eq!(&keep[..4], &new[..4], "元长/会话段同构");
-        // opt/网络/地址/载荷长同构（载荷数据各异，不入比）
-        assert_eq!(&keep[5..16], &new[5..16], "opt/地址/载荷长同构");
+        // Keep frame: same shape but type 0x02
+        let keep = xudp_frame_keep(&target, b"pong").expect("Keep frame");
+        assert_eq!(keep[4], 0x02, "Keep frame type bit");
+        assert_eq!(&keep[..4], &new[..4], "meta_len/session segment same shape");
+        // opt/network/address/payload length same shape (payload data differs, not compared)
+        assert_eq!(
+            &keep[5..16],
+            &new[5..16],
+            "opt/address/payload length same shape"
+        );
 
-        // 载荷越界具名拒绝
+        // oversized payload named rejection
         let big = vec![0u8; u16::MAX as usize + 1];
         assert!(xudp_frame_new(&target, &big).is_err());
     }
@@ -542,7 +563,7 @@ mod tests {
             port: 53,
             proto: TargetProto::Udp,
         };
-        // Keep 带寻址（下行常规）：元长>4
+        // Keep with addressing (downstream common): meta_len>4
         let mut wire = Vec::new();
         wire.extend_from_slice(&(5u16 + 7).to_be_bytes());
         wire.extend_from_slice(&[0x00, 0x00, 0x02, 0x01, 0x02]);
@@ -554,12 +575,12 @@ mod tests {
             let mut r = &wire[..];
             xudp_read_frame(&mut r, &session, &mut [0u8; 64])
                 .await
-                .expect("读帧")
+                .expect("read frame")
         });
-        let (src, n) = got.expect("有载荷");
+        let (src, n) = got.expect("has payload");
         assert_eq!((src.host.as_str(), src.port, n), ("10.9.9.9", 9999, 3));
 
-        // Keep 无寻址（元长==4）：目标回落会话目标
+        // Keep without addressing (meta_len==4): target falls back to the session target
         let mut wire4 = Vec::new();
         wire4.extend_from_slice(&4u16.to_be_bytes());
         wire4.extend_from_slice(&[0x00, 0x00, 0x02, 0x01]);
@@ -569,12 +590,12 @@ mod tests {
             let mut r = &wire4[..];
             xudp_read_frame(&mut r, &session, &mut [0u8; 64])
                 .await
-                .expect("读帧")
+                .expect("read frame")
         });
-        let (src4, n4) = got4.expect("有载荷");
+        let (src4, n4) = got4.expect("has payload");
         assert_eq!((src4.host.as_str(), src4.port, n4), ("10.0.0.1", 53, 2));
 
-        // 3/4 = 会话收束（sing End / xray discard 容忍面）
+        // 3/4 = session close (sing End / xray discard tolerated)
         for status in [3u8, 4u8] {
             let wire_end = [0u8, 4, 0x00, 0x00, status, 0x00];
             let got_end = rt.block_on(async {
@@ -583,17 +604,17 @@ mod tests {
             });
             assert!(
                 matches!(got_end, Ok(None)),
-                "状态 {status} 必须收束会话: {got_end:?}"
+                "status {status} must close the session: {got_end:?}"
             );
         }
 
-        // opt 0x02 = 对端故障具名
+        // opt 0x02 = peer failure named
         let wire_err = [0u8, 4, 0x00, 0x00, 0x02, 0x02];
         let got_err = rt.block_on(async {
             let mut r = &wire_err[..];
             xudp_read_frame(&mut r, &session, &mut [0u8; 64]).await
         });
-        assert!(got_err.is_err(), "opt error 必须报错");
+        assert!(got_err.is_err(), "opt error must fail");
     }
 
     #[test]
@@ -603,11 +624,11 @@ mod tests {
             0xb7, 0xb3,
         ];
         let req = build_vless_mux_request(uuid);
-        // 版本 + uuid16 + optlen0 + 命令 0x03——共 19B，无端口/地址段
+        // version + uuid16 + optlen0 + command 0x03 — 19B total, no port/address segment
         assert_eq!(req.len(), 19);
-        assert_eq!(req[0], 0x00, "版本位");
-        assert_eq!(&req[1..17], &uuid, "uuid 段");
-        assert_eq!(req[17], 0x00, "optlen 位");
-        assert_eq!(req[18], 0x03, "Mux 命令位");
+        assert_eq!(req[0], 0x00, "version bit");
+        assert_eq!(&req[1..17], &uuid, "uuid segment");
+        assert_eq!(req[17], 0x00, "optlen bit");
+        assert_eq!(req[18], 0x03, "Mux command bit");
     }
 }

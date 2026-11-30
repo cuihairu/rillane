@@ -1,9 +1,11 @@
-//! P1-5 出站传输连接池（egress-connection-pool.md §2.2/§2.3/§5）。
+//! P1-5 outbound transport connection pool (egress-connection-pool.md §2.2/§2.3/§5).
 //!
-//! 策略/执行分离的**执行侧**：`TransportPool` 零协议知识（只认识
-//! `TransportKey`，不见协议字节）；池形态 = 预建立 + 借出即消费（D-1，
-//! 绑定即消费的结构约束 §1.2——无归还语义）；键 = 传输身份（D-2）。
-//! 协议绑定侧（trojan/http/vless/direct 连接器）只消费 `acquire` API。
+//! The **execution side** of the policy/execution split: `TransportPool` has no
+//! protocol knowledge (knows only `TransportKey`, not protocol bytes); pool shape
+//! = pre-established + consumed on lease (D-1, structural constraint of
+//! consume-on-bind §1.2 - no return semantics); key = transport identity (D-2).
+//! The protocol-binding side (trojan/http/vless/direct connectors) only consumes
+//! the `acquire` API.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -17,20 +19,22 @@ use tokio::time::timeout;
 use crate::fingerprint::TlsFingerprint;
 use crate::tls::TlsConnectorFactory;
 
-// 池借出对象 = rillane_core::IoStream（连接器侧 `Flow.io` 同型，M2 统一：
-// 独立 trait 会在连接器接入处产生两种不互通的 trait 对象）
+// Pooled lease objects are rillane_core::IoStream (same type as connector-side
+// `Flow.io`, unified in M2: a separate trait would create two incompatible trait
+// objects at the connector boundary)
 pub use rillane_core::{BoxedIo, IoStream};
 
 // ---------------------------------------------------------------------------
-// 时钟注入（循 rillane-core udp/clock.rs 先例）：idle 过期/驱逐次序的确定性单测
+// Clock injection (following the rillane-core udp/clock.rs precedent): deterministic
+// unit tests for idle expiry/eviction order
 // ---------------------------------------------------------------------------
 
-/// 池时钟：毫秒单调值（仅差值有意义）。
+/// Pool clock: monotonic millisecond value (only differences matter).
 pub trait PoolClock: Send + Sync + fmt::Debug {
     fn now_millis(&self) -> u64;
 }
 
-/// 系统单调时钟（生产装配用）。
+/// System monotonic clock (for production wiring).
 #[derive(Debug)]
 pub struct SystemClock {
     base: std::time::Instant,
@@ -58,7 +62,7 @@ impl PoolClock for SystemClock {
     }
 }
 
-/// 可拨动的测试时钟（pub 供集成测试复用，§8.1 idle 超时/驱逐次序）。
+/// Adjustable test clock (pub so integration tests can reuse it, §8.1 idle timeout/eviction order).
 #[derive(Debug, Default)]
 pub struct MockPoolClock {
     now: AtomicU64,
@@ -83,11 +87,12 @@ impl PoolClock for MockPoolClock {
 }
 
 // ---------------------------------------------------------------------------
-// TransportKey（D-2：传输身份，非出站名）
+// TransportKey (D-2: transport identity, not outbound name)
 // ---------------------------------------------------------------------------
 
-/// alpn 规一化 = trim + 滤空 + 排序去重（顺序不影响传输身份；工厂同函数，
-/// §2.2"键含 alpn"的口径钉）。
+/// ALPN normalization = trim + drop empty + sort/dedup (order does not affect
+/// transport identity; the factory uses the same function, pinning the "key
+/// includes alpn" interpretation of §2.2).
 pub fn normalize_alpn(alpn: &[String]) -> Vec<String> {
     let mut v: Vec<String> = alpn
         .iter()
@@ -99,9 +104,10 @@ pub fn normalize_alpn(alpn: &[String]) -> Vec<String> {
     v
 }
 
-/// 传输身份键 `(server, port, tls, sni, skip_cert_verify, alpn, fingerprint)`。
-/// 不同出站名撞同一传输身份共享键空间——语义等价（同为到该端点的同形
-/// 传输），无害且有益（§2.2）。
+/// Transport identity key `(server, port, tls, sni, skip_cert_verify, alpn, fingerprint)`.
+/// Different outbound names colliding on the same transport identity share a key
+/// space - semantically equivalent (same-shaped transport to the same endpoint),
+/// harmless and beneficial (§2.2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TransportKey {
     pub server: String,
@@ -109,13 +115,13 @@ pub struct TransportKey {
     pub tls: bool,
     pub sni: Option<String>,
     pub skip_cert_verify: bool,
-    /// 规一化后的 ALPN
+    /// Normalized ALPN
     pub alpn: Vec<String>,
     pub fingerprint: TlsFingerprint,
 }
 
 impl TransportKey {
-    /// 平文键（direct：目标即传输终点，键 = target）
+    /// Plaintext key (direct: the target is the transport endpoint, key = target)
     pub fn plain(server: impl Into<String>, port: u16) -> Self {
         Self {
             server: server.into(),
@@ -128,7 +134,7 @@ impl TransportKey {
         }
     }
 
-    /// TLS 键（sni 空串归 None；alpn 规一化；指纹为 hello 形态身份 D-4）
+    /// TLS key (empty sni maps to None; alpn normalized; fingerprint is the hello-shape identity, D-4)
     pub fn tls(
         server: impl Into<String>,
         port: u16,
@@ -153,8 +159,8 @@ impl TransportKey {
 }
 
 impl fmt::Display for TransportKey {
-    /// 可读序列化（控制面/日志用，§2.2）：`tls:sni=x@example.com:443[alpn=a,b]` /
-    /// `example.com:443`。
+    /// Human-readable serialization (for control plane/logs, §2.2):
+    /// `tls:sni=x@example.com:443[alpn=a,b]` / `example.com:443`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.tls {
             write!(f, "tls:sni")?;
@@ -176,10 +182,10 @@ impl fmt::Display for TransportKey {
 }
 
 // ---------------------------------------------------------------------------
-// PoolPolicy（D-3 策略侧产物；M1 `to_pool_policy()` 转换填充）
+// PoolPolicy (D-3 policy-side product; filled by the M1 `to_pool_policy()` conversion)
 // ---------------------------------------------------------------------------
 
-/// 池策略（配置期定值，运行期只读；§2.3 策略侧不含任何运行期状态）。
+/// Pool policy (fixed at config time, read-only at runtime; §2.3 policy side holds no runtime state).
 #[derive(Debug, Clone)]
 pub struct PoolPolicy {
     pub enabled: bool,
@@ -194,10 +200,11 @@ pub struct PoolPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// 指标（实例级——池是进程级单例 D-10，实例计数可聚合；§6.1 序列族 M4 渲染）
+// Metrics (instance-level - the pool is a process-wide singleton D-10, instance
+// counters can be aggregated; §6.1 metric family rendered in M4)
 // ---------------------------------------------------------------------------
 
-/// 池计数快照（控制面 `/egress/pool/stats` 与 `/metrics` 数据源，§6）。
+/// Pool counter snapshot (data source for control plane `/egress/pool/stats` and `/metrics`, §6).
 #[derive(Debug, Clone, Default)]
 pub struct PoolSnapshot {
     pub acquires_hit: u64,
@@ -217,7 +224,7 @@ pub struct PoolSnapshot {
 }
 
 impl PoolSnapshot {
-    /// reuse_ratio = hits/(hits+miss)，启动至今（§6.1；零分母 → 0.0）。
+    /// reuse_ratio = hits/(hits+miss) since startup (§6.1; zero denominator -> 0.0).
     pub fn reuse_ratio(&self) -> f64 {
         let total = self.acquires_hit + self.acquires_miss;
         if total == 0 {
@@ -275,7 +282,7 @@ impl PoolMetrics {
 }
 
 // ---------------------------------------------------------------------------
-// 池核心
+// Pool core
 // ---------------------------------------------------------------------------
 
 struct IdleConn {
@@ -285,23 +292,26 @@ struct IdleConn {
 
 #[derive(Default)]
 struct KeyState {
-    /// 尾进尾出（LIFO 复用最热连接）；驱逐走最老先逐（首元素）
+    /// Tail-in tail-out (LIFO reuses the hottest connection); eviction takes the
+    /// oldest first (front element)
     idle: Vec<IdleConn>,
-    /// 水位补充的在途拨号数（§5.2 不变式：≤ max_idle_per_key − idle）
+    /// In-flight dials for watermark refill (§5.2 invariant: <= max_idle_per_key - idle)
     inflight_refill: usize,
-    /// 后台补充退避（毫秒；1s 起指数 30s 封顶，成功复位，§5.1）
+    /// Background refill backoff (milliseconds; exponential from 1s capped at 30s,
+    /// reset on success, §5.1)
     backoff_millis: u64,
 }
 
-/// 每键 idle 快照（§6.2 keys 数组条目；Serialize 供控制面 DTO 直用）
+/// Per-key idle snapshot (§6.2 keys array entry; Serialize for direct use as a control-plane DTO)
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct KeySnapshot {
     pub key: String,
     pub idle: usize,
 }
 
-/// RAII 借出守卫：Drop 递减 leased gauge。连接消耗不回池（D-1），
-/// guard 只管记账，无归还语义。
+/// RAII lease guard: Drop decrements the leased gauge. Connections are consumed
+/// and never returned to the pool (D-1); the guard only does accounting, with no
+/// return semantics.
 pub struct LeaseGuard {
     metrics: Arc<PoolMetrics>,
 }
@@ -320,7 +330,8 @@ impl LeaseGuard {
         }
     }
 
-    /// 测试面：无池语境的独立租借记账（gun 客户端复用面单测用，RIL-130）
+    /// Test surface: standalone lease accounting outside a pool context (for the
+    /// gun client reuse-surface unit tests, RIL-130)
     #[cfg(test)]
     pub(crate) fn lease_for_tests() -> Self {
         Self::new(&Arc::new(PoolMetrics::default()))
@@ -340,9 +351,11 @@ enum DialOrigin {
     Refill,
 }
 
-/// 出站传输连接池（执行侧，§2.3）：拨号/缓存/借出/水位补充/回收/退避/计数。
+/// Outbound transport connection pool (execution side, §2.3): dial/cache/lease/
+/// watermark refill/reclaim/backoff/counting.
 ///
-/// 进程级单例跨热更新共享（D-10）；`Mutex` 守卫一律不跨 await（拨号在锁外）。
+/// Process-wide singleton shared across hot reloads (D-10); `Mutex` guards are
+/// never held across await points (dialing happens outside the lock).
 pub struct TransportPool {
     policy: PoolPolicy,
     keys: Mutex<HashMap<TransportKey, KeyState>>,
@@ -360,7 +373,7 @@ impl fmt::Debug for TransportPool {
     }
 }
 
-/// 后台补充退避曲线：1s 起指数、30s 封顶（§5.1）。
+/// Background refill backoff curve: exponential from 1s, capped at 30s (§5.1).
 fn next_backoff_millis(cur: u64) -> u64 {
     if cur == 0 {
         1_000
@@ -370,12 +383,12 @@ fn next_backoff_millis(cur: u64) -> u64 {
 }
 
 impl TransportPool {
-    /// 生产装配（系统时钟）。
+    /// Production wiring (system clock).
     pub fn new(policy: PoolPolicy, tls_factory: Option<Arc<TlsConnectorFactory>>) -> Arc<Self> {
         Self::with_clock(policy, tls_factory, SystemClock::new())
     }
 
-    /// 测试注入时钟（§8.1 idle 超时/驱逐次序确定性）。
+    /// Test clock injection (§8.1 deterministic idle timeout/eviction order).
     pub fn with_clock(
         policy: PoolPolicy,
         tls_factory: Option<Arc<TlsConnectorFactory>>,
@@ -410,7 +423,7 @@ impl TransportPool {
             .sum()
     }
 
-    /// 测试观察点：某键的后台退避当前值（§8.1 退避曲线断言用）。
+    /// Test observation point: current background backoff for a key (for §8.1 backoff curve assertions).
     pub fn backoff_millis_of(&self, key: &TransportKey) -> u64 {
         self.keys
             .lock()
@@ -420,14 +433,15 @@ impl TransportPool {
             .unwrap_or(0)
     }
 
-    /// 测试观察点：键数（孤儿键回收断言用）。
+    /// Test observation point: key count (for orphan-key reclamation assertions).
     pub fn live_key_count(&self) -> usize {
         self.keys.lock().expect("pool keys lock").len()
     }
 
-    /// 每键 idle 快照（控制面 `/egress/pool/stats` keys 数组，§6.2）。
-    /// leased 为全局 gauge 不分键记账（D-1 借出即消费，per-key leased 无
-    /// 运营动作）——与 §6.2 示例形状的偏差记 M4 提交。
+    /// Per-key idle snapshot (control plane `/egress/pool/stats` keys array, §6.2).
+    /// leased is a global gauge with no per-key accounting (D-1 consume on lease,
+    /// per-key leased has no operational use) - the deviation from the §6.2 sample
+    /// shape is recorded in the M4 commit.
     pub fn key_snapshots(&self) -> Vec<KeySnapshot> {
         self.keys
             .lock()
@@ -446,9 +460,10 @@ impl TransportPool {
             >= self.policy.idle_timeout.as_millis() as u64
     }
 
-    /// 借出（§4.2）：hit 弹 idle（lazy 过期校验，过期 → close + 继续弹）/
-    /// miss 前台拨号（失败 → Err = 今天拨号失败语义，E2）；弹出后触发水位
-    /// 补充（§5.2 补充触发点）。
+    /// Lease (§4.2): on hit, pop idle (with lazy expiry check; expired -> close +
+    /// keep popping); on miss, foreground dial (failure -> Err, same as today's
+    /// dial-failure semantics, E2); after popping, trigger watermark refill
+    /// (§5.2 refill trigger point).
     pub async fn acquire(self: &Arc<Self>, key: &TransportKey) -> Result<(BoxedIo, LeaseGuard)> {
         loop {
             let popped = {
@@ -462,7 +477,7 @@ impl TransportPool {
                     return Ok((conn.io, LeaseGuard::new(&self.metrics)));
                 }
                 Some(conn) => {
-                    // lazy 过期：close + evicted{idle_timeout}，继续弹下一个
+                    // Lazy expiry: close + evicted{idle_timeout}, keep popping the next one
                     drop(conn.io);
                     bump!(self.metrics.evicted_idle_timeout, 1);
                 }
@@ -470,43 +485,47 @@ impl TransportPool {
             }
         }
 
-        // miss → 前台拨号（E2：失败直接 Err，池不吞错）
+        // miss -> foreground dial (E2: failure propagates as Err, the pool swallows no errors)
         bump!(self.metrics.acquires_miss, 1);
         let io = self.dial(key, DialOrigin::Foreground).await?;
         self.maybe_refill(key);
         Ok((io, LeaseGuard::new(&self.metrics)))
     }
 
-    /// stale 一次性重拨（D-11/E3）：绕过 idle 直拨新连接；再失败 → Err
-    /// （同今天拨号失败语义，不再三试）。
+    /// One-shot stale redial (D-11/E3): bypass idle and dial a fresh connection;
+    /// a second failure -> Err (same dial-failure semantics as today, no third try).
     pub async fn acquire_fresh(&self, key: &TransportKey) -> Result<(BoxedIo, LeaseGuard)> {
         bump!(self.metrics.acquires_stale_redial, 1);
         let io = self.dial(key, DialOrigin::Foreground).await?;
         Ok((io, LeaseGuard::new(&self.metrics)))
     }
 
-    /// 借出即失效记账（D-11）：连接器在协议绑定首写/首读失败时调用；
-    /// 计数落在 `acquire_fresh`（stale_redial），此处仅留观测日志。
+    /// Mark a lease as stale (D-11): called by the connector when the protocol
+    /// binding's first write/read fails; the counter is recorded in
+    /// `acquire_fresh` (stale_redial), this only leaves an observation log.
     pub fn note_stale(&self, key: &TransportKey) {
-        tracing::warn!(key = %key, "pool: 借出连接 stale（首写/首读失败），一次性重拨");
+        tracing::warn!(key = %key, "pool: leased connection is stale (first write/read failed), redialing once");
     }
 
-    /// 借出并执行协议绑定（§4.2 时序：acquire → bind → relay 的前两步）。
+    /// Lease and perform protocol binding (first two steps of the §4.2 sequence:
+    /// acquire -> bind -> relay).
     ///
-    /// `bind` = 协议首写/首读（trojan 写请求头、http CONNECT 握手、vless-tcp
-    /// 请求头往返、vless-ws 的 upgrade）。bind 失败 → [`Self::note_stale`] +
-    /// [`Self::acquire_fresh`] 一次性重拨 + bind 重放（D-11，二次失败即 Err
-    /// 不三试）。闭包 `FnMut`：同一 bind 在两条连接上各执行一次。
+    /// `bind` = protocol first write/read (trojan request header, http CONNECT
+    /// handshake, vless-tcp request-header round-trip, vless-ws upgrade). On bind
+    /// failure: [`Self::note_stale`] + [`Self::acquire_fresh`] one-shot redial +
+    /// bind replay (D-11; a second failure is Err, no third try). The `FnMut`
+    /// closure runs the same bind once on each connection.
     pub async fn acquire_bound<F>(
         self: &Arc<Self>,
         key: &TransportKey,
         mut bind: F,
     ) -> Result<(BoxedIo, LeaseGuard)>
     where
-        // 装箱 future + `&mut dyn IoStream`（非 `&mut BoxedIo`）：前者抹平
-        // future 生命周期、后者固定 Box 内层 'static——async 闭包 HRTB 泛化
-        // 在当前 rustc 下不过（"AsyncFnMut is not general enough"），此为
-        // 既有稳定习语（tower service 同形）
+        // Boxed future + `&mut dyn IoStream` (not `&mut BoxedIo`): the former
+        // erases the future lifetime, the latter pins the Box's inner 'static -
+        // async-closure HRTB generalization does not pass on current rustc
+        // ("AsyncFnMut is not general enough"); this is the established stable
+        // idiom (same shape as tower service)
         F: FnMut(
             &mut dyn IoStream,
         )
@@ -517,14 +536,16 @@ impl TransportPool {
             self.note_stale(key);
             drop((io, lease));
             let (mut fresh, lease) = self.acquire_fresh(key).await?;
-            // 二次 bind 失败即 Err（新连接新握手仍败 = 真协议/服务端问题）
+            // A second bind failure is Err (a fresh connection with a fresh handshake
+            // still failing = a real protocol/server problem)
             bind(fresh.as_mut()).await?;
             return Ok((fresh, lease));
         }
         Ok((io, lease))
     }
 
-    /// 单次拨号（含超时与 dials_total 记账；前台失败直接 Err，后台走退避）。
+    /// A single dial (with timeout and dials_total accounting; foreground failures
+    /// return Err directly, background failures go through backoff).
     async fn dial(&self, key: &TransportKey, origin: DialOrigin) -> Result<BoxedIo> {
         let res = timeout(self.policy.dial_timeout, self.dial_uncounted(key)).await;
         let outcome = match res {
@@ -539,9 +560,9 @@ impl TransportPool {
                 );
                 Ok(io)
             }
-            Ok(Err(e)) => Err(anyhow!("pool: 拨号 {key} 失败：{e:#}")),
+            Ok(Err(e)) => Err(anyhow!("pool: dialing {key} failed: {e:#}")),
             Err(_) => Err(anyhow!(
-                "pool: 拨号 {key} 超时（>{}ms）",
+                "pool: dialing {key} timed out (>{}ms)",
                 self.policy.dial_timeout.as_millis()
             )),
         };
@@ -558,8 +579,10 @@ impl TransportPool {
         outcome
     }
 
-    /// 传输拨号（TCP [+TLS]；零协议字节写入——池与协议层的唯一契约 §2.2）。
-    /// net_mark 统一拨号（SO_MARK 逃逸面，networking.md §2；缺省 0 零差异）。
+    /// Transport dial (TCP [+TLS]; writes no protocol bytes - the sole contract
+    /// between the pool and protocol layer, §2.2).
+    /// Uses net_mark for dialing (SO_MARK escape path, networking.md §2; default 0
+    /// is a no-op).
     async fn dial_uncounted(&self, key: &TransportKey) -> Result<BoxedIo> {
         let tcp = rillane_core::net_mark::connect_tcp((key.server.clone(), key.port)).await?;
         let _ = tcp.set_nodelay(true);
@@ -567,26 +590,30 @@ impl TransportPool {
             return Ok(Box::new(tcp));
         }
         let factory = self.tls_factory.as_ref().ok_or_else(|| {
-            anyhow!("pool: 键 {key} 为 TLS 但池未注入 TlsConnectorFactory（tls_resumption=false 的装配错配）")
+            anyhow!("pool: key {key} is TLS but no TlsConnectorFactory was injected (wiring mismatch with tls_resumption=false)")
         })?;
         let connector = factory.connector(key.skip_cert_verify, &key.alpn, key.fingerprint)?;
         let sni = key.sni.clone().unwrap_or_else(|| key.server.clone());
         let server_name = rustls::pki_types::ServerName::try_from(sni)?;
         let tls = connector.connect(server_name, tcp).await?;
-        // HandshakeKind 观测（§2.4 公开 API 直读，驱动 rillane_tls_handshakes_total）
+        // HandshakeKind observation (§2.4 public API direct read, drives rillane_tls_handshakes_total)
         factory.note_handshake(tls.get_ref().1.handshake_kind());
         Ok(Box::new(tls))
     }
 
-    /// 水位补充触发（§5.2）：弹出后 idle(k) < low_watermark 且在途未到
-    /// 每键上界 → 每次调用至多补一条（消费风暴下总量有界 = 总拨号 ≈ 流数）。
+    /// Watermark refill trigger (§5.2): after a pop, if idle(k) < low_watermark and
+    /// in-flight dials are below the per-key cap -> at most one refill per call
+    /// (total bounded under a consumption storm = total dials ~= number of flows).
     fn maybe_refill(self: &Arc<Self>, key: &TransportKey) {
         if self.policy.low_watermark == 0 {
             return;
         }
-        // inflight_refill 是防连接风暴的并发门：判断与登记须在同一锁下原子
-        // 完成，否则并发 release 各自见满余量都补拨，击穿每键上限（此前只
-        // 递减未递增，门失效）。spawn_fill 收尾处对称递减归还名额。
+        // inflight_refill is the concurrency gate against connection storms: the
+        // check and registration must be atomic under the same lock, otherwise
+        // concurrent releases each see full headroom and refill, breaking the
+        // per-key cap (previously it was only decremented, never incremented, so
+        // the gate was ineffective). spawn_fill symmetrically decrements the slot
+        // at its end.
         let should_spawn = {
             let mut keys = self.keys.lock().expect("pool keys lock");
             let st = keys.entry(key.clone()).or_default();
@@ -605,27 +632,32 @@ impl TransportPool {
         }
     }
 
-    /// 预热（D-7）：对已知 TLS 出站键各拨 count 条 warm；失败退避重试，
-    /// 不阻塞启动（池是优化不是前置条件）。M3 装配尾调用。
+    /// Prewarm (D-7): dial count warm connections per known TLS outbound key;
+    /// failures retry with backoff without blocking startup (the pool is an
+    /// optimization, not a prerequisite). Called at the end of M3 wiring.
     pub fn prewarm(self: &Arc<Self>, key: &TransportKey, count: usize) {
         for _ in 0..count {
             self.spawn_fill(key.clone(), DialOrigin::Warm);
         }
     }
 
-    /// 后台填充任务：退避（仅后台走退避，成功复位）→ 拨号 → 入池
-    /// （per-key/global 容量驱逐在此收口，E5；不再需要则关闭连接）。
+    /// Background fill task: backoff (only background paths back off, reset on
+    /// success) -> dial -> push into pool (per-key/global capacity eviction is
+    /// handled here, E5; close the connection if no longer needed).
     ///
-    /// 重试有界（MAX_FILL_ATTEMPTS 次失败即放弃）：无界重试会以 Arc 钉死
-    /// 池（E7 shutdown 永不触发）且死出站键常驻任务；放弃后下次 acquire
-    /// 的水位检查会重触发新填充任务，语义等价于持续重试（间隔由前台流量
-    /// 驱动）——池是优化不是前置条件（D-7）。
+    /// Retries are bounded (give up after MAX_FILL_ATTEMPTS failures): unbounded
+    /// retry would pin the pool via Arc (E7 shutdown would never fire) and leave
+    /// resident tasks for dead outbound keys; after giving up, the next acquire's
+    /// watermark check retriggers a new fill task, semantically equivalent to
+    /// continuous retry (paced by foreground traffic) - the pool is an
+    /// optimization, not a prerequisite (D-7).
     fn spawn_fill(self: &Arc<Self>, key: TransportKey, origin: DialOrigin) {
         const MAX_FILL_ATTEMPTS: u32 = 5;
         let pool = Arc::clone(self);
         tokio::spawn(async move {
             for attempt in 0..MAX_FILL_ATTEMPTS {
-                // 退避等待（首次为 0 直拨；仅后台走退避，§5.1）
+                // Backoff wait (0 on the first attempt = dial immediately; only
+                // background paths back off, §5.1)
                 let wait = {
                     let keys = pool.keys.lock().expect("pool keys lock");
                     keys.get(&key).map(|st| st.backoff_millis).unwrap_or(0)
@@ -640,7 +672,7 @@ impl TransportPool {
                 match filled {
                     Ok(io) => {
                         st.backoff_millis = 0;
-                        // 键已满（他路填充抢先）→ 关闭本条
+                        // Key is full (another fill got there first) -> close this one
                         if st.idle.len() >= pool.policy.max_idle_per_key {
                             drop(io);
                             break;
@@ -651,16 +683,18 @@ impl TransportPool {
                     Err(_) => {
                         st.backoff_millis = next_backoff_millis(st.backoff_millis);
                         if attempt + 1 == MAX_FILL_ATTEMPTS {
-                            // 耗尽即复位：退避只 pacing 本任务内的重试序列，
-                            // 下个任务（由下次 acquire 水位检查重触发）从零起，
-                            // 免得前台触发的补拨先睡上一任务的遗留退避值
+                            // Reset on exhaustion: backoff only paces retries within
+                            // this task; the next task (retriggered by the next
+                            // acquire watermark check) starts from zero so a
+                            // foreground-triggered refill won't first sleep on the
+                            // previous task's leftover backoff
                             st.backoff_millis = 0;
                             break;
                         }
                     }
                 }
             }
-            // 收尾：归还 inflight 名额 + 孤儿键回收
+            // Cleanup: return the inflight slot + reclaim orphan keys
             let mut keys = pool.keys.lock().expect("pool keys lock");
             let remove = {
                 let st = keys.entry(key.clone()).or_default();
@@ -673,8 +707,9 @@ impl TransportPool {
         });
     }
 
-    /// 入池 + 全局容量驱逐（E5：逐最老 idle 驱逐，不拒新——池是优化不是配额）。
-    /// 调用方持有 keys 锁。
+    /// Push into pool + global capacity eviction (E5: evict the oldest idle first,
+    /// never reject new ones - the pool is an optimization, not a quota).
+    /// Caller holds the keys lock.
     fn push_idle_locked(
         &self,
         keys: &mut HashMap<TransportKey, KeyState>,
@@ -690,7 +725,7 @@ impl TransportPool {
         }
         let max = self.policy.max_idle_global;
         while self.total_idle_locked(keys) > max {
-            // 逐最老 idle（born 最小者；并列取先见者）
+            // Take the oldest idle (smallest born; ties go to the first seen)
             let oldest = keys
                 .iter()
                 .filter_map(|(k, st)| st.idle.first().map(|c| (k.clone(), c.born_millis)))
@@ -707,8 +742,8 @@ impl TransportPool {
         keys.values().map(|st| st.idle.len()).sum()
     }
 
-    /// 周期回收（E6 sweep 路径；lazy 路径在 acquire）：过期 idle 关闭 +
-    /// 孤儿键（无 idle 无在途）条目移除。
+    /// Periodic reclaim (E6 sweep path; the lazy path is in acquire): close expired
+    /// idle connections + remove orphan key entries (no idle, no in-flight).
     pub fn sweep_once(&self) {
         let now = self.clock.now_millis();
         let mut keys = self.keys.lock().expect("pool keys lock");
@@ -725,7 +760,7 @@ impl TransportPool {
         });
     }
 
-    /// 周期 sweeper（间隔 = idle_timeout/2，下界 1s）；M3 装配 spawn。
+    /// Periodic sweeper (interval = idle_timeout/2, minimum 1s); spawned by M3 wiring.
     pub fn spawn_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let pool = Arc::clone(self);
         let interval = (self.policy.idle_timeout / 2).max(Duration::from_secs(1));
@@ -740,7 +775,8 @@ impl TransportPool {
         })
     }
 
-    /// 停止周期 sweeper（stop 装配调用；已在途单轮扫尾完成后退出）。
+    /// Stop the periodic sweeper (called by stop wiring; exits after the current
+    /// in-progress sweep round finishes).
     pub fn stop_sweeper(&self) {
         self.sweeper_running.store(false, Ordering::Release);
     }
@@ -756,7 +792,8 @@ impl TransportPool {
 }
 
 impl Drop for TransportPool {
-    /// E7：池释放 → idle 全关 + evicted{shutdown}；借出中连接随流自然终结。
+    /// E7: pool drop -> close all idle + evicted{shutdown}; leased connections
+    /// end naturally with their streams.
     fn drop(&mut self) {
         let mut keys = self.keys.lock().expect("pool keys lock");
         let total: usize = keys.values().map(|st| st.idle.len()).sum();

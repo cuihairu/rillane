@@ -237,7 +237,7 @@ async fn xudp_roundtrip_byte_exact_with_per_packet_source_addr() {
         .recv_from(&mut buf)
         .await
         .expect_err("End 帧必收束会话");
-    assert!(format!("{err:#}").contains("会话收束"), "{err:#}");
+    assert!(format!("{err:#}").contains("session closed"), "{err:#}");
 
     // 越界数据报具名拒绝（>65535）
     let big = vec![0u8; u16::MAX as usize + 1];
@@ -245,7 +245,7 @@ async fn xudp_roundtrip_byte_exact_with_per_packet_source_addr() {
         .send_to(&target("10.1.2.3", 53), &big)
         .await
         .expect_err("越界数据报必须拒绝");
-    assert!(format!("{err:#}").contains("过大"), "{err:#}");
+    assert!(format!("{err:#}").contains("too large"), "{err:#}");
 
     // 资源释放：丢 relay 后对端服务面退出计数
     drop(relay);
@@ -319,7 +319,7 @@ async fn packetaddr_roundtrip_family_first_with_v6_source() {
         .expect_err("域名目标必须拒绝");
     let msg = format!("{err:#}");
     assert!(msg.contains("packetaddr"), "{msg}");
-    assert!(msg.contains("域名"), "{msg}");
+    assert!(msg.contains("domain"), "{msg}");
 
     // 资源释放：丢 relay → 对端读 EOF 退出计数
     drop(relay);

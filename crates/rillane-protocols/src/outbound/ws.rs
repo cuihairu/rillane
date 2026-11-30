@@ -1,9 +1,10 @@
-//! WebSocket 客户端传输面（vless/vmess 共用）
+//! WebSocket client transport face (shared by vless/vmess)
 //!
-//! 自 vless.rs 抽出（VMess 出站接入时共用同一 upgrade/帧收发面）；
-//! 行为与抽取前逐字节同构：upgrade 握手（SHA1 accept 校验）、帧解析
-//! （binary/continuation/close/ping→pong、16MiB 上限、客户端掩码）、
-//! 16KiB 分片发送。
+//! Extracted from vless.rs (the VMess egress shares the same upgrade/frame
+//! send-receive face); behavior is byte-for-byte identical to pre-extraction:
+//! upgrade handshake (SHA1 accept verification), frame parsing
+//! (binary/continuation/close/ping->pong, 16MiB cap, client masking), and
+//! 16KiB chunked sends.
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -31,7 +32,7 @@ where
     pub(crate) async fn read_exact(&mut self, stash: &mut BytesMut, out: &mut [u8]) -> Result<()> {
         while stash.len() < out.len() {
             let Some(msg) = self.reader.read_binary().await? else {
-                return Err(anyhow!("WebSocket 连接已关闭"));
+                return Err(anyhow!("WebSocket connection closed"));
             };
             stash.extend_from_slice(&msg);
         }
@@ -55,9 +56,10 @@ where
     ws_client_handshake_extra(stream, host, path, &[]).await
 }
 
-/// 带额外请求头的 WS 握手（RIL-128 Cloudflared）：CF Access 服务令牌头
-/// （CF-Access-Client-Id/Secret）经 `extra_headers` 入握手；空表与
-/// `ws_client_handshake` 逐字节同构。
+/// WS handshake with extra request headers (RIL-128 Cloudflared): CF Access
+/// service token headers (CF-Access-Client-Id/Secret) enter the handshake via
+/// `extra_headers`; with an empty table this is byte-for-byte identical to
+/// `ws_client_handshake`.
 pub(crate) async fn ws_client_handshake_extra<S>(
     mut stream: S,
     host: &str,
@@ -100,14 +102,16 @@ where
     loop {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            return Err(anyhow!("WebSocket 握手连接意外关闭"));
+            return Err(anyhow!(
+                "WebSocket handshake connection closed unexpectedly"
+            ));
         }
         resp.extend_from_slice(&tmp[..n]);
         if resp.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if resp.len() > 16 * 1024 {
-            return Err(anyhow!("WebSocket 握手响应过大"));
+            return Err(anyhow!("WebSocket handshake response too large"));
         }
     }
 
@@ -115,7 +119,9 @@ where
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
-        .ok_or_else(|| anyhow!("WebSocket 握手响应解析失败（无头部结束符）"))?;
+        .ok_or_else(|| {
+            anyhow!("WebSocket handshake response parse failed (no header terminator)")
+        })?;
     let leftover = resp.split_off(header_end);
 
     let header_block = String::from_utf8_lossy(&resp);
@@ -123,9 +129,9 @@ where
 
     let status = lines
         .next()
-        .ok_or_else(|| anyhow!("WebSocket 握手响应缺少状态行"))?;
+        .ok_or_else(|| anyhow!("WebSocket handshake response missing status line"))?;
     if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
-        return Err(anyhow!("WebSocket 握手失败：{}", status));
+        return Err(anyhow!("WebSocket handshake failed: {}", status));
     }
 
     let mut accept: Option<String> = None;
@@ -137,13 +143,16 @@ where
         }
     }
 
-    let accept = accept.ok_or_else(|| anyhow!("WebSocket 握手响应缺少 Sec-WebSocket-Accept"))?;
+    let accept = accept
+        .ok_or_else(|| anyhow!("WebSocket handshake response missing Sec-WebSocket-Accept"))?;
     let mut hasher = Sha1::new();
     hasher.update(key.as_bytes());
     hasher.update(WS_MAGIC.as_bytes());
     let expected = BASE64.encode(hasher.finalize());
     if accept != expected {
-        return Err(anyhow!("WebSocket 握手响应 Sec-WebSocket-Accept 不匹配"));
+        return Err(anyhow!(
+            "WebSocket handshake response Sec-WebSocket-Accept mismatch"
+        ));
     }
 
     let (read_half, write_half) = tokio::io::split(stream);
@@ -155,8 +164,9 @@ where
 pub(crate) struct WsReader<R> {
     pub(crate) stream: R,
     pub(crate) stash: BytesMut,
-    /// 有界 PONG 转发（P2 深审 2026-11-03）：对端洪泛 PONG 时队列有界，
-    /// 满则丢弃（控制帧，keepalive 应答可丢），防无界内存增长。
+    /// Bounded PONG forwarding (P2 deep review 2026-11-03): the queue is
+    /// bounded under peer PONG floods; drops when full (control frames,
+    /// keepalive replies are droppable), preventing unbounded memory growth.
     pong_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
 }
 
@@ -205,7 +215,7 @@ where
                 0x8 => return Ok(None),
                 0x9 => {
                     if let Some(tx) = &self.pong_tx {
-                        // try_send：有界通道满则丢弃（不阻塞读帧、不积压）。
+                        // try_send: drop when the bounded channel is full (no frame-read blocking, no backlog).
                         let _ = tx.try_send(frame.payload);
                     }
                     continue;
@@ -216,9 +226,10 @@ where
         }
     }
 
-    /// 数据帧读取（RIL-128 Cloudflared）：同 `read_binary` 但 text(0x1)
-    /// 亦视为数据——CF edge 对 origin 回显可能按客户端原 opcode 或恒 text
-    /// 发帧，两者均承载裸字节；close(0x8) 即流末。
+    /// Data frame read (RIL-128 Cloudflared): same as `read_binary` but
+    /// text(0x1) is also treated as data — the CF edge may echo frames to the
+    /// origin with the client's original opcode or always as text; both carry
+    /// bare bytes; close(0x8) means end of stream.
     pub(crate) async fn read_data(&mut self) -> Result<Option<Vec<u8>>> {
         loop {
             let frame = self.read_frame().await?;
@@ -268,7 +279,7 @@ where
         }
 
         if len > 16 * 1024 * 1024 {
-            return Err(anyhow!("WebSocket 帧过大（>16MiB）"));
+            return Err(anyhow!("WebSocket frame too large (>16MiB)"));
         }
 
         let mut mask_key = [0u8; 4];
@@ -308,8 +319,9 @@ where
         write_ws_message(&mut self.stream, 0xA, data).await
     }
 
-    /// Close 帧半关传播：客户端 EOF 时通知服务端收尾（服务端回 Close 或
-    /// 关 TLS 后下行侧经 read_binary 的 None/EOF 语义同步收敛）
+    /// Close-frame half-close propagation: notifies the server to wrap up on
+    /// client EOF (after the server replies Close or closes TLS, the
+    /// downstream side converges via read_binary's None/EOF semantics)
     pub(crate) async fn write_close(&mut self) -> Result<()> {
         write_ws_message(&mut self.stream, 0x8, &[]).await
     }
@@ -360,8 +372,9 @@ where
     Ok(())
 }
 
-/// 客户端形帧编码（掩码位 + 随机掩码）——`write_ws_frame` 的纯内存面，
-/// 供逐帧写路径（含 vmess 的 AsyncWrite 适配）复用。
+/// Client-shaped frame encoding (mask bit + random mask) — the pure
+/// in-memory face of `write_ws_frame`, reused by per-frame write paths
+/// (including the vmess AsyncWrite adapter).
 pub(crate) fn encode_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut header = Vec::with_capacity(14);
     let b0 = (if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f);

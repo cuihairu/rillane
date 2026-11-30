@@ -1,38 +1,51 @@
-//! Tor 出站客户端面（RIL-114）。
+//! Tor outbound client face (RIL-114).
 //!
-//! 载具 = arti-client 0.48.0（评估记录 docs/protocol-backends.md#tor——
-//! 所有语言中唯一的可嵌入 Tor 客户端库；sing-box 的 tor 出站是 bine 托管
-//! `tor` 守护进程，与 openssh 二进制包装同族，非库载具，落选留证）：
-//! - 引导共享：每连接器一枚 `TorClient`（`create_bootstrapped`，磁盘缓存
-//!   在缺省 `~/.cache/arti` + `~/.local/share/arti`），首次流时惰性引导
-//!   （冷引导探针实测 25.6s，热缓存 2.4s，180s 闸）；后续流共享目录信息
-//!   不重复引导。
-//! - 逐流隔离：每流经 `isolated_client()` 派生隔离客户端建出口流——
-//!   流间不共享电路（协议内建的电路共享复用未交付，与 SSH 每流一连接
-//!   同口径；隔离客户端共享目录信息，无重复引导成本）。
-//! - 通道前置代理：`proxy` 可选（`http://IP:port` / `socks5://IP:port`，
-//!   arti 经 tor-chanmgr `ProxyProtocol` 前置每条通道——本席原始出网被
-//!   防火墙拦截的实况下引导即走此面探针验证；主机须为 IP，空串视为
-//!   未设置，与 arti 语义一致）。
-//! - 数据面泵：`TorTcpStream` 写后必须显式 `flush()`——未 flush 的写只在
-//!   本地缓冲、永不离开客户端（探针 tor_proto 层追踪：BEGIN 已发、
-//!   CONNECTED 已收、零 DATA 单元出站、出口约 15s 后关闭闲置流、读得
-//!   EOF）。`tokio::io::copy_bidirectional` 从不调 flush，在该流上不可用
-//!   ——本面每方向跑显式读→写→flush 泵，EOF 排空尾包后半关闭（对端
-//!   见 EOF，半关闭语义），任一方向收束后另一方向给 5s 排空宽限。
+//! Vehicle = arti-client 0.48.0 (evaluation record docs/protocol-backends.md#tor —
+//! the only embeddable Tor client library in any language; sing-box's tor
+//! outbound wraps a bine-managed `tor` daemon, in the same family as the
+//! openssh binary wrapper, not a library vehicle; rejected with evidence):
+//! - Shared bootstrap: one `TorClient` per connector (`create_bootstrapped`,
+//!   disk cache at the default `~/.cache/arti` + `~/.local/share/arti`),
+//!   bootstrapped lazily on first stream (cold bootstrap measured 25.6s,
+//!   warm cache 2.4s, 180s gate); later streams share the directory info
+//!   and do not re-bootstrap.
+//! - Per-stream isolation: each stream derives an isolated client via
+//!   `isolated_client()` to build the exit stream — streams share no
+//!   circuits (the protocol's built-in circuit sharing/multiplexing is not
+//!   delivered, same convention as SSH's one connection per stream; isolated
+//!   clients share directory info, so no repeated bootstrap cost).
+//! - Channel fronting proxy: `proxy` optional (`http://IP:port` /
+//!   `socks5://IP:port`; arti fronts every channel via tor-chanmgr's
+//!   `ProxyProtocol` — verified by the probe under this seat's real
+//!   condition of raw egress being blocked by a firewall; the host must be
+//!   an IP, an empty string is treated as unset, matching arti's semantics).
+//! - Data-plane pump: writes on `TorTcpStream` must be explicitly
+//!   `flush()`ed — unflushed writes stay in the local buffer and never
+//!   leave the client (probe tor_proto-level tracing: BEGIN sent, CONNECTED
+//!   received, zero DATA cells outbound, the exit closing the idle stream
+//!   after ~15s, reads seeing EOF). `tokio::io::copy_bidirectional` never
+//!   calls flush and is unusable on that stream — this face runs an explicit
+//!   read→write→flush pump per direction; on EOF it flushes the trailing
+//!   bytes then half-closes (the peer sees EOF, half-close semantics), and
+//!   once one direction finishes the other gets a 5s drain grace.
 //!
-//! - 平台旁路拨号面：`forward_over_client(flow, client)` 把整个会话（隔离
-//!   派生 + 出口流 + 中继泵）跑在调用方既建客户端上（`TorClient::with_runtime`
-//!   自定运行时/通道工厂并引导后传入）——本连接器从不引导、不自建运行时，
-//!   与 SSH `forward_over`（调用方既建底层流）同形；标准面 `forward` 自引导
-//!   后复用同一会话逻辑（`relay_flow`）。
+//! - Platform-bypass dialing face: `forward_over_client(flow, client)` runs
+//!   the whole session (isolated derivation + exit stream + relay pump) on a
+//!   caller-built client (passed in after `TorClient::with_runtime` with a
+//!   custom runtime/channel factory and bootstrap) — this connector never
+//!   bootstraps and never builds a runtime, shaped like SSH's `forward_over`
+//!   (caller-built bottom stream); the standard `forward` face bootstraps
+//!   itself and reuses the same session logic (`relay_flow`).
 //!
-//! 交付边界（评估记录具名）：UDP 面不交付（Tor 客户端流仅 TCP，
-//! catalog udp=false）；服务端面（onion service）不交付；目标寻址 host
-//! 字符串原样（出口解析，本面不查 fake-ip 池）；多 tor 节点各自引导
-//! （同一缺省存储路径由 sqlite 锁面承载并发，跨节点客户端共享池未交付）；
-//! bridge/可插拔传输不交付（通道前置代理是另一机制，对封锁 Tor 的网络
-//! 未必够用——抗封锁面目前限通道前置面）。
+//! Delivery boundary (named in the evaluation record): no UDP (Tor client
+//! streams are TCP-only, catalog udp=false); no server face (onion service);
+//! the target host string is passed through verbatim (resolved at the exit,
+//! no fake-ip pool lookup here); multiple tor nodes bootstrap independently
+//! (concurrency on the same default storage path is carried by the sqlite
+//! lock; a cross-node client sharing pool is not delivered); bridges/
+//! pluggable transports are not delivered (channel fronting proxy is a
+//! different mechanism and may not suffice against Tor-blocking networks —
+//! the censorship-resistance face is currently limited to channel fronting).
 
 use std::{fmt, future::Future, sync::Arc, time::Duration};
 
@@ -46,23 +59,26 @@ use tokio::sync::OnceCell;
 use tor_chanmgr::ProxyProtocol;
 use tor_rtcompat::{PreferredRuntime, Runtime};
 
-/// 引导超时（冷引导探针实测 25.6s；慢网络 + 目录权威多源余量）
+/// Bootstrap timeout (cold bootstrap measured 25.6s; slack for slow networks + multiple directory authorities)
 const TOR_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(180);
-/// 出口流建立超时（电路搭建 + 出口 BEGIN/CONNECTED；探针实测 0.5~15s）
+/// Exit stream establishment timeout (circuit building + exit BEGIN/CONNECTED; probe measured 0.5~15s)
 const TOR_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
-/// 对端 EOF 后另一方向的排空宽限（半关闭残余回包送达面）
+/// Drain grace for the other direction after peer EOF (delivery of residual replies under half-close)
 const RELAY_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
-/// Tor 出站连接器（RIL-114，arti-client 承载）。
+/// Tor outbound connector (RIL-114, carried by arti-client).
 ///
-/// [`ProxyProtocol`] 无 [`fmt::Debug`] 缺口的字段面直印；`TorClient` 不实现
-/// Debug（arti-client 未派生），连接器手写 Debug 只印前置代理与引导状态，
-/// 不展开客户端内部。
+/// [`ProxyProtocol`] lacks [`fmt::Debug`] so its field face is printed
+/// directly; `TorClient` does not implement Debug (arti-client does not
+/// derive it), so the connector's hand-written Debug prints only the
+/// fronting proxy and bootstrap state, never the client internals.
 pub struct TorConnector {
-    /// 通道前置代理（None = 直连；构造期经 arti 自家 `ProxyProtocol`
-    /// 解析器校验——URI 语法错误构造即具名拒绝，不拖到引导期）
+    /// Channel fronting proxy (None = direct; validated at construction by
+    /// arti's own `ProxyProtocol` parser — URI syntax errors are rejected by
+    /// name at construction, not deferred to bootstrap)
     front: Option<ProxyProtocol>,
-    /// 共享 Tor 客户端（首次流惰性引导；引导失败不清槽，下一流重试）
+    /// Shared Tor client (lazy bootstrap on first stream; a failed bootstrap
+    /// does not clear the slot, the next stream retries)
     client_cell: OnceCell<Arc<TorClient<PreferredRuntime>>>,
 }
 
@@ -76,16 +92,18 @@ impl fmt::Debug for TorConnector {
 }
 
 impl TorConnector {
-    /// 构造期校验：前置代理 URI 经 arti 自家解析器具名校验（支持
-    /// `http://IP:port` CONNECT 与 `socks5://`/`socks4a://`；主机须为 IP，
-    /// 域名拒绝；空串视为未设置——与 arti 反序列化语义一致）
+    /// Construction-time validation: the fronting proxy URI is validated by
+    /// name via arti's own parser (supports `http://IP:port` CONNECT and
+    /// `socks5://`/`socks4a://`; the host must be an IP, domains rejected;
+    /// an empty string is treated as unset — matching arti's deserialization
+    /// semantics)
     pub fn new(proxy: Option<String>) -> Result<Self> {
         let front = match proxy {
             None => None,
             Some(ref s) if s.trim().is_empty() => None,
             Some(s) => Some(s.parse::<ProxyProtocol>().map_err(|e| {
                 anyhow!(
-                    "Tor 通道前置代理 URI 无效: {e}（支持 http://IP:port、socks5://IP:port；主机须为 IP）"
+                    "Tor channel fronting proxy URI invalid: {e} (supported: http://IP:port, socks5://IP:port; host must be an IP)"
                 )
             })?),
         };
@@ -95,9 +113,10 @@ impl TorConnector {
         })
     }
 
-    /// 共享客户端（惰性引导，一次成活）。配置以 toml 面构建（与探针同形，
-    /// 已在本席真机验证）：`[channel] outbound_proxy` 前置面 +
-    /// `[storage] permissions.denied = []`（探针验证过的配置形状）。
+    /// Shared client (lazy bootstrap, single successful init). Config built
+    /// in toml form (same shape as the probe, verified on this seat's real
+    /// machine): `[channel] outbound_proxy` fronting face +
+    /// `[storage] permissions.denied = []` (probe-verified config shape).
     async fn client(&self) -> Result<Arc<TorClient<PreferredRuntime>>> {
         let front = self.front.clone();
         self.client_cell
@@ -109,22 +128,24 @@ impl TorConnector {
                     None => "[storage]\npermissions.denied = []\n".to_string(),
                 };
                 let bld: TorClientConfigBuilder =
-                    toml::from_str(&toml_src).context("Tor toml 配置解析失败")?;
-                let cfg: TorClientConfig = bld.build().context("Tor 客户端配置构建失败")?;
-                // rustls provider：本仓 rustls fork 缺省无 process 级 provider，
-                // 既有 TLS 面均显式选 provider（mesh_transport/dns_engine/
-                // shadowtls 契约测试同口径）——引导前安装 ring 缺省，已装则
-                // 尊重既有（`let _ =` 是仓内同款容忍；arti 通道 TLS 用
-                // process 缺省 provider 建客户端配置）
+                    toml::from_str(&toml_src).context("Tor toml config parse failed")?;
+                let cfg: TorClientConfig = bld.build().context("Tor client config build failed")?;
+                // rustls provider: this repo's rustls fork has no process-level
+                // provider by default and all existing TLS faces select one
+                // explicitly (mesh_transport/dns_engine/shadowtls contract
+                // tests use the same convention) — install the ring default
+                // before bootstrap, respecting an already-installed one
+                // (`let _ =` is the repo's usual tolerance; arti channel TLS
+                // uses the process-default provider for client config)
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 let client = tokio::time::timeout(
                     TOR_BOOTSTRAP_TIMEOUT,
                     TorClient::create_bootstrapped(cfg),
                 )
                 .await
-                .context("Tor 引导超时")?
-                .context("Tor 引导失败（目录权威不可达或前置代理失效）")?;
-                tracing::info!(target: "rillane::protocols::tor", "Tor 客户端引导完成");
+                .context("Tor bootstrap timed out")?
+                .context("Tor bootstrap failed (directory authorities unreachable or fronting proxy down)")?;
+                tracing::info!(target: "rillane::protocols::tor", "Tor client bootstrap complete");
                 Ok(client)
             })
             .await
@@ -132,8 +153,9 @@ impl TorConnector {
     }
 }
 
-/// 单向泵：读 → 写 → flush（TorTcpStream 必须 flush 才真正出站——探针
-/// 验证过的坑）。EOF 时 flush 排空尾包再半关闭（对端见 EOF）。
+/// One-directional pump: read → write → flush (a `TorTcpStream` must be
+/// flushed to actually send — a probe-verified pitfall). On EOF, flush the
+/// trailing bytes then half-close (the peer sees EOF).
 async fn pump<R, W>(mut r: R, mut w: W) -> Result<u64>
 where
     R: AsyncRead + Unpin,
@@ -142,21 +164,25 @@ where
     let mut total = 0u64;
     let mut buf = vec![0u8; rillane_core::performance::relay_buffer()];
     loop {
-        let n = r.read(&mut buf).await.context("Tor 流读取失败")?;
+        let n = r.read(&mut buf).await.context("Tor stream read failed")?;
         if n == 0 {
-            w.flush().await.context("Tor 流收尾 flush 失败")?;
-            w.shutdown().await.context("Tor 流半关闭失败")?;
+            w.flush().await.context("Tor stream final flush failed")?;
+            w.shutdown().await.context("Tor stream half-close failed")?;
             return Ok(total);
         }
         total += n as u64;
-        w.write_all(&buf[..n]).await.context("Tor 流写入失败")?;
-        w.flush().await.context("Tor 流 flush 失败")?;
+        w.write_all(&buf[..n])
+            .await
+            .context("Tor stream write failed")?;
+        w.flush().await.context("Tor stream flush failed")?;
     }
 }
 
-/// 另一方向排空（对端 EOF 后残余回包送达面）：宽限内收束计实字节数；
-/// 宽限到期或排空出错按 0 记并留痕（具名边界：对端未收尾，不悬挂整流；
-/// 排空期报错属对端已离场的拆线噪声，不再上抛）。
+/// Drain the other direction (delivery of residual replies after peer EOF):
+/// finishing within the grace counts real bytes; grace expiry or a drain
+/// error counts 0 and leaves a trace (named boundary: the peer did not
+/// finish, the whole relay does not hang; an error during drain is teardown
+/// noise from a peer already gone, not propagated).
 async fn drain<F>(second: F) -> u64
 where
     F: Future<Output = Result<u64>>,
@@ -164,11 +190,11 @@ where
     match tokio::time::timeout(RELAY_DRAIN_GRACE, second).await {
         Ok(Ok(n)) => n,
         Ok(Err(e)) => {
-            tracing::debug!(target: "rillane::protocols::tor", "反向排空出错（按 0 记）: {e:#}");
+            tracing::debug!(target: "rillane::protocols::tor", "reverse drain error (counted as 0): {e:#}");
             0
         }
         Err(_) => {
-            tracing::debug!(target: "rillane::protocols::tor", "反向排空宽限到期，残余字节按 0 记");
+            tracing::debug!(target: "rillane::protocols::tor", "reverse drain grace expired, residual bytes counted as 0");
             0
         }
     }
@@ -182,18 +208,21 @@ impl EgressConnector for TorConnector {
 
     async fn forward(&self, flow: Flow) -> Result<FlowReport> {
         let client = self.client().await?;
-        // 逐流隔离：流间不共享电路（隔离客户端共享目录信息，无重复引导）
+        // Per-stream isolation: streams share no circuits (isolated clients
+        // share directory info, no repeated bootstrap)
         let iso = client.isolated_client();
         relay_flow(&iso, flow).await
     }
 }
 
 impl TorConnector {
-    /// 平台旁路拨号面（RIL-114 验收「平台旁路」项）：整个会话（含数据面
-    /// 中继）跑在调用方既建客户端上——调用方经 `TorClient::with_runtime`
-    /// 自定运行时/通道工厂并完成引导后传入，本连接器从不引导、不自建
-    /// 运行时。与 SSH `forward_over`（调用方既建底层流）同形：会话逻辑
-    /// 共享，引导/拨号由调用方提供。
+    /// Platform-bypass dialing face (RIL-114 "platform bypass" acceptance
+    /// item): the whole session (including the data-plane relay) runs on a
+    /// caller-built client — the caller passes in a bootstrapped client via
+    /// `TorClient::with_runtime` with a custom runtime/channel factory;
+    /// this connector never bootstraps or builds a runtime. Shaped like
+    /// SSH's `forward_over` (caller-built bottom stream): session logic is
+    /// shared, bootstrap/dialing is supplied by the caller.
     pub async fn forward_over_client<R: Runtime>(
         &self,
         flow: Flow,
@@ -204,9 +233,11 @@ impl TorConnector {
     }
 }
 
-/// 逐流隔离会话（数据面中继）。`isolated_client` 的隔离客户端——流间不
-/// 共享电路。平台旁路面（`forward_over_client`）与标准面（`forward`）共用
-/// 同一会话逻辑：隔离派生 + 出口流 + 双向读→写→flush 泵。
+/// Per-stream isolated session (data-plane relay). `isolated_client` gives
+/// isolated clients — streams share no circuits. The platform-bypass face
+/// (`forward_over_client`) and the standard face (`forward`) share the same
+/// session logic: isolated derivation + exit stream + bidirectional
+/// read→write→flush pumps.
 async fn relay_flow<R: Runtime>(iso: &TorClient<R>, flow: Flow) -> Result<FlowReport> {
     let target = format!("{}:{}", flow.target.host, flow.target.port);
     let stream = tokio::time::timeout(
@@ -214,24 +245,26 @@ async fn relay_flow<R: Runtime>(iso: &TorClient<R>, flow: Flow) -> Result<FlowRe
         iso.connect((flow.target.host.as_str(), flow.target.port)),
     )
     .await
-    .context("Tor 出口流建立超时")?
-    .with_context(|| format!("Tor 出口流被拒: {target}"))?;
+    .context("Tor exit stream establishment timed out")?
+    .with_context(|| format!("Tor exit stream rejected: {target}"))?;
 
     let (client_read, client_write) = tokio::io::split(flow.io);
     let (tor_read, tor_write) = tokio::io::split(stream);
     let up = pump(client_read, tor_write);
     let down = pump(tor_read, client_write);
     tokio::pin!(up, down);
-    // 任一方向收束（EOF/错）即结束转发；错误面直接传出（另一方向随
-    // future 丢弃撤销），EOF 面给另一方向排空宽限（半关闭残余送达）
+    // Whichever direction finishes first (EOF/error) ends the relay; the
+    // error face propagates directly (the other direction is cancelled as
+    // its future is dropped), the EOF face grants the other direction a
+    // drain grace (residual half-close delivery)
     let report = tokio::select! {
         up = &mut up => {
-            let upstream = up.context("Tor 上行转发失败")?;
+            let upstream = up.context("Tor upstream relay failed")?;
             let downstream = drain(down).await;
             FlowReport { upstream, downstream }
         }
         down = &mut down => {
-            let downstream = down.context("Tor 下行转发失败")?;
+            let downstream = down.context("Tor downstream relay failed")?;
             let upstream = drain(up).await;
             FlowReport { upstream, downstream }
         }

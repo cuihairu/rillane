@@ -1,4 +1,4 @@
-//! Trojan 出口连接器实现
+//! Trojan outbound connector implementation
 
 use std::fmt;
 use std::sync::Arc;
@@ -21,30 +21,31 @@ use crate::fingerprint::TlsFingerprint;
 use crate::pool::{TransportKey, TransportPool};
 use crate::tls::{create_tls_connector_with_profile, TlsConnectorFactory};
 
-/// Trojan 出口连接器
+/// Trojan outbound connector
 pub struct TrojanConnector {
     server: String,
     port: u16,
     password: String,
     sni: Option<String>,
     skip_cert_verify: bool,
-    /// 客户端 TLS 指纹形态（P2-5；None = rustls 缺省形态）
+    /// Client TLS fingerprint profile (P2-5; None = rustls default profile)
     fingerprint: TlsFingerprint,
-    /// 传输层：tcp | ws | grpc（ws/grpc 恒叠 TLS；clash 订阅面 network 字段）
+    /// Transport: tcp | ws | grpc (ws/grpc always layer TLS; clash subscription `network` field)
     network: String,
-    /// ws 路径（缺省 /）
+    /// ws path (default /)
     path: Option<String>,
-    /// ws Host 头/回退 SNI（取首值）
+    /// ws Host header / fallback SNI (first value)
     host: Option<Vec<String>>,
-    /// gRPC 服务名（network=grpc 时必填；线上路径 = /{name}/Tun）
+    /// gRPC service name (required when network=grpc; wire path = /{name}/Tun)
     grpc_service_name: Option<String>,
-    /// 出站连接池（P1-5 §4.2；None = 旧行为内联路径，D-9）
+    /// Outbound connection pool (P1-5 §4.2; None = legacy inline path, D-9)
     pool: Option<Arc<TransportPool>>,
-    /// 共享 ClientConfig 工厂：pool=None 时使 TLS 会话恢复独立于池生效
-    /// （§3.1「块存在即生效」；None = 既有每流 ClientConfig）
+    /// Shared ClientConfig factory: when pool=None this keeps TLS session resumption
+    /// effective independently of the pool (§3.1 "block present means effective";
+    /// None = the existing per-stream ClientConfig)
     factory: Option<Arc<TlsConnectorFactory>>,
-    /// gun 客户端（RIL-130）：本节点级 h2 连接复用面（池面；内联面仍
-    /// 逐流隧道，mihomo gun 客户端同位）
+    /// gun client (RIL-130): node-level h2 connection reuse (pooled path; the inline
+    /// path still tunnels per stream, mirroring mihomo's gun client)
     gun: Arc<GunClient>,
 }
 
@@ -65,8 +66,8 @@ impl TrojanConnector {
         pool: Option<Arc<TransportPool>>,
         factory: Option<Arc<TlsConnectorFactory>>,
     ) -> Self {
-        // gun 客户端（RIL-130，mihomo gun.NewClient 口径）：旋钮缺省 = 单
-        // 连接全复用；authority = sni ∥ server（grpc 分支同源回退链）
+        // gun client (RIL-130, per mihomo gun.NewClient): default knobs = full reuse
+        // of a single connection; authority = sni || server (same fallback chain in the grpc branch)
         let gun_authority = sni.clone().unwrap_or_else(|| server.clone());
         let gun_service = grpc_service_name.clone().unwrap_or_default();
         let (mc, ms, mx) = match &grpc_reuse {
@@ -95,7 +96,7 @@ impl TrojanConnector {
         }
     }
 
-    /// 计算 Trojan 密码的 SHA224 哈希（十六进制）
+    /// Compute the SHA224 hash of the Trojan password (hex)
     fn password_hash(&self) -> String {
         let mut hasher = Sha224::new();
         hasher.update(self.password.as_bytes());
@@ -103,22 +104,23 @@ impl TrojanConnector {
         hex::encode(&result)
     }
 
-    /// 构建 Trojan 请求头（CONNECT 路径）
+    /// Build the Trojan request header (CONNECT path)
     fn build_request(&self, host: &str, port: u16) -> Result<Vec<u8>> {
         self.build_request_command(host, port, 0x01)
     }
 
     fn build_request_command(&self, host: &str, port: u16, command: u8) -> Result<Vec<u8>> {
-        // P2 深审（2026-11-03）：域名长度无守卫，`len() as u8` 会静默截断
-        // 产畸形帧（对照 vless.rs:165 有守卫）。加显式拒绝（>255 域名不可能
-        // 出现在合法目标，拒发比发畸形帧安全）。
+        // P2 deep review (2026-11-03): no host length guard, `len() as u8` would
+        // silently truncate into a malformed frame (vless.rs:165 has a guard).
+        // Explicit rejection added (a >255-byte hostname cannot appear in a valid
+        // target; refusing is safer than sending a malformed frame).
         if host.len() > u8::MAX as usize {
-            anyhow::bail!("trojan: 目标主机名超长（>255 字节）");
+            anyhow::bail!("trojan: target hostname too long (>255 bytes)");
         }
         let hash = self.password_hash();
         let mut request = Vec::with_capacity(256);
 
-        // 密码哈希 (56 bytes hex)
+        // Password hash (56 bytes hex)
         request.extend_from_slice(hash.as_bytes());
 
         // CRLF
@@ -127,14 +129,14 @@ impl TrojanConnector {
         // CMD: 0x01 CONNECT / 0x03 UDP ASSOCIATE
         request.push(command);
 
-        // 地址类型和地址
-        // 0x03 = 域名
+        // Address type and address
+        // 0x03 = domain name
         request.push(0x03);
         let host_bytes = host.as_bytes();
         request.push(host_bytes.len() as u8);
         request.extend_from_slice(host_bytes);
 
-        // 端口 (big endian)
+        // Port (big endian)
         request.extend_from_slice(&port.to_be_bytes());
 
         // CRLF
@@ -143,8 +145,8 @@ impl TrojanConnector {
         Ok(request)
     }
 
-    /// 传输键（§4.2：alpn 空 = trojan 路径不设 ALPN；sni 取实际值——
-    /// tcp = sni ∥ server，ws = sni ∥ ws host 首值，同 vmess 口径）
+    /// Transport key (§4.2: empty alpn = no ALPN on the trojan path; sni is the
+    /// effective value - tcp = sni || server, ws = sni || first ws host, same as vmess)
     fn transport_key(&self, sni_actual: &str) -> TransportKey {
         TransportKey::tls(
             &self.server,
@@ -190,8 +192,8 @@ impl EgressConnector for TrojanConnector {
 }
 
 impl TrojanConnector {
-    /// 池借出路径（§4.2）：acquire → 写协议头（bind）/ ws upgrade → 双向转发；
-    /// 首写/upgrade 失败 → stale 一次性重拨（D-11）。
+    /// Pooled path (§4.2): acquire -> write the protocol header (bind) / ws upgrade ->
+    /// bidirectional transfer; a first-write/upgrade failure -> one stale redial (D-11).
     async fn forward_pooled(
         &self,
         mut flow: Flow,
@@ -206,7 +208,7 @@ impl TrojanConnector {
             server = %server_addr,
             network = %self.network,
             pooled = true,
-            "通过 Trojan 连接"
+            "Connecting via Trojan"
         );
 
         match self.network.as_str() {
@@ -220,7 +222,9 @@ impl TrojanConnector {
                         Box::pin(async move { io.write_all(&request).await.map_err(Into::into) })
                     })
                     .await
-                    .with_context(|| format!("连接 Trojan 服务器失败: {server_addr}"))?;
+                    .with_context(|| {
+                        format!("failed to connect to Trojan server: {server_addr}")
+                    })?;
 
                 let (up, down) = tokio::io::copy_bidirectional_with_sizes(
                     &mut flow.io,
@@ -229,7 +233,7 @@ impl TrojanConnector {
                     rillane_core::performance::relay_buffer(),
                 )
                 .await
-                .context("双向转发失败")?;
+                .context("bidirectional relay failed")?;
 
                 Ok(FlowReport {
                     upstream: up,
@@ -242,16 +246,16 @@ impl TrojanConnector {
                 let sni_actual = self.sni.clone().unwrap_or_else(|| ws_host.clone());
                 let key = self.transport_key(&sni_actual);
 
-                // 借出传输层（TLS 已由池侧建立）；ws upgrade 借出后进行（§4.2）
-                let (boxed, first_lease) = pool
-                    .acquire(&key)
-                    .await
-                    .with_context(|| format!("连接 Trojan 服务器失败: {server_addr}"))?;
+                // Borrow the transport (TLS already established by the pool side); the ws
+                // upgrade happens after borrowing (§4.2)
+                let (boxed, first_lease) = pool.acquire(&key).await.with_context(|| {
+                    format!("failed to connect to Trojan server: {server_addr}")
+                })?;
                 let handshake = ws_client_handshake(boxed, &ws_host, &ws_path).await;
                 let (ws, _lease) = match handshake {
                     Ok(ws) => (ws, first_lease),
                     Err(_) => {
-                        // upgrade 首写首读失败 → stale 一次性重拨（D-11）
+                        // upgrade first-write/first-read failure -> one stale redial (D-11)
                         drop(first_lease);
                         pool.note_stale(&key);
                         let (boxed, lease) = pool.acquire_fresh(&key).await?;
@@ -262,16 +266,18 @@ impl TrojanConnector {
                 self.relay_trojan_over_ws(flow, ws).await
             }
             "grpc" => {
-                // 服务名运行期兜底校验（gun 面服务名由客户端构造期持有）
+                // Runtime fallback validation of the service name (the gun path holds its
+                // service name from client construction time)
                 self.grpc_service_name()?;
                 let sni_actual = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let key = self.transport_key_alpn_h2(&sni_actual);
 
-                // gun 流复用面（RIL-130）：流级复用现役 h2 连接（每流仍是
-                // POST /{service}/Tun），无可复用面才经池借出新拨——连接
-                // 生命周期内持租借记账（§4.2 多路复用 = 共享资源）。池面
-                // stale 一次性重拨（D-11）口径保留：客户端握手失败 →
-                // note_stale + acquire_fresh 重试一次。
+                // gun stream reuse path (RIL-130): per-stream reuse of an active h2
+                // connection (each stream is still POST /{service}/Tun); only dial a new
+                // connection through the pool when nothing is reusable - holding lease
+                // accounting for the connection lifetime (§4.2 multiplexing = shared
+                // resource). The pooled one-stale-redial rule (D-11) is preserved: client
+                // handshake failure -> note_stale + acquire_fresh retry once.
                 let tunnel = match self
                     .gun
                     .connect({
@@ -284,7 +290,7 @@ impl TrojanConnector {
                             let server_addr = server_addr.clone();
                             async move {
                                 pool.acquire(&key).await.with_context(|| {
-                                    format!("连接 Trojan 服务器失败: {server_addr}")
+                                    format!("failed to connect to Trojan server: {server_addr}")
                                 })
                             }
                         }
@@ -304,17 +310,18 @@ impl TrojanConnector {
                                 }
                             })
                             .await
-                            .with_context(|| "Trojan over gRPC 隧道握手失败")?
+                            .with_context(|| "Trojan over gRPC tunnel handshake failed")?
                     }
                 };
                 self.relay_trojan_over_grpc(flow, tunnel).await
             }
-            other => Err(anyhow!("暂不支持的 Trojan network: {}", other)),
+            other => Err(anyhow!("unsupported Trojan network: {}", other)),
         }
     }
 
-    /// 内联路径（pool=None）：与既有实现逐 IO 序列同构（D-9）；factory=Some 时
-    /// TLS 连接器改取共享 ClientConfig（tls_resumption 独立于池生效）。
+    /// Inline path (pool=None): IO-sequence isomorphic to the existing implementation
+    /// (D-9); when factory=Some the TLS connector uses the shared ClientConfig
+    /// (tls_resumption works independently of the pool).
     async fn forward_inline(&self, mut flow: Flow) -> Result<FlowReport> {
         let server_addr = format!("{}:{}", self.server, self.port);
         let target = format!("{}:{}", flow.target.host, flow.target.port);
@@ -325,17 +332,19 @@ impl TrojanConnector {
             %target,
             server = %server_addr,
             network = %self.network,
-            "通过 Trojan 连接"
+            "Connecting via Trojan"
         );
 
         match self.network.as_str() {
             "tcp" => {
-                // 建立 TCP 连接（net_mark 统一拨号：SO_MARK 逃逸面，networking.md §2）
+                // Establish the TCP connection (unified net_mark dialing: SO_MARK escape surface, networking.md §2)
                 let tcp_stream = rillane_core::net_mark::connect_tcp(server_addr.clone())
                     .await
-                    .with_context(|| format!("连接 Trojan 服务器失败: {}", server_addr))?;
+                    .with_context(|| {
+                        format!("failed to connect to Trojan server: {}", server_addr)
+                    })?;
 
-                // TLS 握手
+                // TLS handshake
                 let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let connector = match &self.factory {
                     Some(factory) => {
@@ -348,14 +357,14 @@ impl TrojanConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let mut tls_stream = connector.connect(server_name, tcp_stream).await?;
 
-                // 发送 Trojan 请求
+                // Send the Trojan request
                 let request = self.build_request(&flow.target.host, flow.target.port)?;
                 tls_stream.write_all(&request).await?;
 
-                // 双向转发
+                // Bidirectional relay
                 let (up, down) = tokio::io::copy_bidirectional_with_sizes(
                     &mut flow.io,
                     &mut tls_stream,
@@ -363,7 +372,7 @@ impl TrojanConnector {
                     rillane_core::performance::relay_buffer(),
                 )
                 .await
-                .context("双向转发失败")?;
+                .context("bidirectional relay failed")?;
 
                 Ok(FlowReport {
                     upstream: up,
@@ -374,7 +383,7 @@ impl TrojanConnector {
                 let ws_host = self.ws_host_header();
                 let ws_path = self.ws_path();
 
-                // ws 恒叠 TLS：SNI 缺省回退 ws host（同 vmess/vless 口径）
+                // ws always layers TLS: SNI falls back to the ws host by default (same as vmess/vless)
                 let sni = self.sni.clone().unwrap_or_else(|| ws_host.clone());
                 let connector = match &self.factory {
                     Some(factory) => {
@@ -387,20 +396,22 @@ impl TrojanConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
                 let tcp_stream = rillane_core::net_mark::connect_tcp(server_addr.clone())
                     .await
-                    .with_context(|| format!("连接 Trojan 服务器失败: {}", server_addr))?;
+                    .with_context(|| {
+                        format!("failed to connect to Trojan server: {}", server_addr)
+                    })?;
                 let tls_stream = connector.connect(server_name, tcp_stream).await?;
 
                 let ws = ws_client_handshake(tls_stream, &ws_host, &ws_path)
                     .await
-                    .with_context(|| "Trojan over WS upgrade 失败")?;
+                    .with_context(|| "Trojan over WS upgrade failed")?;
                 self.relay_trojan_over_ws(flow, ws).await
             }
             "grpc" => {
                 let service = self.grpc_service_name()?;
-                // grpc 恒叠 TLS：ALPN 固定 h2（gRPC over TLS 语义），SNI 回退 server
+                // grpc always layers TLS: ALPN fixed to h2 (gRPC over TLS semantics), SNI falls back to server
                 let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
                 let connector = match &self.factory {
                     Some(factory) => factory.connector(
@@ -415,33 +426,35 @@ impl TrojanConnector {
                     )?,
                 };
                 let server_name =
-                    rustls::pki_types::ServerName::try_from(sni.clone()).context("无效的 SNI")?;
+                    rustls::pki_types::ServerName::try_from(sni.clone()).context("invalid SNI")?;
                 let tcp_stream = rillane_core::net_mark::connect_tcp(server_addr.clone())
                     .await
-                    .with_context(|| format!("连接 Trojan 服务器失败: {}", server_addr))?;
+                    .with_context(|| {
+                        format!("failed to connect to Trojan server: {}", server_addr)
+                    })?;
                 let tls_stream = connector.connect(server_name, tcp_stream).await?;
 
                 let tunnel = grpc_tunnel(tls_stream, &sni, &service)
                     .await
-                    .with_context(|| "Trojan over gRPC 隧道握手失败")?;
+                    .with_context(|| "Trojan over gRPC tunnel handshake failed")?;
                 self.relay_trojan_over_grpc(flow, tunnel).await
             }
-            other => Err(anyhow!("暂不支持的 Trojan network: {}", other)),
+            other => Err(anyhow!("unsupported Trojan network: {}", other)),
         }
     }
 
-    /// gRPC 服务名（network=grpc 必填；缺省/空串构建期由 runtime_builder
-    /// 校验，此处运行期兜底）
+    /// gRPC service name (required when network=grpc; validated at build time by
+    /// runtime_builder for missing/empty values, this is the runtime fallback)
     fn grpc_service_name(&self) -> Result<String> {
         self.grpc_service_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .ok_or_else(|| anyhow!("Trojan gRPC 缺少 grpc_service_name"))
+            .ok_or_else(|| anyhow!("Trojan gRPC missing grpc_service_name"))
     }
 
-    /// 传输键（grpc）：TLS 身份 + ALPN h2（池预拨按键携带 ALPN 协商）
+    /// Transport key (grpc): TLS identity + ALPN h2 (pool pre-dials with the key carrying ALPN negotiation)
     fn transport_key_alpn_h2(&self, sni_actual: &str) -> TransportKey {
         TransportKey::tls(
             &self.server,
@@ -453,9 +466,11 @@ impl TrojanConnector {
         )
     }
 
-    /// Trojan over gRPC 双向转发：请求头 = 首条 gRPC 消息；成功后无独立
-    /// 应答头，直接双向泵（客户端 EOF → 零长 DATA + END_STREAM 收尾——
-    /// 服务端按流终对目标侧收尾，下行侧经 message None 语义同步收敛）。
+    /// Trojan over gRPC bidirectional relay: the request header is the first gRPC
+    /// message; on success there is no separate response header and both directions
+    /// are pumped directly (client EOF -> zero-length DATA + END_STREAM to finish -
+    /// the server ends the target side at stream end, and the downlink side converges
+    /// in step via message None).
     async fn relay_trojan_over_grpc(
         &self,
         flow: Flow,
@@ -478,8 +493,9 @@ impl TrojanConnector {
                 grpc_w.message(&buf[..n]).await?;
                 up += n as u64;
             }
-            // 客户端半关 → 零长 DATA + END_STREAM 传播（服务端收尾后关流，
-            // 下行侧经 message None 语义同步收敛）
+            // Client half-close -> zero-length DATA + END_STREAM propagated (the
+            // server closes the stream after finishing; the downlink side converges
+            // in step via message None)
             let _ = grpc_w.finish().await;
             Result::<u64>::Ok(up)
         });
@@ -497,8 +513,8 @@ impl TrojanConnector {
             Result::<u64>::Ok(down)
         });
 
-        let (up, down) =
-            tokio::try_join!(up_task, down_task).context("Trojan over gRPC 双向转发任务失败")?;
+        let (up, down) = tokio::try_join!(up_task, down_task)
+            .context("Trojan over gRPC bidirectional relay task failed")?;
         let up = up?;
         let down = down?;
 
@@ -508,9 +524,10 @@ impl TrojanConnector {
         })
     }
 
-    /// Trojan over WS 双向转发（trojan-go 惯例：请求头 = 首个 binary 消息；
-    /// 成功后无独立应答头，直接双向泵；池路径复用——
-    /// `WsClient<ReadHalf<BoxedIo>, WriteHalf<BoxedIo>>` 同型可用）。
+    /// Trojan over WS bidirectional relay (trojan-go convention: the request header
+    /// is the first binary message; on success there is no separate response header
+    /// and both directions are pumped directly; reused by the pooled path -
+    /// `WsClient<ReadHalf<BoxedIo>, WriteHalf<BoxedIo>>` works as-is).
     async fn relay_trojan_over_ws<R, W>(
         &self,
         flow: Flow,
@@ -522,11 +539,11 @@ impl TrojanConnector {
     {
         use tokio::io::AsyncReadExt;
 
-        // Trojan 请求作为首个 binary 消息发出
+        // Send the Trojan request as the first binary message
         let req = self.build_request(&flow.target.host, flow.target.port)?;
         ws.write_binary(&req).await?;
 
-        // 双向泵（与 vless relay 同构，去 VLESS 应答头段——trojan 无应答头）
+        // Bidirectional pump (same shape as the vless relay, minus the VLESS response header - trojan has none)
         let (mut client_r, mut client_w) = tokio::io::split(flow.io);
         let (mut ws_r, mut ws_w) = ws.split();
 
@@ -552,8 +569,9 @@ impl TrojanConnector {
                     }
                 }
             }
-            // 客户端半关 → 向服务端传播 ws Close（服务端对目标侧收尾后
-            // 回 Close/关 TLS，下行侧经 read_binary None 语义同步收敛）
+            // Client half-close -> propagate ws Close to the server (after finishing
+            // the target side the server returns Close/closes TLS; the downlink side
+            // converges in step via read_binary None)
             let _ = ws_w.write_close().await;
             Result::<u64>::Ok(up)
         });
@@ -571,8 +589,8 @@ impl TrojanConnector {
             Result::<u64>::Ok(down)
         });
 
-        let (up, down) =
-            tokio::try_join!(up_task, down_task).context("Trojan over WS 双向转发任务失败")?;
+        let (up, down) = tokio::try_join!(up_task, down_task)
+            .context("Trojan over WS bidirectional relay task failed")?;
         let up = up?;
         let down = down?;
 
@@ -584,15 +602,17 @@ impl TrojanConnector {
 }
 
 // ---------------------------------------------------------------------------
-// UDP 数据面（G0-4）：command 0x03 + 每报 [ATYP][ADDR][PORT][LEN][CRLF][payload]
+// UDP data plane (G0-4): command 0x03 + per-datagram [ATYP][ADDR][PORT][LEN][CRLF][payload]
 // ---------------------------------------------------------------------------
 
-/// Trojan UDP 出站连接器（udp-relay-path.md §3.1 能力表扩展）。数据面 =
-/// trojan-gfw protocol.md `UDP ASSOCIATE`：每数据报 =
-/// [ATYP][DST.ADDR][DST.PORT(2BE)][Length(2BE)][CRLF][payload]，逐报携带
-/// 目标（单连接多目标；rillane 映射语义下一映射一目标）。Trojan 恒叠 TLS。
+/// Trojan UDP outbound connector (udp-relay-path.md §3.1 capability table extension). Data
+/// plane = trojan-gfw protocol.md `UDP ASSOCIATE`: each datagram =
+/// [ATYP][DST.ADDR][DST.PORT(2BE)][Length(2BE)][CRLF][payload], carrying its target
+/// per datagram (one connection, many targets; rillane maps one association to one
+/// target). Trojan always layers TLS.
 ///
-/// 仅 network=tcp 注册（ws/grpc 的 UDP 面构建期由 scan_udp_capability 判负）。
+/// Registered only for network=tcp (ws/grpc UDP capability is judged negative at build
+/// time by scan_udp_capability).
 pub struct TrojanUdpConnector {
     server: String,
     port: u16,
@@ -604,7 +624,7 @@ pub struct TrojanUdpConnector {
 }
 
 impl TrojanUdpConnector {
-    /// 从已校验的 TCP 连接器复用节点配置（保证 UDP 面与 TCP 面同一份配置）
+    /// Reuse the node config from an already-validated TCP connector (keeps UDP and TCP on the same config)
     pub fn from_connector(conn: &TrojanConnector) -> Self {
         Self {
             server: conn.server.clone(),
@@ -627,11 +647,13 @@ impl TrojanUdpConnector {
         hex::encode(&hasher.finalize())
     }
 
-    /// TLS over tcp boxed 传输（trojan 恒叠 TLS；UDP 长连，不走连接池）
+    /// TLS-over-tcp boxed transport (trojan always layers TLS; UDP keeps a long-lived connection, no pool)
     async fn open_transport(&self) -> Result<BoxedIo> {
         let tcp = rillane_core::net_mark::connect_tcp(self.server_addr())
             .await
-            .with_context(|| format!("连接 Trojan 服务器失败: {}", self.server_addr()))?;
+            .with_context(|| {
+                format!("failed to connect to Trojan server: {}", self.server_addr())
+            })?;
         let _ = tcp.set_nodelay(true);
         let sni = self.sni.clone().unwrap_or_else(|| self.server.clone());
         let connector = match &self.factory {
@@ -640,14 +662,14 @@ impl TrojanUdpConnector {
                 create_tls_connector_with_profile(self.skip_cert_verify, None, self.fingerprint)?
             }
         };
-        let server_name = rustls::pki_types::ServerName::try_from(sni).context("无效的 SNI")?;
+        let server_name = rustls::pki_types::ServerName::try_from(sni).context("invalid SNI")?;
         Ok(Box::new(connector.connect(server_name, tcp).await?))
     }
 
-    /// UDP ASSOCIATE 请求：hash + CRLF + 0x03 + ATYP + ADDR + PORT + CRLF
+    /// UDP ASSOCIATE request: hash + CRLF + 0x03 + ATYP + ADDR + PORT + CRLF
     fn build_udp_associate(&self, host: &str, port: u16) -> Result<Vec<u8>> {
         if host.len() > u8::MAX as usize {
-            anyhow::bail!("trojan: 目标主机名超长（>255 字节）");
+            anyhow::bail!("trojan: target hostname too long (>255 bytes)");
         }
         let mut request = Vec::with_capacity(128);
         request.extend_from_slice(self.password_hash().as_bytes());
@@ -690,8 +712,8 @@ impl EgressUdpConnector for TrojanUdpConnector {
         let req = self.build_udp_associate(&ctx.target.host, ctx.target.port)?;
         stream.write_all(&req).await?;
         stream.flush().await?;
-        // trojan UDP ASSOCIATE 无独立应答头（serversession.cpp：直接进入
-        // UDP_FORWARD 转发循环），请求头写毕即收发数据报
+        // trojan UDP ASSOCIATE has no separate response header (serversession.cpp: it goes
+        // straight into the UDP_FORWARD loop); datagrams flow as soon as the request header is written
         let (rr, ww) = tokio::io::split(stream);
         Ok(Arc::new(TrojanUdpRelay {
             reader: AsyncMutex::new(rr),
@@ -701,19 +723,20 @@ impl EgressUdpConnector for TrojanUdpConnector {
     }
 }
 
-/// 字节级 Trojan UDP relay（G0-4）：每报 [ATYP][ADDR][PORT][LEN][CRLF][payload]。
-/// send/recv 分属 forward_up/forwarder 两任务，读写半各持 tokio Mutex。
+/// Byte-level Trojan UDP relay (G0-4): each datagram is [ATYP][ADDR][PORT][LEN][CRLF][payload].
+/// send/recv live in separate forward_up/forwarder tasks, each half holding a tokio Mutex.
 struct TrojanUdpRelay {
     reader: AsyncMutex<tokio::io::ReadHalf<BoxedIo>>,
     writer: AsyncMutex<tokio::io::WriteHalf<BoxedIo>>,
-    /// 关联时的首目标（recv 未解析出地址时的兜底；实际逐报带地址）
+    /// First target at association time (fallback when recv cannot parse an address;
+    /// each datagram normally carries its own)
     initial_target: FlowTarget,
 }
 
-/// 编码 SOCKS5 风格地址段：[ATYP][ADDR][PORT(2BE)]，返回写出的字节数
+/// Encode a SOCKS5-style address block: [ATYP][ADDR][PORT(2BE)]
 fn write_socks_addr(out: &mut Vec<u8>, target: &FlowTarget) -> Result<()> {
     if target.host.len() > u8::MAX as usize {
-        anyhow::bail!("trojan: 目标主机名超长（>255 字节）");
+        anyhow::bail!("trojan: target hostname too long (>255 bytes)");
     }
     if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
         match ip {
@@ -740,7 +763,7 @@ impl UdpRelay for TrojanUdpRelay {
     async fn send_to(&self, target: &FlowTarget, buf: &[u8]) -> Result<()> {
         let mut w = self.writer.lock().await;
         if buf.len() > u16::MAX as usize {
-            return Err(anyhow!("Trojan UDP 数据报过大（>65535）"));
+            return Err(anyhow!("Trojan UDP datagram too large (>65535)"));
         }
         let mut frame = Vec::with_capacity(64 + buf.len());
         write_socks_addr(&mut frame, target)?;
@@ -774,7 +797,7 @@ impl UdpRelay for TrojanUdpRelay {
                 r.read_exact(&mut h).await?;
                 String::from_utf8_lossy(&h).into_owned()
             }
-            other => return Err(anyhow!("Trojan UDP 未知地址类型: {other}")),
+            other => return Err(anyhow!("Trojan UDP unknown address type: {other}")),
         };
         let mut port_b = [0u8; 2];
         r.read_exact(&mut port_b).await?;
@@ -785,7 +808,7 @@ impl UdpRelay for TrojanUdpRelay {
         let mut crlf = [0u8; 2];
         r.read_exact(&mut crlf).await?;
         if crlf != [0x0d, 0x0a] {
-            return Err(anyhow!("Trojan UDP 帧 CRLF 校验失败"));
+            return Err(anyhow!("Trojan UDP frame CRLF check failed"));
         }
         let n = len.min(buf.len());
         r.read_exact(&mut buf[..n]).await?;
@@ -814,7 +837,7 @@ impl fmt::Debug for TrojanUdpRelay {
     }
 }
 
-// 辅助模块：hex 编码
+// Helper module: hex encoding
 mod hex {
     const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
 
@@ -846,7 +869,7 @@ mod tests {
             port,
             TEST_PASSWORD.to_string(),
             Some("localhost".to_string()),
-            true, // skip_cert_verify：自签证书
+            true, // skip_cert_verify: self-signed certificate
             TlsFingerprint::None,
             "tcp".to_string(),
             None,
@@ -871,8 +894,8 @@ mod tests {
         (ctx, RouteDecision::direct("test".to_string()))
     }
 
-    /// 读一个 trojan UDP 数据报帧 [ATYP][ADDR][PORT][LEN][CRLF][payload]，
-    /// 返回完整帧字节（含地址段），供 echo 原样回写。
+    /// Read one trojan UDP datagram frame [ATYP][ADDR][PORT][LEN][CRLF][payload],
+    /// returning the full frame bytes (including the address block) for verbatim echo.
     async fn read_udp_frame<S>(stream: &mut S) -> Result<Vec<u8>>
     where
         S: AsyncRead + Unpin,
@@ -900,7 +923,7 @@ mod tests {
                 stream.read_exact(&mut h).await?;
                 out.extend_from_slice(&h);
             }
-            other => anyhow::bail!("trojan UDP 测试未知地址类型: {other}"),
+            other => anyhow::bail!("trojan UDP test unknown address type: {other}"),
         }
         let mut port_b = [0u8; 2];
         stream.read_exact(&mut port_b).await?;
@@ -911,7 +934,7 @@ mod tests {
         let len = u16::from_be_bytes(len_b) as usize;
         let mut crlf = [0u8; 2];
         stream.read_exact(&mut crlf).await?;
-        assert_eq!(crlf, [0x0d, 0x0a], "trojan UDP 帧 CRLF 校验失败");
+        assert_eq!(crlf, [0x0d, 0x0a], "trojan UDP frame CRLF check failed");
         out.extend_from_slice(&crlf);
         let mut payload = vec![0u8; len];
         stream.read_exact(&mut payload).await?;
@@ -919,25 +942,29 @@ mod tests {
         Ok(out)
     }
 
-    /// trojan UDP ASSOCIATE 回环服务端（G0-4）：TLS 握手 → 校验 hash + 命令
-    /// 0x03 → 逐报 echo（无应答头，UDP_FORWARD 直进）。
+    /// trojan UDP ASSOCIATE loopback server (G0-4): TLS handshake -> verify hash +
+    /// command 0x03 -> echo datagram by datagram (no response header, straight into
+    /// UDP_FORWARD).
     async fn serve_trojan_udp<S>(mut stream: S, rounds: usize) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        // 请求头：hash(56) CRLF CMD(1) ATYP(1) ADDR PORT(2) CRLF(2)
+        // Request header: hash(56) CRLF CMD(1) ATYP(1) ADDR PORT(2) CRLF(2)
         let mut head = [0u8; 56 + 2 + 1 + 1];
         stream.read_exact(&mut head).await?;
         let hash = String::from_utf8_lossy(&head[..56]).to_string();
-        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "hash 非 hex");
+        assert!(
+            hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "hash is not hex"
+        );
         let mut hasher = Sha224::new();
         hasher.update(TEST_PASSWORD.as_bytes());
         let expect_hash = hex::encode(&hasher.finalize());
-        assert_eq!(hash, expect_hash, "trojan 密码 hash 不匹配");
-        assert_eq!(&head[56..58], b"\r\n", "请求头 CRLF 不匹配");
-        assert_eq!(head[58], 0x03, "trojan UDP 命令应为 0x03");
-        // ATYP=0x03（域名 example.com）+ len + domain + port(2) + CRLF(2)
-        assert_eq!(head[59], 0x03, "请求应为域名地址类型");
+        assert_eq!(hash, expect_hash, "trojan password hash mismatch");
+        assert_eq!(&head[56..58], b"\r\n", "request header CRLF mismatch");
+        assert_eq!(head[58], 0x03, "trojan UDP command should be 0x03");
+        // ATYP=0x03 (domain example.com) + len + domain + port(2) + CRLF(2)
+        assert_eq!(head[59], 0x03, "request should be a domain address type");
         let mut rest = [0u8; 1];
         stream.read_exact(&mut rest).await?;
         let dlen = rest[0] as usize;
@@ -949,7 +976,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes(port_b), 443);
         let mut crlf = [0u8; 2];
         stream.read_exact(&mut crlf).await?;
-        assert_eq!(crlf, [0x0d, 0x0a], "请求尾 CRLF 不匹配");
+        assert_eq!(crlf, [0x0d, 0x0a], "trailing request CRLF mismatch");
 
         for _ in 0..rounds {
             let frame = read_udp_frame(&mut stream).await?;
@@ -959,31 +986,32 @@ mod tests {
         Ok(())
     }
 
-    /// G0-4：trojan UDP ASSOCIATE 回环（恒叠 TLS；命令 0x03；逐报
-    /// [ATYP][ADDR][PORT][LEN][CRLF][payload]）。
+    /// G0-4: trojan UDP ASSOCIATE loopback (TLS always layered; command 0x03; per
+    /// datagram [ATYP][ADDR][PORT][LEN][CRLF][payload]).
     #[tokio::test]
     async fn udp_loopback_command_03_tls() {
-        // 自签证书（SAN=localhost；客户端 skip_cert_verify 不校验链）
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+        // Self-signed certificate (SAN=localhost; the client skips cert_verify and does
+        // not validate the chain)
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("rcgen self-signed");
         let cert_pem = certified.cert.pem();
         let key_pem = certified.key_pair.serialize_pem();
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
             rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                 .collect::<Result<_, _>>()
-                .expect("证书 PEM 解析");
-        let key =
-            rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("私钥读取");
+                .expect("certificate PEM parse");
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .expect("private key read");
 
         let provider = crate::tls::tls_crypto_provider();
         let builder = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .expect("协议版本");
+            .expect("protocol version");
         let config = Arc::new(
             builder
                 .with_no_client_auth()
                 .with_single_cert(certs, key)
-                .expect("服务端证书装配"),
+                .expect("server certificate assembly"),
         );
         let acceptor = TlsAcceptor::from(config);
 
@@ -996,7 +1024,7 @@ mod tests {
                 return;
             };
             if let Err(e) = serve_trojan_udp(&mut tls, ROUNDS).await {
-                eprintln!("测试服务端错误: {e:#}");
+                eprintln!("test server error: {e:#}");
             }
             let _ = tls.shutdown().await;
         });
@@ -1010,7 +1038,7 @@ mod tests {
             relay.send_to(&ctx.target, m).await.unwrap();
             let mut buf = vec![0u8; m.len() + 64];
             let (tgt, n) = relay.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], &m[..], "trojan UDP 回环载荷不一致");
+            assert_eq!(&buf[..n], &m[..], "trojan UDP loopback payload mismatch");
             assert_eq!(tgt.host, "example.com");
             assert_eq!(tgt.port, 443);
             assert_eq!(tgt.proto, TargetProto::Udp);

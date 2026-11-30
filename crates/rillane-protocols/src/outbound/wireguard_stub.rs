@@ -1,21 +1,26 @@
-//! wireguard 出站的 android / armv7-ohos 构建占位（P3-4 / P3-4b）
+//! wireguard egress android / armv7-ohos build stub (P3-4 / P3-4b)
 //!
-//! defguard_boringtun 0.6 无 android 支撑（内部 `tun` crate 不识别目标
-//! E0432 + cfg 面守卫类型错位 E0308，实测定；见 platforms/android/README.md
-//! 边界节）；armv7-ohos 同因剥离（boringtun epoll.rs:135 的 `libc::timespec`
-//! 字面量撞 32 位 ohos libc 私有 `__pad0`，E0451，实测定；见
-//! platforms/ohos/README.md 踩坑实录）。两目标下实现整体剥离，仅保留
-//! 同形类型：构造恒 Err / forward 恒 Err，runtime 侧 egress 工厂构建期
-//! 即拦截。口径同 network 四工厂非 Linux 恒 Err 与 windows
-//! `ensure_interface` 双定义先例。宿主（linux/mac/windows）与
-//! aarch64/x86_64-ohos（boringtun 实测可编）面零差异。
+//! defguard_boringtun 0.6 lacks android support (its internal `tun` crate
+//! does not recognize the target, E0432, plus cfg-face guard type mismatches,
+//! E0308 — confirmed by experiment; see the boundary section of
+//! platforms/android/README.md); armv7-ohos is stripped for a similar reason
+//! (the `libc::timespec` literal at boringtun epoll.rs:135 collides with the
+//! private `__pad0` of the 32-bit ohos libc, E0451 — confirmed by experiment;
+//! see the pitfall log in platforms/ohos/README.md). Under both targets the
+//! implementation is stripped wholesale, keeping only shape-compatible types:
+//! construction always Err / forward always Err, and the runtime-side egress
+//! factory intercepts at build time. Same convention as the network
+//! four-factory non-Linux always-Err precedent and the windows
+//! `ensure_interface` double-definition precedent. Hosts (linux/mac/windows)
+//! and aarch64/x86_64-ohos (boringtun confirmed compilable) have zero
+//! difference.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use rillane_core::{EgressConnector, Flow, FlowContext, FlowReport, RouteDecision};
 use std::sync::Arc;
 
-/// wireguard 出站占位（android：构造成功但 forward 恒 Err——构造签名保形）
+/// wireguard egress stub (android: construction succeeds but forward is always Err — construction signature preserved)
 pub struct WireguardConnector;
 
 #[allow(clippy::too_many_arguments)]
@@ -45,18 +50,18 @@ impl EgressConnector for WireguardConnector {
 
     async fn forward(&self, _flow: Flow) -> Result<FlowReport> {
         Err(anyhow!(
-            "WireGuard 出站不支持 android 构建（boringtun 无平台支撑）"
+            "WireGuard egress is not supported on android builds (boringtun has no platform support)"
         ))
     }
 }
 
-/// wireguard UDP 出站占位：构造即 Err（runtime 侧 egress 工厂在此拦截）
+/// wireguard UDP egress stub: construction is Err (the runtime-side egress factory intercepts here)
 pub struct WireguardUdpConnector;
 
 impl WireguardUdpConnector {
     pub fn new(_allowed_ips: Option<Vec<String>>, _mtu: Option<u16>) -> Result<Self> {
         Err(anyhow!(
-            "WireGuard 出站不支持 android 构建（boringtun 无平台支撑）"
+            "WireGuard egress is not supported on android builds (boringtun has no platform support)"
         ))
     }
 }
@@ -73,7 +78,7 @@ impl rillane_core::udp::EgressUdpConnector for WireguardUdpConnector {
         _decision: &RouteDecision,
     ) -> Result<Arc<dyn rillane_core::udp::UdpRelay>> {
         Err(anyhow!(
-            "WireGuard 出站不支持 android 构建（boringtun 无平台支撑）"
+            "WireGuard egress is not supported on android builds (boringtun has no platform support)"
         ))
     }
 }
