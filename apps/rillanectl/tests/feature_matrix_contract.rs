@@ -1,14 +1,17 @@
-//! RIL-091 第六段：双语功能矩阵与实际产物对齐契约门。
+//! RIL-091 part 6: contract gate aligning the bilingual feature matrix with actual artifacts.
 //!
-//! 验收条款「中英文功能矩阵、提案和已交付分开」的机器钉法：双语
-//! `docs/feature-matrix.md` 的 F-ID 行集恰等（单语沉掉一行即被点名）、
-//! 行内链接与引用产物路径真实存在、「提案，未交付」独立成节且四个已知
-//! 提案家族只许出现在提案节之后（能力表不得夹带提案措辞）、平台视图与
-//! 三份机器账本引用在场。对账器自证：F-ID 漂移、提案措辞混入能力表，
-//! 门必须点名失败。
+//! Machine pinning of the acceptance clause "bilingual feature matrix, proposals separated
+//! from delivered items": the F-ID row sets of both `docs/feature-matrix.md` versions are
+//! exactly equal (a dropped row in one language is named), inline links and referenced
+//! artifact paths exist, "Proposals, not delivered" is a separate section and the four
+//! known proposal families may appear only after that section (no proposal wording in the
+//! capability table), and the platform view and three machine-ledger references are present.
+//! Comparator self-check: F-ID drift or proposal wording leaking into the capability table
+//! must fail this gate by name.
 //!
-//! 诚实边界：本门钉结构事实（行配对/链接/产物存在/提案隔离）；每格
-//! 声明的真假由被引用的契约门与证据文档各自承担，本门不重复裁决。
+//! Honest boundary: this gate pins structural facts (row pairing/links/artifact existence/
+//! proposal isolation); the truth of each cell claim is handled by the referenced contract
+//! gates and evidence docs, not re-adjudicated here.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,10 +21,10 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_repo(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// markdown 相对链接目标（跳过 http/mailto/锚点）
+/// Markdown relative link targets (skip http/mailto/anchors)
 fn rel_links(doc: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = doc;
@@ -44,8 +47,9 @@ fn rel_links(doc: &str) -> Vec<String> {
     out
 }
 
-/// 能力行 ID：表格行首格的 `| F-\d\d |`。行首格定义能力身份；单元格
-/// 内的交叉引用（如 F-01 → F-13）不算行，另由悬空引用检查裁决。
+/// Capability row ID: `| F-\d\d |` in the first cell of a table row. The first cell
+/// defines capability identity; cross-references inside cells (e.g. F-01 -> F-13) do not
+/// count as rows and are adjudicated by the dangling-reference check.
 fn feature_ids(doc: &str) -> Vec<String> {
     doc.lines()
         .filter_map(|line| {
@@ -61,7 +65,7 @@ fn feature_ids(doc: &str) -> Vec<String> {
         .collect()
 }
 
-/// 全文词边界的 `F-\d\d` 令牌（含单元格内交叉引用）
+/// Whole-document word-boundary `F-\d\d` tokens (including in-cell cross-references)
 fn all_f_tokens(doc: &str) -> Vec<String> {
     let bytes = doc.as_bytes();
     let mut out = Vec::new();
@@ -84,24 +88,27 @@ fn all_f_tokens(doc: &str) -> Vec<String> {
     out
 }
 
-/// 「提案，未交付」节（标题行之后的部分）
+/// The "Proposals, not delivered" section (the part after the heading line)
 fn proposals_section(doc: &str, heading: &str) -> (String, String) {
     let pos = doc
         .find(heading)
-        .unwrap_or_else(|| panic!("功能矩阵缺「{heading}」提案节"));
+        .unwrap_or_else(|| panic!("feature matrix missing \"{heading}\" proposal section"));
     (doc[..pos].to_string(), doc[pos..].to_string())
 }
 
-/// 起真进程取 `rillanectl` 顶层命令面（同 cli_help_contract 纪律）
+/// Launch a real process to get the `rillanectl` top-level command surface (same discipline as cli_help_contract)
 fn real_rillanectl_cmds() -> std::collections::BTreeSet<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_rillanectl"))
         .arg("--help")
         .output()
-        .expect("起 rillanectl");
-    let help = String::from_utf8(out.stdout).expect("help UTF-8");
+        .expect("start rillanectl");
+    let help = String::from_utf8(out.stdout).expect("help is UTF-8");
     let mut names = std::collections::BTreeSet::new();
     if let Some(section) = help.split("Commands:\n").nth(1) {
-        let section = section.split("\n\n").next().expect("Commands 段未闭合");
+        let section = section
+            .split("\n\n")
+            .next()
+            .expect("Commands section not closed");
         for line in section.lines() {
             if let Some(name) = line.split_whitespace().next() {
                 if name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
@@ -114,21 +121,22 @@ fn real_rillanectl_cmds() -> std::collections::BTreeSet<String> {
 }
 
 const EN_HEAD: &str = "## Proposals, not delivered";
-const ZH_HEAD: &str = "## 提案，未交付";
+const ZH_HEAD: &str = "## 提案，未交付"; // i18n-keep: zh docs/zh/feature-matrix.md heading data value
 
-/// 双语页 F-ID 行集恰等 + 唯一性 + 最低覆盖；链接与引用产物存在；
-/// 提案家族只许在提案节；能力表声明引用的 Debug 命令面真实。
+/// Bilingual F-ID row sets exactly equal + uniqueness + minimum coverage; links and
+/// referenced artifacts exist; proposal families only in the proposal section; Debug
+/// command surface referenced by the capability table is real.
 #[test]
 fn feature_matrix_pages_pair_and_ground_in_artifacts() {
     let en = read_repo("docs/feature-matrix.md");
     let zh = read_repo("docs/zh/feature-matrix.md");
 
-    // -- F-ID 配对：双语行集恰等、页内唯一、≥15 行 --
+    // -- F-ID pairing: bilingual row sets equal, unique within page, >=15 rows --
     for (lang, doc) in [("en", &en), ("zh", &zh)] {
         let ids = feature_ids(doc);
         assert!(
             ids.len() >= 15,
-            "{lang} 页能力行不足 15 行（解析器失效兜底）"
+            "{lang} page has fewer than 15 capability rows (parser-failure fallback)"
         );
         let mut uniq = ids.clone();
         uniq.sort();
@@ -136,7 +144,7 @@ fn feature_matrix_pages_pair_and_ground_in_artifacts() {
         assert_eq!(
             ids.len(),
             uniq.len(),
-            "{lang} 页 F-ID 重复：重复即行歧义——{ids:?}"
+            "{lang} page F-ID duplicated: duplicates make rows ambiguous — {ids:?}"
         );
     }
     let en_set: std::collections::BTreeSet<_> = feature_ids(&en).into_iter().collect();
@@ -145,39 +153,39 @@ fn feature_matrix_pages_pair_and_ground_in_artifacts() {
     let zh_only: Vec<_> = zh_set.difference(&en_set).collect();
     assert!(
         en_only.is_empty() && zh_only.is_empty(),
-        "双语功能矩阵行集漂移：en 独有 {en_only:?}，zh 独有 {zh_only:?}——沉掉一行必须两语同沉"
+        "bilingual feature-matrix row set drift: en-only {en_only:?}, zh-only {zh_only:?} — a dropped row must be dropped in both languages"
     );
 
-    // -- 交叉引用必须落在已定义行上（悬空 F-ID 即笔误）--
+    // -- Cross-references must land on defined rows (a dangling F-ID is a typo) --
     for (lang, doc) in [("en", &en), ("zh", &zh)] {
         let rows: std::collections::BTreeSet<_> = feature_ids(doc).into_iter().collect();
         let tokens: std::collections::BTreeSet<_> = all_f_tokens(doc).into_iter().collect();
         let dangling: Vec<_> = tokens.difference(&rows).collect();
         assert!(
             dangling.is_empty(),
-            "{lang} 页存在悬空 F-ID 引用 {dangling:?}——交叉引用必须指向已定义能力行"
+            "{lang} page has dangling F-ID references {dangling:?} — cross-references must point to defined capability rows"
         );
     }
 
-    // -- 链接解析（相对各自文档目录）--
+    // -- Link resolution (relative to each document's directory) --
     for doc_path in ["docs/feature-matrix.md", "docs/zh/feature-matrix.md"] {
         let doc = read_repo(doc_path);
         let base_dir = PathBuf::from(doc_path).parent().unwrap().to_path_buf();
         let links = rel_links(&doc);
         assert!(
             !links.is_empty(),
-            "{doc_path} 链接面不得为空（解析器失效兜底）"
+            "{doc_path} link surface must not be empty (parser-failure fallback)"
         );
         for t in &links {
             let path = t.split('#').next().unwrap();
             let resolved = repo_root().join(&base_dir).join(path);
             assert!(
                 resolved.exists(),
-                "{doc_path} 链接目标不存在：{t}（解析为 {}）",
+                "{doc_path} link target does not exist: {t} (resolved to {})",
                 resolved.display()
             );
         }
-        // 引用产物（行内代码/散文形式）真实存在
+        // Referenced artifacts (inline code / prose form) exist
         for artifact in [
             "contracts/build_matrix_v1.json",
             "contracts/desktop_e2e_matrix_v1.json",
@@ -188,22 +196,22 @@ fn feature_matrix_pages_pair_and_ground_in_artifacts() {
         ] {
             assert!(
                 repo_root().join(artifact).exists(),
-                "{doc_path} 引用产物不存在：{artifact}"
+                "{doc_path} referenced artifact does not exist: {artifact}"
             );
         }
     }
 
-    // -- 提案隔离：四个提案家族只许出现在提案节之后 --
+    // -- Proposal isolation: the four proposal families may appear only after the proposal section --
     for (doc_path, doc, heading) in [
         ("docs/feature-matrix.md", &en, EN_HEAD),
         ("docs/zh/feature-matrix.md", &zh, ZH_HEAD),
     ] {
         let (head, tail) = proposals_section(doc, heading);
         let families = [
-            ("v1 quality", "v1 质量"),
-            ("public packet APIs", "公开 packet API"),
-            ("device acceptance batches", "真机验收批次"),
-            ("NaiveProxy (RIL-112)", "NaiveProxy（RIL-112）"),
+            ("v1 quality", "v1 质量"), // i18n-keep: zh doc proposal-family data value
+            ("public packet APIs", "公开 packet API"), // i18n-keep: zh doc proposal-family data value
+            ("device acceptance batches", "真机验收批次"), // i18n-keep: zh doc proposal-family data value
+            ("NaiveProxy (RIL-112)", "NaiveProxy（RIL-112）"), // i18n-keep: zh doc proposal-family data value
         ];
         for (en_phrase, zh_phrase) in families {
             let phrase = if doc_path.ends_with("zh/feature-matrix.md") {
@@ -213,44 +221,44 @@ fn feature_matrix_pages_pair_and_ground_in_artifacts() {
             };
             assert!(
                 tail.contains(phrase),
-                "{doc_path} 提案节缺已知提案家族「{phrase}」——提案家族清单不得单语缩水"
+                "{doc_path} proposal section missing known family \"{phrase}\" — family list must not shrink in one language"
             );
             assert!(
                 !head.contains(phrase),
-                "{doc_path} 能力表混入提案措辞「{phrase}」——提案和已交付必须分开"
+                "{doc_path} capability table contains proposal wording \"{phrase}\" — proposals and delivered items must be separate"
             );
         }
     }
 
-    // -- 能力表声明的 Debug 命令面真实（F-10 行引用的四命令）--
+    // -- Debug command surface claimed by the capability table is real (four commands in row F-10) --
     let real = real_rillanectl_cmds();
-    assert!(real.len() > 20, "命令面解析失效兜底");
+    assert!(real.len() > 20, "command-surface parser-failure fallback");
     for cmd in ["diagnose", "trace", "explain", "probe"] {
         assert!(
             real.contains(cmd),
-            "功能矩阵 F-10 声明的命令不在二进制面：{cmd}"
+            "command claimed by feature matrix F-10 not in binary surface: {cmd}"
         );
     }
 
-    // -- 平台视图与证据索引互链在场（能力视图 ≠ 平台视图，双向可达）--
+    // -- Platform view and evidence index cross-links present (capability view != platform view, both reachable) --
     for (doc_path, doc) in [
         ("docs/feature-matrix.md", &en),
         ("docs/zh/feature-matrix.md", &zh),
     ] {
         assert!(
             doc.contains("platform-support.md"),
-            "{doc_path} 缺平台视图互链"
+            "{doc_path} missing platform-view cross-link"
         );
         assert!(
             doc.contains("acceptance-evidence/README"),
-            "{doc_path} 缺验收证据索引互链"
+            "{doc_path} missing acceptance-evidence index cross-link"
         );
     }
 }
 
-/// 自证：zh 页沉掉一行 F-ID → 本门以「行集漂移」点名失败。
+/// Self-check: dropping an F-ID row on the zh page -> this gate must fail naming "row set drift".
 #[test]
-#[should_panic(expected = "双语功能矩阵行集漂移")]
+#[should_panic(expected = "bilingual feature-matrix row set drift")]
 fn comparator_bites_on_missing_zh_row() {
     let zh = read_repo("docs/zh/feature-matrix.md").replacen("| F-15 |", "| F-9x |", 1);
     let en = read_repo("docs/feature-matrix.md");
@@ -260,19 +268,19 @@ fn comparator_bites_on_missing_zh_row() {
     let zh_only: Vec<_> = zh_set.difference(&en_set).collect();
     assert!(
         en_only.is_empty() && zh_only.is_empty(),
-        "双语功能矩阵行集漂移：en 独有 {en_only:?}，zh 独有 {zh_only:?}——沉掉一行必须两语同沉"
+        "bilingual feature-matrix row set drift: en-only {en_only:?}, zh-only {zh_only:?} — a dropped row must be dropped in both languages"
     );
 }
 
-/// 自证：提案措辞混入能力表 → 本门以「混入提案措辞」点名失败。
+/// Self-check: proposal wording leaking into the capability table -> this gate must fail naming "proposal wording".
 #[test]
-#[should_panic(expected = "能力表混入提案措辞")]
+#[should_panic(expected = "capability table contains proposal wording")]
 fn comparator_bites_on_proposal_leak_into_table() {
     let en =
         read_repo("docs/feature-matrix.md").replacen("| F-01 |", "| F-01 public packet APIs |", 1);
     let (head, _tail) = proposals_section(&en, EN_HEAD);
     assert!(
         !head.contains("public packet APIs"),
-        "docs/feature-matrix.md 能力表混入提案措辞「public packet APIs」——提案和已交付必须分开"
+        "docs/feature-matrix.md capability table contains proposal wording \"public packet APIs\" — proposals and delivered items must be separate"
     );
 }

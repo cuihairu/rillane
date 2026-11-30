@@ -1,7 +1,7 @@
-//! 协议目录准入验收（RIL-104）：未准入/编目外出口类型在装配期被点名稳
-//! 定原因码拒绝——未审核配置不能进热路径（建立任何连接器之前）；目录的
-//! UDP 能力列与运行期构建期能力扫描（udp-relay-path §3.1 口径）在装配
-//! 面一致。
+//! Protocol catalog admission acceptance (RIL-104): non-admitted/uncatalogued egress types are rejected at
+//! assembly time with a named stable reason code — unreviewed config never enters the hot path (before any
+//! connector is built); the catalog's UDP capability column agrees with the runtime's build-time capability
+//! scan (udp-relay-path §3.1 semantics).
 
 use rillane_config::{
     protocol_catalog, ControlConfig, EgressConfig, EgressDescriptor, IngressConfig,
@@ -9,7 +9,7 @@ use rillane_config::{
 };
 use rillane_runtime::{RuntimeBuilder, RuntimeConfig};
 
-/// 可装配配置外壳（订阅产物无关——本验收直接手写 IR 面）
+/// Assemblable config shell (independent of subscription output — this acceptance writes the IR surface by hand)
 fn shell(egress: Vec<EgressDescriptor>, default_node: &str, udp_enabled: bool) -> RillaneConfig {
     RillaneConfig {
         version: rillane_config::ConfigVersion::default(),
@@ -65,8 +65,8 @@ fn direct_node() -> EgressDescriptor {
     }
 }
 
-/// Hysteria v1 节点（RIL-109 已准入：自写面，载具 = 原生 UDP 上的 QUIC；
-/// 参数可参——protocol/obfs 组合驱动载具判负样例）
+/// Hysteria v1 node (RIL-109 admitted: in-tree implementation, carrier = QUIC over native UDP;
+/// parameters are parameterized — protocol/obfs combinations drive carrier-negative samples)
 #[allow(clippy::too_many_arguments)]
 fn hysteria_node_params(
     name: &str,
@@ -116,36 +116,41 @@ fn hysteria2_node() -> EgressDescriptor {
     }
 }
 
-/// 目录机器口径（RIL-109 flip 后）：全目录条目均已准入且带证据锚点与
-/// 选库结论——装配期「未准入拒绝」路径成为纯防御面（无编目条目可触发，
-/// 回归由目录单测钉住）；目录外类型恒 Unknown（订阅转换/诊断面点名）。
+/// Catalog semantics (after the RIL-109 flip): all catalog entries are admitted and carry evidence anchors
+/// and backend-selection conclusions — the assembly-time "not admitted" rejection path is now purely defensive
+/// (no catalog entry can trigger it; regressions are pinned by catalog unit tests); types outside the catalog
+/// are always Unknown (named by the subscription conversion/diagnostics surface).
 #[test]
 fn catalog_entries_all_admitted_with_evidence() {
-    assert_eq!(protocol_catalog::CATALOG.len(), 27, "全目录二十七条");
+    assert_eq!(
+        protocol_catalog::CATALOG.len(),
+        27,
+        "all 27 catalog entries"
+    );
     for e in protocol_catalog::CATALOG {
         let evidence = e
             .evidence()
-            .unwrap_or_else(|| panic!("{} 已准入必带证据锚点", e.kind));
+            .unwrap_or_else(|| panic!("{} already admitted must carry an evidence anchor", e.kind));
         assert!(
             evidence.starts_with("protocol-backends.md#"),
-            "{} 证据锚点口径: {evidence}",
+            "{} evidence anchor semantics: {evidence}",
             e.kind
         );
         assert!(
             !matches!(e.backend, protocol_catalog::Backend::None),
-            "{} 已准入必有选库结论",
+            "{} already admitted must have a backend-selection conclusion",
             e.kind
         );
         assert_eq!(
             protocol_catalog::admission(e.kind),
             protocol_catalog::Admission::Admitted(e),
-            "{} 准入判定稳定",
+            "{} admission decision is stable",
             e.kind
         );
     }
-    // hysteria v1 具体口径（RIL-109）：自写面 + UDP 数据报承载
-    let hy = protocol_catalog::entry_for("hysteria").expect("已编目");
-    assert!(hy.udp, "RIL-109 数据报面已承载");
+    // Hysteria v1 specifics (RIL-109): in-tree implementation + UDP datagram carriage
+    let hy = protocol_catalog::entry_for("hysteria").expect("catalogued");
+    assert!(hy.udp, "RIL-109 datagram surface is carried");
     assert!(
         matches!(
             hy.backend,
@@ -153,12 +158,15 @@ fn catalog_entries_all_admitted_with_evidence() {
                 path: "crates/rillane-protocols/src/outbound/hysteria.rs"
             }
         ),
-        "hysteria 后端 = 仓库自写: {:?}",
+        "hysteria backend = in-tree: {:?}",
         hy.backend
     );
-    // shadow-tls 组合具体口径（RIL-110）：自写面 + 载具无 UDP 面（组合判负）
-    let st = protocol_catalog::entry_for("shadowsocks-shadow-tls").expect("已编目");
-    assert!(!st.udp, "RIL-110 载具与内层 SS 组合均无 UDP 面");
+    // shadow-tls combo specifics (RIL-110): in-tree implementation + carrier has no UDP surface (combo judged negative)
+    let st = protocol_catalog::entry_for("shadowsocks-shadow-tls").expect("catalogued");
+    assert!(
+        !st.udp,
+        "RIL-110 carrier and inner SS combo both lack a UDP surface"
+    );
     assert!(
         matches!(
             st.backend,
@@ -166,12 +174,15 @@ fn catalog_entries_all_admitted_with_evidence() {
                 path: "crates/rillane-protocols/src/outbound/shadowtls.rs"
             }
         ),
-        "shadow-tls 组合后端 = 仓库自写: {:?}",
+        "shadow-tls combo backend = in-tree: {:?}",
         st.backend
     );
-    // snell 具体口径（RIL-111）：自写面 + 无 UDP 面（数据报面未交付）
-    let sn = protocol_catalog::entry_for("snell").expect("已编目");
-    assert!(!sn.udp, "RIL-111 TCP 段自写面，UDP 数据报面未交付");
+    // snell specifics (RIL-111): in-tree implementation + no UDP surface (datagram surface not delivered)
+    let sn = protocol_catalog::entry_for("snell").expect("catalogued");
+    assert!(
+        !sn.udp,
+        "RIL-111 TCP segment in-tree; UDP datagram surface not delivered"
+    );
     assert!(
         matches!(
             sn.backend,
@@ -179,12 +190,15 @@ fn catalog_entries_all_admitted_with_evidence() {
                 path: "crates/rillane-protocols/src/outbound/snell.rs"
             }
         ),
-        "snell 后端 = 仓库自写: {:?}",
+        "snell backend = in-tree: {:?}",
         sn.backend
     );
-    // ssh 具体口径（RIL-113）：russh 承载 + 无 UDP 面（direct-tcpip 仅 TCP）
-    let ssh = protocol_catalog::entry_for("ssh").expect("已编目");
-    assert!(!ssh.udp, "RIL-113 direct-tcpip 仅 TCP，UDP 面未交付");
+    // ssh specifics (RIL-113): russh carrier + no UDP surface (direct-tcpip is TCP only)
+    let ssh = protocol_catalog::entry_for("ssh").expect("catalogued");
+    assert!(
+        !ssh.udp,
+        "RIL-113 direct-tcpip is TCP-only; UDP surface not delivered"
+    );
     assert!(
         matches!(
             ssh.backend,
@@ -194,12 +208,15 @@ fn catalog_entries_all_admitted_with_evidence() {
                 license: "Apache-2.0"
             }
         ),
-        "ssh 后端 = russh 库承载: {:?}",
+        "ssh backend = russh library carrier: {:?}",
         ssh.backend
     );
-    // tor 具体口径（RIL-114）：arti-client 承载 + 无 UDP 面（客户端流仅 TCP）
-    let tor = protocol_catalog::entry_for("tor").expect("已编目");
-    assert!(!tor.udp, "RIL-114 客户端出口流仅 TCP，UDP 面未交付");
+    // tor specifics (RIL-114): arti-client carrier + no UDP surface (client streams are TCP only)
+    let tor = protocol_catalog::entry_for("tor").expect("catalogued");
+    assert!(
+        !tor.udp,
+        "RIL-114 client egress streams are TCP only; UDP surface not delivered"
+    );
     assert!(
         matches!(
             tor.backend,
@@ -209,13 +226,16 @@ fn catalog_entries_all_admitted_with_evidence() {
                 license: "MIT OR Apache-2.0"
             }
         ),
-        "tor 后端 = arti-client 库承载: {:?}",
+        "tor backend = arti-client library carrier: {:?}",
         tor.backend
     );
-    // shadowquic 具体口径（RIL-118）：shadowquic 库承载 + 无 UDP 面
-    // （over-datagram / over-stream 两种 UDP 中继面均未交付）
-    let sq = protocol_catalog::entry_for("shadowquic").expect("已编目");
-    assert!(!sq.udp, "RIL-118 库承载 TCP 面，两种 UDP 中继面未交付");
+    // shadowquic specifics (RIL-118): shadowquic library carrier + no UDP surface
+    // (neither over-datagram nor over-stream UDP relay surface is delivered)
+    let sq = protocol_catalog::entry_for("shadowquic").expect("catalogued");
+    assert!(
+        !sq.udp,
+        "RIL-118 library-carried TCP surface; neither UDP relay surface delivered"
+    );
     assert!(
         matches!(
             sq.backend,
@@ -225,13 +245,13 @@ fn catalog_entries_all_admitted_with_evidence() {
                 license: "MIT"
             }
         ),
-        "shadowquic 后端 = shadowquic 库承载: {:?}",
+        "shadowquic backend = shadowquic library carrier: {:?}",
         sq.backend
     );
-    // masque 具体口径（RIL-120）：RFC 9298 CONNECT-UDP 自写客户端面
-    // （TCP + UDP 两面交付；连接复用池与 mihomo 密钥隧道面未交付）
-    let mq = protocol_catalog::entry_for("masque").expect("已编目");
-    assert!(mq.udp, "RIL-120 CONNECT-UDP 数据报面已交付");
+    // masque specifics (RIL-120): RFC 9298 CONNECT-UDP in-tree client surface
+    // (TCP + UDP surfaces delivered; connection reuse pool and mihomo key-tunnel surface not delivered)
+    let mq = protocol_catalog::entry_for("masque").expect("catalogued");
+    assert!(mq.udp, "RIL-120 CONNECT-UDP datagram surface delivered");
     assert!(
         matches!(
             mq.backend,
@@ -239,14 +259,17 @@ fn catalog_entries_all_admitted_with_evidence() {
                 path: "crates/rillane-protocols/src/outbound/masque.rs"
             }
         ),
-        "masque 后端 = 仓库自写: {:?}",
+        "masque backend = in-tree: {:?}",
         mq.backend
     );
-    // cloudflared 具体口径（RIL-128）：客户端面自写（WS-over-TLS 拨 CF
-    // 隧道公共主机名；载具 libcfd 0.2.0 仅 dev-dependency 承担验收门）
-    // + 无 UDP 面
-    let cf = protocol_catalog::entry_for("cloudflared").expect("已编目");
-    assert!(!cf.udp, "RIL-128 客户端面仅 TCP 流，UDP 面未交付");
+    // cloudflared specifics (RIL-128): in-tree client surface (WS-over-TLS dialing the CF tunnel public
+    // hostname; carrier libcfd 0.2.0 is only a dev-dependency for the acceptance gate)
+    // + no UDP surface
+    let cf = protocol_catalog::entry_for("cloudflared").expect("catalogued");
+    assert!(
+        !cf.udp,
+        "RIL-128 client surface is TCP streams only; UDP surface not delivered"
+    );
     assert!(
         matches!(
             cf.backend,
@@ -254,65 +277,68 @@ fn catalog_entries_all_admitted_with_evidence() {
                 path: "crates/rillane-protocols/src/outbound/cloudflared.rs"
             }
         ),
-        "cloudflared 后端 = 仓库自写: {:?}",
+        "cloudflared backend = in-tree: {:?}",
         cf.backend
     );
     for unknown in ["ss", ""] {
         assert_eq!(
             protocol_catalog::admission(unknown),
             protocol_catalog::Admission::Unknown,
-            "目录外类型 {unknown} 应 Unknown"
+            "out-of-catalog type {unknown} should be Unknown"
         );
     }
 }
 
-/// Hysteria v1 装配面（RIL-109）：基础组合作为 default 装配成功（TCP 工厂
-/// 全变体穷尽——hysteria 臂接入后编译期兜底）；UDP 开启时基础组合产数据报
-/// 连接器装配成功，载具判负组合（obfs 包层传输）被能力扫描构建期点名。
+/// Hysteria v1 assembly surface (RIL-109): the basic combination assembles successfully as the default (all
+/// TCP factory variants exhaustively covered — compile-time fallback after the hysteria arm was added); with UDP
+/// enabled the basic combination assembles a datagram connector successfully, while carrier-negative combinations
+/// (obfs packet-layer transport) are named by the build-time capability scan.
 #[test]
 fn hysteria_assembly_carrier_gate() {
-    // 正面：default=hy1-node（基础组合，速率缺省）→ 装配成功（仅装配，不启动）
+    // Positive: default=hy1-node (basic combination, default rates) → assembles successfully (assembly only, no start)
     let cfg = shell(vec![direct_node(), hysteria_node()], "hy1-node", false);
     let _ok_runtime = RuntimeBuilder::new(cfg)
         .with_runtime_config(opts())
         .build()
-        .expect("hysteria 基础组合装配成功（RIL-109 自写面）");
+        .expect("hysteria basic combination assembled successfully (RIL-109 in-tree surface)");
 
-    // 正面：UDP 开 + hysteria（目录 udp=true）→ 数据报连接器注册，装配成功
+    // Positive: UDP on + hysteria (catalog udp=true) → datagram connector registered, assembly succeeds
     let cfg = shell(vec![direct_node(), hysteria_node()], "hy1-node", true);
     let _ok_runtime = RuntimeBuilder::new(cfg)
         .with_runtime_config(opts())
         .build()
-        .expect("hysteria UDP 数据报面装配成功");
+        .expect("hysteria UDP datagram surface assembled successfully");
 
-    // 反面：UDP 开 + obfs 包层传输（换整个 QUIC 载荷）→ 能力扫描点名判负
+    // Negative: UDP on + obfs packet-layer transport (replaces the whole QUIC payload) → capability scan names and rejects
     let obfs_node = hysteria_node_params("hy1-obfs", "udp", Some("salamander"), None, None);
     let cfg = shell(vec![direct_node(), obfs_node], "hy1-obfs", true);
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("UDP 可达集内的包层传输节点须构建期判负");
+        panic!(
+            "a packet-layer transport node in the UDP-reachable set must be rejected at build time"
+        );
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("do not support UDP forwarding"),
-        "能力扫描点名: {rendered}"
+        "capability scan named: {rendered}"
     );
-    assert!(rendered.contains("hy1-obfs"), "点名节点: {rendered}");
+    assert!(rendered.contains("hy1-obfs"), "named node: {rendered}");
 
-    // 反面：UDP 开 + protocol 非 "udp"（无 QUIC 载具）→ 能力扫描点名判负
+    // Negative: UDP on + protocol other than "udp" (no QUIC carrier) → capability scan names and rejects
     let faketcp_node = hysteria_node_params("hy1-faketcp", "faketcp", None, None, None);
     let cfg = shell(vec![direct_node(), faketcp_node], "hy1-faketcp", true);
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("UDP 可达集内的非 QUIC 载具节点须构建期判负");
+        panic!("a non-QUIC carrier node in the UDP-reachable set must be rejected at build time");
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("do not support UDP forwarding"),
-        "能力扫描点名: {rendered}"
+        "capability scan named: {rendered}"
     );
-    assert!(rendered.contains("hy1-faketcp"), "点名节点: {rendered}");
+    assert!(rendered.contains("hy1-faketcp"), "named node: {rendered}");
 }
 
-/// HTTP 代理节点（目录 udp=false——CONNECT 仅隧道面）
+/// HTTP proxy node (catalog udp=false — CONNECT is tunnel-only)
 fn http_node() -> EgressDescriptor {
     EgressDescriptor {
         name: "http-out".to_string(),
@@ -329,49 +355,49 @@ fn http_node() -> EgressDescriptor {
     }
 }
 
-/// 目录 UDP 能力列与构建期扫描一致：hysteria2 已准入且 UDP 数据报面随
-/// RIL-133 交付（目录 udp=true）——基础组合（无 obfs）作为 default 装配
-/// 成功；开 UDP 后无 UDP 类型（http，目录 udp=false）仍被点名判负
-/// （扫描按能力判，不一刀切）。
+/// Catalog UDP capability column matches the build-time scan: hysteria2 is admitted and its UDP datagram
+/// surface ships with RIL-133 (catalog udp=true) — the basic combination (no obfs) assembles successfully as the
+/// default; with UDP enabled, a type without UDP (http, catalog udp=false) is still named and rejected
+/// (the scan judges by capability, not by a blanket rule).
 #[test]
 fn catalog_udp_column_matches_build_scan() {
-    let entry = protocol_catalog::entry_for("hysteria2").expect("已编目");
+    let entry = protocol_catalog::entry_for("hysteria2").expect("catalogued");
     assert!(
         entry.udp,
-        "hysteria2 UDP 数据报面已承载（RIL-133 目录口径）"
+        "hysteria2 UDP datagram surface carried (RIL-133 catalog semantics)"
     );
 
-    // 正面：default=hy2-out（基础组合）→ 产 UDP 连接器，装配成功（仅装配，
-    // 不启动——无网络面依赖）
+    // Positive: default=hy2-out (basic combination) → produces a UDP connector, assembly succeeds (assembly
+    // only, no start — no network-surface dependency)
     let cfg = shell(vec![direct_node(), hysteria2_node()], "hy2-out", true);
     let _ok_runtime = RuntimeBuilder::new(cfg)
         .with_runtime_config(opts())
         .build()
-        .expect("hysteria2 基础组合装配成功（RIL-133 数据报面）");
+        .expect("hysteria2 basic combination assembled successfully (RIL-133 datagram surface)");
 
-    // 反面：UDP 开 + http（目录 udp=false）→ 能力扫描点名判负
+    // Negative: UDP on + http (catalog udp=false) → capability scan names and rejects
     let cfg = shell(vec![direct_node(), http_node()], "http-out", true);
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("UDP 可达集内的无 UDP 节点须构建期判负");
+        panic!("a node without UDP in the UDP-reachable set must be rejected at build time");
     };
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("do not support UDP forwarding"),
-        "能力扫描点名: {rendered}"
+        "capability scan named: {rendered}"
     );
-    assert!(rendered.contains("http-out"), "点名节点: {rendered}");
-    assert!(rendered.contains("http"), "点名类型: {rendered}");
+    assert!(rendered.contains("http-out"), "named node: {rendered}");
+    assert!(rendered.contains("http"), "named type: {rendered}");
 
-    // 正面控制：UDP 开 + 仅 direct（目录 udp=true）装配成功
+    // Positive control: UDP on + direct only (catalog udp=true) assembles successfully
     let cfg = shell(vec![direct_node()], "direct-out", true);
     let _ok_runtime = RuntimeBuilder::new(cfg)
         .with_runtime_config(opts())
         .build()
-        .expect("目录 UDP 列为真的类型装配成功");
+        .expect("type with catalog UDP column true assembled successfully");
 }
 
-/// vless 节点（RIL-130：packet-encoding 白名单构建期校验面；tcp 平文——
-/// 包编码仅 UDP 面，与 TLS 无关）
+/// vless node (RIL-130: packet-encoding allowlist validated at build time; tcp plaintext —
+/// packet encoding applies only to the UDP surface, unrelated to TLS)
 fn vless_packet_node(encoding: Option<&str>) -> EgressDescriptor {
     EgressDescriptor {
         name: "vl-packet".to_string(),
@@ -399,21 +425,21 @@ fn vless_packet_node(encoding: Option<&str>) -> EgressDescriptor {
 
 #[test]
 fn vless_packet_encoding_whitelist_enforced_at_build() {
-    // 反面：白名单外取值构建期点名拒绝（同 xhttp mode 口径）
+    // Negative: out-of-allowlist value named and rejected at build time (same semantics as xhttp mode)
     let cfg = shell(
         vec![direct_node(), vless_packet_node(Some("smux"))],
         "direct-out",
         false,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("白名单外包编码须在构建期拒绝");
+        panic!("out-of-allowlist packet encoding must be rejected at build time");
     };
     let rendered = format!("{err:#}");
     assert!(rendered.contains("raw/xudp/packetaddr"), "{rendered}");
-    assert!(rendered.contains("smux"), "点名当前取值: {rendered}");
-    assert!(rendered.contains("vl-packet"), "点名出口: {rendered}");
+    assert!(rendered.contains("smux"), "named current value: {rendered}");
+    assert!(rendered.contains("vl-packet"), "named egress: {rendered}");
 
-    // 正面：白名单内取值（raw/xudp/packetaddr）与缺席均可装配
+    // Positive: in-allowlist values (raw/xudp/packetaddr) and absence all assemble
     for enc in [None, Some("raw"), Some("xudp"), Some("packetaddr")] {
         let cfg = shell(
             vec![direct_node(), vless_packet_node(enc)],
@@ -423,11 +449,11 @@ fn vless_packet_encoding_whitelist_enforced_at_build() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|err| panic!("白名单内取值 {enc:?} 必须可装配: {err:#}"));
+            .unwrap_or_else(|err| panic!("in-allowlist value {enc:?} must assemble: {err:#}"));
     }
 }
 
-// ---------- grpc-opts 流复用旋钮键位准入（RIL-130） ----------
+// ---------- grpc-opts stream-reuse knob key admission (RIL-130) ----------
 
 fn grpc_reuse_knobs() -> Option<rillane_config::GrpcReuseConfig> {
     Some(rillane_config::GrpcReuseConfig {
@@ -437,7 +463,7 @@ fn grpc_reuse_knobs() -> Option<rillane_config::GrpcReuseConfig> {
     })
 }
 
-/// vmess/vless/trojan 三族 node：network 与 grpc_reuse 旋钮可参
+/// vmess/vless/trojan family nodes: network and grpc_reuse knobs are parameterized
 fn gun_knob_node(
     proto: &str,
     network: &str,
@@ -502,7 +528,7 @@ fn gun_knob_node(
 
 #[test]
 fn grpc_reuse_knobs_refused_on_non_grpc_network_at_build() {
-    // 反面：旋钮键位出现在非 grpc 传输 → 构建期点名拒绝（三族 × tcp/ws）
+    // Negative: knob key present on a non-grpc transport → named rejection at build time (three families × tcp/ws)
     for proto in ["vmess", "vless", "trojan"] {
         for network in ["tcp", "ws"] {
             let cfg = shell(
@@ -514,22 +540,27 @@ fn grpc_reuse_knobs_refused_on_non_grpc_network_at_build() {
                 false,
             );
             let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-                panic!("{proto}/{network} 携带流复用旋钮须在构建期拒绝");
+                panic!(
+                    "{proto}/{network} carrying a stream-reuse knob must be rejected at build time"
+                );
             };
             let rendered = format!("{err:#}");
             assert!(
                 rendered.contains("may be carried only on network=grpc"),
                 "{proto}/{network}: {rendered}"
             );
-            assert!(rendered.contains(network), "点名当前传输: {rendered}");
+            assert!(
+                rendered.contains(network),
+                "named current transport: {rendered}"
+            );
             assert!(
                 rendered.contains(&format!("gr-{proto}")),
-                "点名出口: {rendered}"
+                "named egress: {rendered}"
             );
         }
     }
 
-    // 反面补充：旋钮缺席（None）时非 grpc 网络照常装配（不误伤）
+    // Additional negative: with the knob absent (None), non-grpc networks still assemble (no false positives)
     for proto in ["vmess", "vless", "trojan"] {
         let cfg = shell(
             vec![direct_node(), gun_knob_node(proto, "tcp", None)],
@@ -539,14 +570,14 @@ fn grpc_reuse_knobs_refused_on_non_grpc_network_at_build() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|err| panic!("{proto}/tcp 无旋钮必须可装配: {err:#}"));
+            .unwrap_or_else(|err| panic!("{proto}/tcp without a knob must assemble: {err:#}"));
     }
 }
 
 #[test]
 fn grpc_reuse_knobs_assemble_on_grpc_network() {
-    // 正面：network=grpc + 旋钮三族均可装配（构建期只做键位准入，
-    // 旋钮语义由连接器 gun 面消费——grpc_gun_contract 真对端覆盖）
+    // Positive: network=grpc + knob assembles for all three families (the build-time check only validates key
+    // placement; knob semantics are consumed by the connector gun surface — covered by grpc_gun_contract with a real peer)
     for proto in ["vmess", "vless", "trojan"] {
         let cfg = shell(
             vec![
@@ -559,11 +590,11 @@ fn grpc_reuse_knobs_assemble_on_grpc_network() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|err| panic!("{proto}/grpc + 旋钮必须可装配: {err:#}"));
+            .unwrap_or_else(|err| panic!("{proto}/grpc + knob must assemble: {err:#}"));
     }
 }
 
-// ---------- RIL-134：Shadowsocks 入口装配面 ----------
+// ---------- RIL-134: Shadowsocks ingress assembly surface ----------
 
 fn ss_ingress_shell(
     ingress: Vec<IngressDescriptor>,
@@ -587,14 +618,14 @@ fn ss_ingress_node(method: &str, password: &str, udp_enabled: Option<bool>) -> I
     }
 }
 
-/// 构建期点名拒绝（egress 同口径）：none 不放行、未编译面方法名拒绝、
-/// SS2022 password 形状（base64/精确密钥长）拒绝
+/// Build-time named rejections (same semantics as egress): none is not admitted, uncompiled method names are
+/// rejected, and SS2022 password shape (base64/exact key length) is rejected
 #[test]
 fn shadowsocks_ingress_refused_at_assembly_for_bad_method() {
     let cases = [
         ("none", "whatever", "no encryption"),
         ("rc4-md5", "whatever", "unsupported encryption method"),
-        ("2022-blake3-aes-128-gcm", "不是base64!!", "base64"),
+        ("2022-blake3-aes-128-gcm", "not-base64!!", "base64"),
     ];
     for (method, password, expect) in cases {
         let cfg = ss_ingress_shell(
@@ -603,17 +634,17 @@ fn shadowsocks_ingress_refused_at_assembly_for_bad_method() {
             true,
         );
         let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-            panic!("method={method} 坏形状必须装配期拒绝");
+            panic!("method={method} with a bad shape must be rejected at assembly time");
         };
         let msg = format!("{err:#}");
         assert!(
             msg.contains(expect),
-            "method={method} 应含「{expect}」：{msg}"
+            "method={method} should contain '{expect}': {msg}"
         );
     }
 }
 
-/// SS2022 错长度（aes-128 需 16B，给 32B）装配期拒绝
+/// SS2022 wrong key length (aes-128 needs 16B, given 32B) rejected at assembly time
 #[test]
 fn shadowsocks_ingress_refused_at_assembly_for_ss2022_key_length() {
     use base64::Engine as _;
@@ -624,17 +655,17 @@ fn shadowsocks_ingress_refused_at_assembly_for_ss2022_key_length() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("SS2022 错长度必须装配期拒绝");
+        panic!("SS2022 wrong length must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
     assert!(
         msg.contains("key length must be 16"),
-        "应含密钥长点名：{msg}"
+        "should name the key length: {msg}"
     );
 }
 
-/// 正面控制：合法 method/password 装配成功——含 udp_enabled: Some(true)
-/// 且全局 udp.enabled=false 的 WARN 组合（入口级 UDP 门语义同 socks5）
+/// Positive control: valid method/password assembles successfully — includes the WARN combination of
+/// udp_enabled: Some(true) with global udp.enabled=false (ingress-level UDP gate semantics match socks5)
 #[test]
 fn shadowsocks_ingress_assembles_with_valid_credentials() {
     use base64::Engine as _;
@@ -651,11 +682,11 @@ fn shadowsocks_ingress_assembles_with_valid_credentials() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|e| panic!("method={method} 必须装配成功: {e}"));
+            .unwrap_or_else(|e| panic!("method={method} must assemble successfully: {e}"));
     }
 }
 
-// ---------- RIL-135：Trojan 入口装配面 ----------
+// ---------- RIL-135: Trojan ingress assembly surface ----------
 
 fn trojan_ingress_node(
     bind: &str,
@@ -676,14 +707,14 @@ fn trojan_ingress_node(
     }
 }
 
-/// rcgen 自签 TLS 材料（SAN=localhost；客户端 skip_cert_verify 不校验链）
+/// rcgen self-signed TLS material (SAN=localhost; client skip_cert_verify does not check the chain)
 fn self_signed_tls_material() -> (String, String) {
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("rcgen 自签");
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("rcgen self-signed");
     (certified.cert.pem(), certified.key_pair.serialize_pem())
 }
 
-/// 构建期点名拒绝（空密码 / TLS 材料垃圾 PEM）——错误启动时暴露
+/// Build-time named rejection (empty password / garbage PEM TLS material) — exposed at startup
 #[test]
 fn trojan_ingress_refused_at_assembly_for_bad_material() {
     let cfg = ss_ingress_shell(
@@ -698,12 +729,12 @@ fn trojan_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("空密码必须装配期拒绝");
+        panic!("empty password must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
     assert!(
         msg.contains("password must not be empty"),
-        "应含空密码点名：{msg}"
+        "should name the empty password: {msg}"
     );
 
     let cfg = ss_ingress_shell(
@@ -718,14 +749,17 @@ fn trojan_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("垃圾 TLS 材料必须装配期拒绝");
+        panic!("garbage TLS material must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("PEM"), "应含材料解析点名：{msg}");
+    assert!(
+        msg.contains("PEM"),
+        "should name the material parse failure: {msg}"
+    );
 }
 
-/// 正面控制：合法 TLS 材料 + 密码装配成功——含 udp_enabled: Some(true)
-/// 且全局 udp.enabled=false 的 WARN 组合（入口级 UDP 门语义同 socks5）
+/// Positive control: valid TLS material + password assemble successfully — includes the WARN combination of
+/// udp_enabled: Some(true) with global udp.enabled=false (ingress-level UDP gate semantics match socks5)
 #[test]
 fn trojan_ingress_assembles_with_valid_credentials() {
     let (cert, key) = self_signed_tls_material();
@@ -744,11 +778,11 @@ fn trojan_ingress_assembles_with_valid_credentials() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|e| panic!("password={password} 必须装配成功: {e}"));
+            .unwrap_or_else(|e| panic!("password={password} must assemble successfully: {e}"));
     }
 }
 
-/// RIL-136 VLESS 入口描述子（装配面：bind/uuid/cert/cert_key/udp_enabled）
+/// RIL-136 VLESS ingress descriptor (assembly surface: bind/uuid/cert/cert_key/udp_enabled)
 fn vless_ingress_node(
     bind: &str,
     uuid: &str,
@@ -768,7 +802,7 @@ fn vless_ingress_node(
     }
 }
 
-/// 构建期点名拒绝（非法 uuid / TLS 材料垃圾 PEM）——错误启动时暴露
+/// Build-time named rejection (invalid uuid / garbage PEM TLS material) — exposed at startup
 #[test]
 fn vless_ingress_refused_at_assembly_for_bad_material() {
     let cfg = ss_ingress_shell(
@@ -783,10 +817,10 @@ fn vless_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("非法 uuid 必须装配期拒绝");
+        panic!("invalid uuid must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("uuid"), "应含 uuid 点名：{msg}");
+    assert!(msg.contains("uuid"), "should name uuid: {msg}");
 
     let cfg = ss_ingress_shell(
         vec![vless_ingress_node(
@@ -800,14 +834,17 @@ fn vless_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("垃圾 TLS 材料必须装配期拒绝");
+        panic!("garbage TLS material must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("PEM"), "应含材料解析点名：{msg}");
+    assert!(
+        msg.contains("PEM"),
+        "should name the material parse failure: {msg}"
+    );
 }
 
-/// 正面控制：合法 TLS 材料 + uuid 装配成功——含 udp_enabled: Some(true)
-/// 且全局 udp.enabled=false 的 WARN 组合（入口级 UDP 门语义同 socks5/trojan）
+/// Positive control: valid TLS material + uuid assemble successfully — includes the WARN combination of
+/// udp_enabled: Some(true) with global udp.enabled=false (ingress-level UDP gate semantics match socks5/trojan)
 #[test]
 fn vless_ingress_assembles_with_valid_credentials() {
     let (cert, key) = self_signed_tls_material();
@@ -823,12 +860,12 @@ fn vless_ingress_assembles_with_valid_credentials() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|e| panic!("uuid={uuid} 必须装配成功: {e}"));
+            .unwrap_or_else(|e| panic!("uuid={uuid} must assemble successfully: {e}"));
     }
 }
 
-/// RIL-137 VMess 入口描述子（装配面：bind/uuid/udp_enabled；裸 TCP 承载，
-/// 无 TLS 材料——AEAD 封头即认证面）
+/// RIL-137 VMess ingress descriptor (assembly surface: bind/uuid/udp_enabled; bare TCP carriage,
+/// no TLS material — the AEAD header is the authentication surface)
 #[allow(clippy::too_many_arguments)]
 fn vmess_ingress_node(bind: &str, uuid: &str, udp_enabled: Option<bool>) -> IngressDescriptor {
     IngressDescriptor {
@@ -841,7 +878,7 @@ fn vmess_ingress_node(bind: &str, uuid: &str, udp_enabled: Option<bool>) -> Ingr
     }
 }
 
-/// 构建期点名拒绝（非法 uuid）——错误启动时暴露
+/// Build-time named rejection (invalid uuid) — exposed at startup
 #[test]
 fn vmess_ingress_refused_at_assembly_for_bad_uuid() {
     let cfg = ss_ingress_shell(
@@ -850,14 +887,14 @@ fn vmess_ingress_refused_at_assembly_for_bad_uuid() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("非法 uuid 必须装配期拒绝");
+        panic!("invalid uuid must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("uuid"), "应含 uuid 点名：{msg}");
+    assert!(msg.contains("uuid"), "should name uuid: {msg}");
 }
 
-/// 正面控制：合法 uuid 装配成功——含 udp_enabled: Some(true) 且全局
-/// udp.enabled=false 的 WARN 组合（入口级 UDP 门语义同 socks5/trojan/vless）
+/// Positive control: valid uuid assembles successfully — includes the WARN combination of
+/// udp_enabled: Some(true) with global udp.enabled=false (ingress-level UDP gate semantics match socks5/trojan/vless)
 #[test]
 fn vmess_ingress_assembles_with_valid_credentials() {
     for (uuid, udp) in [
@@ -872,12 +909,12 @@ fn vmess_ingress_assembles_with_valid_credentials() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|e| panic!("uuid={uuid} 必须装配成功: {e}"));
+            .unwrap_or_else(|e| panic!("uuid={uuid} must assemble successfully: {e}"));
     }
 }
 
-/// RIL-138 Hysteria2 入口描述子（装配面：bind/password/cert/cert_key/
-/// udp_enabled；QUIC 端点即监听面，ALPN 恒 h3）
+/// RIL-138 Hysteria2 ingress descriptor (assembly surface: bind/password/cert/cert_key/
+/// udp_enabled; the QUIC endpoint is the listener, ALPN is always h3)
 #[allow(clippy::too_many_arguments)]
 fn hysteria2_ingress_node(
     bind: &str,
@@ -898,12 +935,12 @@ fn hysteria2_ingress_node(
     }
 }
 
-/// 构建期点名拒绝（空口令 / 垃圾 TLS 材料）——错误启动时暴露
+/// Build-time named rejection (empty password / garbage TLS material) — exposed at startup
 #[test]
 fn hysteria2_ingress_refused_at_assembly_for_bad_material() {
     let (cert, key) = self_signed_tls_material();
 
-    // 空口令：认证面必须非空
+    // Empty password: the authentication surface must be non-empty
     let cfg = ss_ingress_shell(
         vec![hysteria2_ingress_node(
             "127.0.0.1:0",
@@ -916,12 +953,12 @@ fn hysteria2_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("空口令必须装配期拒绝");
+        panic!("empty password must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("password"), "应含 password 点名：{msg}");
+    assert!(msg.contains("password"), "should name password: {msg}");
 
-    // 垃圾 PEM：TLS 材料装配期解析
+    // Garbage PEM: TLS material parsed at assembly time
     let cfg = ss_ingress_shell(
         vec![hysteria2_ingress_node(
             "127.0.0.1:0",
@@ -934,15 +971,18 @@ fn hysteria2_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("垃圾 TLS 材料必须装配期拒绝");
+        panic!("garbage TLS material must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("PEM"), "应含材料解析点名：{msg}");
+    assert!(
+        msg.contains("PEM"),
+        "should name the material parse failure: {msg}"
+    );
 }
 
-/// 正面控制：合法 TLS 材料 + 非空口令装配成功——含 udp_enabled: Some(true)
-/// 且全局 udp.enabled=false 的 WARN 组合（入口级 UDP 门语义同
-/// socks5/trojan/vless/vmess）
+/// Positive control: valid TLS material + non-empty password assemble successfully — includes the WARN
+/// combination of udp_enabled: Some(true) with global udp.enabled=false (ingress-level UDP gate semantics match
+/// socks5/trojan/vless/vmess)
 #[test]
 fn hysteria2_ingress_assembles_with_valid_credentials() {
     let (cert, key) = self_signed_tls_material();
@@ -961,14 +1001,14 @@ fn hysteria2_ingress_assembles_with_valid_credentials() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|e| panic!("udp={udp:?} 必须装配成功: {e}"));
+            .unwrap_or_else(|e| panic!("udp={udp:?} must assemble successfully: {e}"));
     }
 }
 
-// ---------- RIL-109：Hysteria v1 入口装配面 ----------
+// ---------- RIL-109: Hysteria v1 ingress assembly surface ----------
 
-/// Hysteria v1 入口描述子（装配面：bind/password/cert/cert_key/up_mbps/
-/// down_mbps/udp_enabled；QUIC 端点即监听面，ALPN 恒 "hysteria"）
+/// Hysteria v1 ingress descriptor (assembly surface: bind/password/cert/cert_key/up_mbps/
+/// down_mbps/udp_enabled; the QUIC endpoint is the listener, ALPN is always "hysteria")
 #[allow(clippy::too_many_arguments)]
 fn hysteria_ingress_node(
     bind: &str,
@@ -993,13 +1033,13 @@ fn hysteria_ingress_node(
     }
 }
 
-/// 构建期点名拒绝（空口令 / 速率为 0 / 垃圾 TLS 材料 / bind 非法）——
-/// 错误启动时暴露（None = 不设上限；0 具名拒绝）
+/// Build-time named rejection (empty password / zero rate / garbage TLS material / invalid bind) —
+/// exposed at startup (None = no cap; 0 is named and rejected)
 #[test]
 fn hysteria_ingress_refused_at_assembly_for_bad_material() {
     let (cert, key) = self_signed_tls_material();
 
-    // 空口令：认证面必须非空
+    // Empty password: the authentication surface must be non-empty
     let cfg = ss_ingress_shell(
         vec![hysteria_ingress_node(
             "127.0.0.1:0",
@@ -1014,12 +1054,12 @@ fn hysteria_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("空口令必须装配期拒绝");
+        panic!("empty password must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("password"), "应含 password 点名：{msg}");
+    assert!(msg.contains("password"), "should name password: {msg}");
 
-    // 速率为 0：不设上限用 None 表达，Some(0) 具名拒绝（上/下行两向）
+    // Zero rate: no cap is expressed with None; Some(0) is named and rejected (both up/down directions)
     for (up, down) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
         let cfg = ss_ingress_shell(
             vec![hysteria_ingress_node(
@@ -1035,7 +1075,7 @@ fn hysteria_ingress_refused_at_assembly_for_bad_material() {
             true,
         );
         let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-            panic!("速率 {up:?}/{down:?} 为 0 必须装配期拒绝");
+            panic!("rate {up:?}/{down:?} of 0 must be rejected at assembly time");
         };
         let msg = format!("{err:#}");
         assert!(
@@ -1044,7 +1084,7 @@ fn hysteria_ingress_refused_at_assembly_for_bad_material() {
         );
     }
 
-    // 垃圾 PEM：TLS 材料装配期解析
+    // Garbage PEM: TLS material parsed at assembly time
     let cfg = ss_ingress_shell(
         vec![hysteria_ingress_node(
             "127.0.0.1:0",
@@ -1059,12 +1099,15 @@ fn hysteria_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("垃圾 TLS 材料必须装配期拒绝");
+        panic!("garbage TLS material must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("PEM"), "应含材料解析点名：{msg}");
+    assert!(
+        msg.contains("PEM"),
+        "should name the material parse failure: {msg}"
+    );
 
-    // bind 非法：QUIC 端点监听面装配期解析
+    // Invalid bind: QUIC endpoint listener parsed at assembly time
     let cfg = ss_ingress_shell(
         vec![hysteria_ingress_node(
             "not-an-addr",
@@ -1079,14 +1122,14 @@ fn hysteria_ingress_refused_at_assembly_for_bad_material() {
         true,
     );
     let Err(err) = RuntimeBuilder::new(cfg).with_runtime_config(opts()).build() else {
-        panic!("非法 bind 必须装配期拒绝");
+        panic!("invalid bind must be rejected at assembly time");
     };
     let msg = format!("{err:#}");
-    assert!(msg.contains("bind"), "应含 bind 点名：{msg}");
+    assert!(msg.contains("bind"), "should name bind: {msg}");
 }
 
-/// 正面控制：合法 TLS 材料 + 非空口令装配成功——速率上限合法组合
-///（None = 不设上限；Some = 正整数上限）与 udp_enabled 两态全覆盖
+/// Positive control: valid TLS material + non-empty password assemble successfully — covers legal rate-cap
+/// combinations (None = no cap; Some = positive integer cap) and both udp_enabled states
 #[test]
 fn hysteria_ingress_assembles_with_valid_credentials() {
     let (cert, key) = self_signed_tls_material();
@@ -1111,6 +1154,8 @@ fn hysteria_ingress_assembles_with_valid_credentials() {
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts())
             .build()
-            .unwrap_or_else(|e| panic!("速率 {up:?}/{down:?} udp={udp:?} 必须装配成功: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("rate {up:?}/{down:?} udp={udp:?} must assemble successfully: {e}")
+            });
     }
 }

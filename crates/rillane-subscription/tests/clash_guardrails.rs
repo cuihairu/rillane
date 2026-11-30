@@ -1,5 +1,6 @@
-//! Clash 导入有损转换护栏（RIL-093）：宽松导入必须报告丢弃/降级内容，
-//! 严格导入必须整体拒绝；已支持面零误伤回归。纯函数，零网络。
+//! Clash import lossy-conversion guardrails (RIL-093): lenient imports must report
+//! dropped/degraded content, strict imports must reject the whole config; zero
+//! false positives on the supported surface. Pure functions, zero network.
 
 use rillane_config::Strategy;
 use rillane_subscription::{
@@ -7,7 +8,8 @@ use rillane_subscription::{
     SubscriptionType,
 };
 
-/// 基线配置：全部落在已支持面（ss 节点 + select/url-test 组 + 支持的规则）
+/// Baseline config: entirely on the supported surface (ss nodes + select/url-test
+/// groups + supported rules)
 const CLEAN: &str = r#"
 proxies:
   - name: n1
@@ -28,7 +30,8 @@ fn with_rules(rules: &str) -> String {
     CLEAN.replace("rules: []", rules)
 }
 
-// ---------- 组：relay 两种模式都明确拒绝；fallback/LB 子键同语义直映 ----------
+// ---------- Groups: relay is explicitly rejected in both modes; fallback/LB
+// subkeys map directly by same semantics ----------
 
 #[test]
 fn relay_group_rejected_in_both_modes() {
@@ -46,15 +49,16 @@ fn relay_group_rejected_in_both_modes() {
             .to_string();
         assert!(
             err.contains("relay") && err.contains("g1"),
-            "relay 须点名拒绝（strict={strict}），实际: {err}"
+            "relay must be rejected by name (strict={strict}), actual: {err}"
         );
         assert!(
             err.contains("chain forwarding"),
-            "拒绝理由须说明链式转发语义（strict={strict}），实际: {err}"
+            "rejection reason must state chain-forwarding semantics (strict={strict}), actual: {err}"
         );
     }
 
-    // RIL-012：fallback 同语义直映 Strategy::Fallback，严格模式也不再拒绝
+    // RIL-012: fallback maps directly to Strategy::Fallback with the same
+    // semantics; strict mode no longer rejects it
     let yaml = with_groups("proxy-groups:\n  - name: g1\n    type: fallback\n    proxies: [n1]");
     let converter = ClashConverter::new().with_strict(true);
     let clash = converter.parse(&yaml).unwrap();
@@ -62,16 +66,17 @@ fn relay_group_rejected_in_both_modes() {
     assert_eq!(config.routing.groups[0].strategy, Strategy::Fallback);
     assert!(
         !report.degraded_groups.iter().any(|(n, _)| n == "g1"),
-        "fallback 不再降级: {:?}",
+        "fallback must not be degraded: {:?}",
         report.degraded_groups
     );
 }
 
-// ---------- RIL-013：load-balance 分配算法按声明子键分派 ----------
+// ---------- RIL-013: load-balance dispatch by declared subkey ----------
 
 #[test]
 fn load_balance_strategy_subkey_dispatch() {
-    // 缺省 = Clash 口径 consistent-hashing（会话选择可重现），不再 Weighted
+    // Default = Clash consistent-hashing (reproducible session selection),
+    // no longer Weighted
     for (subkey, expected) in [
         (None, Strategy::ConsistentHash),
         (Some("consistent-hashing"), Strategy::ConsistentHash),
@@ -88,16 +93,17 @@ fn load_balance_strategy_subkey_dispatch() {
         let (config, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
         assert_eq!(
             config.routing.groups[0].strategy, expected,
-            "子键 {subkey:?} 应映射 {expected:?}"
+            "subkey {subkey:?} should map to {expected:?}"
         );
         assert!(
             !report.degraded_groups.iter().any(|(n, _)| n == "lb"),
-            "同语义子键不得降级: {:?}",
+            "same-semantics subkey must not be degraded: {:?}",
             report.degraded_groups
         );
     }
 
-    // sticky-sessions：粘滞键不同（源会话 vs 目标），近似映射必须点名登记
+    // sticky-sessions: the stickiness key differs (source session vs target),
+    // so the approximate mapping must be explicitly registered by name
     let yaml = with_groups(
         "proxy-groups:\n  - name: lb\n    type: load-balance\n    proxies: [n1]\n    strategy: sticky-sessions",
     );
@@ -108,15 +114,15 @@ fn load_balance_strategy_subkey_dispatch() {
     assert_eq!(
         report.degraded_groups.len(),
         1,
-        "sticky-sessions 须进降级清单"
+        "sticky-sessions must enter the degraded list"
     );
     assert!(
         report.degraded_groups[0].1.contains("sticky-sessions"),
-        "降级说明须点名子键: {:?}",
+        "degradation reason must name the subkey: {:?}",
         report.degraded_groups[0].1
     );
 
-    // 未知子键：按缺省处理并登记原文
+    // Unknown subkey: use the default and record the original text
     let yaml = with_groups(
         "proxy-groups:\n  - name: lb\n    type: load-balance\n    proxies: [n1]\n    strategy: least-ping",
     );
@@ -125,12 +131,13 @@ fn load_balance_strategy_subkey_dispatch() {
     assert_eq!(config.routing.groups[0].strategy, Strategy::ConsistentHash);
     assert!(
         report.degraded_groups[0].1.contains("least-ping"),
-        "未知子键原文须进降级说明: {:?}",
+        "original unknown subkey must enter the degradation reason: {:?}",
         report.degraded_groups[0].1
     );
 }
 
-// ---------- RIL-012：fallback 导入保真（策略 + 探测参数 + 秒单位） ----------
+// ---------- RIL-012: fallback import fidelity (strategy + probe params +
+// seconds unit) ----------
 
 #[test]
 fn fallback_group_imports_with_probe_params() {
@@ -146,25 +153,26 @@ fn fallback_group_imports_with_probe_params() {
     let clash = converter.parse(&yaml).unwrap();
     let (config, report) = converter.convert_to_rillane_with_report(&clash).unwrap();
     assert_eq!(config.routing.groups[0].strategy, Strategy::Fallback);
-    // 探测参数随行：url/interval → UrlTestConfig；interval 单位是秒（RIL-092）
+    // Probe params follow: url/interval -> UrlTestConfig; interval is in
+    // seconds (RIL-092)
     let ut = config.routing.groups[0]
         .url_test
         .as_ref()
-        .expect("fallback 组带 url 应注入探测参数");
+        .expect("fallback group with url should inject probe params");
     assert_eq!(ut.probe, "www.gstatic.com:443");
     assert_eq!(ut.path, "/generate_204");
     assert_eq!(ut.interval_secs, 300);
     assert!(
         !report.degraded_groups.iter().any(|(n, _)| n == "fb"),
-        "fallback 组不得进降级清单: {:?}",
+        "fallback group must not enter the degraded list: {:?}",
         report.degraded_groups
     );
-    // 配置面往返：fallback 策略 serde 口径稳定
+    // Config surface roundtrip: fallback strategy serde shape is stable
     let text = serde_yaml::to_string(&config.routing.groups[0]).unwrap();
-    assert!(text.contains("strategy: fallback"), "serde 口径: {text}");
+    assert!(text.contains("strategy: fallback"), "serde shape: {text}");
 }
 
-// ---------- RIL-016：nodes-only 导入剥离策略面 ----------
+// ---------- RIL-016: nodes-only import strips the policy surface ----------
 
 #[tokio::test]
 async fn nodes_only_import_keeps_nodes_strips_policy() {
@@ -184,7 +192,7 @@ async fn nodes_only_import_keeps_nodes_strips_policy() {
         "rules:\n  - DOMAIN-SUFFIX,example.com,g1\n  - MATCH,g1",
     );
 
-    // FullPolicy（缺省）：组/规则照收（存量行为）
+    // FullPolicy (default): groups/rules are all accepted (existing behavior)
     let full = SubscriptionConverter::new();
     let sub = Subscription {
         name: "t".to_string(),
@@ -204,38 +212,39 @@ async fn nodes_only_import_keeps_nodes_strips_policy() {
     let full_result = full.auto_convert(&sub, &yaml).await.unwrap();
     assert!(
         !full_result.config.routing.groups.is_empty(),
-        "FullPolicy 保留组"
+        "FullPolicy keeps groups"
     );
 
-    // NodesOnly：只收出口节点，策略面整块剥离并显式登记
+    // NodesOnly: only egress nodes are accepted, the policy surface is
+    // stripped wholesale and explicitly registered
     let nodes_only = SubscriptionConverter::with_options(ConversionOptions {
         import_mode: ImportMode::NodesOnly,
         ..Default::default()
     });
     let result = nodes_only.auto_convert(&sub, &yaml).await.unwrap();
-    assert!(!result.config.egress.is_empty(), "出口节点保留");
-    assert!(result.config.routing.groups.is_empty(), "组剥离");
-    assert!(result.config.routing.rules.is_empty(), "规则剥离");
+    assert!(!result.config.egress.is_empty(), "egress nodes kept");
+    assert!(result.config.routing.groups.is_empty(), "groups stripped");
+    assert!(result.config.routing.rules.is_empty(), "rules stripped");
     assert!(
         result.config.routing.proxy_providers.is_empty()
             && result.config.routing.rule_providers.is_empty()
             && result.config.routing.rule_sets.is_empty()
             && result.config.routing.selections.is_empty(),
-        "provider 声明/规则集库/选择面剥离"
+        "provider declarations/rule-set library/selection surface stripped"
     );
     assert!(
         result
             .warnings
             .iter()
             .any(|w| w.contains("nodes-only") && w.contains("stripped")),
-        "剥离条数须显式登记: {:?}",
+        "stripped counts must be explicitly registered: {:?}",
         result.warnings
     );
     assert_eq!(result.stats.output.converted_groups, 0);
     assert_eq!(result.stats.output.converted_rules, 0);
 }
 
-// ---------- 规则：不支持规则跳过必须可见 ----------
+// ---------- Rules: skipped unsupported rules must be visible ----------
 
 #[test]
 fn unsupported_rules_reported_and_strict_rejected() {
@@ -243,16 +252,21 @@ fn unsupported_rules_reported_and_strict_rejected() {
         "rules:\n  - PROCESS-NAME,game.exe,n1\n  - RULE-SET,ads,n1\n  - DOMAIN-SUFFIX,example.com,n1",
     );
 
-    // 严格：未声明的 RULE-SET 引用点名拒绝（RIL-014 起走引用追踪）；
-    // RIL-015 起 PROCESS-NAME 可转换，不再构成拒绝理由。
+    // Strict: undeclared RULE-SET reference is rejected by name (reference
+    // tracking since RIL-014); PROCESS-NAME is convertible since RIL-015 and
+    // no longer a rejection reason.
     let strict = ClashConverter::new().with_strict(true);
     let clash = strict.parse(&yaml).unwrap();
     let err = strict.convert_to_rillane(&clash).unwrap_err().to_string();
-    assert!(err.contains("rule-2"), "实际: {err}");
-    assert!(err.contains("ads"), "未声明引用须点名规则集名: {err}");
+    assert!(err.contains("rule-2"), "actual: {err}");
+    assert!(
+        err.contains("ads"),
+        "undeclared ref must name the rule set: {err}"
+    );
     assert!(err.contains("rule-providers"));
 
-    // 宽松：仅丢未声明引用，进程规则转换并按降级显式报告
+    // Lenient: only undeclared refs are dropped; process rules convert and
+    // are reported explicitly as degraded
     let lenient = ClashConverter::new();
     let clash = lenient.parse(&yaml).unwrap();
     let (config, report) = lenient.convert_to_rillane_with_report(&clash).unwrap();
@@ -267,11 +281,13 @@ fn unsupported_rules_reported_and_strict_rejected() {
     assert_eq!(degraded, vec!["rule-1"]);
 }
 
-// ---------- 节点：无效与类型不支持分别报告，支持类型硬错误保持 ----------
+// ---------- Nodes: invalid and unsupported types reported separately;
+// hard errors on supported types remain ----------
 
 #[test]
 fn dropped_nodes_reported_and_strict_rejected() {
-    // 在 n1 后追加两个问题节点：空 server（有效性校验不过）与 snell（类型不支持）
+    // Add two problematic nodes after n1: empty server (fails validity
+    // check) and snell (unsupported type)
     let yaml = CLEAN.replace(
         "proxy-groups: []",
         concat!(
@@ -290,11 +306,11 @@ fn dropped_nodes_reported_and_strict_rejected() {
         ),
     );
 
-    // 宽松：两个节点都丢弃并点名；n1 照常导入
+    // Lenient: both nodes are dropped and named; n1 imports normally
     let lenient = ClashConverter::new();
     let clash = lenient.parse(&yaml).unwrap();
     let (config, report) = lenient.convert_to_rillane_with_report(&clash).unwrap();
-    assert_eq!(config.egress.len(), 1, "只有 n1 应导入");
+    assert_eq!(config.egress.len(), 1, "only n1 should be imported");
     assert_eq!(report.dropped_nodes.len(), 2);
     let names: Vec<&str> = report
         .dropped_nodes
@@ -304,20 +320,21 @@ fn dropped_nodes_reported_and_strict_rejected() {
     assert!(names.contains(&"bad-server"));
     assert!(names.contains(&"sn1"));
 
-    // 严格：丢节点即整体拒绝
+    // Strict: dropping any node rejects the whole config
     let strict = ClashConverter::new().with_strict(true);
     let clash = strict.parse(&yaml).unwrap();
     let err = strict.convert_to_rillane(&clash).unwrap_err().to_string();
     assert!(
         err.contains("bad-server") && err.contains("sn1"),
-        "实际: {err}"
+        "actual: {err}"
     );
 }
 
 #[test]
 fn broken_supported_type_hard_errors_in_both_modes() {
-    // 已支持类型（vless + reality-opts）缺 public-key：两模式都点名硬错误，
-    // 不降级成静默丢节点（G1-6 拒绝策略，RIL-093 保持）
+    // Supported type (vless + reality-opts) missing public-key: both modes
+    // hard-error by name, never degrade into a silently dropped node
+    // (G1-6 rejection policy, retained by RIL-093)
     let yaml = r#"
 proxies:
   - name: vl1
@@ -341,12 +358,12 @@ rules: []
             .to_string();
         assert!(
             err.contains("public-key") && err.contains("vl1"),
-            "strict={strict} 应点名 public-key 与节点名，实际: {err}"
+            "strict={strict} must name public-key and the node, actual: {err}"
         );
     }
 }
 
-// ---------- 已支持面零误伤回归 ----------
+// ---------- Zero false positives on the supported surface ----------
 
 #[test]
 fn clean_supported_config_has_empty_report() {
@@ -368,28 +385,33 @@ rules:
         head = CLEAN.replace("\nproxy-groups: []\nrules: []", "")
     );
 
-    // 严格模式全绿：没有丢弃/降级才有资格通过
+    // Fully green in strict mode: only zero drops/degradations may pass
     let strict = ClashConverter::new().with_strict(true);
     let clash = strict.parse(&yaml).unwrap();
     let (config, report) = strict.convert_to_rillane_with_report(&clash).unwrap();
-    assert!(report.is_empty(), "已支持面不应误报: {}", report.summary());
+    assert!(
+        report.is_empty(),
+        "supported surface must not false-positive: {}",
+        report.summary()
+    );
     assert_eq!(config.egress.len(), 1);
     assert_eq!(config.routing.groups.len(), 2);
     assert_eq!(config.routing.rules.len(), 2);
     assert_eq!(config.routing.groups[0].strategy, Strategy::Fixed);
     assert_eq!(config.routing.groups[1].strategy, Strategy::Latency);
-    // RIL-092 回归：url-test interval 按秒读取
+    // RIL-092 regression: url-test interval is read in seconds
     let ut = config.routing.groups[1].url_test.as_ref().unwrap();
     assert_eq!(ut.interval_secs, 300);
     assert_eq!(report.summary(), "no loss");
 }
 
-// ---------- 报告渲染 + 管线 wiring ----------
+// ---------- Report rendering + pipeline wiring ----------
 
 #[test]
 fn report_summary_renders_counts_and_names() {
-    // RIL-013：relay 直接拒绝不再可作宽松降级样本；sticky-sessions LB 组
-    // 转换成功但点名降级，作降级清单渲染样本
+    // RIL-013: relay is rejected outright and can no longer serve as a lenient
+    // degradation sample; a sticky-sessions LB group converts successfully but
+    // is named as degraded, so it serves as the degraded-list sample
     let yaml = with_groups(
         "proxy-groups:\n  - name: g1\n    type: load-balance\n    proxies: [n1]\n    strategy: sticky-sessions",
     )
@@ -401,13 +423,13 @@ fn report_summary_renders_counts_and_names() {
     let summary = report.summary();
     assert!(summary.contains("degraded groups: 1"));
     assert!(summary.contains("g1"));
-    // RIL-015：进程规则不再是跳过项，而是显式降级项
+    // RIL-015: process rules are no longer skipped, but explicitly degraded
     assert!(
         summary.contains("degraded rules: 1"),
-        "进程规则须按降级报告: {summary}"
+        "process rules must be reported as degraded: {summary}"
     );
     assert!(summary.contains("rule-1"));
-    // 空报告字面量
+    // Empty report literal
     assert_eq!(
         rillane_subscription::ConversionReport::default().summary(),
         "no loss"
@@ -416,8 +438,9 @@ fn report_summary_renders_counts_and_names() {
 
 #[tokio::test]
 async fn strict_import_option_propagates_to_pipeline() {
-    // RIL-013：relay 两模式都拒绝，管线样本改 sticky-sessions LB 组
-    // （宽松转换成功带降级，严格整体拒绝）
+    // RIL-013: relay is rejected in both modes, so the pipeline sample uses a
+    // sticky-sessions LB group (lenient conversion succeeds with degradation,
+    // strict rejects the whole config)
     let yaml = with_groups(
         "proxy-groups:\n  - name: fb\n    type: load-balance\n    proxies: [n1]\n    strategy: sticky-sessions",
     );
@@ -438,14 +461,15 @@ async fn strict_import_option_propagates_to_pipeline() {
         last_modified: None,
     };
 
-    // 严格：管线整体拒绝，不产出半份配置
+    // Strict: pipeline rejects the whole config, no half-converted config
+    // is produced
     let strict = SubscriptionConverter::with_options(ConversionOptions {
         strict_import: true,
         ..Default::default()
     });
     assert!(strict.auto_convert(&sub, &yaml).await.is_err());
 
-    // 宽松：导入成功但损失清单进 warnings
+    // Lenient: import succeeds but the loss list goes into warnings
     let lenient = SubscriptionConverter::with_options(ConversionOptions::default());
     let result = lenient.auto_convert(&sub, &yaml).await.unwrap();
     assert!(
@@ -453,7 +477,7 @@ async fn strict_import_option_propagates_to_pipeline() {
             .warnings
             .iter()
             .any(|w| w.contains("lossy conversion report") && w.contains("fb")),
-        "损失应进 warnings，实际: {:?}",
+        "losses must enter warnings, actual: {:?}",
         result.warnings
     );
 }

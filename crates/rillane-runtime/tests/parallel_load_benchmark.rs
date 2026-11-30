@@ -1,11 +1,11 @@
-//! 并行负载性能对照（RIL-089 / Linux 同节点·线路·负载）：同一运行时
-//! 实例、同一路由（默认直连）、同一回环线路上三类负载对照——游戏小包
-//! 类单独 / 网页吞吐类单独 / 两类并行共存；逐轮打印 p50/p95、抖动、有
-//! 效丢包、TTFB、吞吐、进程 CPU/RSS 与重复轮次（数字进
-//! `docs/parallel-load.md`）。调度策略对照（公平调度 vs 先到先服务）
-//! 以确定性回放在决策层完成——出口发送循环接线前这是诚实范围（RIL-025
-//! 边界注记）；回退与无收益条件随对照一并报告。测试只钉保守上界防回
-//! 归（捕获饥饿与无界驻留），不追机器间微小差异。
+//! Parallel load performance comparison (RIL-089 / same node, circuit and load on Linux): three workloads on
+//! the same runtime instance, the same routing (default direct) and the same loopback circuit — game small
+//! packets alone / web throughput alone / both co-running; each round prints p50/p95, jitter, effective loss,
+//! TTFB, throughput, process CPU/RSS and the repeat count (numbers go into `docs/parallel-load.md`). The
+//! scheduling-policy comparison (fair scheduling vs first-come-first-served) is done deterministically at the
+//! decision layer — an honest scope until the egress send loop is wired (RIL-025 boundary note); fallback and
+//! no-benefit conditions are reported alongside the comparison. The test pins only conservative upper bounds to
+//! prevent regressions (catching starvation and unbounded residency), not tiny cross-machine differences.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,44 +24,44 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 // ---------------------------------------------------------------------------
-// 负载形状（对照的负载口径：三类臂共用同一形状）
+// Load shape (comparison load definition: all three arms share one shape)
 // ---------------------------------------------------------------------------
 
-/// 游戏小包会话数（并行/单独臂同形）
+/// Game small-packet session count (same shape for parallel/alone arms)
 const GAME_SESSIONS: usize = 4;
-/// 每会话往返次数（RTT 样本量）
+/// Round trips per session (RTT sample count)
 const GAME_PINGS: usize = 200;
-/// 游戏小包大小（字节）
+/// Game small-packet size (bytes)
 const PING_BYTES: usize = 100;
-/// 网页吞吐会话数
+/// Web throughput session count
 const WEB_SESSIONS: usize = 4;
-/// 每会话字节数（回显总量）
+/// Bytes per session (total echoed)
 const WEB_BYTES: u64 = 2 * 1024 * 1024;
-/// 网页读写块
+/// Web read/write chunk
 const WEB_CHUNK: usize = 64 * 1024;
-/// 并行臂重复轮次
+/// Repeat rounds for the parallel arm
 const ROUNDS: usize = 5;
 
 // ---------------------------------------------------------------------------
-// 运行时装配（复用 RIL-095 接管验收同款纪律）
+// Runtime assembly (same discipline as RIL-095 takeover acceptance)
 // ---------------------------------------------------------------------------
 
-/// 并行测试的绑定面串行化（探端口 → 释放 → 复绑窗口不被并行测试偷走）
+/// Serialize the bind surface for parallel tests (probe port → release → the rebind window is not stolen by parallel tests)
 static BIND_GUARD: Mutex<()> = Mutex::const_new(());
 
-/// 探一个空闲端口并立即释放（复绑窗口内使用）
+/// Probe a free port and release it immediately (used inside the rebind window)
 fn free_bind() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("探端口");
-    format!("127.0.0.1:{}", l.local_addr().expect("端口").port())
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    format!("127.0.0.1:{}", l.local_addr().expect("port").port())
 }
 
-/// 回环回显服务（「真实目标」）：逐块回显收到的 TCP 载荷（小包逐笔
-/// 回 = 游戏 ping-pong；大块流式回 = 网页下载）
+/// Loopback echo service ("real target"): echoes received TCP payload chunk by chunk (small packets echoed
+/// one by one = game ping-pong; large streams echoed back = web downloads)
 async fn spawn_echo_server() -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("回显监听");
-    let port = l.local_addr().expect("端口").port();
+        .expect("echo listener");
+    let port = l.local_addr().expect("port").port();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = l.accept().await else {
@@ -80,7 +80,7 @@ async fn spawn_echo_server() -> u16 {
     port
 }
 
-/// 可运行配置面（回环 SOCKS5 入口 + 单一直连出口 + 默认路由）
+/// Runnable config shell (loopback SOCKS5 ingress + single direct egress + default route)
 fn bench_runtime_config(socks_bind: String) -> RillaneConfig {
     RillaneConfig {
         version: rillane_config::ConfigVersion::default(),
@@ -125,7 +125,7 @@ fn bench_runtime_config(socks_bind: String) -> RillaneConfig {
     }
 }
 
-/// 组装并启动运行时（含守卫串行化的绑定窗口）
+/// Assemble and start the runtime (with the guard-serialized bind window)
 async fn start_bench_runtime() -> (String, u16, u16, Arc<Runtime>) {
     let _guard = BIND_GUARD.lock().await;
     let socks_bind = free_bind();
@@ -138,17 +138,17 @@ async fn start_bench_runtime() -> (String, u16, u16, Arc<Runtime>) {
                 ..RuntimeConfig::default()
             })
             .build()
-            .expect("运行时装配"),
+            .expect("runtime assembly"),
     );
-    let _tasks = runtime.start().await.expect("启动");
+    let _tasks = runtime.start().await.expect("start");
     drop(_guard);
     (socks_bind, game_port, web_port, runtime)
 }
 
-/// SOCKS5 无认证 CONNECT 建立到目标的数据通道（握手一次，多往返共用）
+/// SOCKS5 no-auth CONNECT establishes a data channel to the target (one handshake, shared by many round trips)
 async fn socks5_channel(bind: &str, target_port: u16) -> tokio::net::TcpStream {
     tokio::time::timeout(Duration::from_secs(10), async move {
-        // start() 内入口 bind 异步发生——带重试等待监听就绪
+        // The ingress bind in start() happens asynchronously — retry while waiting for the listener to be ready
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut s = None;
         while s.is_none() {
@@ -157,32 +157,37 @@ async fn socks5_channel(bind: &str, target_port: u16) -> tokio::net::TcpStream {
                 Err(_) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
-                Err(e) => panic!("connect {bind} 失败: {e}"),
+                Err(e) => panic!("connect {bind} failed: {e}"),
             }
         }
-        let mut s = s.expect("连接入口");
-        s.write_all(&[0x05, 0x01, 0x00]).await.expect("方法协商");
+        let mut s = s.expect("connect ingress");
+        s.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("method negotiation");
         let mut method = [0u8; 2];
-        s.read_exact(&mut method).await.expect("方法应答");
-        assert_eq!(method[1], 0x00, "无认证应被选中");
+        s.read_exact(&mut method).await.expect("method reply");
+        assert_eq!(method[1], 0x00, "no-auth should be selected");
         let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
         req.extend_from_slice(&target_port.to_be_bytes());
-        s.write_all(&req).await.expect("CONNECT 请求");
+        s.write_all(&req).await.expect("CONNECT request");
         let mut reply = [0u8; 10];
-        s.read_exact(&mut reply).await.expect("CONNECT 应答");
-        assert_eq!(reply[1], 0x00, "CONNECT 应成功（回环直连）");
+        s.read_exact(&mut reply).await.expect("CONNECT reply");
+        assert_eq!(
+            reply[1], 0x00,
+            "CONNECT should succeed (loopback direct connection)"
+        );
         s
     })
     .await
-    .expect("建链 10s 内完成")
+    .expect("channel established within 10s")
 }
 
 // ---------------------------------------------------------------------------
-// 负载臂：游戏小包 / 网页吞吐
+// Load arms: game small packets / web throughput
 // ---------------------------------------------------------------------------
 
-/// 一条游戏会话：逐笔 ping-pong，返回 (rtt_µs 样本, 有效丢包笔数)。
-/// 载荷逐笔校验（回显内容错也算丢）。
+/// One game session: ping-pong packet by packet, returning (rtt_µs samples, effective loss count).
+/// Payload is verified per packet (wrong echoed content also counts as loss).
 async fn game_session(bind: String, target_port: u16, pings: usize) -> (Vec<u64>, usize) {
     let mut s = socks5_channel(&bind, target_port).await;
     let mut rtts = Vec::with_capacity(pings);
@@ -191,25 +196,25 @@ async fn game_session(bind: String, target_port: u16, pings: usize) -> (Vec<u64>
         let payload: Vec<u8> = (0..PING_BYTES).map(|k| (i + k) as u8).collect();
         let t0 = Instant::now();
         let echo = tokio::time::timeout(Duration::from_secs(5), async {
-            s.write_all(&payload).await.expect("ping 发送");
+            s.write_all(&payload).await.expect("ping send");
             let mut back = vec![0u8; PING_BYTES];
-            s.read_exact(&mut back).await.expect("ping 回读");
+            s.read_exact(&mut back).await.expect("ping readback");
             back
         })
         .await;
         match echo {
             Ok(back) if back == payload => rtts.push(t0.elapsed().as_micros() as u64),
-            Ok(_) => loss += 1, // 内容错——有效丢包
+            Ok(_) => loss += 1, // content mismatch — effective loss
             Err(_) => {
-                loss += 1; // 超时——有效丢包
-                break; // 链路已不可信，本会话止损
+                loss += 1; // timeout — effective loss
+                break; // chain is no longer trustworthy; cut losses for this session
             }
         }
     }
     (rtts, loss)
 }
 
-/// 游戏臂：并行会话汇聚 RTT 样本与尝试笔数
+/// Game arm: parallel sessions aggregate RTT samples and attempt counts
 async fn run_game_arm(
     bind: &str,
     port: u16,
@@ -224,7 +229,7 @@ async fn run_game_arm(
     let mut rtts = Vec::new();
     let mut loss = 0usize;
     for h in handles {
-        let (r, l) = h.await.expect("游戏会话收束");
+        let (r, l) = h.await.expect("game session joined");
         rtts.extend(r);
         loss += l;
     }
@@ -232,17 +237,17 @@ async fn run_game_arm(
     (rtts, loss, attempts)
 }
 
-/// 一条网页会话：全量写入 + 流式回读，返回 (TTFB ms, MiB/s, 回读字节)。
+/// One web session: write the full payload + streamed readback, returning (TTFB ms, MiB/s, bytes read back).
 async fn web_session(bind: String, target_port: u16, total: u64) -> (f64, f64, u64) {
     let s = socks5_channel(&bind, target_port).await;
     let (mut rd, mut wr) = tokio::io::split(s);
-    // 写手独立任务——边写边读，杜绝全量先写后读的缓冲死锁
+    // The writer runs as a separate task — writing and reading concurrently avoids a buffering deadlock from writing everything before reading
     let writer = tokio::spawn(async move {
         let chunk = vec![0xA5u8; WEB_CHUNK];
         let mut left = total;
         while left > 0 {
             let n = left.min(WEB_CHUNK as u64) as usize;
-            wr.write_all(&chunk[..n]).await.expect("写入");
+            wr.write_all(&chunk[..n]).await.expect("write");
             left -= n as u64;
         }
     });
@@ -256,23 +261,23 @@ async fn web_session(bind: String, target_port: u16, total: u64) -> (f64, f64, u
             rd.read(&mut buf[..((total - got) as usize).min(WEB_CHUNK)]),
         )
         .await
-        .expect("回读 30s 内完成")
-        .expect("回读");
+        .expect("readback completed within 30s")
+        .expect("readback");
         if n == 0 {
-            panic!("对端提前关闭");
+            panic!("peer closed early");
         }
         if got == 0 {
             ttfb_ms = started.elapsed().as_secs_f64() * 1e3;
         }
         got += n as u64;
     }
-    writer.await.expect("写手收束");
+    writer.await.expect("writer joined");
     let secs = started.elapsed().as_secs_f64();
     let mib_s = (total as f64 / (1024.0 * 1024.0)) / secs;
     (ttfb_ms, mib_s, got)
 }
 
-/// 网页臂：并行会话逐条汇总
+/// Web arm: parallel sessions aggregated one by one
 async fn run_web_arm(bind: &str, port: u16, sessions: usize, total: u64) -> Vec<(f64, f64, u64)> {
     let mut handles = Vec::new();
     for _ in 0..sessions {
@@ -281,13 +286,13 @@ async fn run_web_arm(bind: &str, port: u16, sessions: usize, total: u64) -> Vec<
     }
     let mut out = Vec::new();
     for h in handles {
-        out.push(h.await.expect("网页会话收束"));
+        out.push(h.await.expect("web session joined"));
     }
     out
 }
 
 // ---------------------------------------------------------------------------
-// 量测面
+// Measurement surface
 // ---------------------------------------------------------------------------
 
 fn percentile(mut xs: Vec<u64>, p: f64) -> u64 {
@@ -296,7 +301,7 @@ fn percentile(mut xs: Vec<u64>, p: f64) -> u64 {
     xs.get(idx).copied().unwrap_or(0)
 }
 
-/// 抖动：相邻样本平均绝对差（ms 口径）
+/// Jitter: mean absolute difference between adjacent samples (ms units)
 fn jitter_ms(rtts_us: &[u64]) -> f64 {
     if rtts_us.len() < 2 {
         return 0.0;
@@ -305,7 +310,7 @@ fn jitter_ms(rtts_us: &[u64]) -> f64 {
     sum as f64 / (rtts_us.len() - 1) as f64 / 1e3
 }
 
-/// 进程 CPU 时间片（CLK_TCK=100 口径；utime+stime；非 linux 返回 0）
+/// Process CPU ticks (CLK_TCK=100 units; utime+stime; returns 0 on non-Linux)
 fn cpu_ticks() -> u64 {
     let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
         return 0;
@@ -314,7 +319,7 @@ fn cpu_ticks() -> u64 {
         return 0;
     };
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    // rest[0]=state（第 3 列）——utime 第 14 列 → idx 11，stime 第 15 列 → idx 12
+    // rest[0]=state (column 3) — utime is column 14 → idx 11, stime column 15 → idx 12
     fields
         .get(11)
         .and_then(|v| v.parse::<u64>().ok())
@@ -325,7 +330,7 @@ fn cpu_ticks() -> u64 {
             .unwrap_or(0)
 }
 
-/// 驻留内存（KiB；linux /proc/self/statm，其余平台 0 = 不测）
+/// Resident memory (KiB; Linux /proc/self/statm; 0 = not measured on other platforms)
 fn rss_kb() -> u64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -343,27 +348,27 @@ fn game_stats(rtts: &[u64]) -> (f64, f64, f64) {
 }
 
 // ---------------------------------------------------------------------------
-// 端到端对照（同实例 / 同路由 / 同回环线路）
+// End-to-end comparison (same instance / same route / same loopback circuit)
 // ---------------------------------------------------------------------------
 
-/// 三臂对照量测：游戏单独 / 网页单独 / 并行共存（重复 ROUNDS 轮）。
-/// 并行共存 = 同一实例同时承载两类负载——游戏尾延迟有界、网页不饥饿、
-/// 逐笔无有效丢包、驻留有界。对照数字全量打印（p50/p95、抖动、有效丢
-/// 包、TTFB、吞吐、CPU/RSS、轮次），断言只钉保守上界。
+/// Three-arm comparison: game alone / web alone / co-running (ROUNDS repeated rounds).
+/// Co-running = one instance carrying both workloads at once — bounded game tail latency, no web starvation,
+/// no effective loss per packet, bounded residency. All comparison numbers are printed (p50/p95, jitter,
+/// effective loss, TTFB, throughput, CPU/RSS, rounds); assertions only pin conservative upper bounds.
 #[tokio::test]
 async fn parallel_load_arms_measured_with_bounds() {
     let (bind, game_port, web_port, runtime) = start_bench_runtime().await;
     let rss0 = rss_kb();
 
-    // —— 臂 1：游戏小包单独（基线）——
+    // —— Arm 1: game small packets alone (baseline)——
     let (alone_rtts, alone_loss, alone_attempts) =
         run_game_arm(&bind, game_port, GAME_SESSIONS, GAME_PINGS).await;
     let (a_p50, a_p95, a_jit) = game_stats(&alone_rtts);
 
-    // —— 臂 2：网页吞吐单独（基线）——
+    // —— Arm 2: web throughput alone (baseline)——
     let alone_web = run_web_arm(&bind, web_port, WEB_SESSIONS, WEB_BYTES).await;
 
-    // —— 臂 3：并行共存（重复 ROUNDS 轮）——
+    // —— Arm 3: co-running (ROUNDS repeated rounds)——
     let cpu0 = cpu_ticks();
     let wall = Instant::now();
     let mut rounds: Vec<(f64, f64, f64, usize, usize, f64, f64)> = Vec::new();
@@ -390,7 +395,7 @@ async fn parallel_load_arms_measured_with_bounds() {
     };
     let rss_delta = rss_kb().saturating_sub(rss0);
 
-    // —— 对照表全量打印（数字进 docs/parallel-load.md）——
+    // —— Print the full comparison table (numbers go into docs/parallel-load.md)——
     println!("---- RIL-089 parallel load (debug build, this machine) ----");
     println!(
         "arm/round       game-p50(ms) game-p95(ms) jitter(ms) loss/attempts web-ttfb-p50(ms) web-MiB/s(min)"
@@ -419,38 +424,42 @@ async fn parallel_load_arms_measured_with_bounds() {
         WEB_SESSIONS as u64 * WEB_BYTES
     );
 
-    // —— 保守上界（任何机器都该成立的量级差；饥饿/无界驻留必挂测）——
-    assert_eq!(alone_loss, 0, "游戏单独臂零有效丢包");
-    assert_eq!(alone_rtts.len(), alone_attempts, "样本量与尝试笔数一致");
+    // —— Conservative upper bounds (order-of-magnitude differences that should hold on any machine; starvation/unbounded residency must fail the test)——
+    assert_eq!(alone_loss, 0, "zero effective loss in the game-alone arm");
+    assert_eq!(
+        alone_rtts.len(),
+        alone_attempts,
+        "sample count matches attempt count"
+    );
     for x in &alone_web {
-        assert_eq!(x.2, WEB_BYTES, "网页单独臂逐字节回显");
+        assert_eq!(x.2, WEB_BYTES, "web-alone arm echoes byte for byte");
     }
     for r in &rounds {
-        assert_eq!(r.3, 0, "并行臂零有效丢包（超时/截断/内容错都算丢）");
+        assert_eq!(r.3, 0, "zero effective loss in the parallel arm (timeouts/truncation/content mismatches all count as loss)");
         assert!(
             r.1 < 1_000.0,
-            "并行下游戏 p95 有界（饥饿守卫；实测 {}ms）",
+            "game p95 bounded under parallel load (starvation guard; measured {}ms)",
             r.1
         );
         assert!(
             r.6 >= 1.0,
-            "并行下网页吞吐不饥饿（每会话 ≥1 MiB/s；实测 {} MiB/s）",
+            "web throughput not starved under parallel load (≥1 MiB/s per session; measured {} MiB/s)",
             r.6
         );
-        assert!(r.5.is_finite(), "TTFB 有限");
+        assert!(r.5.is_finite(), "TTFB is finite");
     }
     assert!(
         rss_delta < 128 * 1024,
-        "驻留有界（<128 MiB；实测 {rss_delta} KiB）"
+        "residency bounded (<128 MiB; measured {rss_delta} KiB)"
     );
-    runtime.stop().await.expect("停止");
+    runtime.stop().await.expect("stop");
 }
 
 // ---------------------------------------------------------------------------
-// 调度策略对照（确定性回放——出口发送循环接线前的诚实范围）
+// Scheduling-policy comparison (deterministic replay — an honest scope until the egress send loop is wired)
 // ---------------------------------------------------------------------------
 
-/// 回放调度形状：16 KiB 轮窗口、延迟预算 3 KiB（夹在 [1 KiB, 8 KiB]）
+/// Replay scheduling shape: 16 KiB round window, latency budget 3 KiB (clamped to [1 KiB, 8 KiB])
 fn replay_shape() -> ScheduleShape {
     ScheduleShape {
         round_bytes: 16_384,
@@ -460,11 +469,11 @@ fn replay_shape() -> ScheduleShape {
     }
 }
 
-/// 轮节拍（回放时间口径：一轮 5 ms）
+/// Round tick (replay time unit: 5 ms per round)
 const REPLAY_ROUND_MS: u64 = 5;
 
-/// 负载形状：一条 64 KiB 持续下载（t=0 在途）+ 每轮一只 100 B 游戏
-/// 小包（t=k*5ms 到达）——并行共存的决策层缩影
+/// Load shape: one 64 KiB ongoing download (in flight at t=0) + one 100 B game packet per round
+/// (arriving at t=k*5ms) — a decision-layer microcosm of co-running workloads
 fn arrivals_mixed() -> Vec<(u64, TrafficClass, u64)> {
     let mut v = vec![(0, TrafficClass::Throughput, 64 * 1024)];
     for k in 0..50u64 {
@@ -474,8 +483,8 @@ fn arrivals_mixed() -> Vec<(u64, TrafficClass, u64)> {
     v
 }
 
-/// FIFO 对照服务器（先到先服务、同轮窗口、无类别优先——公平调度的
-/// 回退基线）
+/// FIFO comparison server (first-come-first-served, same round window, no class priority — the fallback
+/// baseline for fair scheduling)
 fn fifo_round(queue: &mut VecDeque<(TrafficClass, u64, u64)>, now_ms: u64) -> Vec<Grant> {
     let mut grants = Vec::new();
     let mut cap = replay_shape().round_bytes;
@@ -500,8 +509,8 @@ fn fifo_round(queue: &mut VecDeque<(TrafficClass, u64, u64)>, now_ms: u64) -> Ve
     grants
 }
 
-/// 回放一段到达序列，返回 (延迟类 wait 样本, 逐轮服务字节, 吞吐请求完
-/// 成轮次)——公平与 FIFO 共用同一驱动循环
+/// Replay an arrival sequence, returning (latency-class wait samples, bytes served per round, round the
+/// throughput request completes) — fair and FIFO share the same driver loop
 fn replay(
     arrivals: &[(u64, TrafficClass, u64)],
     fair: bool,
@@ -525,7 +534,7 @@ fn replay(
         while next < arrivals.len() && arrivals[next].0 <= t {
             let (at, class, bytes) = arrivals[next];
             if fair {
-                let _ = sched.push(class, bytes, at).expect("合法请求");
+                let _ = sched.push(class, bytes, at).expect("valid request");
             } else {
                 queue.push_back((class, bytes, at));
             }
@@ -552,19 +561,24 @@ fn replay(
         served_total += served;
         t += REPLAY_ROUND_MS;
         round += 1;
-        assert!(round < 10_000, "回放不收敛——驱动循环有误");
+        assert!(
+            round < 10_000,
+            "replay did not converge — driver loop is wrong"
+        );
     }
     (game_waits, per_round, throughput_done_round)
 }
 
-/// 调度策略对照与条件报告：持续下载在途时公平调度把游戏尾延迟钉在一
-/// 轮内（FIFO 基线尾延迟随下载块排队）；回退条件 = 无延迟类流量时公平
-/// 调度逐轮退化为与 FIFO 完全一致（工作保守，无收益也无开销差）；无收
-/// 益条件 = 游戏 RTT 已达标时预算自动下移（不为延迟类过度占用）；场景
-/// 切换回退 = 样本不足/无候选一律驻留现役（缺数据不盲换）。
+/// Scheduling-policy comparison and condition report: with a download in flight, fair scheduling pins game
+/// tail latency within one round (the FIFO baseline's tail latency grows as packets queue behind download
+/// chunks); fallback condition = with no latency-class traffic, fair scheduling degrades to exactly FIFO round
+/// by round (work-conserving, no benefit and no cost difference); no-benefit condition = when game RTT already
+/// meets its target the budget lowers automatically (no over-reservation for latency class); scenario-switch
+/// fallback = insufficient samples or no candidates always stay with the incumbent (no blind switching on
+/// missing data).
 #[test]
 fn scheduling_policy_replay_reports_conditions() {
-    // —— 对照：并行共存形状（下载在途 + 逐轮小包）——
+    // —— Comparison: co-running shape (download in flight + packet each round)——
     let arrivals = arrivals_mixed();
     let (fair_waits, fair_rounds, fair_done) = replay(&arrivals, true);
     let (fifo_waits, fifo_rounds_log, fifo_done) = replay(&arrivals, false);
@@ -590,58 +604,64 @@ fn scheduling_policy_replay_reports_conditions() {
     );
     assert!(
         !fair_waits.is_empty() && !fifo_waits.is_empty(),
-        "回放负载里游戏小包在场"
+        "game packets are present in the replay load"
     );
     assert!(
         fair_p95 <= REPLAY_ROUND_MS,
-        "公平调度：游戏尾延迟钉在一轮内（实测 {fair_p95}ms）"
+        "fair scheduling: game tail latency pinned within one round (measured {fair_p95}ms)"
     );
     assert!(
         fifo_p95 >= REPLAY_ROUND_MS,
-        "FIFO 基线：小包随下载块排队（实测 {fifo_p95}ms）——对照差真实存在"
+        "FIFO baseline: small packets queue behind download chunks (measured {fifo_p95}ms) — the comparison gap is real"
     );
     assert!(
         fair_done.unwrap() <= fifo_done.unwrap() + 2,
-        "吞吐类赤字有界（公平调度不吃掉整轮）"
+        "throughput-class deficit is bounded (fair scheduling does not consume the whole round)"
     );
 
-    // —— 回退条件：无延迟类流量 → 公平调度逐轮与 FIFO 完全一致 ——
+    // —— Fallback condition: no latency-class traffic → fair scheduling matches FIFO round by round ——
     let solo = vec![(0u64, TrafficClass::Throughput, 64 * 1024u64)];
     let (fair_solo_waits, fair_solo_rounds, fair_solo_done) = replay(&solo, true);
     let (_, fifo_solo_rounds, fifo_solo_done) = replay(&solo, false);
     assert!(
         fair_solo_waits.is_empty(),
-        "无延迟流量时公平调度不虚发延迟类授予"
+        "with no latency traffic fair scheduling issues no spurious latency grants"
     );
     assert_eq!(
         fair_solo_rounds, fifo_solo_rounds,
-        "回退条件成立：公平调度退化为工作保守 FIFO（逐轮服务量全同）"
+        "fallback condition holds: fair scheduling degrades to work-conserving FIFO (identical service each round)"
     );
-    assert_eq!(fair_solo_done, fifo_solo_done, "吞吐完成轮次一致");
+    assert_eq!(
+        fair_solo_done, fifo_solo_done,
+        "throughput completion round matches"
+    );
 
-    // —— 无收益条件：游戏 RTT 已达标 → 预算自动下移（不为延迟类过度占用）——
+    // —— No-benefit condition: game RTT already meets target → budget lowers automatically (no over-reservation for latency class)——
     let mut sched = FairScheduler::new(replay_shape()).expect("valid shape");
     let init = sched.latency_budget();
     let mut applied_sum = 0i64;
     while sched.latency_budget() > replay_shape().latency_budget_min {
-        let applied = sched.adapt_latency_budget(10, 200, 256); // 10*2 < 200 → 下移
-        assert!(applied < 0, "达标时预算只下移: {applied}");
+        let applied = sched.adapt_latency_budget(10, 200, 256); // 10*2 < 200 → lower
+        assert!(
+            applied < 0,
+            "budget only lowers when the target is met: {applied}"
+        );
         applied_sum += applied;
     }
     assert_eq!(
         sched.latency_budget(),
         replay_shape().latency_budget_min,
-        "下移夹在下界"
+        "lowering clamped at the lower bound"
     );
     assert_eq!(
         applied_sum,
         replay_shape().latency_budget_min as i64 - init as i64,
-        "步长可审计（应用步长和 = 终值-初值）"
+        "step sizes are auditable (sum of applied steps = final - initial)"
     );
-    let over = sched.adapt_latency_budget(1_000, 200, 256); // 超标 → 上移
-    assert!(over > 0, "超标时预算上移: {over}");
+    let over = sched.adapt_latency_budget(1_000, 200, 256); // over target → raise
+    assert!(over > 0, "budget raised when over target: {over}");
 
-    // —— 场景切换回退：缺数据驻留现役（不盲换）——
+    // —— Scenario-switch fallback: missing data stays with the incumbent (no blind switching)——
     let scorer = ScenarioScorer::new(ScenarioProfile::gaming("game")).expect("valid profile");
     let thin = ScoreInputs::new(
         "node-a",
@@ -651,21 +671,21 @@ fn scheduling_policy_replay_reports_conditions() {
             "node-a",
             40,
             60,
-            1, // < min_samples_per_metric(3)——样本不足
+            1, // < min_samples_per_metric(3) — insufficient samples
             1_000,
             60_000,
         )],
     );
     assert!(
         scorer.score(&thin, 1_000).score.is_none(),
-        "样本不足不给假分数"
+        "no fake score when samples are insufficient"
     );
-    // 检查次序同实现：现役分数未知 → 无候选 → 候选分数未知，三路都驻留
+    // Check order matches the implementation: incumbent score unknown → no candidates → candidate score unknown; all three stay put
     match scorer.prefer("node-a", &thin, &[], None, 1_000) {
         SwitchDecision::Stay {
             reason: StayReason::CurrentScoreUnknown,
         } => {}
-        other => panic!("现役分数未知应驻留: {other:?}"),
+        other => panic!("unknown incumbent score should stay: {other:?}"),
     }
     let full = ScoreInputs::new(
         "node-a",
@@ -686,7 +706,7 @@ fn scheduling_policy_replay_reports_conditions() {
     );
     assert!(
         scorer.score(&full, 1_000).score.is_some(),
-        "样本足量给得出分数"
+        "a score is available with enough samples"
     );
     match scorer.prefer("node-a", &full, &[], None, 1_000) {
         SwitchDecision::Stay {
@@ -702,7 +722,7 @@ fn scheduling_policy_replay_reports_conditions() {
             "node-b",
             20,
             30,
-            1, // 样本不足——候选分数未知
+            1, // insufficient samples — candidate score unknown
             1_000,
             60_000,
         )],
@@ -711,7 +731,7 @@ fn scheduling_policy_replay_reports_conditions() {
         SwitchDecision::Stay {
             reason: StayReason::CandidateScoreUnknown,
         } => {}
-        other => panic!("候选分数未知应驻留（不盲换）: {other:?}"),
+        other => panic!("unknown candidate score should stay (no blind switch): {other:?}"),
     }
     println!(
         "conditions: fallback=fair→FIFO when no latency traffic; no-benefit=budget auto-lowers when game meets target; switch stays put on missing data"

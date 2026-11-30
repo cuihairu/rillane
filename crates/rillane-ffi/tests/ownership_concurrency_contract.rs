@@ -1,25 +1,34 @@
-//! RIL-043 第三段：FFI 缓冲所有权与并发查询面契约。
+//! RIL-043 segment three: FFI buffer ownership and concurrent-query face
+//! contract.
 //!
-//! RIL-043 验收词里的「缓冲所有权、线程、取消、ABI 版本」在**拉模型
-//! FFI**（无回调、无共享队列）上的本地可核验半边：
+//! The locally verifiable half of the RIL-043 acceptance terms "buffer
+//! ownership, threading, cancellation, ABI version" on the **pull-model FFI**
+//! (no callbacks, no shared queue):
 //!
-//! - **缓冲所有权**：查询面每次返回的 `char*` 是独立堆分配（两次调用
-//!   指针不同、内容各自合法 JSON），由宿主以 `rillane_ffi_free_string`
-//!   归还恰一次；`version()` 指针进程级静态（两次调用同指针）且**不**
-//!   走堆——所有权两族（堆归还 vs 静态只读）按文档分野钉死；缺席编码
-//!   为 NULL（无效句柄查询 NULL、`free_string(NULL)` 容忍）；`last_error`
-//!   读后即清——同一线程每条错误串恰交出一次，无重复领取。
-//! - **线程**：同一句柄多线程并发查询 + 数据面真实传输同时进行——
-//!   查询面不阻塞数据面（传输字节精确回声完成），并发应答全部
-//!   `schema_version=1`（无撕裂/无串代际）。
-//! - **ABI 版本**：`rillane_ffi_version()` 返回串与根 Cargo.toml
-//!   `[workspace.package].version` 逐字一致（workspace 继承链：
-//!   `rillane-ffi` `version.workspace = true`）——升版本忘过门即失败。
+//! - **Buffer ownership**: every `char*` returned by a query face is a separate
+//!   heap allocation (two calls yield different pointers, each holding valid
+//!   JSON of its own) that the host returns exactly once via
+//!   `rillane_ffi_free_string`; `version()`'s pointer is process-static (same
+//!   pointer across calls) and does **not** come from the heap — the two
+//!   ownership families (heap-returned vs static read-only) are pinned per
+//!   documentation; absence is encoded as NULL (invalid-handle queries return
+//!   NULL, `free_string(NULL)` is tolerated); `last_error` is read-then-clear —
+//!   each error string is handed over exactly once per thread, never twice.
+//! - **Threading**: multi-threaded concurrent queries on one handle plus real
+//!   data-plane traffic in flight — query faces do not block the data plane
+//!   (bytes are echoed exactly), and every concurrent response carries
+//!   `schema_version=1` (no tearing, no mixed generations).
+//! - **ABI version**: `rillane_ffi_version()`'s string matches the root
+//!   Cargo.toml's `[workspace.package].version` verbatim (workspace inheritance
+//!   chain: `rillane-ffi` `version.workspace = true`) — a version bump that
+//!   forgets this gate fails.
 //!
-//! 诚实边界：fd 桥接已由 tun_fd_injection_contract 钉；公开 packetFlow
-//! 批次（iOS NE）与真机 ABI 批次归 RIL-094 设备面未跑；悬空句柄解引用
-//! 是 UB 不可测——宿主侧「stop 后清引用」纪律由 host_lifecycle 的
-//! Kotlin 文本门钉，本门不冒充。
+//! Honest boundary: the fd bridge is already pinned by
+//! tun_fd_injection_contract; the public packetFlow batch (iOS NE) and the
+//! device ABI batch belong to RIL-094's device face and have not run; a
+//! dangling-handle dereference is UB and cannot be tested — the host-side
+//! "clear the reference after stop" discipline is pinned by host_lifecycle's
+//! Kotlin text gate, which this gate does not impersonate.
 
 use serde_json::Value;
 use std::ffi::{CStr, CString};
@@ -30,8 +39,9 @@ const CONTROL_PORT: u16 = 27986;
 const SOCKS_PORT: u16 = 27582;
 const ECHO_PORT: u16 = 27583;
 
-/// 两个测试共用固定端口——cargo 默认并行跑 #[test]，须串行化
-/// （否则两个 start_runtime 抢 bind，输家的 5 次重试可能全撞在赢家在场的窗口上）。
+/// Two tests share fixed ports — cargo runs #[test] in parallel by default, so
+/// they must be serialized (otherwise two start_runtime calls race to bind and
+/// the loser's 5 retries may all land inside the winner's live window).
 static PORT_GUARD: Mutex<()> = Mutex::new(());
 
 fn test_config() -> String {
@@ -64,71 +74,81 @@ udp:
 
 unsafe fn start_runtime() -> *mut rillane_ffi::FfiHandle {
     let yaml = test_config();
-    // start 返回与入站监听 bind 完成之间有竞态（并行 workspace 全量下
-    // 曾见 ConnectionRefused）——有界重试只等监听就绪。
+    // There's a race between start returning and the inbound listener binding
+    // (ConnectionRefused seen under full parallel workspaces) — the bounded
+    // retry only waits for the listener to be ready.
     for attempt in 0..5 {
         let h =
             unsafe { rillane_ffi::rillane_ffi_start(yaml.as_ptr().cast::<c_char>(), yaml.len()) };
         if !h.is_null() {
-            // 监听就绪才返回（最多 ~2.5s）。
+            // Return only once the listener is ready (up to ~2.5s).
             for _ in 0..50 {
                 if std::net::TcpStream::connect(("127.0.0.1", SOCKS_PORT)).is_ok() {
                     return h;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            panic!("FFI start 后 socks 入站 2.5s 内未监听");
+            panic!("socks inbound did not listen within 2.5s after FFI start");
         }
-        let _ = attempt; // 端口瞬时被并行套件占用时退避重试
+        let _ = attempt; // back off and retry when the port is momentarily held by the parallel suite
         std::thread::sleep(std::time::Duration::from_millis(200));
-        unsafe { rillane_ffi::rillane_ffi_last_error() }; // 清错误槽
+        unsafe { rillane_ffi::rillane_ffi_last_error() }; // clear the error slot
     }
-    panic!("FFI start 重试后仍失败");
+    panic!("FFI start still failed after retries");
 }
 
 unsafe fn read_json(s: *mut c_char) -> Value {
-    assert!(!s.is_null(), "查询面缺席应编码为 NULL，而非空串");
+    assert!(
+        !s.is_null(),
+        "an absent query face should be NULL, not an empty string"
+    );
     let raw = unsafe { CStr::from_ptr(s) }
         .to_str()
-        .expect("返回串应为 UTF-8 JSON")
+        .expect("returned string should be UTF-8 JSON")
         .to_string();
     unsafe { rillane_ffi::rillane_ffi_free_string(s) };
-    serde_json::from_str(&raw).expect("返回串应为合法 JSON")
+    serde_json::from_str(&raw).expect("returned string should be valid JSON")
 }
 
 fn workspace_version() -> String {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-    let text = std::fs::read_to_string(&root).expect("读根 Cargo.toml");
+    let text = std::fs::read_to_string(&root).expect("read root Cargo.toml");
     let section = text
         .split("[workspace.package]")
         .nth(1)
-        .expect("根 Cargo.toml 缺 [workspace.package]");
+        .expect("root Cargo.toml is missing [workspace.package]");
     for line in section.lines() {
         if let Some(v) = line.strip_prefix("version = \"") {
             return v.trim_end_matches('"').to_string();
         }
     }
-    panic!("[workspace.package] 缺 version 字段");
+    panic!("[workspace.package] is missing the version field");
 }
 
-/// 缓冲所有权：堆族每次独立分配 + 恰一次归还；静态族（version）同指针；
-/// 缺席 = NULL；last_error 读后即清恰一次。
+/// Buffer ownership: separate heap allocations per call in the heap family +
+/// exactly one return; same pointer for the static family (version); absence =
+/// NULL; last_error is read-then-clear, handed over exactly once.
 #[test]
 fn string_buffers_follow_ownership_contract() {
-    let _guard = PORT_GUARD.lock().expect("端口守卫");
+    let _guard = PORT_GUARD.lock().expect("port guard");
     let h = unsafe { start_runtime() };
 
-    // -- 堆族：两次 stats_json 独立分配（指针不同、内容各自合法）--
+    // -- heap family: two stats_json calls allocate separately (different
+    //    pointers, each valid on its own) --
     let p1 = unsafe { rillane_ffi::rillane_ffi_stats_json(h) };
     let p2 = unsafe { rillane_ffi::rillane_ffi_stats_json(h) };
-    assert!(!p1.is_null() && !p2.is_null(), "活句柄查询不得缺席");
+    assert!(
+        !p1.is_null() && !p2.is_null(),
+        "a live handle's queries must not be absent"
+    );
     assert_ne!(
         p1, p2,
-        "两次查询共用同一缓冲（静态串冒充堆归还——宿主 free 一次即坏两处）"
+        "two queries shared one buffer (a static string masquerading as heap-returned — the host frees once and breaks both)"
     );
     let v1 = unsafe { read_json(p1) };
     let v2 = unsafe { read_json(p2) };
-    // stats_json 是 stats 子集面（无信封 schema_version 键）——用冻结面键集核形。
+    // stats_json is the stats subset face (no envelope schema_version key) —
+    // check its shape against the frozen face's key set.
     for v in [&v1, &v2] {
         for k in [
             "uptime_seconds",
@@ -136,67 +156,84 @@ fn string_buffers_follow_ownership_contract() {
             "is_running",
             "tun_fd",
         ] {
-            assert!(v.get(k).is_some(), "stats 缺冻结面键 {k}");
+            assert!(v.get(k).is_some(), "stats is missing frozen-face key {k}");
         }
-        assert_eq!(v["is_running"], true, "活句柄 stats 须报运行中");
+        assert_eq!(
+            v["is_running"], true,
+            "a live handle's stats must report running"
+        );
     }
-    assert_eq!(v1, v2, "同刻两次 stats 内容应一致");
+    assert_eq!(v1, v2, "two stats reads at the same moment should match");
 
-    // -- 静态族：version 两次调用同指针（进程级，不归 free_string 管）--
+    // -- static family: version returns the same pointer twice (process-level,
+    //    not managed by free_string) --
     let ver1 = unsafe { rillane_ffi::rillane_ffi_version() };
     let ver2 = unsafe { rillane_ffi::rillane_ffi_version() };
-    assert_eq!(ver1, ver2, "version 指针两次调用不同（文档承诺进程级静态）");
+    assert_eq!(
+        ver1, ver2,
+        "version pointers differed across calls (documented as process-static)"
+    );
     let ver = unsafe { CStr::from_ptr(ver1) }
         .to_str()
-        .expect("version 应为 UTF-8");
+        .expect("version should be UTF-8");
     assert_eq!(
         ver,
         workspace_version(),
-        "ABI 版本串与根 Cargo.toml [workspace.package].version 漂移"
+        "ABI version string drifted from the root Cargo.toml [workspace.package].version"
     );
 
-    // -- 缺席编码：NULL 句柄查询 → NULL；free_string(NULL) 容忍 --
+    // -- absence encoding: a NULL-handle query → NULL; free_string(NULL) tolerated --
     assert!(
         unsafe { rillane_ffi::rillane_ffi_stats_json(std::ptr::null_mut()) }.is_null(),
-        "无效句柄查询必须 NULL（缺席编码），不得返回垃圾指针"
+        "an invalid-handle query must be NULL (absence encoding), never a garbage pointer"
     );
     unsafe { rillane_ffi::rillane_ffi_free_string(std::ptr::null_mut()) };
 
-    // -- last_error 读后即清：一次失败恰交出一条错误串 --
-    let bad = CString::new("::not-yaml::").expect("坏配置");
+    // -- last_error read-then-clear: one failure hands over exactly one error string --
+    let bad = CString::new("::not-yaml::").expect("bad config");
     let started = unsafe {
         rillane_ffi::rillane_ffi_start(bad.as_ptr().cast::<c_char>(), bad.as_bytes().len())
     };
-    assert!(started.is_null(), "坏配置必须启动失败");
+    assert!(started.is_null(), "a bad config must fail to start");
     let err1 = unsafe { rillane_ffi::rillane_ffi_last_error() };
-    assert!(!err1.is_null(), "失败后 last_error 应在场");
+    assert!(
+        !err1.is_null(),
+        "last_error should be present after a failure"
+    );
     let err2 = unsafe { rillane_ffi::rillane_ffi_last_error() };
-    assert!(err2.is_null(), "last_error 读后即清——同条错误不得交出两次");
+    assert!(
+        err2.is_null(),
+        "last_error is read-then-clear — the same error must not be handed over twice"
+    );
     let err_text = unsafe { CStr::from_ptr(err1) }
         .to_str()
         .expect("UTF-8")
         .to_string();
-    assert!(!err_text.is_empty(), "错误串不得为空");
+    assert!(!err_text.is_empty(), "the error string must not be empty");
     unsafe { rillane_ffi::rillane_ffi_free_string(err1) };
 
     unsafe { rillane_ffi::rillane_ffi_stop(h) };
-    // stop 后句柄悬空不得复用（宿主清引用纪律归 host_lifecycle 门）。
+    // After stop the handle dangles and must not be reused (host reference-clearing
+    // discipline belongs to the host_lifecycle gate).
     unsafe { rillane_ffi::rillane_ffi_stop(std::ptr::null_mut()) };
 }
 
-/// 线程：同一句柄 4 线程并发查询（每线程 25 轮三查询 + 解析 + 归还），
-/// 同时一条真实 SOCKS5→direct→echo 传输进行——查询面不得阻塞数据面
-/// （传输字节精确回声完成），并发应答全部 schema_version=1。
+/// Threading: 4 threads query one handle concurrently (25 rounds of three
+/// queries + parse + return each), while a real SOCKS5→direct→echo transfer is
+/// in flight — query faces must not stall the data plane (bytes echoed exactly)
+/// and every concurrent response carries schema_version=1.
 #[test]
 fn concurrent_queries_do_not_stall_data_plane() {
-    let _guard = PORT_GUARD.lock().expect("端口守卫");
+    let _guard = PORT_GUARD.lock().expect("port guard");
     let h = unsafe { start_runtime() };
     let handle_addr = h as usize;
 
-    // 数据面：echo 服务 + 一条经 SOCKS5 的真实传输（独立线程跑完）。
+    // Data plane: echo service plus one real SOCKS5 transfer (runs to
+    // completion on its own thread).
     let payload: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
-    let listener = std::net::TcpListener::bind(("127.0.0.1", ECHO_PORT)).expect("echo 绑定");
-    // echo 侧按定长读满再回（载荷长度编进线程，避免单次 read 截断）。
+    let listener = std::net::TcpListener::bind(("127.0.0.1", ECHO_PORT)).expect("echo bind");
+    // The echo side reads the full fixed length before replying (the payload
+    // length is compiled into the thread to avoid single-read truncation).
     let echo_len = payload.len();
     let echo = std::thread::spawn(move || {
         use std::io::{Read, Write};
@@ -218,43 +255,43 @@ fn concurrent_queries_do_not_stall_data_plane() {
         use std::io::{Read, Write};
         let mut sock = (0..100)
             .find_map(|_| std::net::TcpStream::connect(("127.0.0.1", SOCKS_PORT)).ok())
-            .expect("连 socks 入站");
+            .expect("connect to socks inbound");
         sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .expect("读超时");
+            .expect("read timeout");
         sock.write_all(&[0x05, 0x01, 0x00]).expect("greeting");
         let mut reply = [0u8; 2];
         sock.read_exact(&mut reply).expect("method reply");
-        assert_eq!(reply, [0x05, 0x00], "SOCKS5 无鉴权协商");
+        assert_eq!(reply, [0x05, 0x00], "SOCKS5 unauthenticated negotiation");
         let mut req = vec![0x05, 0x01, 0x00, 0x01];
         req.extend_from_slice(&[127, 0, 0, 1]);
         req.extend_from_slice(&ECHO_PORT.to_be_bytes());
-        sock.write_all(&req).expect("connect 请求");
+        sock.write_all(&req).expect("connect request");
         let mut rep = [0u8; 4];
-        sock.read_exact(&mut rep).expect("connect reply 头");
-        assert_eq!(rep[1], 0, "CONNECT 须成功");
+        sock.read_exact(&mut rep).expect("connect reply header");
+        assert_eq!(rep[1], 0, "CONNECT must succeed");
         match rep[3] {
             1 => {
                 let mut b = [0u8; 6];
-                sock.read_exact(&mut b).expect("v4 尾");
+                sock.read_exact(&mut b).expect("v4 tail");
             }
             3 => {
                 let mut l = [0u8; 1];
-                sock.read_exact(&mut l).expect("域名长");
+                sock.read_exact(&mut l).expect("domain length");
                 let mut b = vec![0u8; l[0] as usize + 2];
-                sock.read_exact(&mut b).expect("域名尾");
+                sock.read_exact(&mut b).expect("domain tail");
             }
             4 => {
                 let mut b = [0u8; 18];
-                sock.read_exact(&mut b).expect("v6 尾");
+                sock.read_exact(&mut b).expect("v6 tail");
             }
-            x => panic!("未知 ATYP {x}"),
+            x => panic!("unknown ATYP {x}"),
         }
-        sock.write_all(&payload).expect("发载荷");
+        sock.write_all(&payload).expect("send payload");
         let expect_len = payload.len();
         let mut got = vec![0u8; 0];
         while got.len() < expect_len {
             let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).expect("回读");
+            let n = sock.read(&mut buf).expect("read back");
             if n == 0 {
                 break;
             }
@@ -263,7 +300,7 @@ fn concurrent_queries_do_not_stall_data_plane() {
         got
     });
 
-    // 查询面：4 线程并发，与传输同时进行。
+    // Query face: 4 threads concurrently, alongside the transfer.
     let mut query_threads = Vec::new();
     for t in 0..4 {
         query_threads.push(std::thread::spawn(move || {
@@ -272,34 +309,34 @@ fn concurrent_queries_do_not_stall_data_plane() {
                 let stats = unsafe { read_json(rillane_ffi::rillane_ffi_stats_json(h)) };
                 assert!(
                     stats.get("is_running").is_some(),
-                    "并发应答形漂移 @stats #{i}"
+                    "concurrent response shape drift @stats #{i}"
                 );
                 let flows = unsafe { read_json(rillane_ffi::rillane_ffi_flows_json(h, 0, 50)) };
                 assert_eq!(
                     flows["schema_version"], 1u32,
-                    "并发应答代际撕裂 @flows #{i}"
+                    "concurrent response generation tear @flows #{i}"
                 );
                 let nodes = unsafe { read_json(rillane_ffi::rillane_ffi_nodes_json(h)) };
                 assert_eq!(
                     nodes["schema_version"], 1u32,
-                    "并发应答代际撕裂 @nodes #{i}"
+                    "concurrent response generation tear @nodes #{i}"
                 );
             }
             t
         }));
     }
-    let echoed = transfer.join().expect("传输线程");
+    let echoed = transfer.join().expect("transfer thread");
     let expect_payload: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
     for th in query_threads {
-        th.join().expect("查询线程");
+        th.join().expect("query thread");
     }
-    let echoed_n = echo.join().expect("echo 线程");
-    assert_eq!(echoed.len(), expect_payload.len(), "回声长度不符");
+    let echoed_n = echo.join().expect("echo thread");
+    assert_eq!(echoed.len(), expect_payload.len(), "echo length mismatch");
     assert!(
         echoed == expect_payload,
-        "回声字节不符（查询面干扰了数据面）"
+        "echo bytes mismatch (query faces disturbed the data plane)"
     );
-    assert_eq!(echoed_n, expect_payload.len(), "echo 侧计数不符");
+    assert_eq!(echoed_n, expect_payload.len(), "echo-side count mismatch");
 
     unsafe { rillane_ffi::rillane_ffi_stop(h) };
 }

@@ -1,12 +1,16 @@
-//! MCP 工具目录契约（RIL-083）：工具目录是跨语言冻结面——模型客户端 /
-//! 桌面页（RIL-148 六页入口引用同名操作）都按工具名与输入 schema 消费。
-//! 本测试把 `tools::catalog()` 的**全量契约**（name/title/description/
-//! scope/注解/输入输出 schema）与 contracts/schema_v1/mcp_tools_face_v1.json
-//! 快照逐值对账：任何一面漂移（含文案改动）在本门具名失败，破坏兼容的
-//! 变化明确失败而不是静默扩散。
+//! MCP tool catalog contract (RIL-083): the tool catalog is a cross-language
+//! frozen surface — model clients and desktop pages (RIL-148 six page entries
+//! reference same-named operations) consume tool names and input schemas.
+//! This test reconciles the **full contract** of `tools::catalog()`
+//! (name/title/description/scope/annotations/input-output schemas) value by
+//! value against the contracts/schema_v1/mcp_tools_face_v1.json snapshot:
+//! any drift on either side (including copy changes) fails this gate by name,
+//! so compatibility-breaking changes fail explicitly instead of silently
+//! spreading.
 //!
-//! 对账面：快照是 exact 语义（Value 全等）；schema_version 升版 =
-//! 整库复制 schema_v2 事务（contracts/schema_v1/README.md）。
+//! Reconciliation surface: the snapshot has exact semantics (Value equality);
+//! a schema_version bump is a wholesale copy to the schema_v2 transaction
+//! (contracts/schema_v1/README.md).
 
 use rillane_app::ops::AppOperation;
 use rillane_app::tools::{catalog, tool_entry, tools_list_result};
@@ -14,7 +18,7 @@ use rillane_routing::DomainSource;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// 相对仓库根的契约样本路径（测试运行于 target/ 之下）
+/// Contract sample path relative to the repo root (tests run under target/)
 fn repo_root(rel: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -24,11 +28,12 @@ fn repo_root(rel: &str) -> std::path::PathBuf {
 fn load_face() -> Value {
     let path = repo_root("contracts/schema_v1/mcp_tools_face_v1.json");
     let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("无法读取契约样本 {}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("契约样本 JSON 解析失败: {e}"))
+        .unwrap_or_else(|e| panic!("cannot read contract sample {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("contract sample JSON parse failed: {e}"))
 }
 
-/// 首个分歧点的具名定位（Value 全等比较，分歧路径逐层点名）
+/// Named location of the first divergence (Value equality comparison, names
+/// the divergence path level by level)
 fn assert_value_eq(actual: &Value, expected: &Value, path: &str) {
     if actual == expected {
         return;
@@ -37,31 +42,31 @@ fn assert_value_eq(actual: &Value, expected: &Value, path: &str) {
         (Value::Object(a), Value::Object(e)) => {
             for (k, ev) in e {
                 match a.get(k) {
-                    None => panic!("契约漂移 @ {path}.{k}：实际面缺而快照有（减键=破坏兼容）"),
+                    None => panic!("contract drift @ {path}.{k}: actual side missing while snapshot has it (removed key = breaking change)"),
                     Some(av) => assert_value_eq(av, ev, &format!("{path}.{k}")),
                 }
             }
             for k in a.keys() {
                 if !e.contains_key(k) {
                     panic!(
-                        "契约漂移 @ {path}.{k}：实际面有而快照无（加键=过门，须更新快照并具名理由）"
+                        "contract drift @ {path}.{k}: actual side has it while snapshot does not (added key = gate pass, must update the snapshot with a named reason)"
                     );
                 }
             }
-            panic!("契约漂移 @ {path}：对象分歧（见上方首因）");
+            panic!("contract drift @ {path}: object divergence (see first cause above)");
         }
         (Value::Array(a), Value::Array(e)) => {
             assert_eq!(
                 a.len(),
                 e.len(),
-                "契约漂移 @ {path}：数组长度 {} ≠ 快照 {}",
+                "contract drift @ {path}: array length {} != snapshot {}",
                 a.len(),
                 e.len()
             );
             for (i, (av, ev)) in a.iter().zip(e.iter()).enumerate() {
                 assert_value_eq(av, ev, &format!("{path}[{i}]"));
             }
-            panic!("契约漂移 @ {path}：数组元素分歧（见上方首因）");
+            panic!("contract drift @ {path}: array element divergence (see first cause above)");
         }
         _ => {
             let brief = |v: &Value| {
@@ -73,7 +78,7 @@ fn assert_value_eq(actual: &Value, expected: &Value, path: &str) {
                 }
             };
             panic!(
-                "契约漂移 @ {path}：值不等 实际:{} 快照:{}",
+                "contract drift @ {path}: values differ actual:{} snapshot:{}",
                 brief(actual),
                 brief(expected)
             );
@@ -81,8 +86,9 @@ fn assert_value_eq(actual: &Value, expected: &Value, path: &str) {
     }
 }
 
-/// 全集操作样例（与 app_contract.rs 同口径——工具名与操作名一一对应的
-/// 闭合集对账需要全集实例）
+/// Full-set operation samples (same convention as app_contract.rs — a closed
+/// set reconciliation of tool names and operation names needs a full-set
+/// instance)
 fn sample_ops() -> Vec<AppOperation> {
     let mut annotations = BTreeMap::new();
     annotations.insert("client.cidr".to_string(), "10.0.0.1/32".to_string());
@@ -153,7 +159,8 @@ fn sample_ops() -> Vec<AppOperation> {
     ]
 }
 
-/// 活目录 → 快照 Value（与生成快照时的投影同构——字段集即冻结契约面）
+/// Live catalog -> snapshot Value (isomorphic to the projection used when
+/// generating the snapshot — the field set is the frozen contract surface)
 fn live_snapshot() -> Value {
     let tools: Vec<Value> = catalog()
         .iter()
@@ -183,7 +190,7 @@ fn tool_catalog_matches_frozen_snapshot() {
     assert_eq!(
         face["schema_version"],
         json!(1u32),
-        "契约样本版本面恒 1（升版 = schema_v2 目录事务）"
+        "contract sample version is always 1 (a bump = schema_v2 catalog transaction)"
     );
     assert_value_eq(&live_snapshot()["tools"], &face["tools"], "tools");
 }
@@ -196,20 +203,21 @@ fn tool_names_and_operation_names_are_the_same_closed_set() {
     assert_eq!(
         tool_names.len(),
         16,
-        "工具目录闭合集（本版 16 工具；目录变化须过快照门）"
+        "tool catalog closed set (16 tools in this version; catalog changes must pass the snapshot gate)"
     );
     let mut op_names: Vec<&str> = sample_ops().iter().map(|op| op.name()).collect();
     op_names.sort_unstable();
     op_names.dedup();
     assert_eq!(
         op_names, tool_names,
-        "操作集 = 工具集（RIL-065 闭合口径：两边同集同名，rollback 双操作共享一名）"
+        "operation set = tool set (RIL-065 closed convention: same names on both sides, both rollback operations share one name)"
     );
-    // 每个工具名都能按名取回契约（未知名 → -32602 路径的对偶面）
+    // Every tool name can retrieve its contract by name (an unknown name ->
+    // the dual surface of the -32602 path)
     for name in tool_names {
         assert!(
             rillane_app::tools::tool(name).is_some(),
-            "工具 {name} 应可按名取回"
+            "tool {name} should be retrievable by name"
         );
     }
 }
@@ -217,13 +225,16 @@ fn tool_names_and_operation_names_are_the_same_closed_set() {
 #[test]
 fn tools_list_entries_expose_the_frozen_entry_shape() {
     let result = tools_list_result();
-    assert_eq!(result["resultType"], "complete", "单页全出、无游标");
-    let tools = result["tools"].as_array().expect("tools 数组");
-    assert_eq!(tools.len(), 16, "目录 16 项");
+    assert_eq!(
+        result["resultType"], "complete",
+        "single page returns everything, no cursor"
+    );
+    let tools = result["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 16, "16 entries in the catalog");
     for entry in tools {
         let keys: Vec<&str> = entry
             .as_object()
-            .expect("条目对象")
+            .expect("entry object")
             .keys()
             .map(String::as_str)
             .collect();
@@ -232,30 +243,32 @@ fn tools_list_entries_expose_the_frozen_entry_shape() {
         assert_eq!(
             keys.len(),
             expected_len,
-            "条目键集 name/title/description/inputSchema/annotations[/outputSchema]"
+            "entry key set name/title/description/inputSchema/annotations[/outputSchema]"
         );
         for k in ["name", "title", "description", "inputSchema", "annotations"] {
-            assert!(keys.contains(&k), "条目缺 {k}");
+            assert!(keys.contains(&k), "entry missing {k}");
         }
         let contract = rillane_app::tools::tool(entry["name"].as_str().expect("name"))
-            .unwrap_or_else(|| panic!("条目 {} 应在目录", entry["name"]));
-        // 注解 hint 与契约同源；scope 不出现在条目（服务端内部授权口径）
+            .unwrap_or_else(|| panic!("entry {} should be in the catalog", entry["name"]));
+        // Annotation hints share the contract source; scope does not appear
+        // in entries (server-internal authorization convention)
         assert!(
             entry.get("scope").is_none(),
-            "scope 不得出现在 tools/list 条目"
+            "scope must not appear in tools/list entries"
         );
         assert_eq!(
             entry["annotations"]["readOnlyHint"],
             json!(contract.annotations.read_only_hint)
         );
-        let _ = tool_entry(contract); // entry 形与投影函数同源（构造一致）
+        let _ = tool_entry(contract); // entry shape shares the projection function source (constructed consistently)
     }
 }
 
-/// 对账器自证：刻意漂移的快照必须在本门失败且点名首个分歧键——
-/// 「破坏兼容的变化明确失败」是对账器自身行为的一部分。
+/// Comparator self-check: a deliberately drifted snapshot must fail this gate
+/// and name the first divergent key — "compatibility-breaking changes fail
+/// explicitly" is part of the comparator's own behavior.
 #[test]
-#[should_panic(expected = "契约漂移 @ tools[0].description")]
+#[should_panic(expected = "contract drift @ tools[0].description")]
 fn comparator_bites_on_description_drift() {
     let mut face = load_face();
     face["tools"][0]["description"] = json!("drifted text");
@@ -263,7 +276,7 @@ fn comparator_bites_on_description_drift() {
 }
 
 #[test]
-#[should_panic(expected = "实际面缺而快照有")]
+#[should_panic(expected = "actual side missing while snapshot has it")]
 fn comparator_bites_on_added_key() {
     let mut face = load_face();
     face["tools"][0]["extra_key"] = json!(1);

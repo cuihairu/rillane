@@ -1,10 +1,10 @@
-//! TUN 入口集成测试（tun-dataplane.md §4.2，真设备全链路）
+//! TUN ingress integration test (tun-dataplane.md §4.2, full chain on a real device)
 //!
-//! 无特权环境运行时整组 skip（`/dev/net/tun` 缺失或无 CAP_NET_ADMIN）——
-//! 与 linux.rs §4.2 守卫同口径；特权环境（sudo）下覆盖：
-//! 设备创建 → include 路由落系统表 → 应用 socket 包进 TUN → 首包 /proc
-//! 归因注解 → 路由/关联 → 上行进 mock relay → 下行回注 → 应用收到回声 →
-//! 优雅关停后路由回滚 + 设备回收。
+//! The whole group is skipped in unprivileged environments (`/dev/net/tun` missing or no CAP_NET_ADMIN) —
+//! same criterion as the linux.rs §4.2 guard; under sudo it covers:
+//! device creation → include route installed in the system table → app socket packets enter the TUN → first
+//! packet /proc attribution annotations → routing/association → uplink into the mock relay → downlink injection →
+//! app receives the echo → graceful shutdown with route rollback + device teardown.
 
 use std::{
     net::SocketAddr,
@@ -24,7 +24,7 @@ use rillane_platform::network::tun::{TunConfig, TunProvider};
 use rillane_platform::network::{NetworkConfig, NetworkMode};
 use rillane_runtime::{TunIngress, TunIngressConfig};
 
-/// 记录型路由器（断言目标 + process.* 注解进料）
+/// Recording router (assertion target + feed for process.* annotations)
 struct RecordingRouter {
     seen: StdMutex<Vec<FlowContext>>,
 }
@@ -37,23 +37,23 @@ impl FlowRouter for RecordingRouter {
     }
 }
 
-/// 空出口（TUN UDP 面不经 FlowOutput::forward）
+/// Null output (the TUN UDP surface does not go through FlowOutput::forward)
 struct NullOutput;
 
 #[async_trait]
 impl FlowOutput for NullOutput {
     async fn forward(&self, _decision: RouteDecision, _flow: Flow) -> anyhow::Result<FlowReport> {
-        unreachable!("TUN UDP 面不经 FlowOutput::forward（TCP 归 T4）")
+        unreachable!("TUN UDP surface does not go through FlowOutput::forward (TCP belongs to T4)")
     }
 }
 
-/// Stash 连接器：associate 产物（relay + 下行注入通道）留档供测试驱动
+/// Stash connector: records associate artifacts (relay + downlink injection channel) for the test driver
 struct StashConnector {
     relays: StdMutex<Vec<Arc<MockUdpRelay>>>,
     feeds: StdMutex<Vec<tokio::sync::mpsc::Sender<Vec<u8>>>>,
 }
 
-/// run() 签名占位路由器（真实路由经 set_endpoints 先注入——OnceLock 首值胜出）
+/// Placeholder router for the run() signature (the real router is injected first via set_endpoints — the first OnceLock value wins)
 struct DummyRouter;
 
 #[async_trait]
@@ -80,14 +80,14 @@ impl EgressUdpConnector for StashConnector {
     }
 }
 
-/// §4.2 skip 守卫：/dev/net/tun 可开 + 探测建删设备验证 CAP_NET_ADMIN
+/// §4.2 skip guard: /dev/net/tun can be opened + probe device creation/deletion to verify CAP_NET_ADMIN
 async fn privileged_tun_or_return() -> bool {
     if let Err(e) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/net/tun")
     {
-        eprintln!("skip: /dev/net/tun 不可用（{:?}）", e.kind());
+        eprintln!("skip: /dev/net/tun unavailable ({:?})", e.kind());
         return false;
     }
     let mut probe = LinuxTunProvider::new(TunConfig::default());
@@ -97,10 +97,10 @@ async fn privileged_tun_or_return() -> bool {
             true
         }
         Err(e) if e.to_string().contains("CAP_NET_ADMIN") => {
-            eprintln!("skip: 无 CAP_NET_ADMIN——{e}");
+            eprintln!("skip: no CAP_NET_ADMIN — {e}");
             false
         }
-        Err(e) => panic!("探测 TUN 设备失败：{e:#}"),
+        Err(e) => panic!("probing the TUN device failed: {e:#}"),
     }
 }
 
@@ -109,7 +109,7 @@ async fn ip_output(args: &[&str]) -> String {
         .args(args)
         .output()
         .await
-        .expect("执行 ip 命令");
+        .expect("execute ip command");
     format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -117,10 +117,10 @@ async fn ip_output(args: &[&str]) -> String {
     )
 }
 
-/// §4.2 全链路（P1-1 捕获钉子 + T3 UDP NAT 面 + §2.5 归因 + §1.3 include
-/// 路由 + teardown 回滚）：include 203.0.113.10/32 → 系统路由经 tun →
-/// 应用包被 TunIngress 捕获 → 首包归因（本测试进程 comm/pid）→ 上行进
-/// mock relay → 下行回注 → 应用 socket 收到回声 → 关停后路由/设备回收。
+/// §4.2 full chain (P1-1 capture pin + T3 UDP NAT surface + §2.5 attribution + §1.3 include
+/// routing + teardown rollback): include 203.0.113.10/32 → system route via tun →
+/// app packets captured by TunIngress → first-packet attribution (this test process comm/pid) → uplink into
+/// the mock relay → downlink injection → app socket receives the echo → routes/device reclaimed after shutdown.
 #[tokio::test]
 async fn tun_udp_e2e_capture_route_attribution_echo() {
     if !privileged_tun_or_return().await {
@@ -137,8 +137,8 @@ async fn tun_udp_e2e_capture_route_attribution_echo() {
             ipv4_netmask: Some("255.255.255.0".parse().unwrap()),
             ..Default::default()
         }),
-        // include 203.0.113.10/32 → §1.3 main 表显式路由（TEST-NET-3：
-        // 不落 private/loopback 默认 bypass，与 tun 网段 auto-bypass 无重叠）
+        // include 203.0.113.10/32 → §1.3 explicit route in the main table (TEST-NET-3:
+        // not covered by the private/loopback default bypass, no overlap with the tun subnet auto-bypass)
         routing: Some(rillane_platform::network::RoutingConfig {
             enabled: true,
             rules: vec![RouteRule::new(
@@ -162,19 +162,19 @@ async fn tun_udp_e2e_capture_route_attribution_echo() {
         TunIngressConfig {
             tun: network.tun.clone().unwrap(),
             routing: network.routing.clone().unwrap(),
-            has_process_rules: true, // §2.5 归因开（进程注解断言面）
+            has_process_rules: true, // §2.5 attribution on (process annotation assertion surface)
             ..Default::default()
         },
         connector.clone(),
     ));
-    // 先注记录型 router（run() 二次 set 不覆盖——OnceLock 首值胜出）
+    // Inject the recording router first (the second set in run() does not overwrite — the first OnceLock value wins)
     tun.set_endpoints(router.clone(), Arc::new(NullOutput));
 
-    // run：设备生命周期 + include 路由落系统表 + §2.9 包循环（router 已先经
-    // set_endpoints 注入记录型——run() 的 set 不覆盖首值）
+    // run: device lifecycle + include route installed in the system table + §2.9 packet loop (the recording
+    // router was injected earlier via set_endpoints — run()'s set does not overwrite the first value)
     let run_handle = tokio::spawn(tun.clone().run(Arc::new(DummyRouter), Arc::new(NullOutput)));
 
-    // 等 include 路由落系统表（§1.3 验收：ip route 读回）
+    // Wait for the include route to land in the system table (§1.3 acceptance: read back via ip route)
     let route_up = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let out = ip_output(&["route", "show", "203.0.113.10/32"]).await;
@@ -185,16 +185,19 @@ async fn tun_udp_e2e_capture_route_attribution_echo() {
         }
     })
     .await
-    .expect("5s 内 include 路由未落系统表");
-    assert!(route_up.contains("dev"), "路由读回应带 dev：{route_up}");
+    .expect("include route did not land in the system table within 5s");
+    assert!(
+        route_up.contains("dev"),
+        "route readback should contain dev: {route_up}"
+    );
 
-    // 应用 socket：bind tun 地址 → 经 include 路由注入 tun fd
+    // App socket: bind the tun address → feed into the tun fd via the include route
     let app = tokio::net::UdpSocket::bind("10.77.0.1:0")
         .await
         .expect("bind 10.77.0.1");
     app.send_to(b"rillane-t3-e2e", dst).await.expect("send_to");
 
-    // 捕获 → 归因 → 路由 → 关联 → 上行（mock relay send 计数）
+    // Capture → attribution → routing → association → uplink (mock relay send count)
     let relay = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let r = connector.relays.lock().unwrap().first().cloned();
@@ -205,69 +208,71 @@ async fn tun_udp_e2e_capture_route_attribution_echo() {
         }
     })
     .await
-    .expect("5s 内未关联 relay");
+    .expect("relay not associated within 5s");
     tokio::time::timeout(Duration::from_secs(5), async {
         while relay.send_count() == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("5s 内首包载荷未上行");
+    .expect("first-packet payload not sent uplink within 5s");
 
-    // §2.5 归因钉子：process.name = /proc/self/comm（本测试进程）、
-    // process.pid = 本进程 pid（应用 socket 即测试进程自己的 UDP socket）
-    //（guard 单语句取值即放——不跨 await）
+    // §2.5 attribution pin: process.name = /proc/self/comm (this test process),
+    // process.pid = this process's pid (the app socket is the test process's own UDP socket)
+    // (guard takes its value in a single statement — no await crossing)
     let ctx = router
         .seen
         .lock()
         .unwrap()
         .first()
         .cloned()
-        .expect("路由器应见到首包 ctx");
+        .expect("router should see the first-packet ctx");
     assert_eq!(ctx.target.host, "203.0.113.10");
     assert_eq!(ctx.target.port, 9999);
     let expected_comm = std::fs::read_to_string("/proc/self/comm")
-        .expect("读 /proc/self/comm")
+        .expect("read /proc/self/comm")
         .trim_end()
         .to_string();
     assert_eq!(
         ctx.metadata.annotations.get("process.name"),
         Some(&expected_comm),
-        "进程名注解应为测试进程 comm"
+        "process.name annotation should be the test process comm"
     );
     assert_eq!(
         ctx.metadata.annotations.get("process.pid"),
         Some(&std::process::id().to_string()),
-        "pid 注解应为测试进程 pid"
+        "pid annotation should be the test process pid"
     );
 
-    // 下行回注：mock feed → downlink_task → tun 写 → 应用 socket 收回声
+    // Downlink injection: mock feed → downlink_task → tun write → app socket receives the echo
     let feed = connector.feeds.lock().unwrap()[0].clone();
-    feed.send(b"echo-reply".to_vec()).await.expect("注入下行");
+    feed.send(b"echo-reply".to_vec())
+        .await
+        .expect("inject downlink");
     let mut buf = [0u8; 1500];
     let (n, from) = tokio::time::timeout(Duration::from_secs(5), app.recv_from(&mut buf))
         .await
-        .expect("5s 内应用未收到下行回声")
+        .expect("app did not receive the downlink echo within 5s")
         .expect("recv_from");
-    assert_eq!(from, dst, "回声源应为目标五元组");
+    assert_eq!(from, dst, "echo source should be the target 5-tuple");
     assert_eq!(&buf[..n], b"echo-reply");
 
-    // 优雅关停：路由回滚 + 设备回收（§2.6 teardown 逆序）
+    // Graceful shutdown: route rollback + device teardown (§2.6 teardown in reverse order)
     tun.shutdown();
     tokio::time::timeout(Duration::from_secs(10), run_handle)
         .await
-        .expect("run 任务 10s 内退出")
-        .expect("join run 任务")
-        .expect("run 应正常返回");
+        .expect("run task exited within 10s")
+        .expect("join run task")
+        .expect("run should return normally");
 
     let route_after = ip_output(&["route", "show", "203.0.113.10/32"]).await;
     assert!(
         !route_after.contains(&iface),
-        "关停后 include 路由应回滚：{route_after}"
+        "include route should be rolled back after shutdown: {route_after}"
     );
     let link_after = ip_output(&["link", "show", &iface]).await;
     assert!(
-        link_after.contains("does not exist") || link_after.contains("无法找到"),
-        "关停后设备应回收：{link_after}"
+        link_after.contains("does not exist"),
+        "device should be torn down after shutdown: {link_after}"
     );
 }

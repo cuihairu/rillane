@@ -1,19 +1,23 @@
-//! 六平台构建产物矩阵契约（RIL-084）：`contracts/build_matrix_v1.json`
-//! 是机器可读真源——目标/最低系统/feature/产物/签名/验证层一表钉死。
-//! 本门从 CI workflow、平台 build.sh、README 验真，防止「清单写一套、
-//! 产线跑另一套」：
-//! - CI `cross check` 与 nightly `cross build` 目标必须被矩阵覆盖
-//!   （每个目标必须归属恰一平台，且出现在该平台脚本或产物清单）；
-//! - 每个平台目录/脚本/证据文件必须在场；
-//! - `release_signed` 恒 false（仓内无签名产物），Android 仅 debug key；
-//! - `run_verification` 只允许四个诚实值——`verified_emulator`
-//!   （AVD 实测）、`needs_os` / `needs_device` / `needs_signing`（未验）；
-//!   cross-check 只证明可编译，绝不冒充运行通过。
+//! Six-platform build artifact matrix contract (RIL-084): `contracts/build_matrix_v1.json`
+//! is the machine-readable source of truth — targets / minimum OS / features / artifacts /
+//! signing / verification layers pinned in one table.
+//! This gate cross-checks CI workflows, platform build.sh scripts, and READMEs to prevent
+//! "one set in the manifest, another in the pipeline":
+//! - CI `cross check` and nightly `cross build` targets must be covered by the matrix
+//!   (each target belongs to exactly one platform and appears in that platform's script
+//!   or artifact list);
+//! - every platform directory / script / evidence file must exist;
+//! - `release_signed` is always false (no signed artifacts in the repo), Android uses only
+//!   a debug key;
+//! - `run_verification` allows only four honest values — `verified_emulator`
+//!   (tested on an AVD), `needs_os` / `needs_device` / `needs_signing` (unverified);
+//!   cross-check proves only compilability, never runtime success.
 //!
-//! 验收依赖未决（RIL-036/039/041/042/046/049 真机批次）——本门只钉
-//! 本地可核验的产物面，不勾选 RIL-084 运行验收；真机证据出现后须
-//! 显式更新矩阵 `run_verification`（本门对语义值域钉死，不会静默
-//! 把 needs_* 升成 verified_*）。
+//! Acceptance is still pending (RIL-036/039/041/042/046/049 real-device batches) — this
+//! gate pins only locally verifiable artifact facts and does not check off RIL-084 runtime
+//! acceptance; once real-device evidence appears, the matrix `run_verification` must be
+//! updated explicitly (this gate pins the semantic value domain and will not silently
+//! promote needs_* to verified_*).
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,30 +32,32 @@ fn repo_root(rel: &str) -> PathBuf {
 fn load_matrix() -> Value {
     let path = repo_root("contracts/build_matrix_v1.json");
     let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("无法读取构建矩阵 {}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("构建矩阵 JSON 解析失败: {e}"))
+        .unwrap_or_else(|e| panic!("cannot read build matrix {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("build matrix JSON parse failed: {e}"))
 }
 
-/// 从 workflow 文本里提取 `cross check/build --target <目标>` 行里的 ${{ matrix.target }}，
-/// 再回到该文件 `target:` 段收集实际三元组值（形如 `  - x86_64-unknown-linux-gnu`）。
+/// Extract ${{ matrix.target }} from `cross check/build --target <target>` lines in
+/// workflow text, then return to that file's `target:` section to collect actual triple
+/// values (of the form `  - x86_64-unknown-linux-gnu`).
 fn workflow_targets(path: &str, step_marker: &str) -> BTreeSet<String> {
-    let raw =
-        std::fs::read_to_string(repo_root(path)).unwrap_or_else(|e| panic!("无法读取 {path}: {e}"));
+    let raw = std::fs::read_to_string(repo_root(path))
+        .unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     assert!(
         raw.contains(step_marker),
-        "{path} 缺 {step_marker}（产线步骤被移除 → 矩阵口径需同步）"
+        "{path} missing {step_marker} (pipeline step removed → matrix scope must be synced)"
     );
     let lines: Vec<&str> = raw.lines().collect();
     let marker_line = lines
         .iter()
         .position(|l| l.contains(step_marker))
-        .expect("step_marker 行号");
-    // 向前面最近一个 `      matrix:` 倒查，其后连续 `        target:` 段到下一个
-    // 同级 `    steps:` 前的所有 `- <triple>` 都是矩阵值。
+        .expect("step_marker line number");
+    // Walk back to the nearest `      matrix:`; all `- <triple>` entries in the
+    // following consecutive `        target:` block up to the next `    steps:`
+    // at the same level are matrix values.
     let matrix_line = lines[..marker_line]
         .iter()
         .rposition(|l| l.trim() == "matrix:")
-        .expect("workflow matrix 段");
+        .expect("workflow matrix section");
     let targets: BTreeSet<String> = lines[matrix_line..marker_line]
         .iter()
         .filter_map(|l| {
@@ -67,29 +73,37 @@ fn workflow_targets(path: &str, step_marker: &str) -> BTreeSet<String> {
             }
         })
         .collect();
-    assert!(!targets.is_empty(), "{path} matrix 内未提取到目标三元组");
+    assert!(
+        !targets.is_empty(),
+        "no target triples extracted from {path} matrix"
+    );
     targets
 }
 
 fn script_text(rel: &str) -> String {
     let p = repo_root(rel);
-    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("无法读取平台脚本 {}: {e}", p.display()))
+    std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("cannot read platform script {}: {e}", p.display()))
 }
 
 #[test]
 fn build_matrix_covers_ci_and_nightly_targets() {
     let matrix = load_matrix();
     assert_eq!(matrix["schema_version"], serde_json::json!(1u32));
-    let platforms = matrix["platforms"].as_object().expect("platforms 对象");
-    assert_eq!(platforms.len(), 6, "六平台恰好六个条目");
+    let platforms = matrix["platforms"].as_object().expect("platforms object");
+    assert_eq!(platforms.len(), 6, "exactly six platform entries");
 
-    // 每个目标的唯一归属：CI/nightly 目标 → 至少一平台声明支持。
+    // Unique ownership of each target: CI/nightly targets → at least one platform
+    // declares support.
     let mut known: BTreeMap<String, String> = BTreeMap::new();
     for (key, p) in platforms {
-        for t in p["triples"].as_array().expect("triples 数组") {
-            let t = t.as_str().expect("三元组字符串");
+        for t in p["triples"].as_array().expect("triples array") {
+            let t = t.as_str().expect("triple string");
             let prior = known.insert(t.to_string(), key.to_string());
-            assert!(prior.is_none(), "目标 {t} 被 {key} 与 {prior:?} 重复登记");
+            assert!(
+                prior.is_none(),
+                "target {t} registered by both {key} and {prior:?}"
+            );
         }
     }
 
@@ -112,13 +126,13 @@ fn build_matrix_covers_ci_and_nightly_targets() {
         for t in workflow_targets(path, marker) {
             assert!(
                 known.contains_key(&t),
-                "{label} 目标 {t} 未登记在 build_matrix_v1.json（清单落后于产线）"
+                "{label} target {t} not registered in build_matrix_v1.json (manifest lags behind pipeline)"
             );
         }
     }
 
-    // 每个平台的产物目标 ⊆ 声明目标；ci_check_only 与产物目标不重叠
-    // （既有交叉编译门禁不冒充交付产物）。
+    // Each platform's artifact targets ⊆ declared targets; ci_check_only and artifact
+    // targets do not overlap (existing cross-compile gates do not pose as deliverables).
     for (key, p) in platforms {
         let triples: BTreeSet<&str> = p["triples"]
             .as_array()
@@ -140,15 +154,15 @@ fn build_matrix_covers_ci_and_nightly_targets() {
             .collect();
         assert!(
             artifacts.is_subset(&triples),
-            "{key} 产物目标 {artifacts:?} 不在声明目标内"
+            "{key} artifact targets {artifacts:?} not within declared targets"
         );
         assert!(
             check_only.is_subset(&triples),
-            "{key} 仅检查目标 {check_only:?} 不在声明目标内"
+            "{key} check-only targets {check_only:?} not within declared targets"
         );
         assert!(
             artifacts.is_disjoint(&check_only),
-            "{key} 同一目标既算产物又算仅检查（cross-check 冒充运行/交付证据）"
+            "{key} same target counted as both artifact and check-only (cross-check posing as runtime/delivery evidence)"
         );
     }
 }
@@ -158,17 +172,24 @@ fn platform_files_and_build_scripts_exist() {
     let matrix = load_matrix();
     for (key, p) in matrix["platforms"].as_object().expect("platforms") {
         let dir = p["directory"].as_str().expect("directory");
-        assert!(repo_root(dir).is_dir(), "{key} 平台目录 {dir} 不存在");
+        assert!(
+            repo_root(dir).is_dir(),
+            "{key} platform directory {dir} does not exist"
+        );
         let script = p["build_script"].as_str().expect("build_script");
         assert!(
             repo_root(script).is_file(),
-            "{key} 构建脚本 {script} 不存在"
+            "{key} build script {script} does not exist"
         );
         for ev in p["evidence"].as_array().expect("evidence") {
             let ev = ev.as_str().expect("str");
-            assert!(repo_root(ev).is_file(), "{key} 证据文件 {ev} 不存在");
+            assert!(
+                repo_root(ev).is_file(),
+                "{key} evidence file {ev} does not exist"
+            );
         }
-        // 产物目标必须在脚本或其 README 中被点名——清单不能凭空列目标。
+        // Artifact targets must be named in the script or its README — the manifest
+        // cannot list targets out of thin air.
         let text = format!(
             "{}{}",
             script_text(script),
@@ -178,7 +199,7 @@ fn platform_files_and_build_scripts_exist() {
             let t = t.as_str().expect("str");
             assert!(
                 text.contains(t),
-                "{key} 产物目标 {t} 未在 {script} 或 {dir}/README.md 出现"
+                "{key} artifact target {t} not mentioned in {script} or {dir}/README.md"
             );
         }
     }
@@ -191,17 +212,18 @@ fn honest_signing_and_verification_boundaries() {
         let s = &p["signing"];
         assert_eq!(
             s["release_signed"], false,
-            "{key} release_signed=true——仓内无签名产物，须附签名证据才允许改"
+            "{key} release_signed=true — no signed artifacts in repo; signature evidence required before changing"
         );
         assert!(
             !s["detail"].as_str().expect("detail").is_empty(),
-            "{key} 签名边界缺具名说明"
+            "{key} signing boundary lacks a named explanation"
         );
-        // Android 是唯一 debug-key 面（debug APK）；其余不得借调试签名冒充签名产物。
+        // Android is the only debug-key surface (debug APK); no other platform may
+        // pose as a signed artifact by relying on a debug signature.
         assert_eq!(
             s["debug_key_only"],
             key == "android",
-            "{key} debug_key_only 与已知产物形态不符"
+            "{key} debug_key_only does not match known artifact form"
         );
         let verification = p["run_verification"].as_str().expect("run_verification");
         assert!(
@@ -209,19 +231,20 @@ fn honest_signing_and_verification_boundaries() {
                 verification,
                 "verified_emulator" | "needs_os" | "needs_device" | "needs_signing"
             ),
-            "{key} run_verification={verification:?} 不在诚实值域"
+            "{key} run_verification={verification:?} outside honest value domain"
         );
         assert!(
             !p["run_note"].as_str().expect("run_note").is_empty(),
-            "{key} 运行验收边界缺具名说明"
+            "{key} runtime acceptance boundary lacks a named explanation"
         );
     }
-    // 已知唯一实测面是 Android AVD（ICMP 回环，不含完整转发）；其余三态
-    // 不得静默升格——这条断言把「不把 cross-check 当运行通过」钉死。
+    // The only known tested surface is Android AVD (ICMP loopback, not full forwarding);
+    // the other three states must not be silently promoted — this assertion pins
+    // "cross-check is not runtime success".
     let android = &matrix["platforms"]["android"];
     assert_eq!(
         android["run_verification"], "verified_emulator",
-        "Android AVD 实测面变更须同步契约（升级/降级都显式）"
+        "Android AVD tested surface changed — contract must be synced (upgrade/downgrade both explicit)"
     );
     for key in [
         "linux-systemd",
@@ -232,21 +255,25 @@ fn honest_signing_and_verification_boundaries() {
     ] {
         assert_ne!(
             matrix["platforms"][key]["run_verification"], "verified_emulator",
-            "{key} 无真机证据不得标实测"
+            "{key} cannot be marked tested without real-device evidence"
         );
     }
 }
 
-/// RIL-042：不支持的架构必须**具名 + 根因 + 重开条件**入账，且不能
-/// 以「未支持」掩盖为已交付产物——本门从 build.sh/README 的既有说明核读。
+/// RIL-042: unsupported architectures must be recorded with **name + root cause +
+/// reopen condition**, and must not be disguised as delivered artifacts — this gate
+/// checks against existing explanations in build.sh/README.
 #[test]
 fn openwrt_unsupported_architectures_are_named_with_reopen_conditions() {
     let matrix = load_matrix();
     let entry = &matrix["platforms"]["openwrt"];
     let unsupported = entry["unsupported_architectures"]
         .as_array()
-        .expect("openwrt 须显式列 unsupported_architectures");
-    assert!(!unsupported.is_empty(), "不支持架构不得空列");
+        .expect("openwrt must explicitly list unsupported_architectures");
+    assert!(
+        !unsupported.is_empty(),
+        "unsupported architecture list must not be empty"
+    );
     let script = script_text(entry["build_script"].as_str().expect("build_script"));
     let readme = script_text("platforms/openwrt/README.md");
     for item in unsupported {
@@ -255,37 +282,40 @@ fn openwrt_unsupported_architectures_are_named_with_reopen_conditions() {
         let reopen = item["reopen"].as_str().expect("reopen");
         assert!(
             !reason.is_empty() && !reopen.is_empty(),
-            "{arch} 缺根因/重开条件"
+            "{arch} missing root cause/reopen condition"
         );
-        // 每条至少在 build.sh 或 README 有出处（机器账本不只靠单方声明）。
+        // Each entry must be documented in build.sh or README (machine ledger must
+        // not rely on a single party's declaration).
         assert!(
             (script.contains("mips") || readme.contains("mips")) && arch.contains("mips")
                 || (script.contains("armv7") || readme.contains("armv7")) && arch.contains("armv7"),
-            "{arch} 在 build.sh/README 无可核出处"
+            "{arch} has no verifiable source in build.sh/README"
         );
-        // 不支持的架构绝不能登记为产物目标（清单自相矛盾）。
+        // Unsupported architectures must never be registered as artifact targets
+        // (self-contradictory manifest).
         for t in entry["artifact_triples"]
             .as_array()
             .expect("artifact_triples")
         {
             let t = t.as_str().expect("str");
             if arch.contains(t.split('-').next().unwrap_or("")) {
-                // armv7 triple 的「未成功交叉」必须有 ci_check_only 或显式产物边界；
-                // 当前 build.sh 的缺省矩阵列 armv7，但对应 ipk 未在产物
-                // 清单中交付，故 run_verification 必须仍为 needs_device。
+                // The armv7 triple's "cross-compile failed" must have ci_check_only
+                // or an explicit artifact boundary; the current build.sh default matrix
+                // lists armv7, but the corresponding ipk is not delivered in the artifact
+                // list, so run_verification must remain needs_device.
                 assert_eq!(
                     entry["run_verification"], "needs_device",
-                    "{t} 交叉失败而 run_verification 已升格"
+                    "{t} cross-compile failed but run_verification was promoted"
                 );
             }
         }
     }
 }
 
-/// 对账器自证：篡改矩阵（伪造 macOS 已验）→ 本门必须点名失败
-/// （防止值域断言被静默绕过）。
+/// Comparator self-check: tamper with the matrix (fake macOS as verified) → this gate
+/// must fail with a named message (prevents silent bypass of the value-domain assertions).
 #[test]
-#[should_panic(expected = "macos-launchd 无真机证据不得标实测")]
+#[should_panic(expected = "macos-launchd cannot be marked tested without real-device evidence")]
 fn comparator_bites_on_faked_device_evidence() {
     let mut matrix = load_matrix();
     matrix["platforms"]["macos-launchd"]["run_verification"] =
@@ -299,14 +329,15 @@ fn comparator_bites_on_faked_device_evidence() {
     ] {
         assert_ne!(
             matrix["platforms"][key]["run_verification"], "verified_emulator",
-            "{key} 无真机证据不得标实测"
+            "{key} cannot be marked tested without real-device evidence"
         );
     }
 }
 
-/// 对账器自证：删掉 unsupported_architectures → 本门必须点名失败。
+/// Comparator self-check: delete unsupported_architectures → this gate must fail with
+/// a named message.
 #[test]
-#[should_panic(expected = "openwrt 须显式列 unsupported_architectures")]
+#[should_panic(expected = "openwrt must explicitly list unsupported_architectures")]
 fn comparator_bites_on_dropped_unsupported_architecture_list() {
     let mut matrix = load_matrix();
     matrix["platforms"]["openwrt"]
@@ -316,18 +347,17 @@ fn comparator_bites_on_dropped_unsupported_architecture_list() {
     let entry = &matrix["platforms"]["openwrt"];
     let _ = entry["unsupported_architectures"]
         .as_array()
-        .expect("openwrt 须显式列 unsupported_architectures");
+        .expect("openwrt must explicitly list unsupported_architectures");
 }
 
-// —— RIL-084 第二段：构建日志与依赖可复核 ——
+// —— RIL-084 part 2: build logs and dependency reviewability ——
 
-/// 根 Cargo.toml [patch.crates-io] 申报的 git 来源（`git+<url>?rev=<rev>` 前缀）。
+/// Git sources declared in root Cargo.toml [patch.crates-io] (`git+<url>?rev=<rev>` prefix).
 fn declared_patch_git_sources() -> BTreeSet<String> {
     let root = script_text("Cargo.toml");
-    let patch = root
-        .split("\n[patch.crates-io]")
-        .nth(1)
-        .expect("根 Cargo.toml 缺 [patch.crates-io] 段（段头须顶格）");
+    let patch = root.split("\n[patch.crates-io]").nth(1).expect(
+        "root Cargo.toml missing [patch.crates-io] section (header must start at column 0)",
+    );
     let patch: String = patch
         .split('\n')
         .take_while(|l| !l.starts_with('['))
@@ -342,18 +372,21 @@ fn declared_patch_git_sources() -> BTreeSet<String> {
                 .expect("git url")
                 .split('"')
                 .next()
-                .expect("闭合引号");
+                .expect("closing quote");
             let rev = line
                 .split("rev = \"")
                 .nth(1)
                 .expect("rev")
                 .split('"')
                 .next()
-                .expect("闭合引号");
+                .expect("closing quote");
             out.insert(format!("git+{url}?rev={rev}"));
         }
     }
-    assert!(!out.is_empty(), "[patch.crates-io] 段未解析到任何 git 申报");
+    assert!(
+        !out.is_empty(),
+        "no git declarations parsed from [patch.crates-io]"
+    );
     out
 }
 
@@ -387,25 +420,25 @@ fn assert_provenance_matches_declaration(
     for s in actual_git {
         assert!(
             declared.iter().any(|d| s.starts_with(d.as_str())),
-            "Cargo.lock 出现未申报来源 {s}（依赖不可复核：新 git 来源须进 [patch.crates-io] 钉 rev）"
+            "Cargo.lock contains undeclared source {s} (dependencies not reviewable: new git sources must enter [patch.crates-io] with a pinned rev)"
         );
     }
     for d in declared {
         assert!(
             actual_git.iter().any(|s| s.starts_with(d.as_str())),
-            "[patch.crates-io] 申报 {d} 未落在 Cargo.lock（申报与锁漂移）"
+            "[patch.crates-io] declaration {d} missing from Cargo.lock (declaration/lock drift)"
         );
     }
     assert_eq!(
         registry, checksums,
-        "registry 依赖 {registry} 个但 checksum {checksums} 条（来源完整性不可复核）"
+        "{registry} registry dependencies but {checksums} checksums (source integrity not reviewable)"
     );
 }
 
-/// 依赖可复核：Cargo.lock 的每一个非 registry 来源都必须是根 Cargo.toml
-/// [patch.crates-io] 申报过的（当前恰好一个：rustls fork 钉 rev）；
-/// registry 依赖逐个带 checksum；workspace 成员逐个落锁且版本与
-/// [workspace.package].version 一致。
+/// Dependency reviewability: every non-registry source in Cargo.lock must have been
+/// declared in root Cargo.toml [patch.crates-io] (currently exactly one: the rustls
+/// fork pinned to a rev); every registry dependency has a checksum; every workspace
+/// member is locked with a version matching [workspace.package].version.
 #[test]
 fn dependency_provenance_is_reviewable() {
     let declared = declared_patch_git_sources();
@@ -416,20 +449,20 @@ fn dependency_provenance_is_reviewable() {
     let ws_version = root
         .split("[workspace.package]")
         .nth(1)
-        .expect("根 Cargo.toml 缺 [workspace.package]")
+        .expect("root Cargo.toml missing [workspace.package]")
         .lines()
         .find_map(|l| l.strip_prefix("version = \""))
-        .expect("[workspace.package] 缺 version")
+        .expect("[workspace.package] missing version")
         .split('"')
         .next()
-        .expect("闭合引号");
+        .expect("closing quote");
     let members_block: String = root
         .split("members = [")
         .nth(1)
-        .expect("根 Cargo.toml 缺 members")
+        .expect("root Cargo.toml missing members")
         .split(']')
         .next()
-        .expect("闭合")
+        .expect("closing bracket")
         .to_string();
     let lock = script_text("Cargo.lock");
     for member_line in members_block.lines() {
@@ -441,30 +474,31 @@ fn dependency_provenance_is_reviewable() {
         let name = manifest
             .lines()
             .find_map(|l| l.strip_prefix("name = \""))
-            .expect("成员缺 name")
+            .expect("member missing name")
             .split('"')
             .next()
-            .expect("闭合引号");
+            .expect("closing quote");
         assert!(
             lock.contains(&format!("name = \"{name}\"")),
-            "workspace 成员 {name}（{dir}）未落在 Cargo.lock（依赖树不可复核）"
+            "workspace member {name} ({dir}) missing from Cargo.lock (dependency tree not reviewable)"
         );
         let block = lock
             .split(&format!("name = \"{name}\""))
             .nth(1)
-            .expect("成员锁块")
+            .expect("member lock block")
             .lines()
             .find(|l| !l.trim().is_empty())
-            .expect("版本行");
+            .expect("version line");
         assert!(
             block.contains(&format!("version = \"{ws_version}\"")),
-            "成员 {name} 锁定版本 {block:?} 与 workspace 版本 {ws_version} 漂移"
+            "member {name} locked version {block:?} drifts from workspace version {ws_version}"
         );
     }
 }
 
-/// 构建日志可复核：矩阵声称「日志落 .build-log.txt」的平台，其 build.sh
-/// 必须真的写该日志（声明 ⊆ 脚本；脚本多写不罚）。
+/// Build log reviewability: for every platform whose matrix claims "logs are written
+/// to .build-log.txt", build.sh must actually write that log (claim ⊆ script; extra
+/// writes are not penalized).
 #[test]
 fn build_log_claims_are_backed_by_scripts() {
     let matrix = load_matrix();
@@ -477,23 +511,28 @@ fn assert_log_claims_backed(matrix: &Value) {
         let script = script_text(p["build_script"].as_str().expect("build_script"));
         assert!(
             !evidence.contains(".build-log") || script.contains(".build-log"),
-            "{key} 矩阵声称日志落 .build-log.txt 但 build.sh 不写（构建日志不可复核）"
+            "{key} matrix claims logs are written to .build-log.txt but build.sh does not write them (build log not reviewable)"
         );
     }
 }
 
-/// 对账器自证（RIL-084 第二段）：给不写日志的平台注入日志声称 → 必须点名。
+/// Comparator self-check (RIL-084 part 2): inject a log claim for a platform that does
+/// not write logs → must be named.
 #[test]
-#[should_panic(expected = "ios 矩阵声称日志落 .build-log.txt 但 build.sh 不写")]
+#[should_panic(
+    expected = "ios matrix claims logs are written to .build-log.txt but build.sh does not write them"
+)]
 fn comparator_bites_on_unbacked_log_claim() {
     let mut matrix = load_matrix();
-    matrix["platforms"]["ios"]["build_evidence"] = serde_json::json!("日志落 .build-log.txt");
+    matrix["platforms"]["ios"]["build_evidence"] =
+        serde_json::json!("logs written to .build-log.txt");
     assert_log_claims_backed(&matrix);
 }
 
-/// 对账器自证（RIL-084 第二段）：Cargo.lock 混入未申报 git 来源 → 必须点名。
+/// Comparator self-check (RIL-084 part 2): an undeclared git source mixed into
+/// Cargo.lock → must be named.
 #[test]
-#[should_panic(expected = "Cargo.lock 出现未申报来源")]
+#[should_panic(expected = "Cargo.lock contains undeclared source")]
 fn comparator_bites_on_undeclared_git_source() {
     let declared = declared_patch_git_sources();
     let mut actual_git = BTreeSet::new();

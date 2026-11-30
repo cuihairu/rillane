@@ -1,12 +1,13 @@
-//! 可选 Mesh/插件装配验收（RIL-050 / 基于 RIL-040 档位裁剪 + RIL-022 会
-//! 话锚定）：标准订阅产物关闭扩展可用（mesh/chain/插件全关——普通订阅
-//! 产物真实接管/转发，无 mesh 注册表与 UDP 面）；受管能力协商（受管信
-//! 道声明才可协商、版本交集取最大公共、缺能力显式保守回退不 fail-open，
-//! 决策核在 rillane-mesh）；插件隔离（扩展面不触策略面——仅
-//! `obfuscation.plugins` 差异的同构配置路由决策逐流一致，真实 wasm 插
-//! 件在场也不改路由、不破坏标准转发）；未完成安全承载的 UDP Mesh 明确
-//! 拒绝（明文门默认关闭、TLS 齐备放行、显式明文开关是 dev 面——不能
-//! 明文旁路发布）。
+//! Optional Mesh/plugin assembly acceptance (RIL-050 / builds on RIL-040 tier trimming + RIL-022
+//! session anchoring): standard subscription products work with extensions off (mesh/chain/plugins all off —
+//! ordinary subscription output is really taken over and forwarded, with no mesh registry or UDP surface);
+//! managed capability negotiation (only managed-channel declarations may negotiate, the version intersection
+//! takes the greatest common version, missing capabilities fall back conservatively and explicitly without
+//! fail-open, decision core lives in rillane-mesh); plugin isolation (the extension surface does not touch the
+//! policy surface — isomorphic configs differing only in `obfuscation.plugins` make identical per-flow routing
+//! decisions, and a real wasm plugin in place neither changes routes nor breaks standard forwarding); UDP Mesh
+//! without completed secure carriage is explicitly rejected (the plaintext gate is off by default, complete TLS
+//! is admitted, the explicit plaintext switch is a dev surface — no plaintext bypass in a release).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,10 +26,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 // ---------------------------------------------------------------------------
-// 样本与装配助手（复用 RIL-095 接管验收同款纪律）
+// Samples and assembly helpers (same discipline as RIL-095 takeover acceptance)
 // ---------------------------------------------------------------------------
 
-/// 订阅样例（脱敏）：trojan + ss 节点、select + url-test 组、规则 + MATCH
+/// Subscription sample (redacted): trojan + ss nodes, select + url-test groups, rules + MATCH
 const SAMPLE: &str = r#"
 mixed-port: 7890
 proxies:
@@ -60,15 +61,15 @@ rules:
 static BIND_GUARD: Mutex<()> = Mutex::const_new(());
 
 fn free_bind() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("探端口");
-    format!("127.0.0.1:{}", l.local_addr().expect("端口").port())
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    format!("127.0.0.1:{}", l.local_addr().expect("port").port())
 }
 
 async fn spawn_echo_server() -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("回显监听");
-    let port = l.local_addr().expect("端口").port();
+        .expect("echo listener");
+    let port = l.local_addr().expect("port").port();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = l.accept().await else {
@@ -87,7 +88,7 @@ async fn spawn_echo_server() -> u16 {
     port
 }
 
-/// 样例 IR → 可运行配置：本地兜底面合并（订阅 catch-all 剥离——RIL-016）
+/// Sample IR → runnable config: merge local fallback (strip subscription catch-all — RIL-016)
 fn merge_local_takeover(ir: RillaneConfig) -> RillaneConfig {
     let mut merged = ir;
     merged.egress.push(EgressDescriptor {
@@ -99,7 +100,7 @@ fn merge_local_takeover(ir: RillaneConfig) -> RillaneConfig {
     merged
 }
 
-/// 可运行配置的入口/遥测面；`obfuscation` 由调用方注入（None = 扩展面全关）
+/// Runtime shell for the runnable config; `obfuscation` is injected by the caller (None = all extensions off)
 fn runtime_shell(
     socks_bind: String,
     routing: RoutingConfig,
@@ -146,7 +147,7 @@ fn runtime_shell(
 fn extensions_off() -> RuntimeConfig {
     RuntimeConfig {
         enable_hot_reload: false,
-        // 显式关面：mesh / chain 均为 Default=false——普通订阅产物不依赖 Mesh
+        // Explicitly disabled surfaces: mesh / chain both default to false — ordinary subscription products do not depend on Mesh
         enable_mesh: false,
         enable_chain: false,
         ..RuntimeConfig::default()
@@ -163,27 +164,32 @@ async fn socks5_roundtrip(bind: &str, target_port: u16, payload: &[u8]) -> Vec<u
                 Err(_) if std::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
-                Err(e) => panic!("connect {bind} 失败: {e}"),
+                Err(e) => panic!("connect {bind} failed: {e}"),
             }
         }
-        let mut s = s.expect("连接入口");
-        s.write_all(&[0x05, 0x01, 0x00]).await.expect("方法协商");
+        let mut s = s.expect("connect ingress");
+        s.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("method negotiation");
         let mut method = [0u8; 2];
-        s.read_exact(&mut method).await.expect("方法应答");
-        assert_eq!(method[1], 0x00, "无认证应被选中");
+        s.read_exact(&mut method).await.expect("method reply");
+        assert_eq!(method[1], 0x00, "no-auth should be selected");
         let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
         req.extend_from_slice(&target_port.to_be_bytes());
-        s.write_all(&req).await.expect("CONNECT 请求");
+        s.write_all(&req).await.expect("CONNECT request");
         let mut reply = [0u8; 10];
-        s.read_exact(&mut reply).await.expect("CONNECT 应答");
-        assert_eq!(reply[1], 0x00, "CONNECT 应成功（回环直连）");
-        s.write_all(payload).await.expect("载荷发送");
+        s.read_exact(&mut reply).await.expect("CONNECT reply");
+        assert_eq!(
+            reply[1], 0x00,
+            "CONNECT should succeed (loopback direct connection)"
+        );
+        s.write_all(payload).await.expect("payload send");
         let mut echoed = vec![0u8; payload.len()];
-        s.read_exact(&mut echoed).await.expect("载荷回显");
+        s.read_exact(&mut echoed).await.expect("payload echo");
         echoed
     })
     .await
-    .expect("转发往返 5s 内完成")
+    .expect("forwarding round trip completed within 5s")
 }
 
 async fn start_with(cfg: RillaneConfig, opts: RuntimeConfig) -> (String, Arc<Runtime>) {
@@ -196,14 +202,14 @@ async fn start_with(cfg: RillaneConfig, opts: RuntimeConfig) -> (String, Arc<Run
         RuntimeBuilder::new(cfg)
             .with_runtime_config(opts)
             .build()
-            .expect("运行时装配"),
+            .expect("runtime assembly"),
     );
-    let _tasks = runtime.start().await.expect("启动");
+    let _tasks = runtime.start().await.expect("start");
     drop(_guard);
     (socks_bind, runtime)
 }
 
-/// 路由输入流上下文（TCP 形状）
+/// Routing input flow context (TCP shape)
 fn flow_ctx(host: &str, port: u16) -> FlowContext {
     FlowContext {
         id: FlowId::new(),
@@ -217,55 +223,62 @@ fn flow_ctx(host: &str, port: u16) -> FlowContext {
 }
 
 // ---------------------------------------------------------------------------
-// 契约测试
+// Contract tests
 // ---------------------------------------------------------------------------
 
-/// 普通订阅产物关闭扩展可用：样例转换 → 本地兜底合并 → 运行时
-/// （mesh/chain/插件全关）真实接管/转发；运行时无 mesh 注册表、无 UDP
-/// mesh 面（扩展缺席不是隐藏降级——装配面如实缺席）。
+/// Ordinary subscription product works with extensions off: sample converted → local fallback merged →
+/// runtime (mesh/chain/plugins all off) really takes over and forwards; the runtime has no mesh registry and
+/// no UDP mesh surface (absent extensions are not a hidden degradation — the assembly surface reports their
+/// true absence).
 #[tokio::test]
 async fn subscription_product_works_with_extensions_off() {
     let ir = {
         let converter = ClashConverter::new();
-        let clash = converter.parse(SAMPLE).expect("样例解析");
-        converter.convert_to_rillane(&clash).expect("样例转换")
+        let clash = converter.parse(SAMPLE).expect("sample parsed");
+        converter
+            .convert_to_rillane(&clash)
+            .expect("sample converted")
     };
     let merged = merge_local_takeover(ir);
     let cfg = runtime_shell(
         free_bind(),
         merged.routing,
         merged.egress,
-        None, // 扩展面全关：obfuscation 缺席
+        None, // all extensions off: obfuscation absent
     );
     let (bind, runtime) = start_with(cfg, extensions_off()).await;
 
-    // 装配面如实缺席：可选能力不开就没有面——不是「开着但空转」
+    // Assembly surface reports true absence: if an optional capability is off there is no surface — not "on but idle"
     assert!(
         runtime.get_mesh_registry().is_none(),
-        "mesh 关闭时注册表缺席"
+        "registry absent when mesh is off"
     );
     assert!(
         runtime.get_mesh_udp_snapshot().is_none(),
-        "mesh 关闭时 UDP 面缺席"
+        "UDP surface absent when mesh is off"
     );
 
-    // 标准订阅产物照常真实转发（文本 + 二进制载荷）
+    // Standard subscription product still forwards for real (text + binary payload)
     let echo_port = spawn_echo_server().await;
     let echoed = socks5_roundtrip(&bind, echo_port, b"no-mesh-e2e").await;
-    assert_eq!(echoed, b"no-mesh-e2e", "关闭扩展后照常转发");
+    assert_eq!(
+        echoed, b"no-mesh-e2e",
+        "forwards normally with extensions off"
+    );
     let echoed = socks5_roundtrip(&bind, echo_port, &[0u8, 9, 255]).await;
-    assert_eq!(echoed, [0u8, 9, 255], "二进制载荷照实转发");
-    runtime.stop().await.expect("停止");
+    assert_eq!(echoed, [0u8, 9, 255], "binary payload forwarded verbatim");
+    runtime.stop().await.expect("stop");
 }
 
-/// 插件隔离：真实 wasm 插件（inline wat 编译落盘）在场的运行时与同构
-/// 无插件运行时——路由决策逐流一致（扩展面不触策略面）；插件运行时
-/// 标准转发照常（插件只做字节变换，不拦截/改向流量）。
+/// Plugin isolation: a runtime with a real wasm plugin (inline wat compiled to disk) versus an isomorphic
+/// plugin-free runtime — per-flow routing decisions are identical (the extension surface does not touch the
+/// policy surface); standard forwarding in the plugin runtime still works (the plugin only transforms bytes,
+/// never intercepts or redirects traffic).
 #[tokio::test]
 async fn plugins_do_not_alter_policy_or_standard_path() {
-    // 最小 wasm 插件（与 rillane-plugins §1.2 同 ABI 面）：on_flow 按 §1.3
-    // 写出 allow 决策 JSON（18 字节）——空输出会决策解析失败炸流（真实
-    // 流量路径的第一只用 wasm 插件，与只装配不转发的链装配单测不同）
+    // Minimal wasm plugin (same ABI surface as rillane-plugins §1.2): on_flow writes an allow decision JSON
+    // per §1.3 (18 bytes) — empty output would fail decision parsing and blow up the flow (this is the first
+    // wasm plugin on a real traffic path, unlike chain assembly unit tests that assemble but never forward)
     let wat = r#"(module
         (memory (export "memory") 1)
         (global $heap (mut i32) (i32.const 1024))
@@ -293,18 +306,21 @@ async fn plugins_do_not_alter_policy_or_standard_path() {
             (i32.const 18))
     )"#;
     let dir = std::env::temp_dir().join(format!("rillane-assembly-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("插件临时目录");
+    std::fs::create_dir_all(&dir).expect("plugin temp directory");
     let wasm_path = dir.join("assembly-test.wasm");
-    std::fs::write(&wasm_path, wat::parse_str(wat).expect("wat 编译")).expect("落盘");
+    std::fs::write(&wasm_path, wat::parse_str(wat).expect("wat compiled"))
+        .expect("written to disk");
 
     let ir = {
         let converter = ClashConverter::new();
-        let clash = converter.parse(SAMPLE).expect("样例解析");
-        converter.convert_to_rillane(&clash).expect("样例转换")
+        let clash = converter.parse(SAMPLE).expect("sample parsed");
+        converter
+            .convert_to_rillane(&clash)
+            .expect("sample converted")
     };
     let merged = merge_local_takeover(ir);
 
-    // 同构配置：仅 obfuscation.plugins 差异
+    // Isomorphic configs: differ only in obfuscation.plugins
     let plain = runtime_shell(
         free_bind(),
         merged.routing.clone(),
@@ -328,9 +344,9 @@ async fn plugins_do_not_alter_policy_or_standard_path() {
     let (_plain_bind, plain_runtime) = start_with(plain, extensions_off()).await;
     let (plugin_bind, plugin_runtime) = start_with(with_plugin, extensions_off()).await;
 
-    // 策略面逐流一致：同一组流的决策在两个运行时全同（扩展面不改路由）
+    // Policy surface identical per flow: the same set of flows gets identical decisions in both runtimes (extensions do not change routes)
     let flows = [
-        ("www.example.net", 443), // 命中订阅 DOMAIN-SUFFIX 规则
+        ("www.example.net", 443), // matches the subscription DOMAIN-SUFFIX rule
         ("other.example.org", 80),
         ("203.0.113.9", 8080),
     ];
@@ -339,50 +355,51 @@ async fn plugins_do_not_alter_policy_or_standard_path() {
             .flow_router()
             .route(flow_ctx(host, port))
             .await
-            .expect("plain 决策");
+            .expect("plain decision");
         let b = plugin_runtime
             .flow_router()
             .route(flow_ctx(host, port))
             .await
-            .expect("plugin 决策");
+            .expect("plugin decision");
         assert_eq!(
             a.final_node(),
             b.final_node(),
-            "插件在场不改路由决策: {host}:{port}"
+            "plugin presence does not change routing decision: {host}:{port}"
         );
     }
 
-    // 标准路径不坏：插件运行时照常真实转发
+    // Standard path intact: the plugin runtime still forwards for real
     let echo_port = spawn_echo_server().await;
     let echoed = socks5_roundtrip(&plugin_bind, echo_port, b"plugin-must-not-intercept").await;
     assert_eq!(
         echoed, b"plugin-must-not-intercept",
-        "插件只做字节变换，不拦截标准转发"
+        "plugin only transforms bytes, does not intercept standard forwarding"
     );
 
-    plain_runtime.stop().await.expect("停止");
-    plugin_runtime.stop().await.expect("停止");
+    plain_runtime.stop().await.expect("stop");
+    plugin_runtime.stop().await.expect("stop");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// UDP Mesh 安全承载门与受管协商：默认明文门拒绝（缺 TLS 且未显式允许
-/// → 拒绝点名明文）；TLS 齐备放行；显式明文开关是 dev 面而非默认；受
-/// 管协商任一侧安全承载未完成 → udp_mesh_allowed=false + 原因（不能明
-/// 文旁路发布）；未受管声明一律拒绝（能力面不接受匿名申报）。
+/// UDP Mesh secure-carriage gate and managed negotiation: the default plaintext gate rejects (TLS absent
+/// and no explicit opt-in → rejection names plaintext); complete TLS is admitted; the explicit plaintext switch
+/// is a dev surface, not the default; if either side of a managed negotiation has not completed secure
+/// carriage → udp_mesh_allowed=false plus a reason (no plaintext bypass in a release); unmanaged declarations
+/// are always rejected (the capability surface does not accept anonymous claims).
 #[test]
 fn udp_mesh_and_capability_negotiation_refuse_incomplete_security() {
-    // 默认明文门：TLS 缺席 + 未显式允许 → 拒绝（点名明文与 env 开关）
+    // Default plaintext gate: TLS absent + no explicit opt-in → reject (names plaintext and the env switch)
     let gate = MeshUdpGate::new(false);
     let err = gate
         .ensure_usable(None)
-        .expect_err("未配置加密且未显式允许明文须拒绝");
+        .expect_err("no encryption configured and no explicit plaintext opt-in must be rejected");
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("plaintext"),
-        "拒绝原因点名明文: {rendered}"
+        "rejection reason names plaintext: {rendered}"
     );
 
-    // TLS 齐备：同一门放行（安全承载在场）
+    // Complete TLS: the same gate admits (secure carriage present)
     let tls = MeshTlsConfig {
         ca_cert_path: PathBuf::from("/tmp/rillane-acceptance-ca.pem"),
         cert_path: PathBuf::from("/tmp/rillane-acceptance-cert.pem"),
@@ -394,16 +411,17 @@ fn udp_mesh_and_capability_negotiation_refuse_incomplete_security() {
         revoked_node_ids: Vec::new(),
         revoked_nodes_path: None,
     };
-    gate.ensure_usable(Some(&tls)).expect("TLS 齐备应放行");
+    gate.ensure_usable(Some(&tls))
+        .expect("complete TLS should be admitted");
 
-    // dev 明文面：只经显式开关进入（显式 new(true)），默认面 gate(false)
-    // ——产品默认是拒绝，不是静默旁路
+    // dev plaintext surface: entered only via an explicit switch (explicit new(true)); the default surface is
+    // gate(false) — the product default is rejection, not a silent bypass
     let explicit_dev = MeshUdpGate::new(true);
     explicit_dev
         .ensure_usable(None)
-        .expect("显式明文开关是 dev 面——显式才放行");
+        .expect("explicit plaintext switch is a dev surface — only explicit opt-in is admitted");
 
-    // 受管协商：安全承载任一侧未完成 → 明确拒绝 + 原因（可审计不 fail-open）
+    // Managed negotiation: secure carriage incomplete on either side → explicit rejection + reason (auditable, no fail-open)
     let ready = CapabilityOffer {
         envelope_versions: vec![1, 2],
         padding: true,
@@ -422,15 +440,18 @@ fn udp_mesh_and_capability_negotiation_refuse_incomplete_security() {
             trust: PeerTrust::Managed,
         },
     )
-    .expect("受管声明可协商");
-    assert!(!out.udp_mesh_allowed, "对端未完成安全承载 → UDP mesh 拒绝");
+    .expect("managed offer can be negotiated");
+    assert!(
+        !out.udp_mesh_allowed,
+        "peer has not completed secure carriage → UDP mesh rejected"
+    );
     assert!(
         out.notes.iter().any(|n| n.contains("cleartext")),
-        "拒绝原因显式留痕: {:?}",
+        "rejection reason explicitly recorded: {:?}",
         out.notes
     );
 
-    // 未受管声明一律拒绝：能力面不接受匿名申报（稳定原因码）
+    // Unmanaged declarations always rejected: the capability surface does not accept anonymous claims (stable reason code)
     let err = negotiate(
         &ready,
         &PeerHello {
@@ -439,9 +460,9 @@ fn udp_mesh_and_capability_negotiation_refuse_incomplete_security() {
             trust: PeerTrust::Untrusted,
         },
     )
-    .expect_err("未受管声明须拒绝");
+    .expect_err("unmanaged offer must be rejected");
     let NegotiationError::Untrusted(peer) = &err else {
-        panic!("应为 Untrusted: {err:?}");
+        panic!("expected Untrusted: {err:?}");
     };
     assert_eq!(peer, "stranger");
 }

@@ -1,7 +1,9 @@
-//! 操作集边界契约（RIL-065）：穷尽匹配钉住闭合操作集——每个操作映射
-//! 恰一个固定 (method, path)；新增操作必须在此登记（漏臂编译失败），
-//! 未经登记的路径无构造入口。形状断言钉参数名/消毒/体形——执行器与
-//! 表面不得偏离。
+//! Operation-set boundary contract (RIL-065): exhaustive matching pins the
+//! closed operation set — each operation maps to exactly one fixed
+//! (method, path); every new operation must be registered here (a missing arm
+//! fails compilation), and unregistered paths have no construction entry.
+//! Shape assertions pin parameter names/sanitization/body shape — the executor
+//! and the surface must not diverge.
 
 use rillane_app::ops::{
     AppOperation, FlowEventsParams, FlowListFilter, Method, OriginFilter, ProbeJobSpec, StateFilter,
@@ -10,8 +12,9 @@ use rillane_core::redact::sanitize_untrusted;
 use rillane_routing::{DomainSource, ExplainInput};
 use std::collections::BTreeMap;
 
-/// 穷尽映射（无通配臂）：操作 → 线上 (method, path)。这里是边界的
-/// 审查名单——扩充操作集时此表必须显式回答「新操作打到哪条路径」。
+/// Exhaustive mapping (no wildcard arm): operation -> wire (method, path).
+/// This is the boundary review list — when extending the operation set this
+/// table must explicitly answer "which path does the new operation hit".
 fn wire_of(op: &AppOperation) -> (Method, &'static str) {
     match op {
         AppOperation::RuntimeStats => (Method::Get, "/runtime/stats"),
@@ -34,7 +37,8 @@ fn wire_of(op: &AppOperation) -> (Method, &'static str) {
     }
 }
 
-/// 全集操作样例（新变体加入即编译失败于此——刻意不给 Default/通配）
+/// Full-set operation samples (adding a variant fails compilation here —
+/// deliberately no Default/wildcard)
 fn sample_ops() -> Vec<AppOperation> {
     let mut annotations = BTreeMap::new();
     annotations.insert("client.cidr".to_string(), "10.0.0.1/32".to_string());
@@ -106,7 +110,11 @@ fn sample_ops() -> Vec<AppOperation> {
 #[test]
 fn operation_set_is_closed_and_each_maps_one_wire_shape() {
     let ops = sample_ops();
-    assert_eq!(ops.len(), 17, "全集样例与操作数一致（新操作漏登记即失败）");
+    assert_eq!(
+        ops.len(),
+        17,
+        "full set sample count matches operation count (a new unregistered operation fails here)"
+    );
     for op in &ops {
         let req = op.request().expect("request builds");
         let (method, path) = wire_of(op);
@@ -115,7 +123,8 @@ fn operation_set_is_closed_and_each_maps_one_wire_shape() {
     }
 }
 
-/// 线上路径审查名单（与 wire_of 对账——路径不来自操作之外的任何来源）
+/// Wire-path allowlist (reconciled with wire_of — paths come from nowhere
+/// outside the operations)
 const PATH_ALLOWLIST: [&str; 16] = [
     "/runtime/stats",
     "/routing/stats",
@@ -141,14 +150,16 @@ fn every_request_path_is_on_the_allowlist() {
         let req = op.request().expect("request builds");
         assert!(
             PATH_ALLOWLIST.contains(&req.path),
-            "path {} 不在审查名单",
+            "path {} is not on the allowlist",
             req.path
         );
     }
 }
 
-/// RIL-080：配置操作体形——预检 scope 缺省不入体；提案 owner 恒
-/// 适配器固定标签（模型请求面无 owner 字段——冒充结构性不可能）。
+/// RIL-080: config operation body shape — a preview scope of None is omitted
+/// from the body; proposal owner is always the adapter's fixed label (the
+/// model request surface has no owner field — impersonation is structurally
+/// impossible).
 #[test]
 fn config_operations_carry_fixed_owner_and_minimal_body() {
     let preview = AppOperation::ConfigPreview {
@@ -162,7 +173,7 @@ fn config_operations_carry_fixed_owner_and_minimal_body() {
     assert_eq!(
         preview.body.as_ref().expect("body"),
         &serde_json::json!({"patch": {"a": 1}}),
-        "scope None 不入体"
+        "scope None is omitted from the body"
     );
 
     let propose = AppOperation::ConfigPropose {
@@ -175,13 +186,15 @@ fn config_operations_carry_fixed_owner_and_minimal_body() {
     assert_eq!(propose.method, Method::Post);
     assert_eq!(propose.path, "/config/proposals");
     let body = propose.body.expect("body");
-    assert_eq!(body["owner"], "mcp", "owner 适配器固定");
+    assert_eq!(body["owner"], "mcp", "owner is fixed by the adapter");
     assert_eq!(body["ttl_ms"], serde_json::json!(5));
     assert_eq!(body["patch"], serde_json::json!({"a": 1}));
     assert_eq!(body["scope"], serde_json::json!(["a"]));
 
-    // RIL-081：应用体 owner 恒 mcp + 幂等键原样；回滚执行体带专用
-    // 键前缀面（键由 dispatch 派生——op 只携带终形）与 drain 缺省缺席
+    // RIL-081: apply body always has owner mcp + the idempotency key verbatim;
+    // the rollback-execute body has a dedicated key-prefix surface (keys are
+    // derived by dispatch — the op only carries the final form) and an absent
+    // drain default
     let apply = AppOperation::ConfigApply {
         proposal_id: "p".to_string(),
         approval_id: "a".to_string(),
@@ -215,7 +228,11 @@ fn config_operations_carry_fixed_owner_and_minimal_body() {
     assert_eq!(execute.path, "/config/rollback");
     let body = execute.body.expect("body");
     assert_eq!(body["owner"], "mcp");
-    assert_eq!(body.get("drain_deadline_ms"), None, "缺省不入体");
+    assert_eq!(
+        body.get("drain_deadline_ms"),
+        None,
+        "default omitted from body"
+    );
 
     let audit = AppOperation::ConfigAudit.request().expect("request");
     assert_eq!(audit.method, Method::Get);
@@ -241,10 +258,14 @@ fn flow_list_params_are_typed_and_bounded() {
     assert!(keys.contains(&"state"));
     assert!(keys.contains(&"offset"));
     assert!(keys.contains(&"limit"));
-    assert!(!keys.contains(&"origin"), "未设过滤不出现在查询串");
+    assert!(
+        !keys.contains(&"origin"),
+        "unset filter does not appear in the query string"
+    );
     assert_eq!(req.body, None);
 
-    // limit=0 客户端先拒（同服务端 query.page.invalid 码）
+    // limit=0 is rejected client-side first (same query.page.invalid code as
+    // the server)
     let err = FlowListFilter::new(None, None, None, 0, 0).expect_err("rejected");
     assert_eq!(err.code, "query.page.invalid");
     assert_eq!(err.status, None);
@@ -260,7 +281,8 @@ fn untrusted_ids_are_sanitized_into_query() {
     .expect("request");
     let (key, value) = &req.query[0];
     assert_eq!(*key, "id");
-    // 零宽移除、控制字符占位（sanitize_untrusted 语义原样）；文本有界
+    // Zero-width chars removed, control chars replaced (sanitize_untrusted
+    // semantics verbatim); text is bounded
     assert_eq!(*value, sanitize_untrusted(hostile, 256));
     assert!(!value.contains('\u{200b}'));
     assert!(value.contains('\u{FFFD}'));
@@ -288,11 +310,12 @@ fn explain_body_carries_validated_input_and_sanitizes_echo() {
     let body = req.body.expect("body");
     assert_eq!(body["generation_id"], "gen-1");
     assert_eq!(body["port"], 443);
-    // 注解键值消毒（零宽移除、控制字符占位）
+    // Annotation keys/values sanitized (zero-width removed, control chars
+    // replaced)
     let annotations = body["annotations"].as_object().expect("annotations");
     assert!(
         annotations.contains_key("process.name"),
-        "消毒后键名保留可读形态"
+        "sanitized key name keeps a readable form"
     );
     let value = annotations
         .get("process.name")
@@ -333,7 +356,8 @@ fn probe_submit_body_matches_wire_contract() {
 
 #[test]
 fn param_rejections_never_reach_the_wire() {
-    // limit=0：列表与事件两处构造期拒绝（操作构造不出非法请求）
+    // limit=0: rejected at construction in both list and events (the op
+    // cannot build an invalid request)
     let filter = FlowListFilter::new(None, None, None, 0, 0);
     assert_eq!(filter.unwrap_err().code, "query.page.invalid");
     let params = FlowEventsParams::new("f-1".to_string(), 0, 0);

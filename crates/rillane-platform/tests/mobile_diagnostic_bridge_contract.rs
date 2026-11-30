@@ -1,19 +1,27 @@
-//! RIL-082 移动/路由器诊断接入契约门：`contracts/mobile_diagnostic_bridge_v1.json`
-//! 是机器可读账本——VPN 扩展（Android VpnService / iOS NEPacketTunnel）无默认
-//! MCP 服务与手机入站管理端口；FFI 导出面恰等；只读查询面、脱敏诊断导出与
-//! 桌面桥接说明在场；OpenWrt 可选资源受限档（RILLANE_SMALL）且无 MCP 打包。
+//! RIL-082 mobile/router diagnostic bridge contract gate: `contracts/mobile_diagnostic_bridge_v1.json`
+//! is the machine-readable ledger — VPN extensions (Android VpnService / iOS NEPacketTunnel)
+//! have no default MCP service and no phone inbound management port; the FFI export surface
+//! matches exactly; read-only query surface, redacted diagnostic export, and desktop bridge
+//! documentation are present; OpenWrt has an optional resource-constrained profile
+//! (RILLANE_SMALL) with no MCP packaging.
 //!
-//! 本门钉住（验收「VPN 扩展无默认 MCP 服务/手机入站端口，宿主权限与导出
-//! 范围受控」的本地可核验面）：
-//! - FFI 导出符号集恰等声明（头文件 ↔ Rust 导出 ↔ 账本），且无监听/MCP 标记；
-//! - Android VpnService 非 exported、系统权限守卫；移动端源码无监听 socket；
-//! - 移动配置 loopback-only（控制面不落手机入站端口）；
-//! - 诊断导出范围三档、秘密键表与上传政策标记在 CLI 源码在场；
-//! - OpenWrt 资源受限档开关在 build 脚本在场且不打包 rillane-mcp；
-//! - 桌面桥接设计文档（双语）与证据文档在场并含必要陈述。
+//! This gate pins the locally verifiable surface of the acceptance "VPN extensions have no
+//! default MCP service / phone inbound port, host permissions and export scope are
+//! controlled":
+//! - FFI export symbol set matches exactly (header ↔ Rust exports ↔ ledger) with no
+//!   listener/MCP markers;
+//! - Android VpnService is not exported and has a system permission guard; mobile sources
+//!   contain no listening socket;
+//! - mobile configs are loopback-only (control plane does not open a phone inbound port);
+//! - three diagnostic export scopes, the secret key list, and the upload policy marker are
+//!   present in CLI source;
+//! - the OpenWrt resource-constrained profile switch is present in the build script and
+//!   rillane-mcp is not packaged;
+//! - the desktop bridge design docs (bilingual) and evidence docs are present and contain
+//!   the required statements.
 //!
-//! 对账器自证：注入 MCP 标记/放宽 VpnService exported/删上传政策，本门必须
-//! 点名失败。
+//! Comparator self-check: inject an MCP marker / relax VpnService exported / remove the
+//! upload policy — this gate must fail with a named message.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -26,18 +34,19 @@ fn repo_root(rel: &str) -> PathBuf {
 }
 
 fn read_text(rel: &str) -> String {
-    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
 fn load_ledger() -> Value {
     let path = repo_root("contracts/mobile_diagnostic_bridge_v1.json");
     let raw =
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读取 {}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("账本 JSON 解析失败: {e}"))
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("ledger JSON parse failed: {e}"))
 }
 
-/// 从 `text` 里收集 `needle` 标识符族（needle 后紧跟 `(` 的形态），
-/// 跳过 typedef/注释里的裸名（同 RIL-083 头面扫描口径）。
+/// Collect from `text` the family of `needle` identifiers (forms where `needle` is
+/// immediately followed by `(`), skipping bare names in typedefs/comments (same
+/// scanning convention as the RIL-083 header surface).
 fn scan_call_names(text: &str, needle: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let bytes = text.as_bytes();
@@ -56,7 +65,8 @@ fn scan_call_names(text: &str, needle: &str) -> BTreeSet<String> {
     names
 }
 
-/// C 头注释归一（`//` 与 `/* */` 剥离），防文档注释里的禁止词冒充代码面。
+/// Normalize C header comments (strip `//` and `/* */`) so forbidden words in doc
+/// comments do not pose as code surface.
 fn strip_c_comments(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut in_block = false;
@@ -121,16 +131,17 @@ fn collect_text(path: PathBuf) -> String {
     }
 }
 
-/// FFI 导出面恰等：头文件 ↔ Rust 导出 ↔ 账本清单；无 MCP/JSON-RPC/监听标记。
+/// FFI export surface matches exactly: header ↔ Rust exports ↔ ledger list; no
+/// MCP/JSON-RPC/listener markers.
 #[test]
 fn ffi_export_face_matches_ledger_exactly() {
     let ledger = load_ledger();
     assert_eq!(ledger["schema_version"], serde_json::json!(1u32));
     let declared: BTreeSet<String> = ledger["ffi"]["exports"]
         .as_array()
-        .expect("exports 数组")
+        .expect("exports array")
         .iter()
-        .map(|v| v.as_str().expect("export 名").to_string())
+        .map(|v| v.as_str().expect("export name").to_string())
         .collect();
 
     let header = strip_c_comments(&read_text(
@@ -147,21 +158,25 @@ fn ffi_export_face_matches_ledger_exactly() {
     let declared_only: Vec<&String> = declared.difference(&header_names).collect();
     assert!(
         header_only.is_empty(),
-        "头文件多声明导出 {header_only:?}（入站/监听面须过账本事务）"
+        "header declares extra exports {header_only:?} (inbound/listener surface must go through a ledger transaction)"
     );
     assert!(
         declared_only.is_empty(),
-        "账本导出未在场 {declared_only:?}（账本落后于实现）"
+        "ledger exports not present {declared_only:?} (ledger lags behind implementation)"
     );
-    assert_eq!(header_names, lib_names, "头文件与 Rust 导出符号集漂移");
+    assert_eq!(
+        header_names, lib_names,
+        "header and Rust export symbol sets drifted"
+    );
 
-    // Kotlin face 加载同一 cdylib（移动宿主桥接在场）。
+    // Kotlin face loads the same cdylib (mobile host bridge present).
     assert!(
         kotlin.contains("System.loadLibrary(\"rillane_ffi\")"),
-        "Kotlin face 未加载 rillane_ffi（移动宿主桥接缺失）"
+        "Kotlin face does not load rillane_ffi (mobile host bridge missing)"
     );
 
-    // 禁止词：无 MCP / JSON-RPC / 监听 socket 符号（代码面，非注释）。
+    // Forbidden words: no MCP / JSON-RPC / listening socket symbols (code surface,
+    // not comments).
     let forbidden: Vec<&str> = ledger["ffi"]["forbidden_tokens"]
         .as_array()
         .expect("forbidden_tokens")
@@ -171,12 +186,13 @@ fn ffi_export_face_matches_ledger_exactly() {
     for t in &forbidden {
         assert!(
             !lib.contains(t),
-            "FFI 源码出现禁止标记 {t}（移动面不得携带 MCP/入站监听）"
+            "FFI source contains forbidden marker {t} (mobile surface must not carry MCP/inbound listener)"
         );
     }
 }
 
-/// Android VpnService 非 exported + 系统权限守卫；全源码无监听 socket/MCP。
+/// Android VpnService not exported + system permission guard; no listening socket/MCP
+/// anywhere in the source.
 #[test]
 fn android_vpn_service_is_not_exported() {
     let ledger = load_ledger();
@@ -185,7 +201,7 @@ fn android_vpn_service_is_not_exported() {
         .expect("hosts")
         .iter()
         .find(|h| h["id"] == "android")
-        .expect("android 主机");
+        .expect("android host");
 
     let manifest = collect_text(repo_root(
         "platforms/android/app/src/main/AndroidManifest.xml",
@@ -197,21 +213,21 @@ fn android_vpn_service_is_not_exported() {
 
     let start = manifest
         .find(service_name)
-        .unwrap_or_else(|| panic!("Manifest 缺 {service_name}"));
+        .unwrap_or_else(|| panic!("manifest missing {service_name}"));
     let block = &manifest[start..];
-    let end = block.find("</service>").expect("service 块未闭合");
+    let end = block.find("</service>").expect("service block not closed");
     let block = &block[..end];
 
     assert!(
         block.contains(&format!("android:permission=\"{permission}\"")),
-        "VpnService 缺系统权限守卫 {permission}"
+        "VpnService missing system permission guard {permission}"
     );
     assert!(
         block.contains("android:exported=\"false\""),
-        "VpnService 不得 exported（宿主入站面）"
+        "VpnService must not be exported (host inbound surface)"
     );
 
-    // 全源码无监听 socket / MCP 标记。
+    // No listening socket / MCP markers anywhere in the source.
     let text: String = android["sources"]
         .as_array()
         .expect("sources")
@@ -227,17 +243,22 @@ fn android_vpn_service_is_not_exported() {
         "MCP",
         "rmcp",
     ] {
-        assert!(!text.contains(f), "Android 源码出现 {f}（无 MCP/入站监听）");
+        assert!(
+            !text.contains(f),
+            "Android source contains {f} (no MCP/inbound listener)"
+        );
     }
 
-    // exported=true 只允许 launcher activity（MCP/入面不得导出）。
+    // exported=true is allowed only for the launcher activity (MCP/inbound surface
+    // must not be exported).
     assert!(
         manifest.matches("exported=\"true\"").count() <= 1,
-        "exported=true 只允许 launcher activity（MCP/入站面不得导出）"
+        "exported=true is allowed only for the launcher activity (MCP/inbound surface must not be exported)"
     );
 }
 
-/// 移动配置 loopback-only：控制面恒 loopback，不对全网卡监听。
+/// Mobile configs are loopback-only: the control plane is always loopback and never
+/// listens on all interfaces.
 #[test]
 fn mobile_configs_are_loopback_only() {
     let ledger = load_ledger();
@@ -247,17 +268,18 @@ fn mobile_configs_are_loopback_only() {
             let text = read_text(path);
             assert!(
                 text.contains("127.0.0.1:9090"),
-                "{path} 控制面 api_bind 必须 loopback"
+                "{path} control plane api_bind must be loopback"
             );
             assert!(
                 !text.contains("0.0.0.0:9090"),
-                "{path} 控制面不得对全网卡监听"
+                "{path} control plane must not listen on all interfaces"
             );
         }
     }
 }
 
-/// 诊断导出范围受控：三档、秘密键表、上传政策与脱敏助手在 CLI 源码在场。
+/// Diagnostic export scope is controlled: three scopes, secret key list, upload policy
+/// and redaction helpers present in CLI source.
 #[test]
 fn diagnose_export_scope_is_controlled() {
     let ledger = load_ledger();
@@ -272,30 +294,40 @@ fn diagnose_export_scope_is_controlled() {
         .collect();
     assert_eq!(scopes, ["safe", "full", "raw"]);
     for s in &scopes {
-        assert!(cli.contains(&format!("\"{s}\"")), "CLI 缺诊断范围 {s}");
+        assert!(
+            cli.contains(&format!("\"{s}\"")),
+            "CLI missing diagnostic scope {s}"
+        );
     }
     for key in export["secret_keys"].as_array().expect("secret_keys") {
         let key = key.as_str().expect("key");
-        assert!(cli.contains(&format!("\"{key}\"")), "CLI 秘密键表缺 {key}");
+        assert!(
+            cli.contains(&format!("\"{key}\"")),
+            "CLI secret key list missing {key}"
+        );
     }
     for helper in export["redaction_helpers"].as_array().expect("helpers") {
         let helper = helper.as_str().expect("helper");
-        assert!(cli.contains(helper), "CLI 脱敏助手 {helper} 未在场");
+        assert!(
+            cli.contains(helper),
+            "CLI redaction helper {helper} not present"
+        );
     }
-    // 文本在场不够：账本必指向 CLI 内联真测（真调用上述助手并断言剥除语义），
-    // 且该测必须存在、确为 #[test]、覆盖三个出口面。
+    // Text presence is not enough: the ledger must point at a real inline CLI test
+    // (actually calling the helpers above and asserting redaction semantics), and that
+    // test must exist, be a #[test], and cover all three exit surfaces.
     let gate = export["runtime_gate"].as_str().expect("runtime_gate");
-    let (path, module) = gate.split_once(':').expect("runtime_gate 路径:模块");
+    let (path, module) = gate.split_once(':').expect("runtime_gate path:module");
     let gate_src = read_text(path);
     assert!(
         gate_src.contains(&format!("mod {module}")),
-        "CLI 缺内联脱敏测试模块 {module}"
+        "CLI missing inline redaction test module {module}"
     );
     assert!(
         gate_src.contains("strip_json_url_secrets(&mut v)")
             && gate_src.contains("redact_config_by_extension(yaml")
             && gate_src.contains("sanitize_diagnostic_log(raw"),
-        "内联脱敏测试未真调用三个出口助手"
+        "inline redaction test does not actually call all three exit helpers"
     );
     let count = export["runtime_gate_tests"].as_u64().expect("test count");
     let marker = format!("mod {module}");
@@ -304,22 +336,26 @@ fn diagnose_export_scope_is_controlled() {
     assert_eq!(
         module_src.matches("#[test]").count() as u64,
         count,
-        "内联脱敏测试计数与账本不符"
+        "inline redaction test count does not match ledger"
     );
     for marker in export["policy_markers"].as_array().expect("markers") {
         let marker = marker.as_str().expect("marker");
-        assert!(cli.contains(marker), "诊断导出政策标记缺失: {marker}");
+        assert!(
+            cli.contains(marker),
+            "diagnostic export policy marker missing: {marker}"
+        );
     }
 }
 
-/// Android 移动构建档检查体（门与自证同源——吃账本 + 脚本全文）。
+/// Android mobile build profile check body (gate and self-check share the same source —
+/// consumes the ledger + full script text).
 fn android_mobile_profile_check(ledger: &Value, script: &str) {
     let android = ledger["hosts"]
         .as_array()
         .expect("hosts")
         .iter()
         .find(|h| h["id"] == "android")
-        .expect("android 主机");
+        .expect("android host");
     let profile = &android["mobile_profile"];
     let flag = profile["flag"].as_str().expect("flag");
     let forbidden = profile["forbidden_feature"]
@@ -328,10 +364,11 @@ fn android_mobile_profile_check(ledger: &Value, script: &str) {
 
     assert!(
         script.contains(flag),
-        "Android build 缺移动构建档 {flag}（default=full 会把 wasmtime/JIT 打进移动 cdylib）"
+        "Android build missing mobile profile {flag} (default=full would compile wasmtime/JIT into the mobile cdylib)"
     );
-    // 禁面扫描只看有效代码（shell `#` 注释剥离——说明性散文不算构建面），
-    // 本脚本无 heredoc、字符串内无 `#`，行级剥离即精确。
+    // Forbidden-surface scan looks only at effective code (shell `#` comments stripped —
+    // explanatory prose does not count as build surface); this script has no heredoc and
+    // no `#` inside strings, so line-level stripping is exact.
     let code_only = script
         .lines()
         .map(|l| l.split('#').next().unwrap_or(""))
@@ -339,24 +376,29 @@ fn android_mobile_profile_check(ledger: &Value, script: &str) {
         .join("\n");
     assert!(
         !code_only.contains(forbidden),
-        "Android build 代码面出现禁面特征 {forbidden}（移动宿主无 WASM 插件面）"
+        "Android build code surface contains forbidden feature {forbidden} (mobile host has no WASM plugin surface)"
     );
-    // 产物面在脚本在场（账本 mobile_profile.packages）
+    // Artifact surface present in script (ledger mobile_profile.packages).
     for pkg in profile["packages"].as_array().expect("packages") {
         let pkg = pkg.as_str().expect("package");
-        assert!(script.contains(pkg), "Android build 脚本未产出 {pkg}");
+        assert!(
+            script.contains(pkg),
+            "Android build script does not produce {pkg}"
+        );
     }
-    // manifest 档位自洽：mobile 转发 small、default 挂 full（与账本 ffi.features 一致）
+    // Manifest profile self-consistency: mobile forwards small, default uses full
+    // (consistent with ledger ffi.features).
     let manifest = read_text(ledger["ffi"]["manifest"].as_str().expect("manifest"));
     assert!(
         manifest.contains("mobile = [\"rillane-runtime/small\"]"),
-        "FFI manifest mobile 档转发面漂移（账本 ffi.features.mobile=rillane-runtime/small）"
+        "FFI manifest mobile profile forwarding drifted (ledger ffi.features.mobile=rillane-runtime/small)"
     );
 }
 
-/// Android 移动构建档：build 脚本必须以 mobile 档交叉 FFI（default=full 档
-/// 会把 wasmtime/JIT 插件面打进移动 cdylib——RIL-040 档位纪律 + RIL-082 第二段
-/// 修真漂移），代码面不得出现 forbidden_feature。
+/// Android mobile build profile: build script must cross-compile FFI with the mobile
+/// profile (default=full would compile the wasmtime/JIT plugin surface into the mobile
+/// cdylib — RIL-040 profile discipline + RIL-082 part 2 real drift fix); the code surface
+/// must not contain forbidden_feature.
 #[test]
 fn android_mobile_profile_builds_ffi_without_wasmtime() {
     let ledger = load_ledger();
@@ -366,37 +408,39 @@ fn android_mobile_profile_builds_ffi_without_wasmtime() {
             .expect("hosts")
             .iter()
             .find(|h| h["id"] == "android")
-            .expect("android 主机")["build_script"]
+            .expect("android host")["build_script"]
             .as_str()
             .expect("build_script"),
     );
     android_mobile_profile_check(&ledger, &script);
 }
 
-/// Android README 构建说明 ↔ build 脚本档位自洽：README 必须写明移动档
-/// 交叉旗标与 SDK 路径入口（照抄脚本口径），不得教用户跑 full 档进移动端。
+/// Android README build instructions ↔ build script profile self-consistency: README must
+/// state the mobile cross flag and SDK path entry (mirroring script conventions), and
+/// must not teach users to build the full profile for mobile.
 fn android_readme_check(script: &str, doc: &str) {
     let profile = load_ledger()["hosts"]
         .as_array()
         .expect("hosts")
         .iter()
         .find(|h| h["id"] == "android")
-        .expect("android 主机")["mobile_profile"]
+        .expect("android host")["mobile_profile"]
         .clone();
     let flag = profile["flag"].as_str().expect("flag");
     assert!(
         script.contains(flag),
-        "前置：build 脚本档位本身已漂（README 检查以外的问题）"
+        "prerequisite: build script profile itself drifted (issue outside README check)"
     );
-    // README 按行宽折行（flag 中间换行），归一化空白再比（脚本侧原样即可）
+    // README wraps lines by width (flag split across lines); normalize whitespace
+    // before comparing (script side stays as-is).
     let doc_flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         doc_flat.contains(flag),
-        "platforms/android/README.md 未写明移动档交叉旗标 {flag}——构建说明与脚本档位脱节"
+        "platforms/android/README.md does not state the mobile cross flag {flag} — build instructions detached from script profile"
     );
     assert!(
         doc.contains("ANDROID_HOME"),
-        "platforms/android/README.md 未给出 Android SDK 路径入口（ANDROID_HOME 覆盖）"
+        "platforms/android/README.md does not give the Android SDK path entry (ANDROID_HOME override)"
     );
 }
 
@@ -407,24 +451,29 @@ fn android_readme_documents_mobile_profile() {
     android_readme_check(&script, &doc);
 }
 
-/// 对账器自证：README 删掉档位旗标 → README 门必须点名。
+/// Comparator self-check: remove the profile flag from README → README gate must name it.
 #[test]
-#[should_panic(expected = "未写明移动档交叉旗标")]
+#[should_panic(expected = "does not state the mobile cross flag")]
 fn comparator_bites_on_android_readme_profile_lag() {
     let script = read_text("platforms/android/build.sh");
-    // README 折行把旗标拆到两行，先归一化再抹掉（抹不掉即自证失效）
+    // README wraps the flag across two lines; flatten first, then erase (if it cannot
+    // be erased the self-check is invalid).
     let flat = read_text("platforms/android/README.md")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     let tampered = flat.replace("--no-default-features --features mobile", "");
-    assert_ne!(tampered, flat, "篡改形与原形相同（自证失效）");
+    assert_ne!(
+        tampered, flat,
+        "tampered form equals original (self-check invalid)"
+    );
     android_readme_check(&script, &tampered);
 }
 
-/// 对账器自证：脚本退回 default=full 漂移形 → 本门必须点名。
+/// Comparator self-check: script reverts to the default=full drift form → this gate
+/// must name it.
 #[test]
-#[should_panic(expected = "Android build 缺移动构建档")]
+#[should_panic(expected = "Android build missing mobile profile")]
 fn comparator_bites_on_android_full_profile_build() {
     let ledger = load_ledger();
     let script = read_text(
@@ -433,19 +482,23 @@ fn comparator_bites_on_android_full_profile_build() {
             .expect("hosts")
             .iter()
             .find(|h| h["id"] == "android")
-            .expect("android 主机")["build_script"]
+            .expect("android host")["build_script"]
             .as_str()
             .expect("build_script"),
     );
     let tampered = script.replace(
         "--no-default-features --features mobile",
-        "--features mobile", // 退回 default=full 的漂移形（注释同剥，恰似回退提交）
+        "--features mobile", // revert to the default=full drift form (comments stripped too, as in a revert commit)
     );
-    assert_ne!(tampered, script, "篡改形与原形相同（自证失效）");
+    assert_ne!(
+        tampered, script,
+        "tampered form equals original (self-check invalid)"
+    );
     android_mobile_profile_check(&ledger, &tampered);
 }
 
-/// OpenWrt 资源受限档可选、不打包 MCP、控制面 loopback。
+/// OpenWrt resource-constrained profile is opt-in, packages no MCP, control plane
+/// loopback.
 #[test]
 fn openwrt_small_profile_is_opt_in_without_mcp() {
     let ledger = load_ledger();
@@ -454,7 +507,7 @@ fn openwrt_small_profile_is_opt_in_without_mcp() {
         .expect("hosts")
         .iter()
         .find(|h| h["id"] == "openwrt")
-        .expect("openwrt 主机");
+        .expect("openwrt host");
 
     let script = read_text(openwrt["build_script"].as_str().expect("build_script"));
     let small = &openwrt["small_profile"];
@@ -467,25 +520,26 @@ fn openwrt_small_profile_is_opt_in_without_mcp() {
 
     assert!(
         script.contains(env) && script.contains(flag),
-        "OpenWrt build 缺资源受限档开关 {env}={value} → {flag}"
+        "OpenWrt build missing resource-constrained profile switch {env}={value} → {flag}"
     );
     assert!(
         !script.contains(forbidden_pkg),
-        "OpenWrt 构建不得打包 {forbidden_pkg}（无 MCP 服务）"
+        "OpenWrt build must not package {forbidden_pkg} (no MCP service)"
     );
 
     let cfg = read_text(openwrt["configs"][0].as_str().expect("template"));
     assert!(
         cfg.contains("api_bind: 127.0.0.1:9090"),
-        "OpenWrt 模板控制面必须 loopback"
+        "OpenWrt template control plane must be loopback"
     );
     assert!(
         !cfg.contains("0.0.0.0:9090"),
-        "OpenWrt 控制面不得对全网卡监听"
+        "OpenWrt control plane must not listen on all interfaces"
     );
 }
 
-/// 桌面桥接设计文档（双语）与证据文档在场并含必要陈述。
+/// Desktop bridge design docs (bilingual) and evidence docs are present and contain
+/// the required statements.
 #[test]
 fn desktop_bridge_docs_exist_with_required_statements() {
     let ledger = load_ledger();
@@ -495,37 +549,40 @@ fn desktop_bridge_docs_exist_with_required_statements() {
         let text = read_text(doc.as_str().expect("doc"));
         let lower = text.to_lowercase();
         assert!(
-            lower.contains("不默认") || lower.contains("no default") || lower.contains("不新增"),
-            "{doc} 未陈述移动 MCP/入站端口边界"
+            lower.contains("no default") || lower.contains("不默认") || lower.contains("不新增"), // i18n-keep: Chinese-locale design doc needle
+            "{doc} does not state the mobile MCP/inbound port boundary"
         );
         assert!(
-            lower.contains("mcp") && (lower.contains("入站") || lower.contains("inbound")),
-            "{doc} 未关联 MCP 与手机入站端口"
+            lower.contains("mcp") && (lower.contains("inbound") || lower.contains("入站")), // i18n-keep: Chinese-locale design doc needle
+            "{doc} does not link MCP with the phone inbound management port"
         );
     }
 
     for ev in bridge["evidence"].as_array().expect("evidence").iter() {
         let path = ev.as_str().expect("evidence");
-        assert!(repo_root(path).is_file(), "证据文档 {path} 未在场");
+        assert!(
+            repo_root(path).is_file(),
+            "evidence document {path} not present"
+        );
     }
 }
 
-/// 对账器自证：注入 MCP 标记 → 导出面门必须点名。
+/// Comparator self-check: inject an MCP marker → export surface gate must name it.
 #[test]
-#[should_panic(expected = "FFI 源码出现禁止标记 mcp")]
+#[should_panic(expected = "FFI source contains forbidden marker mcp")]
 fn comparator_bites_on_injected_mcp_surface() {
     let ledger = load_ledger();
     let mut lib = strip_c_comments(&read_text(ledger["ffi"]["lib"].as_str().unwrap()));
     lib.push_str("\npub fn rillane_ffi_mcp_serve() {}");
     assert!(
         !lib.contains("mcp"),
-        "FFI 源码出现禁止标记 mcp（移动面不得携带 MCP/入站监听）"
+        "FFI source contains forbidden marker mcp (mobile surface must not carry MCP/inbound listener)"
     );
 }
 
-/// 对账器自证：VpnService 放宽 exported → 门必须点名。
+/// Comparator self-check: relax VpnService exported → gate must name it.
 #[test]
-#[should_panic(expected = "VpnService 不得 exported")]
+#[should_panic(expected = "VpnService must not be exported")]
 fn comparator_bites_on_vpn_service_becoming_exported() {
     let manifest_path = repo_root("platforms/android/app/src/main/AndroidManifest.xml");
     let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
@@ -536,13 +593,13 @@ fn comparator_bites_on_vpn_service_becoming_exported() {
     let block = &block[..end];
     assert!(
         block.contains("android:exported=\"false\""),
-        "VpnService 不得 exported"
+        "VpnService must not be exported"
     );
 }
 
-/// 对账器自证：删除上传政策标记 → 导出门必须点名。
+/// Comparator self-check: remove the upload policy marker → export gate must name it.
 #[test]
-#[should_panic(expected = "诊断导出政策标记缺失")]
+#[should_panic(expected = "diagnostic export policy marker missing")]
 fn comparator_bites_on_dropped_export_policy() {
     let ledger = load_ledger();
     let mut cli = read_text(ledger["export"]["cli"].as_str().unwrap());
@@ -552,6 +609,9 @@ fn comparator_bites_on_dropped_export_policy() {
     );
     for marker in ledger["export"]["policy_markers"].as_array().unwrap() {
         let marker = marker.as_str().unwrap();
-        assert!(cli.contains(marker), "诊断导出政策标记缺失: {marker}");
+        assert!(
+            cli.contains(marker),
+            "diagnostic export policy marker missing: {marker}"
+        );
     }
 }

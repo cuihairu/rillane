@@ -1,22 +1,29 @@
-//! RIL-085 三桌面进程端到端验收矩阵契约（条款 × 平台证据账本）。
+//! RIL-085 three-desktop-process end-to-end acceptance matrix contract
+//! (clauses × platform evidence ledger).
 //!
-//! `contracts/desktop_e2e_matrix_v1.json` 是机器可读真源：把 todo.md 里
-//! RIL-085 的验收条款逐格钉到三桌面平台，每格只允许五种诚实状态——
-//! `verified_local`（本机真实测试）/ `verified_device`（仓内真机证据
-//! 文档）/ `partial`（部分面）/ `needs_runtime`（需图形桌面与浏览器/游戏
-//! 会话）/ `needs_mac_ssh`（mac 真机未接入，RIL-036/037/038 未决）。
+//! `contracts/desktop_e2e_matrix_v1.json` is the machine-readable source of truth: it
+//! pins each RIL-085 acceptance clause from todo.md to the three desktop platforms, with
+//! only five honest statuses per cell —
+//! `verified_local` (tested locally) / `verified_device` (real-device evidence in repo)
+//! / `partial` (partial surface) / `needs_runtime` (needs a graphical desktop and a
+//! browser/game session) / `needs_mac_ssh` (Mac real device not connected,
+//! RIL-036/037/038 pending).
 //!
-//! 本门钉住：
-//! - 条款集与平台集封闭（少一条=验收面漏项，多一条=非 RIL-085 范围）；
-//! - 每格状态在枚举内；
-//! - `verified_*` 必须指向仓内真实存在的证据文件，`needs_*`/`partial`
-//!   不得携带可指认文件（不冒充实测）；
-//! - macOS 除平台无关的「规则来源可查」（纯决策/回放面）外一律
-//!   `needs_mac_ssh`——不把 cross-check/单测升格为 mac 真机验收；
-//! - 核心场景「相同目标浏览器/两个游戏分组轨迹」与「故障样例」在
-//!   六平台均未实测（Windows 仅 HTTP 客户端/服务恢复的 partial 面）——
-//!   禁止把 curl/ping/服务恢复证据写成浏览器/游戏轨迹；
-//! - 对账器自证：篡改一格状态/证据，本门以点名文案 panic。
+//! This gate pins:
+//! - the clause set and platform set are closed (one fewer = missing acceptance surface,
+//!   one more = outside RIL-085 scope);
+//! - each cell status is in the enum;
+//! - `verified_*` must point to real evidence files in the repo, while `needs_*`/`partial`
+//!   must not carry identifiable files (no posing as tested);
+//! - macOS is `needs_mac_ssh` for everything except platform-neutral "rule source is
+//!   reviewable" (pure decision/replay surface) — cross-check/unit tests are never
+//!   promoted to Mac real-device acceptance;
+//! - the core scenarios "same-target browser / two game grouped traces" and "fault
+//!   samples" are unverified on all six platforms (Windows has only the partial
+//!   HTTP client/service recovery surface) — curl/ping/service recovery evidence must
+//!   not be written up as browser/game traces;
+//! - comparator self-check: tampering with a status/evidence cell makes this gate panic
+//!   with a named message.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -29,17 +36,23 @@ fn repo_root(rel: &str) -> PathBuf {
 }
 
 fn read_text(rel: &str) -> String {
-    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
 fn load_matrix() -> Value {
     let path = repo_root("contracts/desktop_e2e_matrix_v1.json");
-    let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("无法读取桌面验收矩阵 {}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("桌面验收矩阵 JSON 解析失败: {e}"))
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read desktop acceptance matrix {}: {e}",
+            path.display()
+        )
+    });
+    serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("desktop acceptance matrix JSON parse failed: {e}"))
 }
 
-/// 五值诚实枚举：以 `verified_` 起首为「已实测」，其余为未验/部分。
+/// Five-value honest enum: statuses starting with `verified_` mean "tested"; the rest
+/// are unverified/partial.
 const VERIFIED_PREFIXES: [&str; 2] = ["verified_local", "verified_device"];
 
 fn is_verified(status: &str) -> bool {
@@ -60,24 +73,25 @@ const EXPECTED_CLAUSES: [&str; 9] = [
     "fault_samples",
 ];
 
-/// 核心场景：RIL-085 的「相同目标浏览器/两个游戏分组轨迹」与「故障
-/// 样例」在六平台均未真机实测——任何平台不得标 verified_*，否则即把
-/// curl/ping/服务恢复证据冒充成浏览器/游戏轨迹。
+/// Core scenarios: RIL-085's "same-target browser / two game grouped traces" and
+/// "fault samples" have never been tested on real devices on any of the six platforms —
+/// no platform may be marked verified_*, otherwise curl/ping/service recovery evidence
+/// is being passed off as browser/game traces.
 const UNVERIFIED_CORE_CLAUSES: [&str; 2] = ["browser_grouped_trace", "fault_samples"];
 
 fn cell(matrix: &Value, clause: &str, platform: &str) -> (String, Vec<String>) {
     let cell = &matrix["clauses"][clause]["cells"][platform];
     let status = cell["status"]
         .as_str()
-        .unwrap_or_else(|| panic!("矩阵缺 {clause}/{platform} 状态"))
+        .unwrap_or_else(|| panic!("matrix missing {clause}/{platform} status"))
         .to_string();
     let evidence: Vec<String> = cell["evidence"]
         .as_array()
-        .unwrap_or_else(|| panic!("{clause}/{platform} 缺 evidence 数组"))
+        .unwrap_or_else(|| panic!("{clause}/{platform} missing evidence array"))
         .iter()
         .map(|v| {
             v.as_str()
-                .unwrap_or_else(|| panic!("{clause}/{platform} 证据项非字符串"))
+                .unwrap_or_else(|| panic!("{clause}/{platform} evidence item is not a string"))
                 .to_string()
         })
         .collect();
@@ -91,30 +105,30 @@ fn matrix_covers_closed_clause_and_platform_sets() {
 
     let platforms: BTreeSet<String> = matrix["platforms"]
         .as_array()
-        .expect("platforms 数组")
+        .expect("platforms array")
         .iter()
-        .map(|v| v.as_str().expect("platform 项为字符串").to_string())
+        .map(|v| v.as_str().expect("platform item is a string").to_string())
         .collect();
     assert_eq!(
         platforms,
         EXPECTED_PLATFORMS.iter().map(|s| s.to_string()).collect(),
-        "三桌面平台封闭集（linux/windows/macos）"
+        "three desktop platforms closed set (linux/windows/macos)"
     );
 
-    let clauses = matrix["clauses"].as_object().expect("clauses 对象");
+    let clauses = matrix["clauses"].as_object().expect("clauses object");
     let keys: BTreeSet<&str> = clauses.keys().map(String::as_str).collect();
     let expected: BTreeSet<&str> = EXPECTED_CLAUSES.iter().copied().collect();
     assert_eq!(
         keys, expected,
-        "RIL-085 验收条款封闭集：少一条=漏验面，多一条=超范围"
+        "RIL-085 acceptance clauses closed set: one fewer = missing surface, one more = out of scope"
     );
 
-    // 每条款三平台格齐全
+    // Every clause has cells for all three platforms.
     for clause in &EXPECTED_CLAUSES {
         for platform in &EXPECTED_PLATFORMS {
             assert!(
                 clauses[*clause]["cells"][platform].is_object(),
-                "条款 {clause} 缺 {platform} 格"
+                "clause {clause} missing {platform} cell"
             );
         }
     }
@@ -135,37 +149,38 @@ fn verified_cells_point_at_real_evidence_and_unverified_at_none() {
                         | "needs_runtime"
                         | "needs_mac_ssh"
                 ),
-                "{clause}/{platform} 状态 {status:?} 不在五值诚实枚举内"
+                "{clause}/{platform} status {status:?} outside five-value honest enum"
             );
             match status.as_str() {
                 "verified_local" | "verified_device" => {
                     assert!(
                         !evidence.is_empty(),
-                        "{clause}/{platform} 标 {status} 却无证据——冒充实测"
+                        "{clause}/{platform} marked {status} but has no evidence — posing as tested"
                     );
                     for ev in &evidence {
                         assert!(
                             repo_root(ev).is_file(),
-                            "{clause}/{platform} 证据文件 {ev} 不存在（verified 必须指向仓内真凭据）"
+                            "{clause}/{platform} evidence file {ev} does not exist (verified must point to a real credential in repo)"
                         );
                     }
                 }
                 "partial" => {
-                    // 部分面：允许引用真实相关证据，但每条必须是仓内真实文件，
-                    // 不得凭空指向——把「部分」钉成可查而非空话。
+                    // Partial surface: real related evidence may be cited, but every
+                    // entry must be a real file in the repo, not empty words.
                     for ev in &evidence {
                         assert!(
                             repo_root(ev).is_file(),
-                            "{clause}/{platform} partial 证据文件 {ev} 不存在"
+                            "{clause}/{platform} partial evidence file {ev} does not exist"
                         );
                     }
                 }
                 _ => {
-                    // needs_runtime / needs_mac_ssh：未实测，不得携带可指认证据，
-                    // 避免把单测/cross-check 升格为验收——note 已如实说明边界。
+                    // needs_runtime / needs_mac_ssh: not tested, must not carry
+                    // identifiable evidence, to avoid promoting unit tests/cross-checks
+                    // to acceptance — the note states the boundary honestly.
                     assert!(
                         evidence.is_empty(),
-                        "{clause}/{platform} 状态 {status}（未实测）不得携带可指认证据"
+                        "{clause}/{platform} status {status} (not tested) must not carry identifiable evidence"
                     );
                 }
             }
@@ -181,13 +196,13 @@ fn macos_needs_device_except_platform_neutral_rule_source() {
         if *clause == "rule_source" {
             assert_eq!(
                 status, "verified_local",
-                "规则来源可查是平台无关纯决策/回放面——三平台同证"
+                "rule source reviewability is a platform-neutral pure decision/replay surface — same evidence on all three platforms"
             );
         } else {
             assert_eq!(
                 status, "needs_mac_ssh",
-                "macOS {clause} 除规则来源外一律待 mac 真机接入（RIL-036/037/038 未决），\
-                 不得升格为实测"
+                "macOS {clause} awaits a real Mac except for rule source (RIL-036/037/038 pending), \
+                 must not be promoted to tested"
             );
         }
     }
@@ -201,9 +216,9 @@ fn core_browser_and_fault_scenarios_never_verified() {
             let (status, _) = cell(&matrix, clause, platform);
             assert!(
                 !is_verified(&status),
-                "条款 {clause}/{platform} 标 {status}——浏览器/游戏分组轨迹与故障样例\
-                 在六平台均未实测；Windows 的 curl/ping/服务恢复是 partial/needs_runtime，\
-                 不得冒充为浏览器/游戏轨迹"
+                "clause {clause}/{platform} marked {status} — browser/game grouped traces and fault samples \
+                 are untested on all six platforms; Windows curl/ping/service recovery is partial/needs_runtime, \
+                 must not be passed off as browser/game traces"
             );
         }
     }
@@ -218,20 +233,21 @@ fn rule_source_is_platform_neutral_across_desktops() {
         .collect();
     assert!(
         statuses.iter().all(|s| s == "verified_local"),
-        "规则来源可查（订阅→代际→Explain→实际出口一致）是平台无关面，三桌面同证：{statuses:?}"
+        "rule source reviewability (subscription → generation → Explain → actual egress consistent) is platform-neutral, same evidence on all three desktops: {statuses:?}"
     );
 }
 
-/// 对账器自证：把 macOS 的某非规则来源格升格为 verified_local 并塞一条
-/// 真证据文件 → 本门必须点名 panic（证明「mac 不得冒充实测」断言在场）。
+/// Comparator self-check: promote a non-rule-source macOS cell to verified_local and
+/// inject a real evidence file → this gate must panic with a named message (proves the
+/// "Mac must not pose as tested" assertion is present).
 #[test]
-#[should_panic(expected = "macOS 除规则来源外一律待 mac 真机接入")]
+#[should_panic(expected = "macOS awaits a real Mac except for rule source")]
 fn comparator_bites_on_faked_macos_device() {
     let mut matrix = load_matrix();
     matrix["clauses"]["tcp"]["cells"]["macos"]["status"] = serde_json::json!("verified_local");
     matrix["clauses"]["tcp"]["cells"]["macos"]["evidence"] =
         serde_json::json!(["crates/rillane-platform/tests/owner_linux_contract.rs"]);
-    // 重放「mac 不得冒充实测」断言
+    // Replay the "Mac must not pose as tested" assertion.
     for clause in &EXPECTED_CLAUSES {
         let (status, _) = cell(&matrix, clause, "macos");
         if *clause == "rule_source" {
@@ -239,14 +255,15 @@ fn comparator_bites_on_faked_macos_device() {
         } else {
             assert_eq!(
                 status, "needs_mac_ssh",
-                "macOS 除规则来源外一律待 mac 真机接入"
+                "macOS awaits a real Mac except for rule source"
             );
         }
     }
 }
 
-/// Linux 权限不足/端口复用两格的已升格状态必须有真实可跑的证据文件
-/// 且在源码中真做跨 uid / 多进程（不是纯文本门冒充真机进程实测）。
+/// The promoted Linux permission-denied / port-reuse cells must point at real runnable
+/// evidence files, and the source must genuinely cross uid / use multiple processes
+/// (not a text-only gate posing as a real-process test).
 #[test]
 #[cfg(target_os = "linux")]
 fn linux_permission_and_port_reuse_cells_point_at_real_process_tests() {
@@ -255,33 +272,38 @@ fn linux_permission_and_port_reuse_cells_point_at_real_process_tests() {
         (
             "permission_denied",
             "setpriv",
-            "跨 uid 权限不足（sudo -n + setpriv 真实进程）",
+            "cross-uid permission denied (sudo -n + setpriv real process)",
         ),
         (
             "port_reuse",
             "current_exe()",
-            "同目标多进程端口复用（两个独立 helper 进程）",
+            "same-target multi-process port reuse (two independent helper processes)",
         ),
     ] {
         let (status, evidence) = cell(&matrix, clause, "linux");
         assert_eq!(
             status, "verified_local",
-            "Linux {clause} 格应为 verified_local"
+            "Linux {clause} cell should be verified_local"
         );
-        assert_eq!(evidence.len(), 1, "Linux {clause} 应恰指向一份证据");
+        assert_eq!(
+            evidence.len(),
+            1,
+            "Linux {clause} should point to exactly one piece of evidence"
+        );
         let src = read_text(&evidence[0]);
         assert!(
             src.contains("#[test]") && src.contains(marker),
-            "Linux {clause} 证据 {ev} 未含真实进程测试形态（{label}）",
+            "Linux {clause} evidence {ev} lacks a real-process test shape ({label})",
             ev = evidence[0]
         );
     }
 }
 
-/// 对账器自证：把 Linux 权限不足格降回 needs_runtime → 本门须点名。
+/// Comparator self-check: downgrade the Linux permission-denied cell back to
+/// needs_runtime → this gate must name it.
 #[test]
 #[cfg(target_os = "linux")]
-#[should_panic(expected = "Linux permission_denied 格应为 verified_local")]
+#[should_panic(expected = "Linux permission_denied cell should be verified_local")]
 fn comparator_bites_on_stale_linux_permission_cell() {
     let mut matrix = load_matrix();
     matrix["clauses"]["permission_denied"]["cells"]["linux"]["status"] =
@@ -289,13 +311,16 @@ fn comparator_bites_on_stale_linux_permission_cell() {
     let (status, _) = cell(&matrix, "permission_denied", "linux");
     assert_eq!(
         status, "verified_local",
-        "Linux permission_denied 格应为 verified_local"
+        "Linux permission_denied cell should be verified_local"
     );
 }
 
-/// 对账器自证：Windows 浏览器轨迹冒充实测仍须被拒（原门保留）。
+/// Comparator self-check: a Windows browser trace posing as tested must still be
+/// rejected (original gate retained).
 #[test]
-#[should_panic(expected = "浏览器/游戏分组轨迹与故障样例在六平台均未实测")]
+#[should_panic(
+    expected = "browser/game grouped traces and fault samples are untested on all six platforms"
+)]
 fn comparator_bites_on_faked_browser_trace() {
     let mut matrix = load_matrix();
     matrix["clauses"]["browser_grouped_trace"]["cells"]["windows"]["status"] =
@@ -307,8 +332,8 @@ fn comparator_bites_on_faked_browser_trace() {
             let (status, _) = cell(&matrix, clause, platform);
             assert!(
                 !is_verified(&status),
-                "浏览器/游戏分组轨迹与故障样例在六平台均未实测；\
-                 Windows 的 curl/ping/服务恢复是 partial/needs_runtime，不得冒充为浏览器/游戏轨迹"
+                "browser/game grouped traces and fault samples are untested on all six platforms; \
+                 Windows curl/ping/service recovery is partial/needs_runtime, must not be passed off as browser/game traces"
             );
         }
     }

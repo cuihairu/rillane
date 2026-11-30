@@ -1,5 +1,6 @@
-//! Rillane DSL 转换面全量单测（覆盖率批次：validate 错误路径 / 节点各类型
-//! 转换 / 规则各变体 / 规则集）。全部纯函数，零网络。
+//! Full unit coverage of the Rillane DSL conversion surface (coverage batch:
+//! validate error paths / node type conversion / rule variants / rule sets).
+//! All pure functions, zero network.
 
 use rillane_subscription::{
     GroupMemberRef, NodeType, RillaneDslConverter, RillaneGroup, RillaneNode, RillaneRule,
@@ -10,7 +11,7 @@ use std::collections::HashMap;
 fn node(name: &str, ty: &str, server: Option<&str>, port: Option<u16>) -> RillaneNode {
     RillaneNode {
         name: name.to_string(),
-        node_type: serde_json::from_str(&format!("\"{}\"", ty)).expect("节点类型字面量"),
+        node_type: serde_json::from_str(&format!("\"{}\"", ty)).expect("node type literal"),
         server: server.map(String::from),
         port,
         auth: None,
@@ -25,7 +26,7 @@ fn node(name: &str, ty: &str, server: Option<&str>, port: Option<u16>) -> Rillan
     }
 }
 
-// ---------- validate 错误路径 ----------
+// ---------- validate error paths ----------
 
 #[test]
 fn duplicate_names_rejected_for_nodes_groups_rulesets() {
@@ -42,7 +43,7 @@ groups: []
 rules: []
 "#;
     let err = converter.parse(yaml_dup_node).unwrap_err().to_string();
-    assert!(err.contains("duplicate node name"), "实际: {err}");
+    assert!(err.contains("duplicate node name"), "actual: {err}");
 
     let yaml_dup_group = r#"
 version: "1.0"
@@ -59,7 +60,7 @@ groups:
 rules: []
 "#;
     let err = converter.parse(yaml_dup_group).unwrap_err().to_string();
-    assert!(err.contains("duplicate group name"), "实际: {err}");
+    assert!(err.contains("duplicate group name"), "actual: {err}");
 
     let yaml_dup_ruleset = r#"
 version: "1.0"
@@ -75,7 +76,7 @@ rulesets:
 rules: []
 "#;
     let err = converter.parse(yaml_dup_ruleset).unwrap_err().to_string();
-    assert!(err.contains("duplicate rule set name"), "实际: {err}");
+    assert!(err.contains("duplicate rule set name"), "actual: {err}");
 }
 
 #[test]
@@ -96,7 +97,7 @@ rules: []
     let err = converter.parse(yaml).unwrap_err().to_string();
     assert!(
         err.contains("references a nonexistent node or group: ghost"),
-        "实际: {err}"
+        "actual: {err}"
     );
 
     let yaml_rs = r#"
@@ -113,7 +114,7 @@ rules:
     let err = converter.parse(yaml_rs).unwrap_err().to_string();
     assert!(
         err.contains("rule references a nonexistent rule set"),
-        "实际: {err}"
+        "actual: {err}"
     );
 
     let yaml_rs_in_rs = r#"
@@ -133,7 +134,7 @@ rules: []
     let err = converter.parse(yaml_rs_in_rs).unwrap_err().to_string();
     assert!(
         err.contains("rules in rule set rs reference a nonexistent rule set"),
-        "实际: {err}"
+        "actual: {err}"
     );
 }
 
@@ -151,11 +152,13 @@ groups:
     members: ["ghost"]
 rules: []
 "#;
-    let cfg = converter.parse(yaml).expect("关闭校验后悬空引用不再拒绝");
+    let cfg = converter
+        .parse(yaml)
+        .expect("dangling refs no longer rejected when validation is off");
     assert_eq!(cfg.groups[0].members.len(), 1);
 }
 
-// ---------- 节点转换：各类型 / 缺字段错误 / 过滤 ----------
+// ---------- Node conversion: types / missing-field errors / filtering ----------
 
 #[test]
 fn socks5_http_ss_convert_with_auth_variants() {
@@ -196,7 +199,7 @@ rules: []
     let cfg = RillaneDslConverter::new().parse(yaml).unwrap();
     let out = RillaneDslConverter::new()
         .convert_to_rillane(&cfg)
-        .expect("全部合法节点应可转换");
+        .expect("all valid nodes should convert");
     assert_eq!(out.egress.len(), 4);
 
     let by_name = |n: &str| out.egress.iter().find(|e| e.name == n).unwrap();
@@ -211,13 +214,13 @@ rules: []
             assert_eq!(username.as_deref(), Some("u"));
             assert_eq!(password.as_deref(), Some("p"));
         }
-        other => panic!("s5 应为 Socks5，实际 {other:?}"),
+        other => panic!("s5 should be Socks5, got {other:?}"),
     }
     match &by_name("s5-plain").spec {
         rillane_config::EgressConfig::Socks5 { username, .. } => {
             assert_eq!(*username, None);
         }
-        other => panic!("s5-plain 应为 Socks5，实际 {other:?}"),
+        other => panic!("s5-plain should be Socks5, got {other:?}"),
     }
     match &by_name("http-tls").spec {
         rillane_config::EgressConfig::Http {
@@ -230,7 +233,7 @@ rules: []
             assert!(*skip_cert_verify);
             assert_eq!(sni.as_deref(), Some("sni.example.com"));
         }
-        other => panic!("http-tls 应为 Http，实际 {other:?}"),
+        other => panic!("http-tls should be Http, got {other:?}"),
     }
     match &by_name("ss").spec {
         rillane_config::EgressConfig::Shadowsocks {
@@ -239,7 +242,7 @@ rules: []
             assert_eq!(method, "aes-256-gcm");
             assert_eq!(password, "pw");
         }
-        other => panic!("ss 应为 Shadowsocks，实际 {other:?}"),
+        other => panic!("ss should be Shadowsocks, got {other:?}"),
     }
 }
 
@@ -247,7 +250,8 @@ rules: []
 fn missing_required_fields_rejected_per_type() {
     let converter = RillaneDslConverter::new();
 
-    // socks5 缺端口：filtering 关闭才走到字段校验（缺省时无效节点被静默过滤）
+    // socks5 missing port: field validation is only reached with filtering
+    // off (by default invalid nodes are silently filtered)
     let nofilter = RillaneDslConverter::new().with_filtering(false);
     let cfg = nofilter
         .parse(
@@ -264,7 +268,8 @@ rules: []
         .unwrap();
     assert!(nofilter.convert_to_rillane(&cfg).is_err());
 
-    // 对照：filtering 开启时同一节点被跳过而非报错
+    // Control: with filtering on, the same node is skipped rather than
+    // raising an error
     let cfg = converter
         .parse(
             r#"
@@ -280,7 +285,7 @@ rules: []
         .unwrap();
     assert_eq!(converter.convert_to_rillane(&cfg).unwrap().egress.len(), 0);
 
-    // socks5 认证类型错误（uuid ≠ password）
+    // socks5 wrong auth type (uuid != password)
     let cfg = converter
         .parse(
             r#"
@@ -299,9 +304,9 @@ rules: []
         )
         .unwrap();
     let err = converter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("auth type error"), "实际: {err}");
+    assert!(err.contains("auth type error"), "actual: {err}");
 
-    // ss 缺认证
+    // ss missing auth
     let cfg = converter
         .parse(
             r#"
@@ -317,9 +322,9 @@ rules: []
         )
         .unwrap();
     let err = converter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("missing auth info"), "实际: {err}");
+    assert!(err.contains("missing auth info"), "actual: {err}");
 
-    // vmess 缺 UUID
+    // vmess missing UUID
     let cfg = converter
         .parse(
             r#"
@@ -335,9 +340,10 @@ rules: []
         )
         .unwrap();
     let err = converter.convert_to_rillane(&cfg).unwrap_err().to_string();
-    assert!(err.contains("missing UUID"), "实际: {err}");
+    assert!(err.contains("missing UUID"), "actual: {err}");
 
-    // reject 节点直接拒绝（filtering 关闭才不被 is_valid_node 静默过滤）
+    // reject nodes are rejected outright (only reached with filtering off;
+    // otherwise is_valid_node silently filters them)
     let cfg = nofilter
         .parse(
             r#"
@@ -353,13 +359,14 @@ rules: []
     let err = nofilter.convert_to_rillane(&cfg).unwrap_err().to_string();
     assert!(
         err.contains("Reject node type is not supported yet"),
-        "实际: {err}"
+        "actual: {err}"
     );
 }
 
 #[test]
 fn invalid_nodes_filtered_when_filtering_enabled() {
-    // filtering=true（缺省）：无效节点跳过，转换仍成功
+    // filtering=true (default): invalid nodes are skipped, conversion still
+    // succeeds
     let converter = RillaneDslConverter::new();
     let cfg = converter
         .parse(
@@ -376,15 +383,16 @@ rules: []
         )
         .unwrap();
     let out = converter.convert_to_rillane(&cfg).unwrap();
-    assert_eq!(out.egress.len(), 1, "空名节点应被过滤");
+    assert_eq!(out.egress.len(), 1, "empty-name node should be filtered");
 
-    // filtering=false：无效节点进入转换（direct 无必填字段，仍成功）
+    // filtering=false: invalid nodes enter conversion (direct has no required
+    // fields, so it still succeeds)
     let nofilter = RillaneDslConverter::new().with_filtering(false);
     let out2 = nofilter.convert_to_rillane(&cfg).unwrap();
     assert_eq!(out2.egress.len(), 2);
 }
 
-// ---------- 规则与规则集 ----------
+// ---------- Rules and rule sets ----------
 
 #[test]
 fn all_supported_rule_variants_convert() {
@@ -431,11 +439,11 @@ default_target: a
 "#;
     let cfg = RillaneDslConverter::new().parse(yaml).unwrap();
     let out = RillaneDslConverter::new().convert_to_rillane(&cfg).unwrap();
-    // 规则集 9 条在前 + 直接规则 1 条在后
+    // 9 rule-set rules first, then 1 direct rule
     assert_eq!(out.routing.rules.len(), 10);
     assert!(out.routing.rules[0].name.starts_with("rs-main-rule-"));
     assert_eq!(out.routing.rules[9].name, "rule-1");
-    // match 规则产出空 matches
+    // match rule produces empty matches
     let match_rule = out
         .routing
         .rules
@@ -444,7 +452,7 @@ default_target: a
         .unwrap();
     assert!(match_rule.matches.is_empty());
     assert_eq!(match_rule.target, "a");
-    // default_target 透传
+    // default_target passes through
     assert_eq!(out.routing.default_node, "a");
 }
 
@@ -462,7 +470,7 @@ fn process_and_ruleset_rules_rejected_not_silently_dropped() {
         .to_string();
     assert!(
         err.contains("process-name rules not supported yet"),
-        "实际: {err}"
+        "actual: {err}"
     );
 
     let cfg = RillaneConfigFixture::with_rules(vec![RillaneRule::RuleSet {
@@ -475,11 +483,11 @@ fn process_and_ruleset_rules_rejected_not_silently_dropped() {
         .to_string();
     assert!(
         err.contains("rule set references not supported yet"),
-        "实际: {err}"
+        "actual: {err}"
     );
 }
 
-/// 直接构造 DSL RillaneConfig（跳过 YAML）的测试脚手架。
+/// Test scaffold for building DSL RillaneConfig directly (skipping YAML).
 struct RillaneConfigFixture(rillane_subscription::RillaneConfig);
 
 impl RillaneConfigFixture {
@@ -496,7 +504,7 @@ impl RillaneConfigFixture {
     }
 }
 
-// ---------- 元数据面 ----------
+// ---------- Metadata surface ----------
 
 #[test]
 fn node_type_descriptions_and_counts() {
@@ -538,7 +546,8 @@ fn node_type_descriptions_and_counts() {
 
 #[test]
 fn strategy_all_variants_roundtrip_via_conversion() {
-    // 七种策略逐一进 YAML 再转换，断言一一映射
+    // All seven strategies go into YAML and back through conversion,
+    // asserting a one-to-one mapping
     use RillaneStrategy as RS;
     for (yaml_strategy, expect) in [
         ("fixed", RS::Fixed),
@@ -563,7 +572,7 @@ rules: []
 "#
         );
         let cfg = RillaneDslConverter::new().parse(&yaml).unwrap();
-        assert_eq!(cfg.groups[0].strategy, expect, "策略 {yaml_strategy}");
+        assert_eq!(cfg.groups[0].strategy, expect, "strategy {yaml_strategy}");
         let out = RillaneDslConverter::new().convert_to_rillane(&cfg).unwrap();
         assert_eq!(out.routing.groups.len(), 1);
     }
@@ -589,7 +598,7 @@ rules: []
 "#;
     let cfg = RillaneDslConverter::new().parse(yaml).unwrap();
     let g: &RillaneGroup = &cfg.groups[0];
-    // 缺省字段：interval 30 / fallback true / timeout 5
+    // Default fields: interval 30 / fallback true / timeout 5
     assert_eq!(g.health_check_interval, 30);
     assert!(g.fallback_enabled);
     assert_eq!(g.fallback_timeout, 5);
@@ -599,7 +608,7 @@ rules: []
         GroupMemberRef::WeightedNode { weight: 3, .. }
     ));
 
-    // default_target 缺省 direct
+    // default_target defaults to direct
     let minimal = r#"
 version: "1.1"
 nodes:
@@ -612,7 +621,7 @@ rules: []
     assert_eq!(cfg.version, RillaneVersion::V1_1);
     assert_eq!(cfg.default_target, "direct");
 
-    // is_valid_node：端口 0 无效
+    // is_valid_node: port 0 is invalid
     let mut zero = node("z", "socks5", Some("s"), Some(0));
     assert!(!RillaneDslConverter::new().is_valid_node(&zero));
     zero.port = Some(1);
@@ -633,18 +642,18 @@ fn ruleset_metadata_and_serialization_roundtrip() {
         }],
         metadata: HashMap::new(),
     };
-    let yaml = serde_yaml::to_string(&rs).expect("规则集可序列化");
-    let back: RillaneRuleSet = serde_yaml::from_str(&yaml).expect("规则集可反序列化");
+    let yaml = serde_yaml::to_string(&rs).expect("rule set should serialize");
+    let back: RillaneRuleSet = serde_yaml::from_str(&yaml).expect("rule set should deserialize");
     assert_eq!(back.name, "rs");
     assert_eq!(back.rules.len(), 1);
 
-    // RillaneNode 序列化面（skip none 字段）
+    // RillaneNode serialization surface (skip none fields)
     let n = node("n", "vmess", Some("example.com"), Some(443));
-    let y = serde_yaml::to_string(&n).expect("节点可序列化");
+    let y = serde_yaml::to_string(&n).expect("node should serialize");
     assert!(y.contains("name: \"n\"") || y.contains("name: n"));
-    let back: RillaneNode = serde_yaml::from_str(&y).expect("节点可反序列化");
+    let back: RillaneNode = serde_yaml::from_str(&y).expect("node should deserialize");
     assert_eq!(back.node_type, NodeType::Vmess);
 
-    let _ = RillaneDslConverter::default(); // Default 与 new 等价
-    let _ = RillaneStrategy::Fixed; // 覆盖 derive 路径
+    let _ = RillaneDslConverter::default(); // Default is equivalent to new
+    let _ = RillaneStrategy::Fixed; // cover the derive path
 }

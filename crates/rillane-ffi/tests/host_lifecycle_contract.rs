@@ -1,20 +1,27 @@
-//! RIL-044 第一段：移动宿主生命周期契约（本地可核验面）。
+//! RIL-044 segment one: mobile host lifecycle contract (locally verifiable
+//! face).
 //!
-//! 验收条款「**停止可重复调用**」的真实主机测试：start → stop → 再次
-//! stop（按文档化路径传 NULL——Rust 契约：stop 后句柄悬空，重复停止的
-//! 安全性 = NULL 容忍 + 宿主侧清零句柄）→ 全查询面在 NULL 句柄上给出
-//! 稳定缺席应答（-1 / NULL），全程无崩溃无 UB；start → stop → start
-//! 再起新实例（生命周期可重复）。
+//! The real-host test for the acceptance clause "stop is repeatable": start →
+//! stop → stop again (passing NULL along the documented path — the Rust
+//! contract: after stop the handle dangles, so the safety of repeated stops =
+//! NULL tolerance + host-side handle zeroing) → every query face on the NULL
+//! handle gives a stable absence answer (-1 / NULL), no crash, no UB
+//! throughout; start → stop → start brings up a fresh instance again
+//! (lifecycle is repeatable).
 //!
-//! 宿主侧纪律（`platforms/android/.../RillaneVpnService.kt`）由文本契约
-//! 门钉住：`stopVpn()` 守卫非零句柄、stop 后立即清零（重复停止安全性
-//! 的宿主半边）、onRevoke/onDestroy 有序收尾 + 幂等兜底。
+//! The host-side discipline (`platforms/android/.../RillaneVpnService.kt`) is
+//! pinned by the text-contract gate: `stopVpn()` guards the non-zero handle and
+//! zeroes immediately after stop (the host half of repeated-stop safety),
+//! onRevoke/onDestroy finish in order + an idempotent fallback.
 //!
-//! 诚实边界：本门只钉生命周期停止面与宿主纪律；RIL-044 交付面的
-//! 「配置/秘密引用注入」「网络变化」「有界诊断 IPC」需 RIL-043 真机
-//! 批次（缓冲所有权/线程/背压），主勾选保持关闭。「核心不假定移动 VPN
-//! 与宿主同 OS 进程」由 FFI fd 注入边界承载（宿主持 tun fd，Rust 侧
-//! 经 `rillane_ffi_tun_start` 接收——不共享栈对象、不假设同进程 VPN 面）。
+//! Honest boundary: this gate only pins the lifecycle stop face and the host
+//! discipline; RIL-044's delivery face — "config / secret-reference injection",
+//! "network change", "bounded diagnostic IPC" — needs RIL-043's device batch
+//! (buffer ownership / thread / backpressure), and the main checkbox stays
+//! off. "The core does not assume the mobile VPN shares the host's OS process"
+//! is carried by the FFI fd injection boundary (the host holds the tun fd and
+//! Rust receives it via `rillane_ffi_tun_start` — no shared stack objects, no
+//! same-process VPN-face assumption).
 
 use std::ffi::{CStr, CString};
 
@@ -49,7 +56,7 @@ routing:
 
 unsafe fn start(yaml: &str) -> *mut rillane_ffi::FfiHandle {
     let h = unsafe { rillane_ffi::rillane_ffi_start(yaml.as_ptr().cast(), yaml.len()) };
-    assert!(!h.is_null(), "契约配置应启动成功");
+    assert!(!h.is_null(), "contract config should start successfully");
     h
 }
 
@@ -59,26 +66,27 @@ unsafe fn read_json(s: *mut std::os::raw::c_char) -> serde_json::Value {
         .expect("UTF-8 JSON")
         .to_string();
     unsafe { rillane_ffi::rillane_ffi_free_string(s) };
-    serde_json::from_str(&raw).expect("合法 JSON")
+    serde_json::from_str(&raw).expect("valid JSON")
 }
 
-/// 「停止可重复调用」：stop(NULL) 与二次走 NULL 的收尾是稳定缺席应答；
-/// 全查询面在 NULL 句柄上恒 -1/NULL；进程不崩。
+/// "Stop is repeatable": stop(NULL) and a second finish through NULL are both
+/// stable absences; every query face on a NULL handle is always -1/NULL; the
+/// process does not crash.
 #[test]
 fn stop_is_repeatable_via_null_and_queries_stay_absent() {
     unsafe {
-        // NULL stop：稳定 -1 + last_error（幂等收尾文档化路径）
+        // NULL stop: stable -1 + last_error (the documented idempotent-cleanup path)
         assert_eq!(rillane_ffi::rillane_ffi_stop(std::ptr::null_mut()), -1);
         let err = rillane_ffi::rillane_ffi_last_error();
-        assert!(!err.is_null(), "NULL stop 应留 last_error");
+        assert!(!err.is_null(), "NULL stop should leave a last_error");
         let msg = CStr::from_ptr(err).to_string_lossy().into_owned();
         rillane_ffi::rillane_ffi_free_string(err);
         assert!(
             msg.contains("null handle"),
-            "NULL stop 缺席理由应点名句柄，实际 {msg:?}"
+            "NULL stop absence reason should name the handle, got {msg:?}"
         );
 
-        // NULL 句柄上的全查询面：稳定缺席（-1 或 NULL），无崩溃
+        // Every query face on a NULL handle: stable absence (-1 or NULL), no crash
         assert_eq!(rillane_ffi::rillane_ffi_is_running(std::ptr::null()), -1);
         assert!(rillane_ffi::rillane_ffi_stats_json(std::ptr::null()).is_null());
         assert!(rillane_ffi::rillane_ffi_routing_json(std::ptr::null()).is_null());
@@ -90,24 +98,33 @@ fn stop_is_repeatable_via_null_and_queries_stay_absent() {
         assert!(rillane_ffi::rillane_ffi_flow_json(std::ptr::null(), id.as_ptr()).is_null());
         assert_eq!(rillane_ffi::rillane_ffi_tun_stop(std::ptr::null_mut()), -1);
 
-        // 真实 start → stop → NULL 二次收尾（宿主清零句柄后的调用形态）
+        // Real start → stop → NULL second finish (the call shape after the host zeroes the handle)
         let yaml = test_config();
         let h = start(&yaml);
-        assert_eq!(rillane_ffi::rillane_ffi_is_running(h), 1, "启动后应运行");
-        assert_eq!(rillane_ffi::rillane_ffi_stop(h), 0, "首次 stop 应成功");
-        // 句柄悬空后宿主纪律 = 清零 → 二次 stop 传 NULL（不触 UB 面）
+        assert_eq!(
+            rillane_ffi::rillane_ffi_is_running(h),
+            1,
+            "should be running after start"
+        );
+        assert_eq!(
+            rillane_ffi::rillane_ffi_stop(h),
+            0,
+            "first stop should succeed"
+        );
+        // After the handle dangles the host discipline is zeroing → the second stop passes NULL (must not touch the UB face)
         let zeroed: *mut rillane_ffi::FfiHandle = std::ptr::null_mut();
         assert_eq!(
             rillane_ffi::rillane_ffi_stop(zeroed),
             -1,
-            "二次收尾是稳定缺席"
+            "the second finish is a stable absence"
         );
         assert_eq!(rillane_ffi::rillane_ffi_is_running(zeroed), -1);
     }
 }
 
-/// 生命周期可重复：同一进程内 start → stop → start 新实例照常起、查询
-/// 照常答、再 stop 干净收尾（移动宿主「停了再开」面）。
+/// Lifecycle is repeatable: within the same process start → stop → start
+/// brings up a fresh instance as usual, queries answer as usual, and a further
+/// stop finishes cleanly (the mobile host's "off then on" face).
 #[test]
 fn lifecycle_is_repeatable_start_stop_start() {
     unsafe {
@@ -115,54 +132,71 @@ fn lifecycle_is_repeatable_start_stop_start() {
         let h1 = start(&yaml);
         let stats1 = read_json(rillane_ffi::rillane_ffi_stats_json(h1));
         assert_eq!(stats1["is_running"], serde_json::json!(true));
-        assert_eq!(rillane_ffi::rillane_ffi_stop(h1), 0, "第一实例收尾");
+        assert_eq!(
+            rillane_ffi::rillane_ffi_stop(h1),
+            0,
+            "first instance cleanup"
+        );
 
         let h2 = start(&yaml);
-        assert_eq!(rillane_ffi::rillane_ffi_is_running(h2), 1, "第二实例应运行");
+        assert_eq!(
+            rillane_ffi::rillane_ffi_is_running(h2),
+            1,
+            "second instance should run"
+        );
         let routing = read_json(rillane_ffi::rillane_ffi_routing_json(h2));
-        assert!(routing.is_object(), "第二实例查询应答（生命周期可重复）");
-        assert_eq!(rillane_ffi::rillane_ffi_stop(h2), 0, "第二实例收尾");
+        assert!(
+            routing.is_object(),
+            "second instance query response (lifecycle is repeatable)"
+        );
+        assert_eq!(
+            rillane_ffi::rillane_ffi_stop(h2),
+            0,
+            "second instance cleanup"
+        );
     }
 }
 
-/// 宿主纪律契约门（文本扫描，与符号门同一纪律）：
-/// `stopVpn()` 必须守卫非零句柄、stop 后立即清零——重复停止的安全半边
-/// 在宿主（Rust 契约：stop 后句柄悬空，二次触碰是 UB）；onRevoke 与
-/// onDestroy 都必须走 `stopVpn()`（有序收尾 + 幂等兜底）。
+/// Host-discipline contract gate (text scan, same discipline as the symbol
+/// gate):
+/// `stopVpn()` must guard the non-zero handle and zero immediately after stop
+/// — the host half of repeated-stop safety (Rust contract: after stop the
+/// handle dangles, and a second touch is UB); onRevoke and onDestroy must both
+/// go through `stopVpn()` (ordered finish + idempotent fallback).
 #[test]
 fn kotlin_host_keeps_repeatable_stop_discipline() {
     let kt = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
         "../../platforms/android/app/src/main/java/com/rillane/rillane/RillaneVpnService.kt",
     ))
-    .expect("读取 RillaneVpnService.kt");
+    .expect("read RillaneVpnService.kt");
 
-    // stopVpn 体：守卫 + 停 + 清零（顺序钉死——清零必须紧跟 stop）
+    // stopVpn body: guard + stop + zero (order pinned — zeroing must follow stop immediately)
     let body_start = kt
         .find("private fun stopVpn()")
-        .expect("缺 stopVpn 收尾函数");
+        .expect("missing stopVpn cleanup function");
     let body = &kt[body_start..];
     let body_end = body
         .find("\n    }\n")
-        .expect("stopVpn 函数体未闭合（扫描器边界）");
+        .expect("stopVpn function body not closed (scanner boundary)");
     let body = &body[..body_end];
     assert!(
         body.contains("if (ffiHandle != 0L)"),
-        "stopVpn 必须守卫非零句柄（0 = 无效/已停，二次调用直接跳过）"
+        "stopVpn must guard the non-zero handle (0 = invalid/stopped; a second call is skipped)"
     );
     let stop_pos = body
         .find("RillaneFfi.stop(ffiHandle)")
-        .expect("stopVpn 必须调 RillaneFfi.stop");
-    let zero_pos = body[stop_pos..]
-        .find("ffiHandle = 0")
-        .expect("stop 后必须立即清零句柄（宿主半边的重复停止安全）");
+        .expect("stopVpn must call RillaneFfi.stop");
+    let zero_pos = body[stop_pos..].find("ffiHandle = 0").expect(
+        "after stop the handle must be zeroed immediately (host half of repeated-stop safety)",
+    );
     assert!(
         zero_pos < 120,
-        "清零必须紧跟 stop（之间不得插入其他 FFI 调用——句柄已悬空）"
+        "zeroing must follow stop immediately (no other FFI call may be inserted between — the handle is dangling)"
     );
 
-    // onRevoke / onDestroy 都走 stopVpn（撤销有序收尾 + 销毁幂等兜底）
+    // onRevoke / onDestroy both go through stopVpn (ordered revoke finish + idempotent destroy fallback)
     for hook in ["override fun onRevoke()", "override fun onDestroy()"] {
-        let pos = kt.find(hook).unwrap_or_else(|| panic!("缺 {hook}"));
+        let pos = kt.find(hook).unwrap_or_else(|| panic!("missing {hook}"));
         let tail = &kt[pos..];
         let next_hook = tail[1..]
             .find("override fun ")
@@ -170,36 +204,39 @@ fn kotlin_host_keeps_repeatable_stop_discipline() {
             .unwrap_or(tail.len());
         assert!(
             tail[..next_hook].contains("stopVpn()"),
-            "{hook} 必须走 stopVpn()（撤销/销毁都收敛到同一幂等收尾）"
+            "{hook} must go through stopVpn() (both revoke and destroy converge on the same idempotent finish)"
         );
     }
 }
 
-/// 对账器自证：宿主丢了清零纪律 → 本门必须点名失败。
+/// Comparator self-test: losing the zeroing discipline on the host → this gate
+/// must name the failure.
 #[test]
-#[should_panic(expected = "stop 后必须立即清零句柄")]
+#[should_panic(expected = "after stop the handle must be zeroed immediately")]
 fn comparator_bites_on_missing_handle_zeroing() {
     let kt = std::fs::read_to_string(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
         "../../platforms/android/app/src/main/java/com/rillane/rillane/RillaneVpnService.kt",
     ))
-    .expect("读取 RillaneVpnService.kt");
-    // 模拟宿主回归：从文本里抹掉清零行后重放断言
+    .expect("read RillaneVpnService.kt");
+    // Simulate a host regression: erase the zeroing line, then replay the assertion
     let tampered = kt.replace("            ffiHandle = 0\n", "");
     let body_start = tampered
         .find("private fun stopVpn()")
-        .expect("缺 stopVpn 收尾函数");
+        .expect("missing stopVpn cleanup function");
     let body = &tampered[body_start..];
-    let body_end = body.find("\n    }\n").expect("stopVpn 函数体未闭合");
+    let body_end = body
+        .find("\n    }\n")
+        .expect("stopVpn function body not closed");
     let body = &body[..body_end];
     assert!(
         body.contains("if (ffiHandle != 0L)"),
-        "stopVpn 必须守卫非零句柄"
+        "stopVpn must guard the non-zero handle"
     );
     let stop_pos = body
         .find("RillaneFfi.stop(ffiHandle)")
-        .expect("stopVpn 必须调 RillaneFfi.stop");
-    let zero_pos = body[stop_pos..]
-        .find("ffiHandle = 0")
-        .expect("stop 后必须立即清零句柄（宿主半边的重复停止安全）");
-    assert!(zero_pos < 120, "清零必须紧跟 stop");
+        .expect("stopVpn must call RillaneFfi.stop");
+    let zero_pos = body[stop_pos..].find("ffiHandle = 0").expect(
+        "after stop the handle must be zeroed immediately (host half of repeated-stop safety)",
+    );
+    assert!(zero_pos < 120, "zeroing must follow stop immediately");
 }

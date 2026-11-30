@@ -1,17 +1,23 @@
-//! RIL-091 第八段：协议表双语行集合与诊断开销页的时点漂移契约门。
+//! RIL-091 part 8: contract gate for bilingual protocol-table row sets and
+//! point-in-time drift on the diagnostics-overhead page.
 //!
-//! 上一段钉了平台视图 / FFI / RIL-044 证据页，但两处仍可本地核验的漂移
-//! 逃过所有既有门：① 中文 PROTOCOLS 出站表漏了 MASQUE 行（英文有、RIL-120
-//! 已交付且两语 protocol-backends.md 都写了），Vitepress 只查链接不查语义；
-//! ② 两语 diagnostics-overhead 仍写「trace 准入没有生产调用点 / 接线后复测」，
-//! 与 RIL-083 已交付的 `TracedFlowOutput` 生产接线及活面证据矛盾。
-//! 本门从产物取数钉死：
-//! - 两语 PROTOCOLS 出站表的行名集合与相对顺序一致——双语表是同一契约的两
-//!   种语言，一边沉一行（如 MASQUE）即点名；
-//! - 两语开销页不得含旧「未接线/没有生产调用点/接线后复测」措辞，
-//!   必须出现生产锚点名与具名的端到端缺口声明。
+//! The previous segment pinned the platform view / FFI / RIL-044 evidence pages, but
+//! two locally verifiable drifts escaped every existing gate: (1) the Chinese PROTOCOLS
+//! outbound table dropped the MASQUE row (present in English, delivered under RIL-120,
+//! and documented in both protocol-backends.md versions) — Vitepress only checks links,
+//! not semantics; (2) both diagnostics-overhead pages still said "trace admission has no
+//! production call site / re-measure after wiring", contradicting the RIL-083
+//! `TracedFlowOutput` production wiring and live-surface evidence. This gate pins facts
+//! from the artifacts:
+//! - The row-name sets and relative order of the two PROTOCOLS outbound tables match —
+//!   the bilingual tables are two languages of one contract, and a dropped row (e.g.
+//!   MASQUE) on either side is named;
+//! - Neither overhead page may contain the stale "not wired / no production call site /
+//!   re-measure after wiring" wording; both must contain the production anchor name and
+//!   a named end-to-end gap statement.
 //!
-//! 本门只钉结构与措辞事实；协议连接器自身的验收由各自契约门承担。
+//! This gate pins structural and wording facts only; acceptance of the protocol
+//! connectors themselves is handled by their own contract gates.
 
 use std::path::PathBuf;
 
@@ -20,15 +26,18 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_repo(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// 出站表行名：跳过表头与分隔行，归一两语不同写法的规范名
+/// Outbound-table row names: skip header and separator rows, normalize the
+/// different bilingual spellings to canonical names
 fn outbound_rows(doc: &str) -> Vec<String> {
     let start = doc
         .find("## Outbounds")
-        .or_else(|| doc.find("## 出站"))
-        .unwrap_or_else(|| panic!("协议页缺出站节（## Outbounds / ## 出站）"));
+        .or_else(|| doc.find("## 出站")) // i18n-keep: zh doc heading data value
+        .unwrap_or_else(|| {
+            panic!("protocol page missing outbound section (## Outbounds / ## 出站)")
+        }); // i18n-keep: zh doc heading data value
     let rest = &doc[start..];
     let end = rest[3..].find("\n## ").map(|p| p + 3).unwrap_or(rest.len());
     let mut names = Vec::new();
@@ -42,14 +51,16 @@ fn outbound_rows(doc: &str) -> Vec<String> {
         if name.is_empty()
             || name == "---"
             || name == "Type"
-            || name == "类型"
+            || name == "类型" // i18n-keep: zh doc table header data value
             || name.starts_with("Others")
             || name.starts_with("其他")
+        // i18n-keep: zh doc table header data value
         {
             continue;
         }
-        // 两语对 Hysteria v1 的括注写法不同；归一后再比
+        // The two languages use different parenthetical spellings for Hysteria v1; normalize before comparing
         let name = if name.starts_with("Hysteria（v1）") || name.starts_with("Hysteria (v1)") {
+            // i18n-keep: zh doc row-name data value
             "Hysteria v1"
         } else {
             name
@@ -63,46 +74,49 @@ const STALE_WIRING_PHRASES: [&str; 6] = [
     "not wired to the collector",
     "no production call site",
     "Re-measure after the data-path wiring lands",
-    "尚未接线到采集器",
-    "没有生产调用点",
-    "数据路径接线落地后复测",
+    "尚未接线到采集器", // i18n-keep: zh docs/zh/diagnostics-overhead.md stale phrase needle
+    "没有生产调用点",   // i18n-keep: zh docs/zh/diagnostics-overhead.md stale phrase needle
+    "数据路径接线落地后复测", // i18n-keep: zh docs/zh/diagnostics-overhead.md stale phrase needle
 ];
 
-/// 生产检查：两语出站表行集合与顺序必须配对
+/// Production check: the two outbound-table row sets and order must pair up
 fn check_bilingual_rows(en_doc: &str, zh_doc: &str) {
     let en = outbound_rows(en_doc);
     let zh = outbound_rows(zh_doc);
     assert_eq!(
         en, zh,
-        "PROTOCOLS 两语出站表行集合/顺序不配对：EN={en:?} ZH={zh:?}"
+        "PROTOCOLS bilingual outbound-table row set/order mismatch: EN={en:?} ZH={zh:?}"
     );
-    assert!(en.len() >= 18, "出站表行数缩水疑为整表丢失");
+    assert!(
+        en.len() >= 18,
+        "outbound-table row count shrank, likely a whole table loss"
+    );
     assert!(
         en.contains(&"MASQUE".to_string()) && zh.contains(&"MASQUE".to_string()),
-        "两语出站表必须列 MASQUE（RIL-120 已交付；英文有而中文沉行即为漂移）"
+        "both outbound tables must list MASQUE (delivered under RIL-120; present in EN but dropped in ZH is drift)"
     );
 }
 
-/// 生产检查：开销页不含旧「未接线」时点措辞，且保留生产锚点与具名缺口
+/// Production check: the overhead page has no stale "not wired" wording and keeps the production anchor and named gap
 fn check_overhead_scope(lang: &str, doc: &str) {
     for phrase in STALE_WIRING_PHRASES {
         assert!(
             !doc.contains(phrase),
-            "{lang} diagnostics-overhead 仍写旧时点措辞「{phrase}」——RIL-083 生产接线已落地"
+            "{lang} diagnostics-overhead still has stale wording "{phrase}" — RIL-083 production wiring has landed"
         );
     }
     assert!(
         doc.contains("TracedFlowOutput"),
-        "{lang} diagnostics-overhead 缺生产接线锚点 TracedFlowOutput"
+        "{lang} diagnostics-overhead missing production-wiring anchor TracedFlowOutput"
     );
     let gap = if lang == "zh" {
-        "具名缺口"
+        "具名缺口" // i18n-keep: zh docs/zh/diagnostics-overhead.md named-gap phrase
     } else {
         "named gap"
     };
     assert!(
         doc.contains(gap),
-        "{lang} diagnostics-overhead 缺具名的端到端量测缺口声明"
+        "{lang} diagnostics-overhead missing named end-to-end measurement gap statement"
     );
 }
 
@@ -119,10 +133,10 @@ fn overhead_pages_pin_production_wiring_without_claiming_e2e_numbers() {
     check_overhead_scope("zh", &read_repo("docs/zh/diagnostics-overhead.md"));
 }
 
-// 自证：全部调用生产检查函数本身，不复制断言
+// Self-check: all cases call the production check functions themselves, no copied assertions
 
 #[test]
-#[should_panic(expected = "两语出站表行集合/顺序不配对")]
+#[should_panic(expected = "PROTOCOLS bilingual outbound-table row set/order mismatch")]
 fn comparator_bites_on_missing_zh_row() {
     let en = read_repo("docs/PROTOCOLS.md");
     let zh = read_repo("docs/zh/PROTOCOLS.md");
@@ -135,7 +149,7 @@ fn comparator_bites_on_missing_zh_row() {
 }
 
 #[test]
-#[should_panic(expected = "仍写旧时点措辞")]
+#[should_panic(expected = "still has stale wording")]
 fn comparator_bites_on_stale_wiring_claim() {
     let doc = read_repo("docs/diagnostics-overhead.md").replacen(
         "**Honest scope:** production trace admission exists",

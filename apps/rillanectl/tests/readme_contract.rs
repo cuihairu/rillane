@@ -1,15 +1,16 @@
-//! RIL-091 第四段：根 README 与实际产物对齐契约门。
+//! RIL-091 part 4: contract gate aligning the root README with actual artifacts.
 //!
-//! 验收条款「README 与实际产物一致」的机器钉法（根 README 在 vitepress
-//! 死链检查器之外，仓内 markdown 链接无人验）：
-//! 两语 README 的相对链接与图片路径全部真实存在；quickstart 里的
-//! `rillanectl -- <cmd>` 都是真实命令面；`cargo run -p` 的包名真实在
-//! workspace（apps/rillaned、apps/rillanectl）；「N 项原子任务」计数与
-//! todo.md 唯一 RIL 条目数恰等（陈旧计数会被点名）；rillaned 无 flag 面
-//! （Cargo.toml 无 clap 依赖）与 README「无 --config 旗标」声明结构性
-//! 一致，RILLANE_CONFIG 默认路径在源码在场。
+//! Machine pinning of the acceptance clause "README matches actual artifacts" (the root
+//! README is outside the Vitepress dead-link checker, so in-repo markdown links are
+//! otherwise unverified): relative links and image paths in both READMEs exist; every
+//! `rillanectl -- <cmd>` in the quickstart is a real command; `cargo run -p` package names
+//! are real workspace members (apps/rillaned, apps/rillanectl); the "N atomic tasks" count
+//! equals the number of unique RIL entries in todo.md (stale counts are named); rillaned's
+//! lack of a flag surface (no clap dependency in Cargo.toml) is structurally consistent with
+//! the README's "no --config flag" claim, and the RILLANE_CONFIG default path is present in
+//! source.
 //!
-//! 对账器自证：死链接 / 计数漂移，门必须点名失败。
+//! Comparator self-check: a dead link or count drift must fail this gate by name.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -19,14 +20,14 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_repo(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
 fn exists(rel: &str) -> bool {
     repo_root().join(rel).exists()
 }
 
-/// 相对链接目标（跳过 http/mailto/锚点）
+/// Relative link targets (skip http/mailto/anchors)
 fn rel_links(doc: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = doc;
@@ -49,13 +50,13 @@ fn rel_links(doc: &str) -> Vec<String> {
     out
 }
 
-/// markdown 链接与图片路径全部真实存在（两语 README）
+/// Markdown links and image paths all exist (both READMEs)
 #[test]
 fn readme_links_resolve_to_real_files() {
     for readme in ["README.md", "README.zh.md"] {
         let doc = read_repo(readme);
         let mut targets = rel_links(&doc);
-        // 图片 src（相对路径）
+        // Image src (relative paths)
         for seg in doc.split("src=\"").skip(1) {
             if let Some(end) = seg.find('"') {
                 let src = &seg[..end];
@@ -66,33 +67,36 @@ fn readme_links_resolve_to_real_files() {
         }
         assert!(
             !targets.is_empty(),
-            "{readme} 链接面不得为空（解析器失效兜底）"
+            "{readme} link surface must not be empty (parser-failure fallback)"
         );
         for t in &targets {
             let path = t.split('#').next().unwrap();
             assert!(
                 exists(path),
-                "{readme} 链接目标不存在：{t}（根 README 在站点死链检查器之外，须本门验）"
+                "{readme} link target does not exist: {t} (root README is outside the site dead-link checker, must be verified here)"
             );
         }
     }
 }
 
-/// quickstart 命令面：`rillanectl -- <cmd>` 的 cmd 都是真实命令；
-/// `cargo run -p` 的包名真实在 workspace
+/// Quickstart command surface: every `rillanectl -- <cmd>` cmd is a real command;
+/// `cargo run -p` package names are real workspace members
 #[test]
 fn readme_quickstart_faces_exist() {
     let top = std::process::Command::new(env!("CARGO_BIN_EXE_rillanectl"))
         .arg("--help")
         .output()
-        .expect("起 rillanectl")
+        .expect("start rillanectl")
         .stdout;
     let help = String::from_utf8(top).expect("UTF-8");
     let mut real_cmds = BTreeSet::new();
     if let Some(section) = help.split("Commands:\n").nth(1) {
-        let section = section.split("\n\n").next().expect("Commands 段未闭合");
+        let section = section
+            .split("\n\n")
+            .next()
+            .expect("Commands section not closed");
         for line in section.lines() {
-            // split_whitespace 已忽略前导空白（trim_start 冗余，clippy 1.100 同指）
+            // split_whitespace already ignores leading whitespace (trim_start is redundant, clippy 1.100 agrees)
             if let Some(name) = line.split_whitespace().next() {
                 if name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
                     real_cmds.insert(name.to_string());
@@ -100,7 +104,10 @@ fn readme_quickstart_faces_exist() {
             }
         }
     }
-    assert!(real_cmds.len() > 20, "命令面解析失效兜底");
+    assert!(
+        real_cmds.len() > 20,
+        "command-surface parser-failure fallback"
+    );
 
     for readme in ["README.md", "README.zh.md"] {
         let doc = read_repo(readme);
@@ -108,27 +115,30 @@ fn readme_quickstart_faces_exist() {
             let after = line.split("rillanectl -- ").nth(1).unwrap();
             let cmd = after.split_whitespace().next().unwrap();
             if cmd.starts_with('-') {
-                continue; // 旗标（如 --help），非命令名
+                continue; // a flag (e.g. --help), not a command name
             }
             assert!(
                 real_cmds.contains(cmd),
-                "{readme} quickstart 命令不在二进制面：{cmd}——README 与实际产物必须一致"
+                "{readme} quickstart command not in binary surface: {cmd} — README must match actual artifacts"
             );
         }
         assert!(
             doc.contains("cargo run -p rillaned") && doc.contains("cargo run -p rillanectl"),
-            "{readme} quickstart 应指向真实 workspace 包"
+            "{readme} quickstart should point at real workspace packages"
         );
     }
-    // 包目录真实在场
-    assert!(exists("apps/rillaned/src/main.rs"), "apps/rillaned 应在场");
+    // Package directories exist
+    assert!(
+        exists("apps/rillaned/src/main.rs"),
+        "apps/rillaned must be present"
+    );
     assert!(
         exists("apps/rillanectl/src/main.rs"),
-        "apps/rillanectl 应在场"
+        "apps/rillanectl must be present"
     );
 }
 
-/// 「N 项原子任务」计数 ↔ todo.md 唯一 RIL 条目数恰等
+/// "N atomic tasks" count == number of unique RIL entries in todo.md
 #[test]
 fn readme_task_count_matches_todo() {
     let todo = read_repo("todo.md");
@@ -146,44 +156,44 @@ fn readme_task_count_matches_todo() {
         }
     }
     let n = ids.len();
-    assert!(n > 100, "todo 条目解析失效兜底：{n}");
+    assert!(n > 100, "todo entry parser-failure fallback: {n}");
     assert!(
         read_repo("README.md").contains(&format!("{n} atomic tasks")),
-        "README.md 任务计数陈旧：应为 {n}（todo.md 唯一 RIL 条目数）"
+        "README.md task count is stale: should be {n} (unique RIL entries in todo.md)"
     );
     assert!(
-        read_repo("README.zh.md").contains(&format!("{n} 项原子实施任务")),
-        "README.zh.md 任务计数陈旧：应为 {n}"
+        read_repo("README.zh.md").contains(&format!("{n} 项原子实施任务")), // i18n-keep: zh README.zh.md task-count phrase
+        "README.zh.md task count is stale: should be {n}"
     );
 }
 
-/// rillaned 无 flag 面：README「无 --config 旗标」声明 ↔ 结构事实
-/// （Cargo.toml 无 clap 依赖）；RILLANE_CONFIG 默认路径在源码在场
+/// rillaned has no flag surface: README "no --config flag" claim <-> structural fact
+/// (no clap dependency in Cargo.toml); RILLANE_CONFIG default path present in source
 #[test]
 fn readme_rillaned_no_flag_claim_is_structural() {
     let manifest = read_repo("apps/rillaned/Cargo.toml");
     assert!(
         !manifest.contains("clap"),
-        "rillaned 不应有 clap 依赖（README 声明其无 --config 旗标的结构依据）"
+        "rillaned must not depend on clap (structural basis for the README claim of no --config flag)"
     );
     let main = read_repo("apps/rillaned/src/main.rs");
     assert!(
         main.contains("RILLANE_CONFIG"),
-        "RILLANE_CONFIG 环境变量读取应在场"
+        "RILLANE_CONFIG env var read must be present"
     );
     assert!(
         main.contains("\"config/rillane.yaml\""),
-        "RILLANE_CONFIG 默认路径 config/rillane.yaml 应在场"
+        "RILLANE_CONFIG default path config/rillane.yaml must be present"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 对账器自证
+// Comparator self-check
 // ---------------------------------------------------------------------------
 
-/// 死链接混入 README → 链接门必须点名
+/// Dead link injected into README -> the link gate must name it
 #[test]
-#[should_panic(expected = "链接目标不存在")]
+#[should_panic(expected = "link target does not exist")]
 fn comparator_bites_on_dead_link() {
     let doc = read_repo("README.md").replacen(
         "](docs/architecture.md)",
@@ -194,14 +204,14 @@ fn comparator_bites_on_dead_link() {
         let path = t.split('#').next().unwrap();
         assert!(
             exists(path),
-            "链接目标不存在：{t}（根 README 在站点死链检查器之外，须本门验）"
+            "link target does not exist: {t} (root README is outside the site dead-link checker, must be verified here)"
         );
     }
 }
 
-/// 计数漂移 → 计数门必须点名（模拟 README 计数未跟上 todo 变化）
+/// Count drift -> the count gate must name it (simulates README count not following todo changes)
 #[test]
-#[should_panic(expected = "任务计数陈旧")]
+#[should_panic(expected = "task count is stale")]
 fn comparator_bites_on_stale_count() {
     let todo = read_repo("todo.md");
     let mut ids = BTreeSet::new();
@@ -218,7 +228,7 @@ fn comparator_bites_on_stale_count() {
         }
     }
     let n = ids.len();
-    // 模拟漂移：README 里的计数被写陈旧（差 1）
+    // Simulate drift: README count written stale (off by 1)
     let readme = read_repo("README.md").replacen(
         &format!("{n} atomic tasks"),
         &format!("{} atomic tasks", n - 1),
@@ -226,6 +236,6 @@ fn comparator_bites_on_stale_count() {
     );
     assert!(
         readme.contains(&format!("{n} atomic tasks")),
-        "README.md 任务计数陈旧：应为 {n}"
+        "README.md task count is stale: should be {n}"
     );
 }

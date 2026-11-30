@@ -1,14 +1,15 @@
-//! RIL-091 第五段：安装/恢复/Debug/MCP 示例与实际产物对齐契约门。
+//! RIL-091 part 5: contract gate aligning install/recover/Debug/MCP examples with actual artifacts.
 //!
-//! 验收条款「安装/恢复/Debug/MCP 示例逐节对齐」的机器钉法：
-//! 双语 `docs/usage-bridge.md` 里的真实命令面、`rillane-mcp` 旗标、16 个工具
-//! 目录、相对链接与平台/证据路径都要与仓内产物一致；文档不能再声称
-//! Explain/Trace/Probe/MCP「尚未实现」（这些面已落地）；根 README 的链接
-//! 与任务计数沿用 `readme_contract.rs` 的既有钉法。对账器自证：陈旧「未实现」
-//! 声明、幻影 MCP 旗标/工具/链接，门必须点名失败。
+//! Machine pinning of the acceptance clause "install/recover/Debug/MCP examples aligned section by
+//! section": the real command surface, `rillane-mcp` flags, 16-tool catalog, relative links, and
+//! platform/evidence paths in both `docs/usage-bridge.md` versions must match in-repo artifacts;
+//! the docs can no longer claim Explain/Trace/Probe/MCP "not implemented" (those surfaces have
+//! landed); root README links and task counts reuse the existing pins from `readme_contract.rs`.
+//! Comparator self-check: stale "not implemented" claims or phantom MCP flags/tools/links must
+//! fail this gate by name.
 //!
-//! 诚实边界：本页是操作示例，不是设备验收；设备层缺口由
-//! `platforms/*/README.md` 与 `docs/acceptance-evidence/` 的具名缺口承担。
+//! Honest boundary: this page is an operations example, not device acceptance; device-layer gaps
+//! are handled by the named gaps in `platforms/*/README.md` and `docs/acceptance-evidence/`.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -19,14 +20,14 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_repo(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
 fn exists(rel: &str) -> bool {
     repo_root().join(rel).exists()
 }
 
-/// 相对链接目标（跳过 http/mailto/锚点）
+/// Relative link targets (skip http/mailto/anchors)
 fn rel_links(doc: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = doc;
@@ -49,7 +50,7 @@ fn rel_links(doc: &str) -> Vec<String> {
     out
 }
 
-/// `--` 旗标（文档代码块/行内反引号）
+/// `--` flags (doc code blocks / inline backticks)
 fn scan_double_dash(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let bytes = text.as_bytes();
@@ -72,7 +73,7 @@ fn scan_double_dash(text: &str) -> BTreeSet<String> {
     out
 }
 
-/// 某二进制 `--help` 文本
+/// A binary's `--help` text
 fn help_text(bin: &str, args: &[&str]) -> String {
     let exe = if bin == "rillanectl" {
         env!("CARGO_BIN_EXE_rillanectl").to_string()
@@ -88,18 +89,18 @@ fn help_text(bin: &str, args: &[&str]) -> String {
     let out = Command::new(&exe)
         .args(&full)
         .output()
-        .unwrap_or_else(|e| panic!("起 {bin}: {e}"));
-    String::from_utf8(out.stdout).expect("help UTF-8")
+        .unwrap_or_else(|e| panic!("start {bin}: {e}"));
+    String::from_utf8(out.stdout).expect("help is UTF-8")
 }
 
-/// `rillane-mcp` 真实旗标（从 `target/debug/rillane-mcp --help` 递归扫全行）
+/// Real `rillane-mcp` flags (scanned from the full `target/debug/rillane-mcp --help` output)
 fn real_mcp_flags() -> BTreeSet<String> {
     let help = help_text("rillane-mcp", &[]);
     scan_double_dash(&help)
 }
 
-/// 真实 MCP 工具目录：`target/debug/rillane-mcp` 起一个 stdin 帧，
-/// 对 `tools/list` 的答复扫 `"name"` 值。
+/// Real MCP tool catalog: send one stdin frame to `target/debug/rillane-mcp` and
+/// scan the `tools/list` reply for \"name\" values.
 fn real_tool_names() -> BTreeSet<String> {
     let frame = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}\n";
     let child = Command::new(rillane_mcp_bin())
@@ -113,7 +114,7 @@ fn real_tool_names() -> BTreeSet<String> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .unwrap_or_else(|e| panic!("起 rillane-mcp 查 tools/list: {e}"));
+        .unwrap_or_else(|e| panic!("start rillane-mcp for tools/list: {e}"));
     use std::io::Write;
     child
         .stdin
@@ -121,8 +122,8 @@ fn real_tool_names() -> BTreeSet<String> {
         .unwrap()
         .write_all(frame.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().expect("收集 MCP 输出");
-    let stdout = String::from_utf8(out.stdout).expect("MCP UTF-8");
+    let out = child.wait_with_output().expect("collect MCP output");
+    let stdout = String::from_utf8(out.stdout).expect("MCP output is UTF-8");
     let mut names = BTreeSet::new();
     for seg in stdout.split("\"name\":\"").skip(1) {
         let name = seg.trim_start_matches('"');
@@ -140,8 +141,8 @@ fn real_tool_names() -> BTreeSet<String> {
     names
 }
 
-/// 从代码块（```bash / ```sh / ```powershell）里取 `rillanectl <subcmd> ...`
-/// 行的子命令名（首词去掉全局旗标）
+/// From code blocks (```bash / ```sh / ```powershell), take the subcommand name of
+/// `rillanectl <subcmd> ...` lines (first word, skipping global flags)
 fn doc_rillanectl_subcommands(doc: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut in_block = false;
@@ -157,7 +158,7 @@ fn doc_rillanectl_subcommands(doc: &str) -> BTreeSet<String> {
         let t = t.trim_start_matches("$ ").trim();
         if let Some(rest) = t.strip_prefix("rillanectl ") {
             let mut it = rest.split_whitespace();
-            // 跳过全局旗标
+            // Skip global flags
             let mut cmd: Option<&str> = None;
             for tok in it.by_ref() {
                 if tok.starts_with('-') {
@@ -176,18 +177,22 @@ fn doc_rillanectl_subcommands(doc: &str) -> BTreeSet<String> {
     out
 }
 
-/// rillane-mcp 可执行路径（target/debug 私有面；本测试在 rillanectl 包内，
-/// 直接走仓根 target，避免跨包 env 宏不可用）
+/// rillane-mcp executable path (target/debug private surface; this test lives in the
+/// rillanectl package, so it goes straight to the repo-root target because cross-package
+/// env macros are unavailable)
 fn rillane_mcp_bin() -> PathBuf {
     repo_root().join("target/debug/rillane-mcp")
 }
 
-/// 真实 rillanectl 顶层命令面（同 `cli_help_contract.rs`）
+/// Real rillanectl top-level command surface (same as `cli_help_contract.rs`)
 fn real_rillanectl_cmds() -> BTreeSet<String> {
     let help = help_text("rillanectl", &[]);
     let mut out = BTreeSet::new();
     if let Some(section) = help.split("Commands:\n").nth(1) {
-        let section = section.split("\n\n").next().expect("Commands 段未闭合");
+        let section = section
+            .split("\n\n")
+            .next()
+            .expect("Commands section not closed");
         for line in section.lines() {
             if let Some(name) = line.split_whitespace().next() {
                 if name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
@@ -199,14 +204,15 @@ fn real_rillanectl_cmds() -> BTreeSet<String> {
     out
 }
 
-/// 文档侧工具目录行（反引号包裹的 snake_case 名，只取显式目录句）
+/// Doc-side tool-catalog lines (backtick-wrapped snake_case names, only explicit catalog sentences)
 fn doc_tool_names(doc: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in doc.lines() {
         if !(line.contains("catalog has 16 tools") || line.contains("工具目录为")) {
+            // i18n-keep: zh doc catalog-sentence needle
             continue;
         }
-        // 目录在冒号之后、句号之前；`explain` 无下划线也须纳入
+        // The catalog sits between the colon and the period; `explain` has no underscore but must be included
         let list = line
             .split_once(':')
             .or_else(|| line.split_once('：'))
@@ -228,20 +234,20 @@ fn doc_tool_names(doc: &str) -> BTreeSet<String> {
 }
 
 // ---------------------------------------------------------------------------
-// 链接与路径
+// Links and paths
 // ---------------------------------------------------------------------------
 
-/// usage-bridge 双语文档的相对链接全部真实存在（vitepress 死链检查之外的仓内
-/// markdown 链接，本门钉住）
+/// Relative links in both usage-bridge docs exist (in-repo markdown links outside the
+/// Vitepress dead-link checker, pinned by this gate)
 #[test]
 fn usage_bridge_links_resolve() {
     for doc_path in ["docs/usage-bridge.md", "docs/zh/usage-bridge.md"] {
         let doc = read_repo(doc_path);
         let targets = rel_links(&doc);
-        // 平台/SDK 路径以行内代码出现，不做 markdown 链接解析——下面单独钉
+        // Platform/SDK paths appear as inline code, not markdown links — pinned separately below
         assert!(
             !targets.is_empty(),
-            "{doc_path} 链接面不得为空（解析器失效兜底）"
+            "{doc_path} link surface must not be empty (parser-failure fallback)"
         );
         let base_dir = PathBuf::from(doc_path).parent().unwrap().to_path_buf();
         for t in &targets {
@@ -249,12 +255,13 @@ fn usage_bridge_links_resolve() {
             let resolved = repo_root().join(&base_dir).join(path);
             assert!(
                 resolved.exists(),
-                "{doc_path} 链接目标不存在：{t}（解析为 {}）",
+                "{doc_path} link target does not exist: {t} (resolved to {})",
                 resolved.display()
             );
         }
-        // 平台/证据/SDK 路径至少覆盖以下真实产物（具体引用形式允许
-        // markdown 链接、行内代码或散文；产物存在性另行钉住）
+        // Platform/evidence/SDK paths cover at least these real artifacts (the exact
+        // reference form may be a markdown link, inline code, or prose; artifact existence
+        // is pinned separately)
         for artifact in [
             "platforms/systemd/README.md",
             "platforms/launchd/README.md",
@@ -270,12 +277,15 @@ fn usage_bridge_links_resolve() {
             "config/rillane.yaml",
         ] {
             let stripped = artifact.trim_end_matches('/');
-            assert!(exists(stripped), "{doc_path} 引用产物不存在：{artifact}");
+            assert!(
+                exists(stripped),
+                "{doc_path} referenced artifact does not exist: {artifact}"
+            );
         }
     }
 }
 
-/// usage-bridge 引用的平台安装模板/脚本必须真实存在（示例命令面产物钉法）
+/// Platform install templates/scripts referenced by usage-bridge must exist (example command-surface artifact pinning)
 #[test]
 fn usage_bridge_install_artifacts_exist() {
     for rel in [
@@ -297,16 +307,19 @@ fn usage_bridge_install_artifacts_exist() {
         "apps/rillane-mcp/sdk-acceptance/accept.cjs",
         "apps/rillane-mcp/sdk-acceptance/package.json",
     ] {
-        assert!(exists(rel), "usage-bridge 引用的安装产物不存在：{rel}");
+        assert!(
+            exists(rel),
+            "install artifact referenced by usage-bridge does not exist: {rel}"
+        );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 命令/旗标/工具目录对齐
+// Command / flag / tool-catalog alignment
 // ---------------------------------------------------------------------------
 
-/// usage-bridge 的 `rillanectl <subcmd>` 示例都是真实顶层命令；Debug 面
-/// （trace/probe/explain/diagnose）不得再以「目标设计」口径写成拟议
+/// Every `rillanectl <subcmd>` example in usage-bridge is a real top-level command; the Debug
+/// surface (trace/probe/explain/diagnose) must no longer be written as proposed \"target design\".
 #[test]
 fn usage_bridge_debug_commands_are_real() {
     let mut required = BTreeSet::new();
@@ -316,47 +329,50 @@ fn usage_bridge_debug_commands_are_real() {
     for doc_path in ["docs/usage-bridge.md", "docs/zh/usage-bridge.md"] {
         let doc = read_repo(doc_path);
         let real = real_rillanectl_cmds();
-        assert!(real.len() > 20, "命令面解析失效兜底");
+        assert!(real.len() > 20, "command-surface parser-failure fallback");
         let documented = doc_rillanectl_subcommands(&doc);
         let missing: Vec<_> = required.difference(&documented).collect();
         assert!(
             missing.is_empty(),
-            "{doc_path} Debug 示例缺真实命令：{missing:?}——安装/恢复/Debug 示例必须逐节对齐实际产物"
+            "{doc_path} Debug examples missing real commands: {missing:?} — install/recover/Debug examples must align with actual artifacts section by section"
         );
         for c in &documented {
-            assert!(real.contains(c), "{doc_path} 示例命令不在二进制面：{c}");
+            assert!(
+                real.contains(c),
+                "{doc_path} example command not in binary surface: {c}"
+            );
         }
     }
 }
 
-/// usage-bridge 里出现的 `rillane-mcp` 旗标都是真实 help 面
+/// Every `rillane-mcp` flag in usage-bridge is on the real help surface
 #[test]
 fn usage_bridge_mcp_flags_match_help() {
     let real = real_mcp_flags();
-    assert!(!real.is_empty(), "MCP 旗标面不得为空");
+    assert!(!real.is_empty(), "MCP flag surface must not be empty");
     for doc_path in ["docs/usage-bridge.md", "docs/zh/usage-bridge.md"] {
         let doc = read_repo(doc_path);
-        // 只看 `rillane-mcp` 调用段里的旗标
+        // Only look at flags inside `rillane-mcp` invocation segments
         for seg in doc.split("rillane-mcp").skip(1) {
             let seg = seg.split('\n').next().unwrap_or("");
             for flag in scan_double_dash(seg) {
                 assert!(
                     real.contains(&flag),
-                    "{doc_path} MCP 旗标在真实 help 面不存在：{flag}"
+                    "{doc_path} MCP flag absent from real help surface: {flag}"
                 );
             }
         }
     }
 }
 
-/// usage-bridge 列出的 16 个工具名与真实 `tools/list` 目录一致
+/// The 16 tool names listed by usage-bridge match the real `tools/list` catalog
 #[test]
 fn usage_bridge_tool_catalog_matches_mcp() {
     let real = real_tool_names();
     assert_eq!(
         real.len(),
         16,
-        "真实工具目录应为 16 个（实测 {}）——usage-bridge 必须对齐",
+        "real tool catalog should have 16 tools (measured {}) — usage-bridge must align",
         real.len()
     );
     for doc_path in ["docs/usage-bridge.md", "docs/zh/usage-bridge.md"] {
@@ -365,57 +381,57 @@ fn usage_bridge_tool_catalog_matches_mcp() {
         let missing: Vec<_> = real.difference(&documented).collect();
         assert!(
             missing.is_empty(),
-            "{doc_path} 工具目录缺真实工具：{missing:?}——MCP 示例必须对齐 tools/list 面"
+            "{doc_path} tool catalog missing real tools: {missing:?} — MCP examples must align with the tools/list surface"
         );
         let extra: Vec<_> = documented.difference(&real).collect();
         assert!(
             extra.is_empty(),
-            "{doc_path} 工具目录出现非 tools/list 名字：{extra:?}——幻影工具不得出现在示例"
+            "{doc_path} tool catalog contains non-tools/list names: {extra:?} — phantom tools must not appear in examples"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 陈旧声明钉法
+// Stale-claim pinning
 // ---------------------------------------------------------------------------
 
-/// 示例/参考面不得再声称 Explain/Trace/Probe/MCP 尚未实现（这些已落地为
-/// 当前命令/适配器）；设计页保留「目标基线」口径即可
+/// Examples/reference pages must no longer claim Explain/Trace/Probe/MCP are unimplemented
+/// (these have landed as current commands/adapters); design pages may keep the "target baseline" framing.
 #[test]
 fn no_stale_not_implemented_claims() {
     let banned: &[(&str, &str)] = &[
         ("docs/usage-bridge.md", "not implemented"),
-        ("docs/usage-bridge.md", "尚未实现"),
-        ("docs/usage-bridge.md", "不是当前命令"),
+        ("docs/usage-bridge.md", "尚未实现"), // i18n-keep: zh doc stale-claim needle
+        ("docs/usage-bridge.md", "不是当前命令"), // i18n-keep: zh doc stale-claim needle
         ("docs/usage-bridge.md", "proposed"),
-        ("docs/zh/usage-bridge.md", "尚未实现"),
-        ("docs/zh/usage-bridge.md", "不是当前命令"),
-        ("docs/zh/usage-bridge.md", "拟议"),
+        ("docs/zh/usage-bridge.md", "尚未实现"), // i18n-keep: zh doc stale-claim needle
+        ("docs/zh/usage-bridge.md", "不是当前命令"), // i18n-keep: zh doc stale-claim needle
+        ("docs/zh/usage-bridge.md", "拟议"),     // i18n-keep: zh doc stale-claim needle
         ("docs/cli.md", "not current commands"),
         ("docs/cli.md", "are [proposed]"),
-        ("docs/zh/cli.md", "不能当成当前命令执行"),
-        ("docs/zh/cli.md", "仍是[目标设计]"),
+        ("docs/zh/cli.md", "不能当成当前命令执行"), // i18n-keep: zh doc stale-claim needle
+        ("docs/zh/cli.md", "仍是[目标设计]"),       // i18n-keep: zh doc stale-claim needle
         ("docs/architecture.md", "MCP is not implemented"),
-        ("docs/zh/architecture.md", "可选 MCP 尚无实现"),
+        ("docs/zh/architecture.md", "可选 MCP 尚无实现"), // i18n-keep: zh doc stale-claim needle
         ("README.md", "MCP still require implementation"),
-        ("README.zh.md", "MCP 仍有待实施"),
+        ("README.zh.md", "MCP 仍有待实施"), // i18n-keep: zh doc stale-claim needle
     ];
     for (path, needle) in banned {
         let doc = read_repo(path);
         assert!(
             !doc.contains(needle),
-            "{path} 不应再声称「{needle}」——Explain/Trace/Probe/MCP 已是真实面；陈旧声明必须清掉"
+            "{path} must no longer claim \"{needle}\" — Explain/Trace/Probe/MCP are real surfaces; stale claims must be removed"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 对账器自证
+// Comparator self-check
 // ---------------------------------------------------------------------------
 
-/// 把一条陈旧「未实现」声明注入 usage-bridge → 陈旧门必须点名
+/// Inject a stale "not implemented" claim into usage-bridge -> the stale gate must name it
 #[test]
-#[should_panic(expected = "陈旧声明必须清掉")]
+#[should_panic(expected = "stale claims must be removed")]
 fn comparator_bites_on_stale_not_implemented() {
     let doc = read_repo("docs/usage-bridge.md").replacen(
         "# Install, recover, Debug and MCP examples",
@@ -424,13 +440,13 @@ fn comparator_bites_on_stale_not_implemented() {
     );
     assert!(
         !doc.contains("not implemented"),
-        "docs/usage-bridge.md 不应再声称「not implemented」——Explain/Trace/Probe/MCP 已是真实面；陈旧声明必须清掉"
+        "docs/usage-bridge.md must no longer claim \"not implemented\" — Explain/Trace/Probe/MCP are real surfaces; stale claims must be removed"
     );
 }
 
-/// 把幻影 MCP 旗标注入 usage-bridge → MCP 旗标门必须点名
+/// Inject a phantom MCP flag into usage-bridge -> the MCP flag gate must name it
 #[test]
-#[should_panic(expected = "MCP 旗标在真实 help 面不存在")]
+#[should_panic(expected = "MCP flag absent from real help surface")]
 fn comparator_bites_on_phantom_mcp_flag() {
     let doc = read_repo("docs/usage-bridge.md").replacen(
         "rillane-mcp --config config/rillane.yaml --scope read --rate-limit 60",
@@ -443,15 +459,15 @@ fn comparator_bites_on_phantom_mcp_flag() {
         for flag in scan_double_dash(seg) {
             assert!(
                 real.contains(&flag),
-                "docs/usage-bridge.md MCP 旗标在真实 help 面不存在：{flag}"
+                "docs/usage-bridge.md MCP flag absent from real help surface: {flag}"
             );
         }
     }
 }
 
-/// 把幻影工具名注入 usage-bridge → 工具目录门必须点名
+/// Inject a phantom tool name into usage-bridge -> the tool-catalog gate must name it
 #[test]
-#[should_panic(expected = "幻影工具不得出现在示例")]
+#[should_panic(expected = "phantom tools must not appear in examples")]
 fn comparator_bites_on_phantom_tool() {
     let doc = read_repo("docs/usage-bridge.md").replacen(
         "`runtime_stats`",
@@ -463,6 +479,6 @@ fn comparator_bites_on_phantom_tool() {
     let extra: Vec<_> = documented.difference(&real).collect();
     assert!(
         extra.is_empty(),
-        "docs/usage-bridge.md 工具目录出现非 tools/list 名字：{extra:?}——幻影工具不得出现在示例"
+        "docs/usage-bridge.md tool catalog contains non-tools/list names: {extra:?} — phantom tools must not appear in examples"
     );
 }

@@ -1,17 +1,23 @@
-//! FFI 查询面契约（RIL-083）：RIL-150 冻结形（schema_version=1）的
-//! **exact 面**钉在 `contracts/schema_v1/ffi_face_v1.json`——移动端脚本
-//! （Android Kotlin / iOS Swift）按字段名消费，加键减键都要求显式过门
-//! （contracts/schema_v1/README.md 的 schema_v2 目录事务）。
+//! FFI query-face contract (RIL-083): the **exact face** of the RIL-150 frozen
+//! shape (schema_version=1) is pinned in `contracts/schema_v1/ffi_face_v1.json`
+//! — mobile scripts (Android Kotlin / iOS Swift) consume field names, and
+//! adding or removing a key must pass an explicit gate (the schema_v2 directory
+//! transaction in `contracts/schema_v1/README.md`).
 //!
-//! 对账面**活面取证**：真实启动 runtime，七查询逐一断言；并经 socks5
-//! 入站 → direct 出口 → 本机 echo 监听的真实 TCP 往返验证诊断轨迹
-//! 活面——RIL-083 第二段起 TCP 入口流接 SessionTracer（TracedFlowOutput），
-//! 真实流量过后 flows 列表非空，flows_item 项面与 flow_found 详情面
-//! 均从活 daemon 取数钉死；未知 ID 仍走 flow_absent 稳定缺席码。
+//! **Live-face evidence** against the accounting face: start a real runtime,
+//! assert each of the seven queries one by one, and verify the diagnostic trace
+//! live face via a real TCP round trip through socks5 inbound → direct egress →
+//! a local echo listener — since RIL-083 segment two, the TCP ingress flow is
+//! wired to SessionTracer (TracedFlowOutput); after real traffic the flows list
+//! is non-empty, and both the flows_item item face and the flow_found detail
+//! face are pinned from the live daemon; an unknown ID still takes the stable
+//! flow_absent absence code.
 //!
-//! C 头文件 ↔ Rust 导出符号集一致另钉一门——头文件是宿主桥接的编译
-//! 契约，符号漂移即宿主构建失败。JNI 符号面（android 目标）不在本门，
-//! 归 RIL-043 移动批次门（边界见模块尾注）。
+//! The C-header ↔ Rust-export symbol set equality is pinned as a separate
+//! gate — the header is the host bridging compile contract, and symbol drift
+//! means a host build failure. The JNI symbol face (android target) is outside
+//! this gate and belongs to the RIL-043 mobile batch (boundary noted at the
+//! end of this module).
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -59,17 +65,18 @@ fn repo_root(rel: &str) -> std::path::PathBuf {
 fn load_face() -> Value {
     let path = repo_root("contracts/schema_v1/ffi_face_v1.json");
     let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("无法读取 ffi 面 {}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("ffi 面 JSON 解析失败: {e}"))
+        .unwrap_or_else(|e| panic!("cannot read FFI face {}: {e}", path.display()));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("FFI face JSON parse failed: {e}"))
 }
 
 fn face_of<'a>(face: &'a Value, id: &str) -> &'a Value {
     face["faces"]
         .get(id)
-        .unwrap_or_else(|| panic!("ffi 面文件缺 {id} 登记"))
+        .unwrap_or_else(|| panic!("FFI face file is missing the {id} entry"))
 }
 
-/// serde_json 值类型词表 → 实测判定（`T|null` 复合任一命中）
+/// serde_json value-type vocabulary → measured match (any branch of `T|null`
+/// counts as a hit)
 fn type_matches(actual: &Value, declared: &str) -> bool {
     match declared {
         "object" => actual.is_object(),
@@ -81,19 +88,20 @@ fn type_matches(actual: &Value, declared: &str) -> bool {
         compound if compound.contains('|') => {
             compound.split('|').any(|t| type_matches(actual, t.trim()))
         }
-        other => panic!("ffi 面类型词表外声明「{other}」（face 文件自身写错）"),
+        other => panic!("declaration outside the FFI face type vocabulary: \"{other}\" (face file itself is wrong)"),
     }
 }
 
-/// exact 面：实际键集恰等于声明键集且类型相符；subset 面（absence 体）：
-/// 必需键在场即可——collector 变体是 code/note 的超集，两缺席形态共门。
+/// exact face: the actual key set equals the declared key set and types match;
+/// subset face (absence body): required keys are present — the collector
+/// variant is a superset of code/note, and both absence shapes share the gate.
 fn assert_face(actual: &Value, face: &Value, face_id: &str) {
     let declared = face["keys"]
         .as_object()
-        .unwrap_or_else(|| panic!("面 {face_id} 缺 keys 对象"));
+        .unwrap_or_else(|| panic!("face {face_id} is missing the keys object"));
     let obj = actual
         .as_object()
-        .unwrap_or_else(|| panic!("面 {face_id}：实际投影不是对象"));
+        .unwrap_or_else(|| panic!("face {face_id}: actual projection is not an object"));
     let declared_keys: BTreeSet<&str> = declared.keys().map(String::as_str).collect();
     let actual_keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
     let missing: Vec<&str> = declared_keys.difference(&actual_keys).copied().collect();
@@ -101,23 +109,25 @@ fn assert_face(actual: &Value, face: &Value, face_id: &str) {
     let exact = face["mode"] == "exact";
     assert!(
         missing.is_empty(),
-        "ffi 面漂移 @ {face_id}：缺键 {missing:?}（减键=破坏兼容，须过 schema_v2 事务）"
+        "FFI face drift @ {face_id}: missing keys {missing:?} (dropping keys breaks compatibility and must pass the schema_v2 transaction)"
     );
     if exact {
         assert!(
             extra.is_empty(),
-            "ffi 面漂移 @ {face_id}：多键 {extra:?}（加键=冻结形变更，须更新 face 并具名理由）"
+            "FFI face drift @ {face_id}: extra keys {extra:?} (adding a key changes the frozen shape; update the face with a named reason)"
         );
     }
     for (k, declared) in declared {
-        let declared = declared.as_str().expect("类型声明是字符串");
+        let declared = declared
+            .as_str()
+            .expect("type declaration should be a string");
         if !obj.contains_key(k) {
-            continue; // subset 面只查在场键的类型
+            continue; // subset faces only check the types of present keys
         }
         let v = &obj[k];
         assert!(
             type_matches(v, declared),
-            "ffi 面漂移 @ {face_id}.{k}：类型漂移，声明 {declared}，实际 {v}"
+            "FFI face drift @ {face_id}.{k}: type drift, declared {declared}, actual {v}"
         );
     }
 }
@@ -129,7 +139,7 @@ unsafe fn start_runtime() -> *mut rillane_ffi::FfiHandle {
     };
     assert!(
         !h.is_null(),
-        "契约配置应启动成功（端口 {CONTROL_PORT}/{SOCKS_PORT} 撞占时先清环境）"
+        "the contract config should start successfully (clear ports {CONTROL_PORT}/{SOCKS_PORT} first on collision)"
     );
     h
 }
@@ -137,10 +147,10 @@ unsafe fn start_runtime() -> *mut rillane_ffi::FfiHandle {
 unsafe fn read_json(s: *mut std::os::raw::c_char) -> Value {
     let raw = unsafe { CStr::from_ptr(s) }
         .to_str()
-        .expect("返回串应为 UTF-8 JSON")
+        .expect("returned string should be UTF-8 JSON")
         .to_string();
     unsafe { rillane_ffi::rillane_ffi_free_string(s) };
-    serde_json::from_str(&raw).expect("返回串应为合法 JSON")
+    serde_json::from_str(&raw).expect("returned string should be valid JSON")
 }
 
 #[test]
@@ -149,22 +159,22 @@ fn ffi_query_faces_match_frozen_contract() {
     assert_eq!(face["schema_version"], serde_json::json!(1u32));
     let h = unsafe { start_runtime() };
 
-    // -- stats_json + 与控制面公共子集（control_face_v1 shared_stats_subset）--
+    // -- stats_json + the subset shared with the control face (control_face_v1 shared_stats_subset) --
     let stats = unsafe { read_json(rillane_ffi::rillane_ffi_stats_json(h)) };
     assert_face(&stats, face_of(&face, "stats_json"), "stats_json");
     let control_raw =
         std::fs::read_to_string(repo_root("contracts/schema_v1/control_face_v1.json"))
-            .expect("读取 control_face_v1.json");
+            .expect("read control_face_v1.json");
     let control: Value = serde_json::from_str(&control_raw).expect("control face JSON");
     let shared = &control["faces"]["shared_stats_subset"]["keys"];
     for k in shared.as_object().expect("shared keys").keys() {
         assert!(
             stats.get(k).is_some(),
-            "公共子集漂移 @ stats_json.{k}：FFI 面收窄了与控制面的公共子集"
+            "shared subset drift @ stats_json.{k}: the FFI face narrowed the subset shared with the control face"
         );
     }
 
-    // -- 静态查询面 --
+    // -- static query faces --
     let routing = unsafe { read_json(rillane_ffi::rillane_ffi_routing_json(h)) };
     assert_face(&routing, face_of(&face, "routing_json"), "routing_json");
     let nodes = unsafe { read_json(rillane_ffi::rillane_ffi_nodes_json(h)) };
@@ -178,7 +188,7 @@ fn ffi_query_faces_match_frozen_contract() {
         "dns_resolvers_json",
     );
 
-    // -- 分页信封 + limit=0 显式拒绝信封 --
+    // -- paging envelope + explicit rejection envelope for limit=0 --
     let flows = unsafe { read_json(rillane_ffi::rillane_ffi_flows_json(h, 0, 50)) };
     assert_face(&flows, face_of(&face, "flows_envelope"), "flows_envelope");
     let invalid = unsafe { read_json(rillane_ffi::rillane_ffi_flows_json(h, 0, 0)) };
@@ -189,13 +199,15 @@ fn ffi_query_faces_match_frozen_contract() {
     );
     assert_eq!(
         invalid["error"], "query.page.invalid",
-        "拒绝码是稳定码（移动端按码分支，不靠文案）"
+        "the rejection code is stable (mobile clients branch on codes, not copy)"
     );
 
-    // -- 真实流量往返（socks5 → direct → 本机 echo）：数据面可用性 +
-    //    活面取证——RIL-083 第二段起入口流接 SessionTracer（TracedFlowOutput），
-    //    流量必须产出轨迹并收口，不得再回到「流量过后仍空」的旧空态 --
-    let listener = std::net::TcpListener::bind(("127.0.0.1", ECHO_PORT)).expect("echo 绑定");
+    // -- real traffic round trip (socks5 → direct → local echo): data-plane
+    //    usability + live-face evidence — since RIL-083 segment two the
+    //    ingress flow is wired to SessionTracer (TracedFlowOutput); traffic
+    //    must produce a trace and close out, never returning to the old
+    //    "still empty after traffic" state --
+    let listener = std::net::TcpListener::bind(("127.0.0.1", ECHO_PORT)).expect("echo bind");
     let server = std::thread::spawn(move || {
         use std::io::{Read, Write};
         let (mut sock, _) = listener.accept().expect("accept");
@@ -207,11 +219,13 @@ fn ffi_query_faces_match_frozen_contract() {
     });
     {
         use std::io::{Read, Write};
-        // start 返回与入站监听 bind 完成之间有竞态（并行 workspace 全量
-        // 下曾见 ConnectionRefused）——有界重试只等监听就绪，超时仍具名失败。
+        // There's a race between start returning and the inbound listener
+        // finishing bind (ConnectionRefused seen under full parallel workspaces)
+        // — the bounded retry only waits for the listener; a timeout still
+        // fails with a named reason.
         let mut sock = (0..100)
             .find_map(|_| std::net::TcpStream::connect(("127.0.0.1", SOCKS_PORT)).ok())
-            .expect("连 socks 入站（2s 内监听应就绪）");
+            .expect("connect to socks inbound (listener ready within 2s)");
         sock.write_all(&[0x05, 0x01, 0x00]).expect("greeting");
         let mut reply = [0u8; 2];
         sock.read_exact(&mut reply).expect("method reply");
@@ -222,21 +236,25 @@ fn ffi_query_faces_match_frozen_contract() {
         sock.write_all(&req).expect("connect req");
         let mut rep = [0u8; 10];
         sock.read_exact(&mut rep).expect("connect reply");
-        assert_eq!(rep[1], 0x00, "CONNECT 应成功");
+        assert_eq!(rep[1], 0x00, "CONNECT should succeed");
         sock.write_all(b"contract-echo").expect("payload");
         let mut echo = [0u8; 13];
         sock.read_exact(&mut echo).expect("echo");
-        assert_eq!(&echo, b"contract-echo", "出口往返逐字节还原");
+        assert_eq!(
+            &echo, b"contract-echo",
+            "egress round trip restores bytes exactly"
+        );
     }
-    server.join().expect("echo 线程");
+    server.join().expect("echo thread");
 
-    // -- RIL-083 第四段：真实 SOCKS5 UDP ASSOCIATE → direct → 本机 UDP
-    //    echo 往返，控制链 EOF 吊销后关联轨迹必须入活面（origin
-    //    association / last_code association.reclaimed / 映射事件在场）--
-    let udp_echo = std::net::UdpSocket::bind(("127.0.0.1", UDP_ECHO_PORT)).expect("UDP echo 绑定");
+    // -- RIL-083 segment four: real SOCKS5 UDP ASSOCIATE → direct → local UDP
+    //    echo round trip; after the control connection EOF revokes it, the
+    //    association trace must land in the live face (origin association /
+    //    last_code association.reclaimed / mapping event present) --
+    let udp_echo = std::net::UdpSocket::bind(("127.0.0.1", UDP_ECHO_PORT)).expect("UDP echo bind");
     udp_echo
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .expect("UDP echo 超时");
+        .expect("UDP echo timeout");
     let udp_server = std::thread::spawn(move || {
         let mut buf = [0u8; 64];
         if let Ok((n, peer)) = udp_echo.recv_from(&mut buf) {
@@ -247,42 +265,48 @@ fn ffi_query_faces_match_frozen_contract() {
     {
         use std::io::{Read, Write};
         let mut control = std::net::TcpStream::connect(("127.0.0.1", SOCKS_PORT))
-            .expect("连 socks 入站（UDP ASSOCIATE 控制链）");
+            .expect("connect to socks inbound (UDP ASSOCIATE control connection)");
         control.write_all(&[0x05, 0x01, 0x00]).expect("greeting");
         let mut method = [0u8; 2];
         control.read_exact(&mut method).expect("method reply");
         assert_eq!(method, [0x05, 0x00]);
         control
             .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .expect("ASSOCIATE 请求");
+            .expect("ASSOCIATE request");
         let mut reply = [0u8; 10];
-        control.read_exact(&mut reply).expect("ASSOCIATE 应答");
-        assert_eq!(reply[1], 0x00, "ASSOCIATE 应成功");
+        control.read_exact(&mut reply).expect("ASSOCIATE reply");
+        assert_eq!(reply[1], 0x00, "ASSOCIATE should succeed");
         let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
-        let relay = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("UDP 客户端");
+        let relay = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("UDP client");
         relay
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-            .expect("UDP 超时");
-        // SOCKS5 UDP 请求头：ATYP=IPv4 + DST 127.0.0.1:UDP_ECHO_PORT + payload
+            .expect("UDP timeout");
+        // SOCKS5 UDP request header: ATYP=IPv4 + DST 127.0.0.1:UDP_ECHO_PORT + payload
         let mut req = vec![0, 0, 0, 1, 127, 0, 0, 1];
         req.extend_from_slice(&UDP_ECHO_PORT.to_be_bytes());
         req.extend_from_slice(b"udp-contract");
         let relay_addr = format!("127.0.0.1:{relay_port}");
-        relay.send_to(&req, &relay_addr).expect("UDP 上行");
+        relay.send_to(&req, &relay_addr).expect("UDP upstream");
         let mut buf = [0u8; 64];
-        let (n, _) = relay.recv_from(&mut buf).expect("UDP 回声");
-        assert_eq!(&buf[n - 12..n], b"udp-contract", "UDP 往返逐字节还原");
-        // 控制链 EOF → force_revoke → 轨迹 association.reclaimed 终态
+        let (n, _) = relay.recv_from(&mut buf).expect("UDP echo");
+        assert_eq!(
+            &buf[n - 12..n],
+            b"udp-contract",
+            "UDP round trip restores bytes exactly"
+        );
+        // Control connection EOF → force_revoke → trace association.reclaimed terminal state
         drop(control);
     }
-    udp_server.join().expect("UDP echo 线程");
+    udp_server.join().expect("UDP echo thread");
 
-    // 流量收口在独立任务：有界重试等轨迹入采集器并到终态（2s 内应就绪），
-    // 超时仍具名失败——不把「迟到」当「恒空」放行
+    // Trace closeout happens on a separate task: bounded retry waits for the
+    // trace to enter the collector and reach a terminal state (ready within
+    // 2s); a timeout still fails with a named reason — "late" is not waved
+    // through as "always empty".
     let mut live_page = None;
     for _ in 0..100 {
         let page = unsafe { read_json(rillane_ffi::rillane_ffi_flows_json(h, 0, 50)) };
-        let items = page["items"].as_array().cloned().expect("items 数组");
+        let items = page["items"].as_array().cloned().expect("items array");
         if items
             .first()
             .map(|i| i["state"] == serde_json::json!("closed"))
@@ -294,67 +318,79 @@ fn ffi_query_faces_match_frozen_contract() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let page = live_page.expect(
-        "TCP 入口流接线后，真实流量必须产出轨迹并收口——恒 active/恒空说明接线回退或轨迹未准入",
+        "once the TCP ingress flow is wired, real traffic must produce a trace and close out — always-active/always-empty means the wiring regressed or the trace was not admitted",
     );
 
-    // -- flows_item 活面：真实 socks5 流条目（接管→计划→关闭）。
-    //    RIL-083 第四段起列表含 UDP 关联条目，按 origin 取 TCP 流条目核对 --
+    // -- flows_item live face: a real socks5 flow entry (takeover → plan →
+    //    closed). Since RIL-083 segment four the list also includes association
+    //    entries; select the TCP flow entry by origin --
     let first = page["items"]
         .as_array()
-        .expect("items 数组")
+        .expect("items array")
         .iter()
         .find(|i| i["origin"] == serde_json::json!("stream"))
-        .expect("TCP 流条目必须在场");
+        .expect("TCP flow entry must be present");
     assert_face(first, face_of(&face, "flows_item"), "flows_item");
-    assert_eq!(first["origin"], serde_json::json!("stream"), "TCP 流语义");
+    assert_eq!(
+        first["origin"],
+        serde_json::json!("stream"),
+        "TCP flow semantics"
+    );
     assert_eq!(
         first["state"],
         serde_json::json!("closed"),
-        "流量收口后已关闭"
+        "closed after traffic closeout"
     );
     assert_eq!(
         first["last_code"],
         serde_json::json!("session.closed"),
-        "正常收口码（失败应为 session.failed）"
+        "normal closeout code (a failure should be session.failed)"
     );
     assert!(
         first["events"].as_u64().unwrap_or(0) >= 3,
-        "轨迹至少含 takeover/plan/closed 三事件：{first}"
+        "trace should contain at least the takeover/plan/closed events: {first}"
     );
     assert_eq!(
         first["generation"],
         serde_json::json!("local"),
-        "构建期配置代际"
+        "build-time configuration generation"
     );
 
-    // -- flow_found 活面：按条目流 ID 取详情，事件序列与列表口径一致 --
-    let flow_id = CString::new(first["flow"].as_str().expect("flow id 字符串")).expect("ID");
+    // -- flow_found live face: detail by the entry's flow ID; the event
+    //    sequence matches the list summary --
+    let flow_id = CString::new(first["flow"].as_str().expect("flow id string")).expect("ID");
     let found = unsafe { read_json(rillane_ffi::rillane_ffi_flow_json(h, flow_id.as_ptr())) };
     assert_face(&found, face_of(&face, "flow_found"), "flow_found");
-    assert_eq!(found["found"], serde_json::json!(true), "活面流必须命中");
+    assert_eq!(
+        found["found"],
+        serde_json::json!(true),
+        "a live-face flow must be found"
+    );
     let trace = &found["trace"];
     assert_eq!(trace["closed"], serde_json::json!(true));
     assert_eq!(
         trace["events"].as_array().map(Vec::len),
         first["events"].as_u64().map(|n| n as usize),
-        "详情事件数与列表摘要一致"
+        "detail event count matches the list summary"
     );
     assert_eq!(
         trace["events"][0]["code"],
         serde_json::json!("session.takeover"),
-        "轨迹首事件为接管（采集器准入锚点）"
+        "trace's first event is takeover (collector-admission anchor)"
     );
 
-    // -- RIL-083 第四段：UDP 关联活面——真实 SOCKS5 UDP 往返后列表必含
-    //    origin=association 的闭合轨迹，association.mapped 与 reclaimed
-    //    终码在场（同一 exact flows_item 面，语义分侧不另立面） --
+    // -- RIL-083 segment four: association live face — after a real SOCKS5 UDP
+    //    round trip the list must contain a closed trace with
+    //    origin=association, with association.mapped and reclaimed terminal
+    //    codes present (the same exact flows_item face; the semantic split
+    //    needs no separate face) --
     let udp_item = {
         let mut found = None;
         for _ in 0..100 {
             let page = unsafe { read_json(rillane_ffi::rillane_ffi_flows_json(h, 0, 50)) };
             found = page["items"]
                 .as_array()
-                .expect("items 数组")
+                .expect("items array")
                 .iter()
                 .find(|i| i["origin"] == serde_json::json!("association"))
                 .cloned();
@@ -366,23 +402,23 @@ fn ffi_query_faces_match_frozen_contract() {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        found.expect("UDP 关联面接线后真实流量必须产出轨迹——恒缺席说明 attach_trace_wiring 回退")
+        found.expect("once the association face is wired, real traffic must produce a trace — persistent absence means attach_trace_wiring regressed")
     };
     assert_face(&udp_item, face_of(&face, "flows_item"), "flows_item");
     assert_eq!(udp_item["state"], serde_json::json!("closed"));
     assert_eq!(
         udp_item["last_code"],
         serde_json::json!("association.reclaimed"),
-        "控制链 EOF 吊销 = reclaimed 终码"
+        "control connection EOF revocation = reclaimed terminal code"
     );
     assert_eq!(
         udp_item["generation"],
         serde_json::json!("local"),
-        "关联面代际与 TCP 面同源"
+        "association face generation shares its source with the TCP face"
     );
     assert!(
         udp_item["events"].as_u64().unwrap_or(0) >= 4,
-        "关联轨迹至少 takeover/plan/mapped/reclaimed 四事件：{udp_item}"
+        "association trace should contain at least takeover/plan/mapped/reclaimed: {udp_item}"
     );
     let udp_id = CString::new(udp_item["flow"].as_str().expect("flow id")).expect("ID");
     let udp_found = unsafe { read_json(rillane_ffi::rillane_ffi_flow_json(h, udp_id.as_ptr())) };
@@ -396,31 +432,33 @@ fn ffi_query_faces_match_frozen_contract() {
     assert!(
         udp_trace["events"]
             .as_array()
-            .expect("events 数组")
+            .expect("events array")
             .iter()
             .any(|e| e["code"] == serde_json::json!("association.mapped")),
-        "详情轨迹必含映射建立观测事件"
+        "the detail trace must contain the mapping-established observation event"
     );
     assert!(
         !udp_trace["events"]
             .as_array()
-            .expect("events 数组")
+            .expect("events array")
             .iter()
             .any(|e| e["code"]
                 .as_str()
                 .is_some_and(|c| c.starts_with("transfer."))),
-        "首字节未逐次测量——不造数"
+        "first-byte measurement is not performed per transfer — no fabricated data"
     );
 
-    // -- 活面取证后的面标记：pending 标记不得回潮（摘除是显式动作） --
+    // -- face markers after live-face evidence: the pending marker must not
+    //    return (removing it is an explicit action) --
     for live_id in ["flows_envelope", "flows_item", "flow_found"] {
         assert_ne!(
             face["faces"][live_id]["verification"], "pending_live_trace_wiring",
-            "面 {live_id} 已活面取证（RIL-083 第二段）——pending 标记不得回潮"
+            "face {live_id} has live-face evidence (RIL-083 segment two) — the pending marker must not return"
         );
     }
 
-    // -- flow 详情缺席形（活面：采集器在场，未知 ID = found:false + 计数）--
+    // -- flow-detail absence shape (live face: collector present, unknown ID =
+    //    found:false + body) --
     let absent_id = CString::new("flow-contract-absent").expect("ID");
     let absent = unsafe { read_json(rillane_ffi::rillane_ffi_flow_json(h, absent_id.as_ptr())) };
     assert_face(&absent, face_of(&face, "flow_absent"), "flow_absent");
@@ -434,14 +472,15 @@ fn ffi_query_faces_match_frozen_contract() {
     unsafe { rillane_ffi::rillane_ffi_stop(h) };
 }
 
-/// C 头文件 ↔ Rust 导出符号集恰等（宿主桥接的编译契约）：
-/// 头文件多声明 = 链接期未定义引用；头文件少声明 = 导出面不可达。
+/// C header ↔ Rust exported symbol sets are exactly equal (the host bridging
+/// compile contract): a header-only declaration = an undefined reference at
+/// link time; a missing header declaration = an unreachable export face.
 #[test]
 fn header_symbols_match_rust_exports() {
     let header = std::fs::read_to_string(repo_root("crates/rillane-ffi/include/rillane_ffi.h"))
-        .expect("读取 rillane_ffi.h");
+        .expect("read rillane_ffi.h");
     let lib =
-        std::fs::read_to_string(repo_root("crates/rillane-ffi/src/lib.rs")).expect("读取 lib.rs");
+        std::fs::read_to_string(repo_root("crates/rillane-ffi/src/lib.rs")).expect("read lib.rs");
 
     let scan = |text: &str| -> BTreeSet<String> {
         let mut names = BTreeSet::new();
@@ -455,7 +494,8 @@ fn header_symbols_match_rust_exports() {
                 end += 1;
             }
             let name = &text[start..end];
-            // 只收「名字后紧跟 (」的形态（声明/定义），跳过注释与提法
+            // Only collect names immediately followed by `(` (declarations /
+            // definitions), skipping comments and prose mentions
             let rest = text[end..].trim_start();
             if rest.starts_with('(') {
                 names.insert(name.to_string());
@@ -469,31 +509,33 @@ fn header_symbols_match_rust_exports() {
     let export_names = scan(&lib);
     assert!(
         !header_names.is_empty() && !export_names.is_empty(),
-        "两侧都应扫描到符号（扫描器自身失效）"
+        "symbols should be scanned from both sides (scanner itself failed)"
     );
     let header_only: Vec<&String> = header_names.difference(&export_names).collect();
     let export_only: Vec<&String> = export_names.difference(&header_names).collect();
     assert!(
         header_only.is_empty(),
-        "头文件多声明 {header_only:?}（链接期未定义引用面）"
+        "header has extra declarations {header_only:?} (undefined-reference face at link time)"
     );
     assert!(
         export_only.is_empty(),
-        "头文件少声明 {export_only:?}（导出面不可达——宿主桥接缺失）"
+        "header is missing declarations {export_only:?} (export face unreachable — host bridging absent)"
     );
 }
 
-/// 对账器自证：face 漏登记一个真实存在的键 → 本门以「多键」点名失败
-/// （face 落后于实际面 = 漂移被放行，同门可查）。
+/// Comparator self-test: the face misses one real key → this gate must name
+/// the failure as an "extra key" (a face lagging behind the actual face would
+/// let drift through, so the gate checks it).
 #[test]
-#[should_panic(expected = "ffi 面漂移 @ stats_json：多键 [\"tun_fd\"]")]
+#[should_panic(expected = "FFI face drift @ stats_json: extra keys [\"tun_fd\"]")]
 fn comparator_bites_on_face_lagging_reality() {
     let mut face = load_face();
     face["faces"]["stats_json"]["keys"]
         .as_object_mut()
         .expect("keys")
         .remove("tun_fd");
-    // 全形态 stats（漏登记的是 face，不是实际面——实际面取完整真实形）
+    // Full-shape stats (what lags is the face, not the actual face — the
+    // actual face takes the complete real shape)
     let stats = serde_json::json!({
         "uptime_seconds": 1u64,
         "total_connections": 0u64,
@@ -508,10 +550,12 @@ fn comparator_bites_on_face_lagging_reality() {
     assert_face(&stats, face_of(&face, "stats_json"), "stats_json");
 }
 
-/// 对账器自证：实现丢一个已声明键（减键=破坏兼容）→ 本门以「缺键」点名
-/// 失败（面保持冻结不动，丢键的是实际投影——消费方按字段名取数即断）。
+/// Comparator self-test: the implementation drops one declared key (a dropped
+/// key breaks compatibility) → this gate must name the failure as a "missing
+/// key" (the face stays frozen; what's dropped is the actual projection —
+/// consumers fetching by field name then break).
 #[test]
-#[should_panic(expected = "ffi 面漂移 @ stats_json：缺键 [\"uptime_seconds\"]")]
+#[should_panic(expected = "FFI face drift @ stats_json: missing keys [\"uptime_seconds\"]")]
 fn comparator_bites_on_dropped_key() {
     let face = load_face();
     let stats = serde_json::json!({

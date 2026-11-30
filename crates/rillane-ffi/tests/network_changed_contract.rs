@@ -1,19 +1,27 @@
-//! RIL-044 第三段：网络变化面契约（本地可核验面）。
+//! RIL-044 segment three: network-change face contract (locally verifiable
+//! face).
 //!
-//! 生命周期条款「网络变化」核心半边的钉法：`rillane_ffi_network_changed`
-//! 通知核心宿主底层网络已变化，当下语义 = 冲刷 DNS 缓存（publisher.rs
-//! 把会话排空记为 RIL-022/023 消费侧边界——网络变化沿同一边界，不擅自
-//! 斩在途流）。以**真实 DNS 解析往返**证明冲刷确实生效：mock 上游复用
-//! 平台 crate 自己的线格式编解码（与解析器同方言，零失配面）——同一
-//! 域名二次查询走缓存（上游命中数不增）、`network_changed` 后第三次
-//! 查询重回上游（命中数 +1；若缓存未失效则停在基线，对账器自证点名）。
-//! 幂等可重复；DNS 块缺席 = 诚实 no-op 仍 0；NULL 句柄 -1 + last_error。
+//! The pinning method for the core half of the lifecycle clause "network
+//! change": `rillane_ffi_network_changed` notifies the core that the host's
+//! underlying network has changed; the present semantics = flush the DNS cache
+//! (publisher.rs records session draining as the RIL-022/023 consumption-side
+//! boundary — network change drains along that same boundary, and must not
+//! cut in-flight flows). **Proof of the flush via a real DNS round trip**: the
+//! mock upstream reuses the platform crate's own wire-format codec (same dialect
+//! as the resolver, zero mismatch surface) — the second query for the same
+//! domain goes through the cache (upstream hit count does not grow), and after
+//! `network_changed` the third query is back to the upstream (hits +1; had the
+//! cache not been invalidated it would stay at the baseline, and the comparator
+//! self-test names it). Idempotent and repeatable; an absent DNS block = an
+//! honest no-op that still returns 0; NULL handle -1 + a named last_error.
 //!
-//! 诚实边界：本门钉核心半边（缓存冲刷行为 + 句柄面）；Kotlin 半边
-//! （onAvailable → networkChanged 接线纪律）与真机切网行为（Wi-Fi↔蜂窝
-//! 实测）归 RIL-046 真机批次；在途流不斩断是具名边界非缺陷。JNI 符号面
-//! 由 jni_symbol_face 恰等门覆盖（16 方法），C 头面由 contract_query_face
-//! 头门覆盖。
+//! Honest boundary: this gate pins the core half (cache-flush behavior + the
+//! handle face); the Kotlin half (onAvailable → networkChanged wiring
+//! discipline) and the real device switch-over behavior (Wi-Fi ↔ cellular in
+//! the field) belong to RIL-046's device batch; not cutting in-flight flows is
+//! a named boundary, not a defect. The JNI symbol face is covered by the
+//! jni_symbol_face exact-gate (16 methods), and the C header face by the
+//! contract_query_face header gate.
 
 use std::ffi::CStr;
 use std::net::Ipv4Addr;
@@ -31,7 +39,7 @@ const SOCKS_PORT: u16 = 27600;
 const DNS_LISTEN_PORT: u16 = 27710;
 const CONTROL_PORT_B: u16 = 27991;
 const SOCKS_PORT_B: u16 = 27601;
-// 对账器自用端口（与主测试并行跑，不得共占监听）
+// Comparator self-test ports (runs in parallel with the main tests; must not share listeners)
 const CONTROL_PORT_C: u16 = 27992;
 const SOCKS_PORT_C: u16 = 27602;
 const DNS_LISTEN_PORT_C: u16 = 27711;
@@ -75,7 +83,7 @@ network:
     )
 }
 
-/// 无 network.dns 块的最小配置（no-op 面自用）
+/// Minimal config without a network.dns block (used by the no-op face)
 fn config_without_dns(socks: u16, control: u16) -> String {
     format!(
         r#"
@@ -104,7 +112,7 @@ routing:
 
 fn last_error() -> String {
     let raw = unsafe { rillane_ffi::rillane_ffi_last_error() };
-    assert!(!raw.is_null(), "失败面必须有 last_error");
+    assert!(!raw.is_null(), "a failure face must have a last_error");
     let msg = unsafe { CStr::from_ptr(raw) }
         .to_str()
         .expect("UTF-8")
@@ -113,15 +121,16 @@ fn last_error() -> String {
     msg
 }
 
-/// mock 上游：任何 A 查询回 9.9.9.9（TTL 300），计到达查询数。
-/// 编解码用平台 crate 自己的线格式函数——mock 与解析器同方言。
+/// Mock upstream: answers any A query with 9.9.9.9 (TTL 300), counting arriving
+/// queries. Encoding/decoding uses the platform crate's own wire-format
+/// functions — the mock and the resolver speak the same dialect.
 fn spawn_mock_upstream() -> (u16, Arc<AtomicUsize>) {
-    let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("mock 上游绑定");
-    let port = sock.local_addr().expect("mock 地址").port();
+    let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("mock upstream bind");
+    let port = sock.local_addr().expect("mock address").port();
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
     sock.set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("mock 读超时");
+        .expect("mock read timeout");
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 512];
         while let Ok((n, peer)) = sock.recv_from(&mut buf) {
@@ -147,15 +156,17 @@ fn spawn_mock_upstream() -> (u16, Arc<AtomicUsize>) {
     (port, hits)
 }
 
-/// 向本地解析器发一次 A 查询并等应答（事务 ID 匹配 + RCODE 0 + 至少一条
-/// 应答）。有界重试只等监听/上游就绪；返回应答是否非空。
+/// Sends one A query to the local resolver and waits for the reply (transaction
+/// ID match + RCODE 0 + at least one answer). The bounded retry only waits for
+/// the listener/upstream to be ready; reports whether the reply was non-empty.
 fn dns_query_expect_answer(dns_port: u16) {
-    let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("查询端绑定");
+    let sock = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("query-side bind");
     sock.set_read_timeout(Some(Duration::from_millis(300)))
-        .expect("查询读超时");
-    let q = encode_query(0x4321, QNAME, DnsRecordType::A).expect("编码查询");
+        .expect("query read timeout");
+    let q = encode_query(0x4321, QNAME, DnsRecordType::A).expect("encode query");
     for _ in 0..40 {
-        sock.send_to(&q, ("127.0.0.1", dns_port)).expect("发送查询");
+        sock.send_to(&q, ("127.0.0.1", dns_port))
+            .expect("send query");
         let mut buf = [0u8; 512];
         if let Ok(n) = sock.recv(&mut buf) {
             if n >= 12
@@ -169,17 +180,17 @@ fn dns_query_expect_answer(dns_port: u16) {
             }
         }
     }
-    panic!("DNS 查询在 12s 内未获有效应答（监听未就绪或上游失联）");
+    panic!("no valid DNS answer within 12s (listener not ready or upstream unreachable)");
 }
 
-/// 读 FFI dns_stats 计数（cache_hits / cache_misses）
+/// Reads the FFI dns_stats counters (cache_hits / cache_misses)
 fn dns_cache_counters(h: *const rillane_ffi::FfiHandle) -> (u64, u64) {
     let raw = unsafe { rillane_ffi::rillane_ffi_dns_stats_json(h) };
-    assert!(!raw.is_null(), "dns_stats 应答非 NULL");
+    assert!(!raw.is_null(), "dns_stats response is not NULL");
     let s = unsafe { CStr::from_ptr(raw) }.to_str().expect("UTF-8");
     let v: serde_json::Value = serde_json::from_str(s).expect("dns_stats JSON");
     unsafe { rillane_ffi::rillane_ffi_free_string(raw) };
-    assert_eq!(v["enabled"], true, "DNS 块在场应 enabled");
+    assert_eq!(v["enabled"], true, "a present DNS block should be enabled");
     (
         v["cache_hits"].as_u64().expect("cache_hits"),
         v["cache_misses"].as_u64().expect("cache_misses"),
@@ -187,75 +198,92 @@ fn dns_cache_counters(h: *const rillane_ffi::FfiHandle) -> (u64, u64) {
 }
 
 // ---------------------------------------------------------------------------
-// 正向面：冲刷真实生效（上游命中数 + dns_stats 计数双证）+ 幂等 + 空态
+// Positive face: flush works for real (upstream hit count + dns_stats counters,
+// dual evidence) + idempotent + empty state
 // ---------------------------------------------------------------------------
 
-/// 冲刷行为证明：二次查询走缓存（上游命中不增）→ network_changed → 三次
-/// 查询重回上游（命中 +1）→ 再次 network_changed → 四次查询再回（幂等）。
+/// Flush-behavior proof: the second query goes through the cache (upstream hits
+/// don't grow) → network_changed → the third query is back to the upstream
+/// (hits +1) → another network_changed → the fourth query is back again
+/// (idempotent).
 #[test]
 fn network_changed_flushes_dns_cache_real_roundtrip() {
     let (mock_port, hits) = spawn_mock_upstream();
     let yaml = config_with_dns(mock_port, SOCKS_PORT, CONTROL_PORT, DNS_LISTEN_PORT);
     let h = unsafe { rillane_ffi::rillane_ffi_start(yaml.as_ptr().cast(), yaml.len()) };
-    assert!(!h.is_null(), "DNS 块在场应启动成功");
+    assert!(
+        !h.is_null(),
+        "a present DNS block should start successfully"
+    );
 
-    // 暖身（首轮入缓存；重试副产查询可能多发——基线在应答稳定后读）
+    // Warm-up (first query lands in the cache; retries may spawn extra queries —
+    // the baseline is read once the answer is stable)
     dns_query_expect_answer(DNS_LISTEN_PORT);
     std::thread::sleep(Duration::from_millis(300));
     let baseline = hits.load(Ordering::SeqCst);
-    assert!(baseline >= 1, "首轮查询应至少到达上游一次");
+    assert!(
+        baseline >= 1,
+        "the first query should reach the upstream at least once"
+    );
 
-    // 二次查询：同域名 → 缓存命中，上游命中数不动
+    // Second query: same domain → cache hit, upstream hit count unchanged
     dns_query_expect_answer(DNS_LISTEN_PORT);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         hits.load(Ordering::SeqCst),
         baseline,
-        "二次查询应走缓存（上游命中不增）——缓存未生效则后续冲刷证明无意义"
+        "the second query should go through the cache (upstream hits not grown) — a cache that never engaged makes the flush proof meaningless"
     );
     let (cache_hits, _) = dns_cache_counters(h);
-    assert!(cache_hits >= 1, "dns_stats 应记录到缓存命中");
+    assert!(cache_hits >= 1, "dns_stats should record a cache hit");
 
-    // 网络变化 → 缓存冲刷 → 三次查询重回上游
+    // Network change → cache flush → third query back to the upstream
     assert_eq!(unsafe { rillane_ffi::rillane_ffi_network_changed(h) }, 0);
     dns_query_expect_answer(DNS_LISTEN_PORT);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         hits.load(Ordering::SeqCst) > baseline,
-        "网络变化后未重查上游——缓存未失效（network_changed 未冲刷）"
+        "the upstream was not re-queried after the network change — the cache was not invalidated (network_changed did not flush)"
     );
 
-    // 幂等：再次通知 + 再查 → 命中数继续前进（无状态、可重复）
+    // Idempotence: another notification + another query → the hit count keeps
+    // advancing (stateless, repeatable)
     assert_eq!(unsafe { rillane_ffi::rillane_ffi_network_changed(h) }, 0);
     dns_query_expect_answer(DNS_LISTEN_PORT);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         hits.load(Ordering::SeqCst) > baseline + 1,
-        "重复通知后应再回上游一次（幂等冲刷）"
+        "after a repeated notification the upstream should be queried once more (idempotent flush)"
     );
 
     assert_eq!(unsafe { rillane_ffi::rillane_ffi_stop(h) }, 0);
 }
 
-/// DNS 块缺席 = 诚实 no-op 0；NULL 句柄 = -1 + last_error 点名。
+/// Absent DNS block = honest no-op 0; NULL handle = -1 + a named last_error.
 #[test]
 fn network_changed_disabled_dns_and_null_handle_fail_named() {
     let yaml = config_without_dns(SOCKS_PORT_B, CONTROL_PORT_B);
     let h = unsafe { rillane_ffi::rillane_ffi_start(yaml.as_ptr().cast(), yaml.len()) };
-    assert!(!h.is_null(), "无 DNS 块应照常启动");
+    assert!(
+        !h.is_null(),
+        "starting without a DNS block should work as usual"
+    );
     assert_eq!(
         unsafe { rillane_ffi::rillane_ffi_network_changed(h) },
         0,
-        "DNS 缺席应诚实 no-op 0（冲刷空即成功）"
+        "absent DNS should be an honest no-op 0 (flushing an empty cache is success)"
     );
-    // dns_stats 同面佐证：缺席块 enabled:false
+    // dns_stats same-face corroboration: absent block enabled:false
     let raw = unsafe { rillane_ffi::rillane_ffi_dns_stats_json(h) };
     let s = unsafe { CStr::from_ptr(raw) }.to_str().expect("UTF-8");
-    assert!(s.contains("\"enabled\":false"), "缺席块应 enabled:false");
+    assert!(
+        s.contains("\"enabled\":false"),
+        "an absent block should be enabled:false"
+    );
     unsafe { rillane_ffi::rillane_ffi_free_string(raw) };
     assert_eq!(unsafe { rillane_ffi::rillane_ffi_stop(h) }, 0);
 
-    // NULL 句柄：-1 + 稳定点名（不得与成功 0 混同）
+    // NULL handle: -1 + a stable name (must not be confused with success 0)
     assert_eq!(
         unsafe { rillane_ffi::rillane_ffi_network_changed(std::ptr::null()) },
         -1
@@ -263,36 +291,42 @@ fn network_changed_disabled_dns_and_null_handle_fail_named() {
     let err = last_error();
     assert!(
         err.contains("null handle"),
-        "NULL 句柄应点名，得到：{err:?}"
+        "a NULL handle should be named, got: {err:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// 对账器自证
+// Comparator self-tests
 // ---------------------------------------------------------------------------
 
-/// 自证：不做 network_changed 直接三次查询 → 「网络变化后未重查上游」
-/// 断言必须咬住（缓存仍在 = 冲刷缺席可检出，不是恒真断言）。
+/// Self-test: querying three times without calling network_changed → the
+/// "upstream not re-queried after network change" assertion must bite (the
+/// cache is still present = an absent flush is detectable, not a
+/// tautologically-true assertion).
 #[test]
-#[should_panic(expected = "缓存未失效")]
+#[should_panic(expected = "the cache was not invalidated")]
 fn comparator_bites_on_missing_flush() {
     let (mock_port, hits) = spawn_mock_upstream();
     let yaml = config_with_dns(mock_port, SOCKS_PORT_C, CONTROL_PORT_C, DNS_LISTEN_PORT_C);
     let h = unsafe { rillane_ffi::rillane_ffi_start(yaml.as_ptr().cast(), yaml.len()) };
-    assert!(!h.is_null(), "DNS 块在场应启动成功");
+    assert!(
+        !h.is_null(),
+        "a present DNS block should start successfully"
+    );
 
     dns_query_expect_answer(DNS_LISTEN_PORT_C);
     std::thread::sleep(Duration::from_millis(300));
     let baseline = hits.load(Ordering::SeqCst);
 
-    // 二次查询入缓存后【不】通知网络变化，直接断言三次查询回上游
+    // The second query lands in the cache, then [WITHOUT] notifying a network
+    // change, assert directly that a third query is back at the upstream
     dns_query_expect_answer(DNS_LISTEN_PORT_C);
     std::thread::sleep(Duration::from_millis(200));
     dns_query_expect_answer(DNS_LISTEN_PORT_C);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         hits.load(Ordering::SeqCst) > baseline,
-        "网络变化后未重查上游——缓存未失效（network_changed 未冲刷）"
+        "the upstream was not re-queried after the network change — the cache was not invalidated (network_changed did not flush)"
     );
 
     assert_eq!(unsafe { rillane_ffi::rillane_ffi_stop(h) }, 0);

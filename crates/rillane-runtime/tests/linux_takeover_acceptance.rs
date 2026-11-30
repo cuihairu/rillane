@@ -1,11 +1,12 @@
-//! Linux 兼容修复中间产物验收（RIL-095 / 基于 RIL-092 interval 秒口径 +
-//! RIL-093 有损转换护栏 + RIL-019/031 启停恢复）：订阅样例经既有 Linux
-//! 转发链路真实接管/转发（SOCKS5 入口 → 路由 → Direct 出口 → 回环回
-//! 显）；显式声明的 `interval: 300` 全链保持 300 秒口径（转换面 → 守
-//! 护加载面 → 运行时探测门，不变 1 秒）；有损订阅样本严格导入整体拒
-//! 绝（绝不产出半份伪装成功的配置）、未知配置版本稳定拒绝；运行时停
-//! 止 → 重建 → 转发恢复，发布 journal（现役代际）跨启停保留。
-//! 本候选不宣称：新 provider、完整 fallback、新 ScenarioPolicy 已交付。
+//! Linux compatibility fix interim acceptance (RIL-095 / builds on RIL-092 interval-seconds semantics +
+//! RIL-093 lossy-conversion guardrails + RIL-019/031 stop-start recovery): a subscription sample is really
+//! taken over and forwarded through the existing Linux chain (SOCKS5 ingress → routing → Direct egress →
+//! loopback echo); an explicit `interval: 300` keeps the 300-second unit across the whole chain
+//! (conversion → daemon load surface → runtime probe gate, never 1 second); a lossy subscription sample is
+//! rejected as a whole in strict mode (never producing a half-config that looks successful), and an unknown
+//! config version is rejected stably; runtime stop → rebuild → forwarding recovery, with the published journal
+//! (active generation) preserved across restarts.
+//! This candidate does not claim: a new provider, full fallback, or a new ScenarioPolicy as delivered.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +20,11 @@ use rillane_subscription::ClashConverter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ---------------------------------------------------------------------------
-// 样本与助手
+// Samples and helpers
 // ---------------------------------------------------------------------------
 
-/// 订阅样例（脱敏）：trojan + ss 节点、select + url-test（显式
-/// interval: 300 秒）组、一条后缀规则 + MATCH 兜底
+/// Subscription sample (redacted): trojan + ss nodes, select + url-test (explicit
+/// interval: 300 seconds) group, one suffix rule + MATCH fallback
 const SAMPLE: &str = r#"
 mixed-port: 7890
 proxies:
@@ -59,8 +60,8 @@ rules:
   - MATCH,A-PROXY
 "#;
 
-/// 有损样本：合法节点 + 未知规则类型（解析期保留原文进 Unknown——转换
-/// 期显式进损失清单；严格模式据此整体拒绝）
+/// Lossy sample: valid node + unknown rule type (preserved verbatim into Unknown during
+/// parsing; explicitly listed as a loss during conversion; strict mode rejects the whole config)
 const LOSSY: &str = r#"
 proxies:
   - name: sample-ss
@@ -74,22 +75,22 @@ rules:
   - UNKNOWN-RULE-TYPE,tcp,DIRECT
 "#;
 
-/// 并行测试的绑定面串行化（复用 runtime_builder s2 组纪律：探端口 →
-/// 释放 → 复绑的窗口不被同进程并行测试偷走）
+/// Serialize the bind surface for parallel tests (same runtime_builder s2 discipline: probe port →
+/// release → the rebind window is not stolen by another parallel test in the same process)
 static BIND_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// 探一个空闲端口并立即释放（复绑窗口内使用）
+/// Probe a free port and release it immediately (used inside the rebind window)
 fn free_bind() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("探端口");
-    format!("127.0.0.1:{}", l.local_addr().expect("端口").port())
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    format!("127.0.0.1:{}", l.local_addr().expect("port").port())
 }
 
-/// 回环回显服务（「真实目标」）：逐字节回显收到的 TCP 载荷
+/// Loopback echo service ("real target"): echoes received TCP payload byte for byte
 async fn spawn_echo_server() -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("回显监听");
-    let port = l.local_addr().expect("端口").port();
+        .expect("echo listener");
+    let port = l.local_addr().expect("port").port();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = l.accept().await else {
@@ -108,9 +109,9 @@ async fn spawn_echo_server() -> u16 {
     port
 }
 
-/// 样例 IR → 可运行配置：本地兜底面（Direct 出口 + 默认直连）与订阅
-/// 供货合并——catch-all（MATCH，空匹配条件）是本地策略，订阅不得带
-/// 走（RIL-016 本地策略所有权），剥离后由 `default_node` 承担兜底。
+/// Sample IR → runnable config: merge local fallback (Direct egress + default-direct) with the
+/// subscription payload — catch-all (MATCH, empty match set) is a local policy and must not be
+/// supplied by the subscription (RIL-016 local policy ownership); after stripping, `default_node` carries the fallback.
 fn merge_local_takeover(ir: RillaneConfig) -> RillaneConfig {
     let mut merged = ir;
     merged.egress.push(EgressDescriptor {
@@ -122,7 +123,7 @@ fn merge_local_takeover(ir: RillaneConfig) -> RillaneConfig {
     merged
 }
 
-/// 可运行配置的入口/遥测面（回环 SOCKS5，无控制面副作用）
+/// Runtime shell for the runnable config (loopback SOCKS5, no control-plane side effects)
 fn runtime_shell(
     socks_bind: String,
     routing: RoutingConfig,
@@ -172,11 +173,11 @@ fn runtime_opts() -> RuntimeConfig {
     }
 }
 
-/// SOCKS5 无认证 CONNECT 经代理链路做一次真实转发往返（握手 → 载荷
-/// 回显）。超时守卫：链路不通快速失败而非挂死。
+/// SOCKS5 no-auth CONNECT performs one real forwarding round trip through the proxy chain (handshake → payload
+/// echo). A timeout guard fails fast when the chain is down instead of hanging.
 async fn socks5_roundtrip(bind: &str, target_port: u16, payload: &[u8]) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(5), async move {
-        // start() 内入口 bind 异步发生——带重试等待监听就绪
+        // The ingress bind in start() happens asynchronously — retry while waiting for the listener to be ready
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut s = None;
         while s.is_none() {
@@ -185,32 +186,37 @@ async fn socks5_roundtrip(bind: &str, target_port: u16, payload: &[u8]) -> Vec<u
                 Err(_) if std::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
-                Err(e) => panic!("connect {bind} 失败: {e}"),
+                Err(e) => panic!("connect {bind} failed: {e}"),
             }
         }
-        let mut s = s.expect("连接入口");
-        s.write_all(&[0x05, 0x01, 0x00]).await.expect("方法协商");
+        let mut s = s.expect("connect ingress");
+        s.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("method negotiation");
         let mut method = [0u8; 2];
-        s.read_exact(&mut method).await.expect("方法应答");
+        s.read_exact(&mut method).await.expect("method reply");
         assert_eq!(method[0], 0x05);
-        assert_eq!(method[1], 0x00, "无认证应被选中");
-        // CONNECT 帧：ATYP=0x01 IPv4 127.0.0.1
+        assert_eq!(method[1], 0x00, "no-auth should be selected");
+        // CONNECT frame: ATYP=0x01 IPv4 127.0.0.1
         let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
         req.extend_from_slice(&target_port.to_be_bytes());
-        s.write_all(&req).await.expect("CONNECT 请求");
+        s.write_all(&req).await.expect("CONNECT request");
         let mut reply = [0u8; 10];
-        s.read_exact(&mut reply).await.expect("CONNECT 应答");
-        assert_eq!(reply[1], 0x00, "CONNECT 应成功（回环直连）");
-        s.write_all(payload).await.expect("载荷发送");
+        s.read_exact(&mut reply).await.expect("CONNECT reply");
+        assert_eq!(
+            reply[1], 0x00,
+            "CONNECT should succeed (loopback direct connection)"
+        );
+        s.write_all(payload).await.expect("payload send");
         let mut echoed = vec![0u8; payload.len()];
-        s.read_exact(&mut echoed).await.expect("载荷回显");
+        s.read_exact(&mut echoed).await.expect("payload echo");
         echoed
     })
     .await
-    .expect("转发往返 5s 内完成（链路不挂死）")
+    .expect("forwarding round trip completed within 5s (chain did not hang)")
 }
 
-/// 组装并启动运行时（含守卫串行化的绑定窗口）
+/// Assemble and start the runtime (with the guard-serialized bind window)
 async fn start_takeover_runtime(
     cfg: RillaneConfig,
 ) -> (
@@ -229,53 +235,61 @@ async fn start_takeover_runtime(
         RuntimeBuilder::new(cfg)
             .with_runtime_config(runtime_opts())
             .build()
-            .expect("运行时装配"),
+            .expect("runtime assembly"),
     );
-    let tasks = runtime.start().await.expect("启动");
-    // 守卫只护绑定窗口——启动完成后释放，转发面交给调用方
+    let tasks = runtime.start().await.expect("start");
+    // The guard only covers the bind window — drop it after start completes and hand the forwarding surface to the caller
     drop(_guard);
     (socks_bind, echo_port, runtime, tasks)
 }
 
 // ---------------------------------------------------------------------------
-// 契约测试
+// Contract tests
 // ---------------------------------------------------------------------------
 
-/// 订阅样例真实接管/转发 + interval 口径全链：样例转换 IR（显式
-/// `interval: 300`）→ 本地兜底合并 → 守护加载面（serde 往返）→ 运行
-/// 时消费面——300 秒口径逐面不变（不变 1 秒）；回环流量经 SOCKS5 入
-/// 口 → 路由（默认直连）→ Direct 出口真实往返，订阅代理节点全程未
-/// 被拨号（样例节点在场但回环走本地兜底）。
+/// Subscription sample real takeover/forwarding + interval-unit consistency across the whole chain: sample
+/// converted to IR (explicit `interval: 300`) → local fallback merge → daemon load surface (serde round trip) →
+/// runtime consumption surface — the 300-second unit is unchanged at every stage (never 1 second); loopback
+/// traffic takes a real round trip through SOCKS5 ingress → routing (default direct) → Direct egress, and no
+/// subscription proxy node is ever dialed (sample nodes are present but loopback uses the local fallback).
 #[tokio::test]
 async fn subscription_sample_takeover_and_forwarding() {
     let ir = {
         let converter = ClashConverter::new();
-        let clash = converter.parse(SAMPLE).expect("样例解析");
-        converter.convert_to_rillane(&clash).expect("样例转换")
+        let clash = converter.parse(SAMPLE).expect("sample parsed");
+        converter
+            .convert_to_rillane(&clash)
+            .expect("sample converted")
     };
 
-    // 转换面：interval 秒口径原样（RIL-092——300 是 300 秒，不是毫秒误读）
+    // Conversion surface: interval seconds kept verbatim (RIL-092 — 300 means 300 seconds, not a millisecond misread)
     let auto_group = ir
         .routing
         .groups
         .iter()
         .find(|g| g.name == "A-AUTO")
-        .expect("url-test 组进 IR");
-    let url_test = auto_group.url_test.as_ref().expect("组级测速配置");
-    assert_eq!(url_test.interval_secs, 300, "显式 300 秒不变（转换面）");
+        .expect("url-test group present in IR");
+    let url_test = auto_group
+        .url_test
+        .as_ref()
+        .expect("group-level url-test config");
+    assert_eq!(
+        url_test.interval_secs, 300,
+        "explicit 300 seconds unchanged (conversion surface)"
+    );
     assert_eq!(
         Duration::from_secs(url_test.interval_secs),
         Duration::from_secs(300),
-        "探测门以秒消费（routing 执行健康检查同口径）"
+        "probe gate consumes seconds (routing health checks use the same unit)"
     );
 
-    // 守护加载面：合并配置（本地入口壳承载订阅路由/出口）序列化 →
-    // from_str（守护进程同款解析入口）——加载不换算
+    // Daemon load surface: serialize the merged config (local shell carrying subscription routes/egress) →
+    // from_str (same parse entry point as the daemon) — loading performs no unit conversion
     let merged = merge_local_takeover(ir);
     let runnable = runtime_shell(free_bind(), merged.routing, merged.egress);
-    let yaml_text = serde_yaml::to_string(&runnable).expect("IR 可序列化");
-    let loaded =
-        RillaneConfig::from_str(&yaml_text, Some("takeover-acceptance")).expect("守护加载面通过");
+    let yaml_text = serde_yaml::to_string(&runnable).expect("IR is serializable");
+    let loaded = RillaneConfig::from_str(&yaml_text, Some("takeover-acceptance"))
+        .expect("daemon load surface passed");
     let loaded_interval = loaded
         .routing
         .groups
@@ -283,68 +297,89 @@ async fn subscription_sample_takeover_and_forwarding() {
         .find(|g| g.name == "A-AUTO")
         .and_then(|g| g.url_test.as_ref())
         .map(|u| u.interval_secs)
-        .expect("加载面 url-test 组在场");
-    assert_eq!(loaded_interval, 300, "显式 300 秒不变（加载面）");
+        .expect("url-test group present at load surface");
+    assert_eq!(
+        loaded_interval, 300,
+        "explicit 300 seconds unchanged (load surface)"
+    );
     assert!(
         loaded
             .egress
             .iter()
             .any(|e| e.name == "a-tro" && matches!(e.spec, EgressConfig::Trojan { .. })),
-        "订阅节点（含凭证规格）进守护加载面"
+        "subscription nodes (including credential specs) present at daemon load surface"
     );
-    assert_eq!(loaded.routing.default_node, "local-direct", "兜底归本地");
+    assert_eq!(
+        loaded.routing.default_node, "local-direct",
+        "fallback stays local"
+    );
     assert!(
         loaded.routing.rules.iter().all(|r| !r.matches.is_empty()),
-        "订阅 catch-all 不进运行面（本地 default 兜底）"
+        "subscription catch-all does not enter the runtime surface (local default fallback)"
     );
 
-    // 运行时面：真实接管 + 转发
+    // Runtime surface: real takeover + forwarding
     let (bind, echo_port, runtime, tasks) = start_takeover_runtime(loaded).await;
     let echoed = socks5_roundtrip(&bind, echo_port, b"hello-rillane-e2e").await;
-    assert_eq!(echoed, b"hello-rillane-e2e", "回环载荷逐字节回显");
+    assert_eq!(
+        echoed, b"hello-rillane-e2e",
+        "loopback payload echoed byte for byte"
+    );
     let echoed = socks5_roundtrip(&bind, echo_port, &[0u8, 1, 2, 255]).await;
-    assert_eq!(echoed, [0u8, 1, 2, 255], "二进制载荷照实转发");
-    runtime.stop().await.expect("停止");
+    assert_eq!(
+        echoed,
+        [0u8, 1, 2, 255],
+        "binary payload forwarded verbatim"
+    );
+    runtime.stop().await.expect("stop");
     for t in tasks {
         t.abort();
     }
 }
 
-/// 有损样本拒绝 + 未知版本拒绝：严格导入损失清单非空即整体拒绝（绝
-/// 不产出半份伪装成功的配置）；宽松模式损失显式可见（清单非空、被丢
-/// 规则留名，合法节点照常产出）；显式未知配置版本稳定拒绝
-/// （`CODE_UNKNOWN_VERSION`，不猜语义）。
+/// Lossy sample and unknown-version rejection: strict import rejects the whole config when the loss list is
+/// non-empty (never producing a half-config that looks successful); lenient mode makes losses explicit
+/// (non-empty list, dropped rules named, valid nodes still produced); an explicit unknown config version is
+/// rejected stably (`CODE_UNKNOWN_VERSION`, no semantic guessing).
 #[test]
 fn lossy_sample_and_unknown_version_rejected() {
     let strict = ClashConverter::new().with_strict(true);
-    let clash = strict.parse(LOSSY).expect("解析期不炸整份（未知保留原文）");
+    let clash = strict
+        .parse(LOSSY)
+        .expect("parse does not blow up the whole config (unknown kept verbatim)");
     let err = strict
         .convert_to_rillane(&clash)
-        .expect_err("有损样本严格导入必须整体拒绝");
+        .expect_err("strict import of lossy sample must reject the whole config");
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("strict import rejected a lossy conversion"),
-        "拒绝头显式: {rendered}"
+        "rejection header is explicit: {rendered}"
     );
     assert!(
         rendered.contains("UNKNOWN-RULE-TYPE") && rendered.contains("unsupported rule type"),
-        "清单定位到被丢规则及原因: {rendered}"
+        "loss list identifies the dropped rule and reason: {rendered}"
     );
 
-    // 宽松模式：损失显式可见（不静默）、合法节点照常产出
+    // Lenient mode: losses explicitly visible (not silent), valid nodes still produced
     let lenient = ClashConverter::new();
-    let clash = lenient.parse(LOSSY).expect("宽松解析");
+    let clash = lenient.parse(LOSSY).expect("lenient parse");
     let (config, report) = lenient
         .convert_to_rillane_with_report(&clash)
-        .expect("宽松模式照常产出");
-    assert!(!report.is_empty(), "损失清单非空——有损可见");
-    assert!(!report.dropped_rules.is_empty(), "被丢规则显式留名");
+        .expect("lenient mode produces output as usual");
+    assert!(
+        !report.is_empty(),
+        "loss list non-empty — lossy input visible"
+    );
+    assert!(
+        !report.dropped_rules.is_empty(),
+        "dropped rules explicitly named"
+    );
     assert!(
         config.egress.iter().any(|e| e.name == "sample-ss"),
-        "合法节点照常产出"
+        "valid nodes are produced as usual"
     );
 
-    // 未知配置版本：守护加载面稳定拒绝（不猜语义）
+    // Unknown config version: daemon load surface rejects stably (no semantic guessing)
     let baseline = serde_yaml::to_string(&runtime_shell(
         free_bind(),
         RoutingConfig::default(),
@@ -353,7 +388,7 @@ fn lossy_sample_and_unknown_version_rejected() {
             spec: EgressConfig::Direct,
         }],
     ))
-    .expect("基线可序列化");
+    .expect("baseline is serializable");
     let good = baseline
         .lines()
         .map(|l| {
@@ -365,32 +400,36 @@ fn lossy_sample_and_unknown_version_rejected() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(good.contains("9.9"), "版本行已注入");
-    // 加载面错误信息携带稳定原因码（调用方按码分支/上报——合约口径，
-    // 不按中文文案匹配）
-    let err =
-        RillaneConfig::from_str(&good, Some("takeover-acceptance")).expect_err("未知版本必须拒绝");
+    assert!(good.contains("9.9"), "version line injected");
+    // Load-surface error carries a stable reason code (callers branch/report on the code — contract-level
+    // semantics, not matching localized prose)
+    let err = RillaneConfig::from_str(&good, Some("takeover-acceptance"))
+        .expect_err("unknown version must be rejected");
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains(CODE_UNKNOWN_VERSION),
-        "稳定原因码可见（不猜语义）: {rendered}"
+        "stable reason code visible (no semantic guessing): {rendered}"
     );
-    assert!(rendered.contains("9.9"), "版本字面量原样报告: {rendered}");
+    assert!(
+        rendered.contains("9.9"),
+        "version literal reported verbatim: {rendered}"
+    );
 }
 
-/// 启停恢复：运行时停止 → 同配置重建 → 转发恢复（第二组会话照常真
-/// 实往返）；发布 journal（现役代际）跨启停保留——守护状态面由发布
-/// 协调器权威承载，重启后对账一致。
+/// Stop-start recovery: runtime stop → rebuild with the same config → forwarding recovery (a second set of
+/// sessions performs a real round trip); the published journal (active generation) is preserved across
+/// restarts — the daemon state surface is authoritatively held by the publish coordinator and reconciles
+/// consistently after restart.
 #[tokio::test]
 async fn start_stop_recovery_forwarding() {
     let state_dir =
         std::env::temp_dir().join(format!("rillane-takeover-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state_dir);
-    std::fs::create_dir_all(&state_dir).expect("状态目录");
+    std::fs::create_dir_all(&state_dir).expect("state directory");
 
-    // 守护状态面：发布现役代际（重启前的提交点）
+    // Daemon state surface: publish the active generation (commit point before restart)
     let mk_gen = {
-        let source = rillane_config::SourceId::new("local").expect("合法来源");
+        let source = rillane_config::SourceId::new("local").expect("valid source");
         rillane_config::RuntimeGeneration::build(
             vec![rillane_config::GenerationObject {
                 id: rillane_config::ObjectId::new(source, "n1"),
@@ -399,50 +438,63 @@ async fn start_stop_recovery_forwarding() {
             }],
             vec![],
         )
-        .expect("合法代际")
+        .expect("valid generation")
     };
     {
-        let mut coord = PublishCoordinator::open(&state_dir).expect("打开协调器");
-        coord.transact(&mk_gen, |_| Ok(())).expect("发布现役");
+        let mut coord = PublishCoordinator::open(&state_dir).expect("open coordinator");
+        coord
+            .transact(&mk_gen, |_| Ok(()))
+            .expect("publish active generation");
     }
 
     let ir = {
         let converter = ClashConverter::new();
-        let clash = converter.parse(SAMPLE).expect("样例解析");
-        converter.convert_to_rillane(&clash).expect("样例转换")
+        let clash = converter.parse(SAMPLE).expect("sample parsed");
+        converter
+            .convert_to_rillane(&clash)
+            .expect("sample converted")
     };
     let merged = merge_local_takeover(ir);
     let runnable = runtime_shell(free_bind(), merged.routing, merged.egress);
-    let yaml_text = serde_yaml::to_string(&runnable).expect("IR 可序列化");
-    let cfg =
-        RillaneConfig::from_str(&yaml_text, Some("takeover-restart")).expect("守护加载面通过");
+    let yaml_text = serde_yaml::to_string(&runnable).expect("IR is serializable");
+    let cfg = RillaneConfig::from_str(&yaml_text, Some("takeover-restart"))
+        .expect("daemon load surface passed");
 
-    // 第一次运行：接管转发成功
+    // First run: takeover and forwarding succeed
     let (bind, echo_port, runtime, tasks) = start_takeover_runtime(cfg.clone()).await;
     let echoed = socks5_roundtrip(&bind, echo_port, b"before-restart").await;
-    assert_eq!(echoed, b"before-restart", "启停前转发正常");
-    runtime.stop().await.expect("停止");
-    assert!(!runtime.is_running(), "停止后运行态翻转");
+    assert_eq!(
+        echoed, b"before-restart",
+        "forwarding normal before restart"
+    );
+    runtime.stop().await.expect("stop");
+    assert!(!runtime.is_running(), "running flag flipped after stop");
     for t in tasks {
         t.abort();
     }
 
-    // 重启：同配置重建（守护进程重启同构）——转发恢复
+    // Restart: rebuild with the same config (isomorphic to a daemon restart) — forwarding recovers
     let (bind, echo_port, runtime2, tasks2) = start_takeover_runtime(cfg).await;
     let echoed = socks5_roundtrip(&bind, echo_port, b"after-restart").await;
-    assert_eq!(echoed, b"after-restart", "重启后转发恢复");
-    runtime2.stop().await.expect("停止");
+    assert_eq!(
+        echoed, b"after-restart",
+        "forwarding recovers after restart"
+    );
+    runtime2.stop().await.expect("stop");
     for t in tasks2 {
         t.abort();
     }
 
-    // 守护状态面跨启停：现役代际保留（journal 权威）
-    let coord = PublishCoordinator::open(&state_dir).expect("重启后重开");
+    // Daemon state surface across restarts: active generation retained (journal is authoritative)
+    let coord = PublishCoordinator::open(&state_dir).expect("reopen after restart");
     assert_eq!(
         coord.effective(),
         Some(mk_gen.generation_id()),
-        "现役代际跨启停保留"
+        "active generation retained across restarts"
     );
-    assert!(coord.journal().pending.is_none(), "无挂起事务残留");
+    assert!(
+        coord.journal().pending.is_none(),
+        "no lingering pending transaction"
+    );
     let _ = std::fs::remove_dir_all(&state_dir);
 }

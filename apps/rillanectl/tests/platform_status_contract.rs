@@ -1,26 +1,33 @@
-//! RIL-091 第七段：平台支持状态页与移动 FFI / RIL-044 / RIL-082 证据页对齐契约门。
+//! RIL-091 part 7: contract gate aligning the platform-support status page with the mobile FFI /
+//! RIL-044 / RIL-082 evidence pages.
 //!
-//! 第九段扩展：JNI 角色拆分（5 生命周期/状态 + 7 查询）从 Kotlin 源逐名
-//! 分组核对证据页措辞、两语设计入口必列平台适配器选型页且 zh 双胞胎在
-//! 场、RIL-084 证据页 Android 摘要不得压掉账本 run_note 的已验清单。
-//! 前六段交付了站点、平台视图、命令 help、README、操作示例与功能矩阵，但
-//! 后续 RIL-043/044 段把 JNI 面从 14 推到 18 方法、C ABI 从 15 推到 19 导出，
-//! 历史证据页和平台视图没有跟上：仍有 14/15/16 方法、15 C ABI 符号的说法，
-//! 仍把已交付的秘密注入/网络变化/IPC 写成「仍开放/未开工/下一段交付」。
-//! 本门把这些事实从产物取数钉死：
-//! - Kotlin `external fun` 恰 18 方法，平台视图与 RIL-043/044 证据页的计数
-//!   与之相符，平台视图逐名列出四个新增方法（含原有的 version/lastError）；
-//! - RIL-082 证据页的 C ABI 计数与机器账本 `ffi.exports` 长度恰等；
-//! - RIL-044 四个本地账本在两语证据索引逐条配对、指向真实文档与契约测试；
-//!   已交付面的「未开工/下一阶段」措辞禁入，真机层边界必须在诚实边界节内；
-//! - 两语索引引用的机器账本集合涵盖证据页引用的全部 `contracts/*.json`；
-//! - OpenWrt README 无悬空「当前实现 注记」交叉引用，systemd README 的 deb
-//!   文件名模板与 build.sh 实际产物一致。
+//! Ninth-segment extension: the JNI role split (5 lifecycle/status + 7 query) is checked name by
+//! name against the Kotlin source and the evidence-page wording; both design indexes must list
+//! the platform-adapter decision page and the zh twin must be present; the RIL-084 evidence page's
+//! Android summary must not compress away the ledger run_note's verified checklist. The first six
+//! segments delivered the site, platform view, command help, README, operations examples, and
+//! feature matrix, but later RIL-043/044 segments pushed the JNI surface from 14 to 18 methods and
+//! C ABI from 15 to 19 exports, and the historical evidence pages and platform view did not keep
+//! up: they still claimed 14/15/16 methods and 15 C ABI symbols, and still described the delivered
+//! secret-injection/network-change/IPC work as "still open / not started / delivered next segment".
+//! This gate pins these facts from the artifacts:
+//! - Kotlin `external fun` is exactly 18 methods; the platform view and RIL-043/044 evidence page
+//!   counts match, and the platform view lists the four new methods by name (plus the existing
+//!   version/lastError);
+//! - The RIL-082 evidence page's C ABI count equals the machine ledger `ffi.exports` length;
+//! - The four RIL-044 local ledgers pair row by row in both evidence indexes, pointing at real
+//!   docs and contract tests; "not started / next phase" wording for delivered surfaces is banned,
+//!   and device-layer boundaries must stay inside the honest-boundary section;
+//! - The machine-ledger set cited by both indexes covers every `contracts/*.json` cited by the
+//!   evidence pages;
+//! - The OpenWrt README has no dangling "current implementation note" cross-reference, and the
+//!   systemd README's deb filename template matches build.sh's actual output.
 //!
-//! 对账器自证：幻影方法数、抹掉索引条目、注入「未开工」措辞、篡改 C ABI
-//! 计数、注入悬空交叉引用，门必须点名失败。自证调用的是生产检查函数本身，
-//! 不是复制的断言。本门只钉结构事实与措辞纪律；真机边界仍由各自证据文档
-//! 与 FFI 契约门承担。
+//! Comparator self-check: a phantom method count, a removed index entry, injected "not started"
+//! wording, a tampered C ABI count, or an injected dangling cross-reference must fail this gate by
+//! name. The self-checks call the production check functions themselves, not copied assertions.
+//! This gate pins structural facts and wording discipline only; device boundaries remain the
+//! responsibility of their own evidence docs and FFI contract gates.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -31,10 +38,10 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_repo(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// Kotlin 侧 `external fun <name>(` 声明（与 jni_symbol_face 同扫描纪律）
+/// Kotlin-side `external fun <name>(` declarations (same scanning discipline as jni_symbol_face)
 fn kotlin_externals(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for line in text.lines() {
@@ -58,17 +65,17 @@ const NEW_METHODS: [&str; 4] = [
     "diagnosticIpcStop",
 ];
 
-/// 页面 → 当前 JNI 方法数短语（与 Kotlin 源码取出的数字核对）
+/// Page -> current JNI method-count phrase (checked against the number extracted from Kotlin source)
 const JNI_COUNT_PHRASES: [(&str, &str); 7] = [
     ("docs/platform-support.md", "18-symbol JNI face"),
-    ("docs/zh/platform-support.md", "18 符号 JNI 面"),
+    ("docs/zh/platform-support.md", "18 符号 JNI 面"), // i18n-keep: zh platform-support count phrase
     (
         "docs/acceptance-evidence/ril-043-jni-symbol-face.md",
         "18-method face",
     ),
     (
         "docs/acceptance-evidence/ril-043-jni-symbol-face.zh.md",
-        "18 方法面",
+        "18 方法面", // i18n-keep: zh evidence-page count phrase
     ),
     (
         "docs/acceptance-evidence/ril-044-secret-injection.md",
@@ -76,7 +83,7 @@ const JNI_COUNT_PHRASES: [(&str, &str); 7] = [
     ),
     (
         "docs/acceptance-evidence/ril-044-secret-injection.zh.md",
-        "18 方法",
+        "18 方法", // i18n-keep: zh evidence-page count phrase
     ),
     (
         "docs/acceptance-evidence/ril-044-network-change.md",
@@ -84,39 +91,40 @@ const JNI_COUNT_PHRASES: [(&str, &str); 7] = [
     ),
 ];
 
-/// 剩余 JNI 相关证据页：诊断 IPC 页已写 18，网络变化中文页同数
+/// Remaining JNI-related evidence pages: the diagnostic IPC page already says 18, same for the zh network-change page
 const EXTRA_JNI_COUNT_PHRASES: [(&str, &str); 2] = [
     (
         "docs/acceptance-evidence/ril-044-network-change.zh.md",
-        "18 方法",
+        "18 方法", // i18n-keep: zh evidence-page count phrase
     ),
     (
         "docs/acceptance-evidence/ril-044-diagnostic-ipc.zh.md",
-        "18 方法",
+        "18 方法", // i18n-keep: zh evidence-page count phrase
     ),
 ];
 
-/// 已交付面禁用的历史时点措辞
+/// Historical wording banned on delivered surfaces
 const STALE_JNI_COUNTS: [&str; 6] = [
     "14-method face",
-    "14 方法面",
+    "14 方法面", // i18n-keep: zh stale-count needle from docs/zh
     "15 methods",
-    "15 方法",
+    "15 方法", // i18n-keep: zh stale-count needle from docs/zh
     "16 methods",
-    "16 方法",
+    "16 方法", // i18n-keep: zh stale-count needle from docs/zh
 ];
 const STALE_DELIVERY_PHRASES: [&str; 6] = [
     "IPC still open",
-    "IPC 仍开放",
-    "IPC）未开工",
+    "IPC 仍开放",  // i18n-keep: zh stale-delivery needle from docs/zh
+    "IPC）未开工", // i18n-keep: zh stale-delivery needle from docs/zh
     "ipc not started",
-    "未开工",
+    "未开工", // i18n-keep: zh stale-delivery needle from docs/zh
     "delivered in the next segment",
 ];
-const STALE_DELIVERY_PHRASES_ZH: [&str; 2] = ["有界诊断 IPC 在下一段交付", "RIL-044 其余交付"];
+const STALE_DELIVERY_PHRASES_ZH: [&str; 2] = ["有界诊断 IPC 在下一段交付", "RIL-044 其余交付"]; // i18n-keep: zh stale-delivery needles from docs/zh
 
-/// JNI 角色分组（RIL-091 第九段钉死拆分：证据页曾写 4 生命周期/状态 +
-/// 8 查询，实际 Kotlin 面是 5 + 7——总数同为 18，计数门接不住分类错）
+/// JNI role grouping (RIL-091 part 9 pins the split: evidence pages once said 4
+/// lifecycle/status + 8 query, while the actual Kotlin surface is 5 + 7 — the total is
+/// still 18, so the count gate cannot catch a classification error)
 const ROLE_LIFECYCLE_STATUS: [&str; 5] = ["version", "lastError", "start", "stop", "isRunning"];
 const ROLE_QUERY: [&str; 7] = [
     "statsJson",
@@ -132,10 +140,11 @@ const ROLE_SECRET_INJECTION: [&str; 1] = ["startWithSecrets"];
 const ROLE_NETWORK_CHANGE: [&str; 1] = ["networkChanged"];
 const ROLE_DIAGNOSTIC_IPC: [&str; 2] = ["diagnosticIpcStart", "diagnosticIpcStop"];
 
-const STALE_ROLE_SPLIT: [&str; 2] = ["4 lifecycle/status + 8 query", "4 生命周期/状态 + 8 查询"];
+const STALE_ROLE_SPLIT: [&str; 2] = ["4 lifecycle/status + 8 query", "4 生命周期/状态 + 8 查询"]; // i18n-keep: zh stale-role-split needle
 
-/// 生产检查：从 Kotlin 源真分组核对证据页的角色拆分（总数是 18 但拆错同样
-/// 误导宿主消费方；分组与源逐名封闭，防止 5+7 漂移成 6+6 也漏检）
+/// Production check: verify the evidence page's role split against the real grouping from
+/// the Kotlin source (the total is 18, but a wrong split equally misleads host consumers; the
+/// grouping is closed name by name against the source to catch a 5+7 drift to 6+6)
 fn check_jni_role_split(path: &str, doc: &str, methods: &BTreeSet<String>) {
     let groups = [
         ("lifecycle/status", &ROLE_LIFECYCLE_STATUS[..]),
@@ -149,7 +158,7 @@ fn check_jni_role_split(path: &str, doc: &str, methods: &BTreeSet<String>) {
         for name in expected {
             assert!(
                 methods.contains(*name),
-                "{path} 的角色分组声明 {role} 含 Kotlin 面不存在的方法 {name}"
+                "{path} role group declaration {role} contains method {name} not present on the Kotlin surface"
             );
         }
     }
@@ -160,26 +169,26 @@ fn check_jni_role_split(path: &str, doc: &str, methods: &BTreeSet<String>) {
     assert_eq!(
         covered.len(),
         methods.len(),
-        "{path} 角色分组源面未一一覆盖：源 {methods:?} 分组 {covered:?}"
+        "{path} role grouping does not cover the source surface one-to-one: source {methods:?} grouping {covered:?}"
     );
     let phrase = if path.ends_with(".zh.md") {
-        "5 生命周期/状态 + 7 查询"
+        "5 生命周期/状态 + 7 查询" // i18n-keep: zh evidence-page role-split phrase
     } else {
         "5 lifecycle/status + 7 query"
     };
     assert!(
         doc.contains(phrase),
-        "{path} JNI 角色拆分漂移——Kotlin 面逐名分组为 5 lifecycle/status + 7 query，须写「{phrase}」"
+        "{path} JNI role split drift — the Kotlin surface groups name by name as 5 lifecycle/status + 7 query, must say \"{phrase}\""
     );
     for stale in STALE_ROLE_SPLIT {
         assert!(
             !doc.contains(stale),
-            "{path} 仍写旧角色拆分「{stale}」——实际为 5 生命周期/状态 + 7 查询"
+            "{path} still says stale role split \"{stale}\" — actual is 5 lifecycle/status + 7 query"
         );
     }
 }
 
-/// RIL-044 四个核心半边证据：条目锚点、证据文档、契约测试
+/// RIL-044 four core-half evidence items: entry anchor, evidence doc, contract test
 const RIL_044_EVIDENCE: [(&str, &str, &str); 4] = [
     (
         "ril-044-host-lifecycle",
@@ -203,12 +212,12 @@ const RIL_044_EVIDENCE: [(&str, &str, &str); 4] = [
     ),
 ];
 
-/// 证据文档 → 中文证据文档（`.md` → `.zh.md`）
+/// Evidence doc -> Chinese evidence doc (`.md` -> `.zh.md`)
 fn zh_doc_path(doc_path: &str) -> String {
     doc_path.strip_suffix(".md").unwrap_or(doc_path).to_string() + ".zh.md"
 }
 
-/// 两语索引条目锚点数：单语沉行即点名
+/// Bilingual index entry-anchor count: a dropped row in one language is named
 fn evidence_anchors(doc: &str) -> Vec<String> {
     RIL_044_EVIDENCE
         .iter()
@@ -217,36 +226,36 @@ fn evidence_anchors(doc: &str) -> Vec<String> {
         .collect()
 }
 
-/// 生产检查：页面方法数短语必须等于 Kotlin 侧真实方法数
+/// Production check: the page method-count phrase must equal the real Kotlin-side method count
 fn check_jni_count(path: &str, doc: &str, actual_count: usize) {
     let (_, phrase) = JNI_COUNT_PHRASES
         .iter()
         .chain(EXTRA_JNI_COUNT_PHRASES.iter())
         .find(|(p, _)| *p == path)
-        .unwrap_or_else(|| panic!("{path} 不在 JNI 计数钉法清单中"));
+        .unwrap_or_else(|| panic!("{path} is not in the JNI count pinning list"));
     assert_eq!(
         actual_count, 18,
-        "Kotlin FFI 面方法数变化：现为 {actual_count}，须同步两语平台页与证据页并过本门"
+        "Kotlin FFI surface method count changed: now {actual_count}; must sync both platform pages and evidence pages and pass this gate"
     );
     assert!(
         doc.contains(phrase),
-        "{path} 的 JNI 方法数已漂移——Kotlin 侧有 {actual_count} 个 external fun，必须写「{phrase}」"
+        "{path} JNI method count has drifted — the Kotlin side has {actual_count} external fun declarations, must say \"{phrase}\""
     );
     for stale in STALE_JNI_COUNTS {
         assert!(
             !doc.contains(stale),
-            "{path} 仍写旧方法数「{stale}」——历史时点措辞须更新为「{phrase}」"
+            "{path} still writes stale method count \"{stale}\" — historical wording must be updated to \"{phrase}\""
         );
     }
 }
 
-/// 生产检查：证据索引条目逐条配对且不把已交付面写成仍开放
+/// Production check: evidence-index entries pair row by row and delivered surfaces are not written as still open
 fn check_evidence_index(lang: &str, doc: &str) {
     let anchors = evidence_anchors(doc);
     assert_eq!(
         anchors.len(),
         RIL_044_EVIDENCE.len(),
-        "{lang} 证据索引 RIL-044 条目漂移：找到 {anchors:?}，四个本地账本必须逐条在索引中"
+        "{lang} evidence index RIL-044 entry drift: found {anchors:?}; the four local ledgers must each appear in the index"
     );
     for phrase in STALE_DELIVERY_PHRASES
         .iter()
@@ -254,32 +263,31 @@ fn check_evidence_index(lang: &str, doc: &str) {
     {
         assert!(
             !doc.contains(phrase),
-            "{lang} 证据索引仍陈旧声称「{phrase}」——RIL-044 核心半边已交付本地账本"
+            "{lang} evidence index still makes stale claim \"{phrase}\" — RIL-044 core halves have delivered local ledgers"
         );
     }
 }
 
-/// 生产检查：证据页诚实边界节内保留真机层缺口、不含已交付面的「未开工」措辞
+/// Production check: the evidence page keeps device-layer gaps inside the honest-boundary section and has no "not started" wording for delivered surfaces
 fn check_evidence_body(lang: &str, anchor: &str, doc: &str) {
     let (boundary, gap_token) = if lang == "zh" {
         let section = doc
-            .split("## 如实边界")
+            .split("## 如实边界") // i18n-keep: zh doc honest-boundary heading
             .nth(1)
-            .or_else(|| doc.split("## 诚实边界").nth(1))
+            .or_else(|| doc.split("## 诚实边界").nth(1)) // i18n-keep: zh doc honest-boundary heading
             .unwrap_or_else(|| {
-                panic!("{lang} {anchor} 证据页缺诚实边界节（「如实边界」或「诚实边界」）")
+                panic!("{lang} {anchor} evidence page missing honest-boundary section (## 如实边界 or ## 诚实边界)") // i18n-keep: zh doc heading names
             });
-        (section, "真机")
+        (section, "真机") // i18n-keep: zh doc device-layer token
     } else {
-        let section = doc
-            .split("## Honest boundary")
-            .nth(1)
-            .unwrap_or_else(|| panic!("{lang} {anchor} 证据页缺「## Honest boundary」节"));
+        let section = doc.split("## Honest boundary").nth(1).unwrap_or_else(|| {
+            panic!("{lang} {anchor} evidence page missing ## Honest boundary section")
+        });
         (section, "device")
     };
     assert!(
         boundary.contains(gap_token),
-        "{lang} {anchor} 诚实边界节缺真机层缺口声明——本地账本不能冒充设备验收"
+        "{lang} {anchor} honest-boundary section missing device-layer gap statement — local ledgers cannot impersonate device acceptance"
     );
     for phrase in STALE_DELIVERY_PHRASES_ZH
         .iter()
@@ -287,36 +295,39 @@ fn check_evidence_body(lang: &str, anchor: &str, doc: &str) {
     {
         assert!(
             !doc.contains(phrase),
-            "{lang} {anchor} 证据页仍把已交付面写成「{phrase}」——事实漂移须修"
+            "{lang} {anchor} evidence page still writes delivered surfaces as \"{phrase}\" — factual drift must be fixed"
         );
     }
 }
 
-/// 生产检查：RIL-082 证据页的 C ABI 计数与机器账本 exports 长度恰等
+/// Production check: the RIL-082 evidence page C ABI count equals the machine ledger exports length
 fn check_bridge_export_count(path: &str, doc: &str, declared: usize) {
     let phrase = if path.ends_with(".zh.md") {
-        format!("{declared} 个 C ABI 符号")
+        format!("{declared} 个 C ABI 符号") // i18n-keep: zh evidence-page count phrase
     } else {
         format!("{declared} C ABI symbols")
     };
     assert!(
         doc.contains(&phrase),
-        "{path} 的 C ABI 导出数与机器账本不一致——账本声明 {declared} 个，页内必须写「{phrase}」"
+        "{path} C ABI export count disagrees with the machine ledger — the ledger declares {declared}, the page must say \"{phrase}\""
     );
     for stale in ["15 C ABI symbols", "15 个 C ABI 符号"] {
+        // i18n-keep: zh stale-count needle
         assert!(
             !doc.contains(stale),
-            "{path} 仍写旧导出数「{stale}」——账本已随 RIL-044 段扩展"
+            "{path} still writes stale export count \"{stale}\" — the ledger has expanded with the RIL-044 segment"
         );
     }
 }
 
-/// 证据页声明的机器账本引用（「The machine-readable source is `contracts/…json`」
-/// 或「机器可读真源为 `contracts/…json`」形态；散文里的历史文件名不算账本声明）
+/// Machine-ledger references declared by evidence pages ("The machine-readable source is
+/// `contracts/...json`" or the zh equivalent form; historical filenames in prose are not
+/// ledger declarations)
 fn declared_ledgers(doc: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in doc.lines() {
         if line.contains("machine-readable source") || line.contains("机器可读真源") {
+            // i18n-keep: zh doc ledger-declaration needle
             let mut rest = line;
             while let Some(pos) = rest.find("contracts/") {
                 let tail = &rest[pos..];
@@ -343,12 +354,12 @@ fn platform_and_evidence_pages_pin_current_jni_face() {
     assert_eq!(
         methods.len(),
         18,
-        "Kotlin FFI 面方法数变化：须同步 jni_symbol_face、平台页与证据页并过本门"
+        "Kotlin FFI surface method count changed: must sync jni_symbol_face, platform pages, and evidence pages and pass this gate"
     );
     for name in NEW_METHODS {
         assert!(
             methods.contains(name),
-            "Kotlin 面缺已知方法 {name}——平台页声称的方法数不可信"
+            "Kotlin surface missing known method {name} — the method count claimed by platform pages is unreliable"
         );
     }
     for (path, phrase) in JNI_COUNT_PHRASES
@@ -358,16 +369,16 @@ fn platform_and_evidence_pages_pin_current_jni_face() {
         check_jni_count(path, &read_repo(path), methods.len());
         assert!(
             read_repo(path).contains(phrase),
-            "{path} 计数短语丢面（扫描器失效兜底）"
+            "{path} count phrase missing (parser-failure fallback)"
         );
     }
-    // 平台视图逐名列出完整面（含 version/lastError 与四个新增方法）
+    // Platform view lists the full surface by name (including version/lastError and the four new methods)
     for path in ["docs/platform-support.md", "docs/zh/platform-support.md"] {
         let doc = read_repo(path);
         for name in NEW_METHODS.iter() {
             assert!(
                 doc.contains(name),
-                "{path} 未列出已知 JNI 方法 {name}——运行面描述必须跟上产物"
+                "{path} does not list known JNI method {name} — runtime-surface description must follow artifacts"
             );
         }
     }
@@ -382,7 +393,7 @@ fn ril_044_evidence_index_pairs_and_grounds() {
     assert_eq!(
         evidence_anchors(&en),
         evidence_anchors(&zh),
-        "两语 RIL-044 证据条目集合不配对——沉掉一行必须两语同沉"
+        "bilingual RIL-044 evidence entry sets do not pair up — a dropped row must be dropped in both languages"
     );
 
     for (anchor, doc_path, test_path) in RIL_044_EVIDENCE {
@@ -390,7 +401,7 @@ fn ril_044_evidence_index_pairs_and_grounds() {
         for path in [doc_path, zh_path.as_str(), test_path] {
             assert!(
                 repo_root().join(path).exists(),
-                "{anchor} 悬空：{path} 不存在"
+                "{anchor} dangling: {path} does not exist"
             );
         }
         for (lang, path) in [("en", doc_path), ("zh", zh_path.as_str())] {
@@ -403,18 +414,18 @@ fn ril_044_evidence_index_pairs_and_grounds() {
 fn evidence_index_lists_every_machine_ledger_it_cites() {
     let mut cited = BTreeSet::new();
     for entry in
-        std::fs::read_dir(repo_root().join("docs/acceptance-evidence")).expect("读证据目录")
+        std::fs::read_dir(repo_root().join("docs/acceptance-evidence")).expect("read evidence dir")
     {
-        let path = entry.expect("目录项").path();
+        let path = entry.expect("dir entry").path();
         if path.extension().is_some_and(|e| e == "md") {
             cited.extend(declared_ledgers(
-                &std::fs::read_to_string(&path).expect("读证据页"),
+                &std::fs::read_to_string(&path).expect("read evidence page"),
             ));
         }
     }
     assert!(
         cited.contains("contracts/mobile_diagnostic_bridge_v1.json"),
-        "证据页引用的诊断桥账本未纳入扫描（扫描器失效兜底）"
+        "diagnostic-bridge ledger cited by evidence pages is not scanned (parser-failure fallback)"
     );
     for (lang, index_path) in [
         ("en", "docs/acceptance-evidence/README.md"),
@@ -424,7 +435,7 @@ fn evidence_index_lists_every_machine_ledger_it_cites() {
         for token in &cited {
             assert!(
                 doc.contains(token),
-                "{lang} 索引机器账本清单漏掉 {token}——证据页引用了它，索引必须列出"
+                "{lang} index ledger list is missing {token} — an evidence page cites it, so the index must list it"
             );
         }
     }
@@ -434,12 +445,15 @@ fn evidence_index_lists_every_machine_ledger_it_cites() {
 fn ril_082_export_count_matches_ledger() {
     let ledger: Value =
         serde_json::from_str(&read_repo("contracts/mobile_diagnostic_bridge_v1.json"))
-            .expect("解析诊断桥账本");
+            .expect("parse diagnostic-bridge ledger");
     let declared = ledger["ffi"]["exports"]
         .as_array()
-        .expect("ffi.exports 数组")
+        .expect("ffi.exports array")
         .len();
-    assert!(declared >= 19, "账本导出数缩水疑为账本损坏");
+    assert!(
+        declared >= 19,
+        "ledger export count shrank, likely ledger corruption"
+    );
     for path in [
         "docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.md",
         "docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.zh.md",
@@ -452,22 +466,22 @@ fn ril_082_export_count_matches_ledger() {
 fn platform_readmes_have_no_dangling_notes_or_wrong_deb_template() {
     let openwrt = read_repo("platforms/openwrt/README.md");
     assert!(
-        !openwrt.contains("当前实现 注记"),
-        "platforms/openwrt/README.md 仍有悬空交叉引用「当前实现 注记」——仓内无该节"
+        !openwrt.contains("当前实现 注记"), // i18n-keep: zh OpenWrt README needle
+        "platforms/openwrt/README.md still has dangling cross-reference \"当前实现 注记\" — no such section in the repo" // i18n-keep: zh OpenWrt README needle
     );
     assert!(
-        openwrt.contains("## 验证边界"),
-        "platforms/openwrt/README.md 缺「验证边界」节——回填目标必须在场"
+        openwrt.contains("## 验证边界"), // i18n-keep: zh OpenWrt README heading
+        "platforms/openwrt/README.md missing \"验证边界\" section — backfill target must be present" // i18n-keep: zh OpenWrt README heading
     );
     let systemd = read_repo("platforms/systemd/README.md");
     let build = read_repo("platforms/systemd/build.sh");
     assert!(
         build.contains("rillane_${PKG_VERSION}-${PKG_RELEASE}_${arch}.deb"),
-        "systemd/build.sh 的 deb 命名模板变了——请同步本门"
+        "systemd/build.sh deb naming template changed — sync this gate"
     );
     assert!(
         systemd.contains("rillane_<version>-<release>_{amd64,arm64}.deb"),
-        "platforms/systemd/README.md 的 deb 模板与 build.sh 不符（release 段不可漏）"
+        "platforms/systemd/README.md deb template does not match build.sh (release segment must not be dropped)"
     );
 }
 
@@ -490,7 +504,7 @@ fn design_index_twin_pairs_platform_adapter_decision() {
     let anchor = "platform-adapter-decision";
     assert!(
         en.contains(anchor) && zh.contains(anchor),
-        "两语设计入口必须都列平台适配器选型决策（EN={} ZH={}）",
+        "both design indexes must list the platform-adapter decision (EN={} ZH={})",
         en.contains(anchor),
         zh.contains(anchor)
     );
@@ -501,35 +515,35 @@ fn design_index_twin_pairs_platform_adapter_decision() {
         let doc = read_repo(path);
         assert!(
             doc.contains("D-PA-6"),
-            "{path} 缺已接受的 D-PA-1..6 决策集（空壳或沉行）"
+            "{path} missing the accepted D-PA-1..6 decision set (empty shell or dropped rows)"
         );
         assert!(
             doc.contains("RIL-094"),
-            "{path} 缺 iOS 签名硬门边界——决策不能冒充解阻"
+            "{path} missing iOS signing hard-gate boundary — a decision cannot impersonate unblocking"
         );
     }
 }
 
 #[test]
 fn artifact_matrix_evidence_matches_ledger_run_note() {
-    let matrix: Value =
-        serde_json::from_str(&read_repo("contracts/build_matrix_v1.json")).expect("构建矩阵解析");
+    let matrix: Value = serde_json::from_str(&read_repo("contracts/build_matrix_v1.json"))
+        .expect("build-matrix parse");
     let note = matrix["platforms"]["android"]["run_note"]
         .as_str()
         .expect("android.run_note");
     for phrase in [
-        "安装",
+        "安装", // i18n-keep: contracts/build_matrix_v1.json run_note data value
         "autostart",
-        "撤销",
-        "切网",
+        "撤销", // i18n-keep: contracts/build_matrix_v1.json run_note data value
+        "切网", // i18n-keep: contracts/build_matrix_v1.json run_note data value
         "onTrimMemory",
-        "字体放大",
-        "四 Tab 渲染",
-        "仅 ICMP 回环",
+        "字体放大",     // i18n-keep: contracts/build_matrix_v1.json run_note data value
+        "四 Tab 渲染",  // i18n-keep: contracts/build_matrix_v1.json run_note data value
+        "仅 ICMP 回环", // i18n-keep: contracts/build_matrix_v1.json run_note data value
     ] {
         assert!(
             note.contains(phrase),
-            "账本 android.run_note 漂移：缺「{phrase}」"
+            "ledger android.run_note drift: missing \"{phrase}\""
         );
     }
     for path in [
@@ -538,28 +552,33 @@ fn artifact_matrix_evidence_matches_ledger_run_note() {
     ] {
         let doc = read_repo(path);
         for phrase in ["autostart", "onTrimMemory", "四 Tab 渲染", "仅 ICMP 回环"] {
+            // i18n-keep: zh ledger run_note data values
             assert!(
                 doc.contains(phrase),
-                "{path} Android 运行验收摘要与账本 run_note 不一致：缺「{phrase}」"
+                "{path} Android runtime-acceptance summary disagrees with ledger run_note: missing \"{phrase}\""
             );
         }
         assert!(
-            !doc.contains("verified_emulator（AVD API33，仅 ICMP 回环）"),
-            "{path} 仍把账本七项已验面压缩成「仅 ICMP 回环」"
+            !doc.contains("verified_emulator（AVD API33，仅 ICMP 回环）"), // i18n-keep: zh evidence-page data value
+            "{path} still compresses the ledger's seven verified faces into \"仅 ICMP 回环\"" // i18n-keep: zh evidence-page data value
         );
     }
 }
 
-/// 平台视图的 Linux 验收状态格必须与桌面账本同口径：账本里已升格
-/// `verified_local` 的条款不得仍写成「未跑」（RIL-085 第二段把
-/// permission_denied/port_reuse 升格后，平台视图曾残留旧措辞）。本检查
-/// 从账本取数，不写死条款名——后续任何格升格都会被接住。
+/// The platform view's Linux acceptance status cell must use the same convention as the
+/// desktop ledger: clauses upgraded to `verified_local` in the ledger must not still be written
+/// as "not run" (after RIL-085 part 2 upgraded permission_denied/port_reuse, the platform view
+/// retained the old wording). This check reads from the ledger and does not hard-code clause
+/// names — any later upgrade is caught.
 fn check_linux_verified_clauses_not_stale(lang: &str, doc: &str, matrix: &Value) {
     let mut verified = Vec::new();
-    for (clause, entry) in matrix["clauses"].as_object().expect("desktop clauses 对象") {
+    for (clause, entry) in matrix["clauses"]
+        .as_object()
+        .expect("desktop clauses object")
+    {
         let status = entry["cells"]["linux"]["status"]
             .as_str()
-            .unwrap_or_else(|| panic!("desktop {clause}/linux 缺状态"));
+            .unwrap_or_else(|| panic!("desktop {clause}/linux missing status"));
         if status == "verified_local" || status == "verified_device" {
             verified.push(clause.as_str());
         }
@@ -567,32 +586,32 @@ fn check_linux_verified_clauses_not_stale(lang: &str, doc: &str, matrix: &Value)
     verified.sort();
     assert!(
         verified.contains(&"permission_denied") && verified.contains(&"port_reuse"),
-        "账本已升格面不在预期内（账本漂移）：{verified:?}"
+        "ledger-upgraded surfaces not in the expected set (ledger drift): {verified:?}"
     );
-    // 平台视图 Linux 行必须点名这两项已本地实测，且不得再把它们写进
-    // 「未跑」格。措辞可双语，按 lang 选词。
+    // The platform-view Linux row must name these two as locally verified, and must not
+    // write them into the "not run" cell again. Wording is bilingual; select by lang.
     let (label, verified_word, not_run_word) = match lang {
         "en" => ("EN", "verified by real-process", "not run"),
-        _ => ("zh", "已真实进程实测", "未跑"),
+        _ => ("zh", "已真实进程实测", "未跑"), // i18n-keep: zh platform-support.md data values
     };
     {
         let line = doc
             .lines()
             .find(|l| l.starts_with("| Linux (systemd/deb)"))
-            .unwrap_or_else(|| panic!("{label} 平台视图缺 Linux 行"));
+            .unwrap_or_else(|| panic!("{label} platform view missing Linux row"));
         assert!(
             line.contains(verified_word),
-            "{label} 平台视图 Linux 行未反映账本已升格面（{verified_word}）：{line}"
+            "{label} platform-view Linux row does not reflect ledger-upgraded surfaces ({verified_word}): {line}"
         );
-        // 只允许 browser-grouped/fault samples 出现在未跑格；权限/复用
-        // 若仍在「未跑」一侧即为陈旧。
+        // Only browser-grouped/fault samples may appear in the not-run cell; permission/reuse
+        // still on the "not run" side is stale.
         if let Some((_, tail)) = line.split_once(not_run_word) {
             assert!(
                 !tail.contains("permission_denied")
                     && !tail.contains("port_reuse")
-                    && !tail.contains("权限不足")
-                    && !tail.contains("端口复用"),
-                "{label} 平台视图仍把账本 verified_local 的权限不足/端口复用写成未跑：{line}"
+                    && !tail.contains("权限不足") // i18n-keep: zh platform-support.md data value
+                    && !tail.contains("端口复用"), // i18n-keep: zh platform-support.md data value
+                "{label} platform view still writes ledger verified_local permission-denied/port-reuse as not run: {line}"
             );
         }
     }
@@ -601,7 +620,7 @@ fn check_linux_verified_clauses_not_stale(lang: &str, doc: &str, matrix: &Value)
 #[test]
 fn platform_pages_pin_current_desktop_e2e_verified_faces() {
     let matrix: Value = serde_json::from_str(&read_repo("contracts/desktop_e2e_matrix_v1.json"))
-        .expect("桌面账本解析");
+        .expect("desktop ledger parse");
     for (lang, path) in [
         ("en", "docs/platform-support.md"),
         ("zh", "docs/zh/platform-support.md"),
@@ -612,11 +631,11 @@ fn platform_pages_pin_current_desktop_e2e_verified_faces() {
 }
 
 // ---------------------------------------------------------------------------
-// 对账器自证：全部调用生产检查函数，不复制断言
+// Comparator self-check: all call the production check functions, no copied assertions
 // ---------------------------------------------------------------------------
 
 #[test]
-#[should_panic(expected = "JNI 方法数已漂移")]
+#[should_panic(expected = "JNI method count has drifted")]
 fn comparator_bites_on_stale_method_count() {
     let doc = read_repo("docs/platform-support.md").replacen(
         "18-symbol JNI face",
@@ -627,7 +646,7 @@ fn comparator_bites_on_stale_method_count() {
 }
 
 #[test]
-#[should_panic(expected = "四个本地账本必须逐条在索引中")]
+#[should_panic(expected = "the four local ledgers must each appear in the index")]
 fn comparator_bites_on_missing_evidence_row() {
     let doc: String = read_repo("docs/acceptance-evidence/README.md")
         .lines()
@@ -638,18 +657,18 @@ fn comparator_bites_on_missing_evidence_row() {
 }
 
 #[test]
-#[should_panic(expected = "事实漂移须修")]
+#[should_panic(expected = "factual drift must be fixed")]
 fn comparator_bites_on_stale_open_claim() {
     let doc = read_repo("docs/acceptance-evidence/ril-044-secret-injection.md").replacen(
         "## Honest boundary",
-        "## Honest boundary\n\nRIL-044 其余交付（网络变化通知、有界诊断 IPC）未开工。",
+        "## Honest boundary\n\nRIL-044 其余交付（网络变化通知、有界诊断 IPC）未开工。", // i18n-keep: zh stale-delivery phrase injected to trigger STALE_DELIVERY_PHRASES_ZH
         1,
     );
     check_evidence_body("en", "ril-044-secret-injection", &doc);
 }
 
 #[test]
-#[should_panic(expected = "旧导出数")]
+#[should_panic(expected = "stale export count")]
 fn comparator_bites_on_stale_export_count() {
     let doc = read_repo("docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.md").replacen(
         "19 C ABI symbols",
@@ -664,21 +683,21 @@ fn comparator_bites_on_stale_export_count() {
 }
 
 #[test]
-#[should_panic(expected = "仍有悬空交叉引用")]
+#[should_panic(expected = "still has dangling cross-reference")]
 fn comparator_bites_on_dangling_note() {
     let doc = read_repo("platforms/openwrt/README.md").replacen(
-        "见下方「验证边界」",
-        "见 当前实现 注记",
+        "见下方「验证边界」", // i18n-keep: zh OpenWrt README needle
+        "见 当前实现 注记",   // i18n-keep: zh OpenWrt README dangling needle
         1,
     );
     assert!(
-        !doc.contains("当前实现 注记"),
-        "platforms/openwrt/README.md 仍有悬空交叉引用「当前实现 注记」——仓内无该节"
+        !doc.contains("当前实现 注记"), // i18n-keep: zh OpenWrt README needle
+        "platforms/openwrt/README.md still has dangling cross-reference \"当前实现 注记\" — no such section in the repo" // i18n-keep: zh OpenWrt README needle
     );
 }
 
 #[test]
-#[should_panic(expected = "角色分组源面未一一覆盖")]
+#[should_panic(expected = "role grouping does not cover the source surface one-to-one")]
 fn comparator_bites_on_role_split_not_covering_face() {
     let kotlin = read_repo("platforms/android/app/src/main/java/com/rillane/rillane/RillaneFfi.kt");
     let mut methods = kotlin_externals(&kotlin);
@@ -691,12 +710,12 @@ fn comparator_bites_on_role_split_not_covering_face() {
 }
 
 #[test]
-#[should_panic(expected = "平台视图 Linux 行未反映账本已升格面")]
+#[should_panic(expected = "platform-view Linux row does not reflect ledger-upgraded surfaces")]
 fn comparator_bites_on_stale_linux_verified_face() {
-    // 把 Linux 行里「已真实进程实测」改回「未跑」——平台视图重述账本
-    // verified_local 面为未跑，本门必须点名。
+    // Change the Linux row from "verified by real-process" back to "not run" — the platform
+    // view restates a verified_local ledger surface as not run, and this gate must name it.
     let matrix: Value = serde_json::from_str(&read_repo("contracts/desktop_e2e_matrix_v1.json"))
-        .expect("桌面账本解析");
+        .expect("desktop ledger parse");
     let stale = read_repo("docs/platform-support.md").replacen(
         "cross-uid permission denial and same-target multi-process port reuse verified by real-process tests",
         "permission_denied / port_reuse not run",

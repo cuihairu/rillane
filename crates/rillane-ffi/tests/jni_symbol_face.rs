@@ -1,15 +1,19 @@
-//! RIL-043 第一段：Android JNI 桥接符号面契约。
+//! RIL-043 segment one: Android JNI bridge symbol face contract.
 //!
-//! Kotlin 宿主 `RillaneFfi` object（platforms/android/.../RillaneFfi.kt，
-//! `external fun <name>`）与 Rust 侧 `jni_bridge.rs`（导出符号
-//! `Java_com_rillane_rillane_RillaneFfi_<name>`）的**方法名集合恰等**——
-//! 这是宿主桥接的链接契约：Rust 多导出 = Kotlin 面不可达的死符号；
-//! Kotlin 多声明 = 加载期 `UnsatisfiedLinkError`（运行期炸，不是编译期）。
-//! RIL-083 的 C 头门（contract_query_face.rs）显式把 JNI 面留给本门。
+//! The Kotlin host `RillaneFfi` object (platforms/android/.../RillaneFfi.kt,
+//! `external fun <name>`) and the Rust side `jni_bridge.rs` (exported symbols
+//! `Java_com_rillane_rillane_RillaneFfi_<name>`) must have **exactly equal
+//! method-name sets** — this is the host bridging link contract: a Rust-only
+//! export is a dead symbol unreachable from Kotlin; a Kotlin-only declaration
+//! is an `UnsatisfiedLinkError` at load time (a runtime explosion, not a
+//! compile-time one). RIL-083's C header gate (contract_query_face.rs) leaves
+//! the JNI face explicitly to this gate.
 //!
-//! 诚实边界：本门只钉符号面（静态可核验）；RIL-043 验收主项（fd 与公开
-//! packetFlow 双向桥接、无悬空指针/取消后回调/无界队列）需真机批次，
-//! 主勾选保持关闭。文本扫描与 contract_query_face 的头文件扫描同一纪律。
+//! Honest boundary: this gate only pins the symbol face (statically
+//! verifiable); the RIL-043 acceptance main item (fd and public packetFlow
+//! bidirectional bridging, no dangling pointers / post-cancel callbacks /
+//! unbounded queues) requires a device batch and stays unchecked. The text
+//! scan follows the same discipline as contract_query_face's header scan.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -20,8 +24,10 @@ fn repo_root(rel: &str) -> PathBuf {
         .join(rel)
 }
 
-/// 从 Rust 源里扫 `Java_com_rillane_rillane_RillaneFfi_<name>(` 导出形态
-/// （名字后紧跟 `(` 才算导出声明，注释里的提法不收——与头文件扫描同纪律）。
+/// Scans Rust sources for the `Java_com_rillane_rillane_RillaneFfi_<name>(`
+/// export form (a name counts as an export declaration only when `(` follows
+/// immediately; mentions in comments are not collected — same discipline as
+/// the header scan).
 fn scan_rust_jni_exports(text: &str) -> BTreeSet<String> {
     let prefix = "Java_com_rillane_rillane_RillaneFfi_";
     let mut names = BTreeSet::new();
@@ -42,7 +48,7 @@ fn scan_rust_jni_exports(text: &str) -> BTreeSet<String> {
     names
 }
 
-/// 从 Kotlin 源里扫 `external fun <name>(` 声明形态。
+/// Scans Kotlin sources for `external fun <name>(` declarations.
 fn scan_kotlin_externals(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for line in text.lines() {
@@ -54,7 +60,7 @@ fn scan_kotlin_externals(text: &str) -> BTreeSet<String> {
             let name = name.trim();
             assert!(
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                "Kotlin external fun 名字形态异常：{name:?}"
+                "Kotlin external fun name has an unexpected shape: {name:?}"
             );
             names.insert(name.to_string());
         }
@@ -64,16 +70,16 @@ fn scan_kotlin_externals(text: &str) -> BTreeSet<String> {
 
 fn load_side() -> (BTreeSet<String>, BTreeSet<String>) {
     let rust = std::fs::read_to_string(repo_root("crates/rillane-ffi/src/jni_bridge.rs"))
-        .expect("读取 jni_bridge.rs");
+        .expect("read jni_bridge.rs");
     let kotlin = std::fs::read_to_string(repo_root(
         "platforms/android/app/src/main/java/com/rillane/rillane/RillaneFfi.kt",
     ))
-    .expect("读取 RillaneFfi.kt");
+    .expect("read RillaneFfi.kt");
     let exports = scan_rust_jni_exports(&rust);
     let externals = scan_kotlin_externals(&kotlin);
     assert!(
         !exports.is_empty() && !externals.is_empty(),
-        "两侧都应扫到符号（扫描器自身失效）"
+        "both sides should scan symbols (scanner itself failed)"
     );
     (exports, externals)
 }
@@ -85,16 +91,21 @@ fn kotlin_face_matches_jni_exports() {
     let kotlin_only: Vec<&String> = externals.difference(&exports).collect();
     assert!(
         export_only.is_empty(),
-        "JNI 导出面多出 {export_only:?}（Kotlin 桥不可达的死符号——补 Kotlin 声明或删导出）"
+        "JNI exports have extras {export_only:?} (dead symbols unreachable from the Kotlin bridge — add Kotlin declarations or drop the exports)"
     );
     assert!(
         kotlin_only.is_empty(),
-        "Kotlin 面多声明 {kotlin_only:?}（加载期 UnsatisfiedLinkError——补 Rust 导出或删声明）"
+        "Kotlin face has extra declarations {kotlin_only:?} (UnsatisfiedLinkError at load time — add Rust exports or drop the declarations)"
     );
-    // 已知桥接面形状：18 个方法（5 生命周期/状态 + 7 查询 + 2 TUN fd 面
-    // + 1 秘密引用启动 + 1 网络变化通知 + 2 有界诊断 IPC 面——RIL-044
-    // 第三/四段显式过门）。
-    assert_eq!(externals.len(), 18, "桥接面方法数变化须显式过本门");
+    // Known bridge face shape: 18 methods (5 lifecycle/state + 7 queries + 2
+    // TUN fd faces + 1 secret-reference start + 1 network-change notification
+    // + 2 bounded diagnostic IPC faces — RIL-044 segments three/four pass the
+    // gate explicitly).
+    assert_eq!(
+        externals.len(),
+        18,
+        "bridge face method count changed and must pass this gate explicitly"
+    );
     for must in [
         "version",
         "lastError",
@@ -117,14 +128,15 @@ fn kotlin_face_matches_jni_exports() {
     ] {
         assert!(
             externals.contains(must),
-            "桥接面缺已知方法 {must}（减面=破坏宿主，须同步 Kotlin 与 jni_bridge）"
+            "bridge face is missing known method {must} (dropping a face breaks the host; sync Kotlin and jni_bridge)"
         );
     }
 }
 
-/// 对账器自证：Kotlin 面多声明一个方法 → 本门以「Kotlin 面多声明」点名失败。
+/// Comparator self-test: the Kotlin face declares one extra method → this gate
+/// must name the failure as "Kotlin face has extra declarations".
 #[test]
-#[should_panic(expected = "Kotlin 面多声明 [\"phantomCall\"]")]
+#[should_panic(expected = "Kotlin face has extra declarations [\"phantomCall\"]")]
 fn comparator_bites_on_kotlin_drift() {
     let (exports, externals) = load_side();
     let mut externals = externals;
@@ -132,13 +144,14 @@ fn comparator_bites_on_kotlin_drift() {
     let kotlin_only: Vec<&String> = externals.difference(&exports).collect();
     assert!(
         kotlin_only.is_empty(),
-        "Kotlin 面多声明 {kotlin_only:?}（加载期 UnsatisfiedLinkError——补 Rust 导出或删声明）"
+        "Kotlin face has extra declarations {kotlin_only:?} (UnsatisfiedLinkError at load time — add Rust exports or drop the declarations)"
     );
 }
 
-/// 对账器自证：Rust 面多导出一个符号 → 本门以「死符号」点名失败。
+/// Comparator self-test: Rust exports one extra symbol → this gate must name
+/// the failure as a "dead symbol".
 #[test]
-#[should_panic(expected = "Kotlin 桥不可达的死符号")]
+#[should_panic(expected = "dead symbols unreachable from the Kotlin bridge")]
 fn comparator_bites_on_rust_drift() {
     let (exports, externals) = load_side();
     let mut exports = exports;
@@ -146,6 +159,6 @@ fn comparator_bites_on_rust_drift() {
     let export_only: Vec<&String> = exports.difference(&externals).collect();
     assert!(
         export_only.is_empty(),
-        "JNI 导出面多出 {export_only:?}（Kotlin 桥不可达的死符号——补 Kotlin 声明或删导出）"
+        "JNI exports have extras {export_only:?} (dead symbols unreachable from the Kotlin bridge — add Kotlin declarations or drop the exports)"
     );
 }

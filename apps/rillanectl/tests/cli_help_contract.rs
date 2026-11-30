@@ -1,17 +1,21 @@
-//! RIL-091 第三段：命令 help / REST 表与实际产物对齐契约门。
+//! RIL-091 part 3: contract gate aligning command help / REST tables with actual artifacts.
 //!
-//! 验收条款「命令 help 与实际产物一致」的机器钉法：真实二进制 help 面
-//! （经 `CARGO_BIN_EXE_rillanectl` 起真进程，逐子命令走到三层）与两语
-//! `docs/cli.md` 双向恰等——命令总览表（命令集）、旗标集（含嵌套叶命令
-//! 如 `trace flow --svg`、`mtls revoke status`）；REST 端点表与
-//! `rillaned` 控制面路由表（静态 match 臂 + 动态 guard 前缀族 + /health
-//! if 分支）双向恰等；退出码冻结语法（1=用法或连接错误 / 2=显式缺席 /
-//! help·version=0）离线实测钉住。
+//! Machine pinning of the acceptance clause "command help matches actual artifacts":
+//! the real binary help surface (real process launched via CARGO_BIN_EXE_rillanectl,
+//! recursing three levels through subcommands) is exactly equal in both directions to
+//! both language versions of `docs/cli.md` — the command overview table (command set),
+//! the flag set (including nested leaf commands such as `trace flow --svg` and
+//! `mtls revoke status`); the REST endpoint table is exactly equal in both directions
+//! to the `rillaned` control-plane route table (static match arms + dynamic guard
+//! prefix families + the /health if branch); the frozen exit-code syntax
+//! (1 = usage or connection error / 2 = explicit absence / help and version = 0)
+//! is pinned by offline real-process tests.
 //!
-//! 对账器自证：幻影命令行 / 旗标改名，门必须点名失败。
+//! Comparator self-check: a phantom command line or a renamed flag must fail this gate by name.
 //!
-//! 诚实边界：缺席退出码 2 需活 daemon 应答（显式缺席面），归运行批次；
-//! 此处只钉本机可实测的用法/连接错误半边。
+//! Honest boundary: absence exit code 2 needs a live daemon reply (the explicit-absence
+//! surface) and belongs to the runtime batch; only the locally testable usage/connection
+//! error half is pinned here.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -22,29 +26,33 @@ fn repo_root() -> PathBuf {
 }
 
 fn read_repo(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rillanectl"))
         .args(args)
         .output()
-        .expect("起 rillanectl 进程")
+        .expect("start rillanectl process")
 }
 
 fn help_text(args: &[&str]) -> String {
     let mut full: Vec<&str> = args.to_vec();
     full.push("--help");
-    String::from_utf8(run(&full).stdout).expect("help 输出 UTF-8")
+    String::from_utf8(run(&full).stdout).expect("help output is UTF-8")
 }
 
-/// help 的 Commands: 段解析：命令名须 ASCII 小写/数字/连字且后跟 clap
-/// 对齐的 ≥2 空格（描述换行的续行是长缩进+CJK，天然滤掉）；help 自身除外
+/// Parses the Commands: section of help: command names must be ASCII lowercase/digits/hyphens
+/// followed by >=2 clap alignment spaces (description continuation lines have long indentation
+/// plus CJK and are filtered out naturally); excludes help itself
 fn commands_from_help(h: &str) -> Vec<String> {
     let Some(section) = h.split("Commands:\n").nth(1) else {
         return Vec::new();
     };
-    let section = section.split("\n\n").next().expect("Commands 段未闭合");
+    let section = section
+        .split("\n\n")
+        .next()
+        .expect("Commands section not closed");
     section
         .lines()
         .filter_map(|l| {
@@ -60,17 +68,17 @@ fn commands_from_help(h: &str) -> Vec<String> {
         .collect()
 }
 
-/// 顶层命令面（help 的 Commands: 段；help 自身除外）
+/// Top-level command surface (help Commands: section; excludes help itself)
 fn top_commands() -> BTreeSet<String> {
     commands_from_help(&help_text(&[])).into_iter().collect()
 }
 
-/// 某命令 help 输出里的子命令名（无则空集）
+/// Subcommand names in a command's help output (empty set if none)
 fn sub_commands(args: &[&str]) -> Vec<String> {
     commands_from_help(&help_text(args))
 }
 
-/// 真实旗标全集：顶层 + 每个子命令递归到叶（mtls revoke status 等）
+/// Full real flag set: top level + recursion through every subcommand to leaves (e.g. mtls revoke status)
 fn real_flags() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut frontier: Vec<Vec<String>> = vec![Vec::new()];
@@ -105,7 +113,7 @@ fn scan_double_dash(text: &str) -> Vec<String> {
                 i += 1;
             }
             let tok = &text[start..i];
-            // 至少一个字母（排除 `--` 裸分隔）
+            // At least one letter (excludes a bare `--` separator)
             if tok[2..].chars().any(|c| c.is_ascii_alphabetic()) {
                 out.push(tok.to_string());
             }
@@ -116,7 +124,7 @@ fn scan_double_dash(text: &str) -> Vec<String> {
     out
 }
 
-/// 文档侧命令总览表（首格即命令名的表行，两语同形）
+/// Doc-side command overview table (rows whose first cell is a command name, same shape in both languages)
 fn doc_commands(doc: &str) -> BTreeSet<String> {
     doc.lines()
         .filter_map(|l| l.strip_prefix("| `"))
@@ -126,64 +134,71 @@ fn doc_commands(doc: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// 文档侧旗标全集（代码块 + 反引号散文，两语合并）
+/// Doc-side full flag set (code blocks + backtick prose, merged across languages)
 fn doc_flags(doc: &str) -> BTreeSet<String> {
     scan_double_dash(doc).into_iter().collect()
 }
 
 // ---------------------------------------------------------------------------
-// 命令总览 ↔ 二进制面
+// Command overview <-> binary surface
 // ---------------------------------------------------------------------------
 
 #[test]
 fn command_overview_matches_binary() {
     let bin_cmds = top_commands();
-    assert!(!bin_cmds.is_empty(), "二进制命令面不得为空");
+    assert!(
+        !bin_cmds.is_empty(),
+        "binary command surface must not be empty"
+    );
     for lang in ["docs/cli.md", "docs/zh/cli.md"] {
         let doc = read_repo(lang);
         let doc_cmds = doc_commands(&doc);
         let missing: Vec<_> = bin_cmds.difference(&doc_cmds).collect();
         assert!(
             missing.is_empty(),
-            "二进制命令未入文档（{lang}）：{missing:?}——命令 help 与实际产物必须一致"
+            "binary commands missing from docs ({lang}): {missing:?} — command help must match actual artifacts"
         );
         let phantom: Vec<_> = doc_cmds.difference(&bin_cmds).collect();
         assert!(
             phantom.is_empty(),
-            "文档命令不在二进制面（{lang}）：{phantom:?}——幻影命令不得出现在命令总览"
+            "doc commands not in binary surface ({lang}): {phantom:?} — no phantom commands in the overview"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 旗标集 ↔ 真实 help 面
+// Flag set <-> real help surface
 // ---------------------------------------------------------------------------
 
 #[test]
 fn flags_match_real_help_faces() {
     let real = real_flags();
-    assert!(real.len() > 30, "真实旗标面不得为空，实际 {}", real.len());
+    assert!(
+        real.len() > 30,
+        "real flag surface must not be empty, actual {}",
+        real.len()
+    );
     for lang in ["docs/cli.md", "docs/zh/cli.md"] {
         let doc = read_repo(lang);
         let documented = doc_flags(&doc);
         let drifting: Vec<_> = documented.difference(&real).collect();
         assert!(
             drifting.is_empty(),
-            "文档旗标在真实 help 面不存在（{lang}）：{drifting:?}——改名/删除后文档必须跟上"
+            "doc flags absent from real help surface ({lang}): {drifting:?} — docs must follow renames/removals"
         );
         let undocumented: Vec<_> = real.difference(&documented).collect();
         assert!(
             undocumented.is_empty(),
-            "真实 help 旗标未入文档（{lang}）：{undocumented:?}——新旗标必须同步两语 CLI 参考"
+            "real help flags missing from docs ({lang}): {undocumented:?} — new flags must be synced to both CLI references"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// REST 端点表 ↔ rillaned 控制面路由
+// REST endpoint table <-> rillaned control-plane routes
 // ---------------------------------------------------------------------------
 
-/// 归一化：模板 `{...}` → `*`，去 query，去首尾斜杠
+/// Normalization: template `{...}` -> `*`, strip query, strip leading/trailing slashes
 fn canon_path(p: &str) -> String {
     let no_query = p.split('?').next().unwrap();
     let mut out = String::new();
@@ -202,15 +217,15 @@ fn canon_path(p: &str) -> String {
     out.trim_matches('/').to_string()
 }
 
-/// 控制面路由全集（canonical）：静态 match 臂 + 动态 guard 前缀族；
-/// /health 是 match 前的 if 分支，单独以字面量在场钉住
+/// Full control-plane route set (canonical): static match arms + dynamic guard prefix families;
+/// /health is an if branch before the match and is pinned separately as a literal
 fn control_plane_routes(src: &str) -> (BTreeSet<(String, String)>, bool) {
     let mut routes = BTreeSet::new();
-    // 静态：(Method::GET, "/path") => ...
+    // Static: (Method::GET, "/path") => ...
     for cap in regex_static_routes(src) {
         routes.insert(cap);
     }
-    // 动态 guard：(Method::POST, p) if p.starts_with("/subscriptions/") [&& p.ends_with("/refresh")]
+    // Dynamic guard: (Method::POST, p) if p.starts_with("/subscriptions/") [&& p.ends_with("/refresh")]
     for (method, prefix, suffix) in regex_guard_routes(src) {
         let canon = match suffix {
             Some(sfx) => format!("{prefix}*{sfx}"),
@@ -223,7 +238,7 @@ fn control_plane_routes(src: &str) -> (BTreeSet<(String, String)>, bool) {
 }
 
 fn regex_static_routes(src: &str) -> BTreeSet<(String, String)> {
-    // 手写扫描，避免引入 regex 依赖：找 "(Method::X, " 模式
+    // Hand-written scan to avoid a regex dependency: look for the "(Method::X, " pattern
     let mut out = BTreeSet::new();
     let needle = "(Method::";
     let mut rest = src;
@@ -245,7 +260,7 @@ fn parse_method_path(inner: &str) -> Option<(String, String)> {
     let (method, rest) = inner.split_once(',')?;
     let method = method.trim().to_string();
     let path = rest.trim().trim_matches('"').to_string();
-    // guard 臂的内层是 `POST, p`（路径为 guard 变量），不以 / 开头即排除
+    // The inner part of a guard arm is `POST, p` (path is a guard variable); exclude if it does not start with /
     path.starts_with('/').then_some((method, path))
 }
 
@@ -257,7 +272,7 @@ fn regex_guard_routes(src: &str) -> Vec<(String, String, Option<String>)> {
             continue;
         };
         let method = head.trim().to_string();
-        let rest = &after[1..]; // 跳过引号
+        let rest = &after[1..]; // skip the quote
         let Some(close) = rest.find('"') else {
             continue;
         };
@@ -271,7 +286,7 @@ fn regex_guard_routes(src: &str) -> Vec<(String, String, Option<String>)> {
     out
 }
 
-/// 文档 REST 表行：(Method, canonical path)
+/// Doc REST table row: (Method, canonical path)
 fn doc_rest_rows(doc: &str) -> BTreeSet<(String, String)> {
     let mut out = BTreeSet::new();
     for line in doc.lines() {
@@ -300,79 +315,85 @@ fn doc_rest_rows(doc: &str) -> BTreeSet<(String, String)> {
 fn rest_table_matches_control_plane_routes() {
     let src = read_repo("apps/rillaned/src/control_plane.rs");
     let (routes, health_in_code) = control_plane_routes(&src);
-    assert!(!routes.is_empty(), "控制面路由面不得为空");
-    assert!(health_in_code, "/health 应在控制面源码在场");
+    assert!(
+        !routes.is_empty(),
+        "control-plane route surface must not be empty"
+    );
+    assert!(
+        health_in_code,
+        "/health must be present in the control-plane source"
+    );
 
     for lang in ["docs/cli.md", "docs/zh/cli.md"] {
         let doc = read_repo(lang);
         let doc_rows = doc_rest_rows(&doc);
         assert!(
             doc_rows.contains(&("GET".into(), "health".into())),
-            "{lang} REST 表缺 /health 行"
+            "{lang} REST table missing /health row"
         );
         for (method, path) in &routes {
             assert!(
                 doc_rows.contains(&(method.clone(), path.clone())),
-                "控制面路由未入 CLI 文档 REST 表（{lang}）：{method} /{path}——REST 端点表必须与控制面路由一致"
+                "control-plane route missing from CLI doc REST table ({lang}): {method} /{path} — REST endpoint table must match control-plane routes"
             );
         }
-        // 反向：文档 REST 行（除 /health）必须有代码路由承载
+        // Reverse direction: doc REST rows (except /health) must have a code route
         for (method, path) in &doc_rows {
             if path == "health" {
                 continue;
             }
             assert!(
                 routes.contains(&(method.clone(), path.clone())),
-                "文档 REST 行在控制面无路由（{lang}）：{method} /{path}——幻影端点不得出现在文档"
+                "doc REST row has no control-plane route ({lang}): {method} /{path} — no phantom endpoints in docs"
             );
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 退出码冻结语法（离线半边）
+// Frozen exit-code syntax (offline half)
 // ---------------------------------------------------------------------------
 
 fn unreachable_config() -> PathBuf {
-    // 指向必关闭端口（:1）的配置，连接错误确定性触发
+    // Points at a config with a guaranteed-closed port (:1) to trigger a connection error deterministically
     let dir = std::env::temp_dir().join("rillanectl-exit-code-contract");
-    std::fs::create_dir_all(&dir).expect("临时目录");
+    std::fs::create_dir_all(&dir).expect("temp dir");
     let cfg = dir.join("rillane.yaml");
     std::fs::write(
         &cfg,
         "control:\n  api_bind: 127.0.0.1:1\n  uds_path: null\n  admin_token: \"\"\ntelemetry:\n  log_level: warn\n  enable_metrics: false\n  enable_tracing: false\ningress:\n  - name: socks-in\n    type: socks5\n    bind: 127.0.0.1:19998\negress:\n  - name: direct-main\n    type: direct\nrouting:\n  default_node: direct-main\n  groups: []\n  rules: []\n",
     )
-    .expect("写临时配置");
+    .expect("write temp config");
     cfg
 }
 
-/// 冻结语法：1=用法或连接错误；help/version=0（2=显式缺席需活 daemon，归运行批次）
+/// Frozen syntax: 1 = usage or connection error; help/version = 0 (2 = explicit absence needs a live daemon, belongs to the runtime batch)
 #[test]
 fn exit_codes_follow_frozen_syntax() {
-    // 用法错误半边：缺参 / 未知旗标 / 客户端校验拒绝 → 1（不得顶掉缺席码 2）
+    // Usage-error half: missing arg / unknown flag / client validation rejection -> 1 (must not override absence code 2)
     for args in [
-        vec!["trace", "flow"], // 缺必需位置参
-        vec!["--bad-flag"],    // 未知旗标
-        vec!["explain", "h.example", "--port", "443", "--proto", "smtp"], // 客户端校验拒绝
+        vec!["trace", "flow"], // missing required positional arg
+        vec!["--bad-flag"],    // unknown flag
+        vec!["explain", "h.example", "--port", "443", "--proto", "smtp"], // client validation rejection
     ] {
         let out = run(&args);
         assert_eq!(
             out.status.code(),
             Some(1),
-            "用法错误应退出 1（冻结语法），实际 {:?}：{:?}",
+            "usage error must exit 1 (frozen syntax), actual {:?}: {:?}",
             out.status.code(),
             args
         );
     }
 
-    // 连接错误半边：控制面必关闭端口 → 1
+    // Connection-error half: control plane on a guaranteed-closed port -> 1
     let cfg = unreachable_config();
     let cfg_str = cfg.to_string_lossy().into_owned();
     let out = run(&["-c", &cfg_str, "trace", "flow", "abc"]);
     assert_eq!(
         out.status.code(),
         Some(1),
-        "控制面不可达应退出 1（冻结语法）"
+        "unreachable control plane must exit 1 (frozen syntax)"
     );
 
     // help / version → 0
@@ -381,7 +402,7 @@ fn exit_codes_follow_frozen_syntax() {
         assert_eq!(
             out.status.code(),
             Some(0),
-            "help/version 应退出 0，实际 {:?}：{:?}",
+            "help/version must exit 0, actual {:?}: {:?}",
             out.status.code(),
             args
         );
@@ -389,12 +410,12 @@ fn exit_codes_follow_frozen_syntax() {
 }
 
 // ---------------------------------------------------------------------------
-// 对账器自证
+// Comparator self-check
 // ---------------------------------------------------------------------------
 
-/// 幻影命令行混入文档 → 命令门必须点名
+/// Phantom command line mixed into docs -> the command gate must name it
 #[test]
-#[should_panic(expected = "文档命令不在二进制面")]
+#[should_panic(expected = "doc commands not in binary surface")]
 fn comparator_bites_on_phantom_command() {
     let mut doc = read_repo("docs/cli.md");
     doc = doc.replacen(
@@ -407,13 +428,13 @@ fn comparator_bites_on_phantom_command() {
     let phantom: Vec<_> = doc_cmds.difference(&bin_cmds).collect();
     assert!(
         phantom.is_empty(),
-        "文档命令不在二进制面：{phantom:?}——幻影命令不得出现在命令总览"
+        "doc commands not in binary surface: {phantom:?} — no phantom commands in the overview"
     );
 }
 
-/// 旗标在文档里被改名 → 旗标门必须点名
+/// Flag renamed in docs -> the flag gate must name it
 #[test]
-#[should_panic(expected = "文档旗标在真实 help 面不存在")]
+#[should_panic(expected = "doc flags absent from real help surface")]
 fn comparator_bites_on_flag_drift() {
     let doc = read_repo("docs/cli.md").replacen("--svg", "--svg-legacy", 1);
     let real = real_flags();
@@ -421,6 +442,6 @@ fn comparator_bites_on_flag_drift() {
     let drifting: Vec<_> = documented.difference(&real).collect();
     assert!(
         drifting.is_empty(),
-        "文档旗标在真实 help 面不存在：{drifting:?}——改名/删除后文档必须跟上"
+        "doc flags absent from real help surface: {drifting:?} — docs must follow renames/removals"
     );
 }

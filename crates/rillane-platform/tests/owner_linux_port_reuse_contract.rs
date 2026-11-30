@@ -1,10 +1,11 @@
-//! RIL-085 第二段：Linux「端口复用 / 同目标多进程」归属的真实实测。
+//! RIL-085 part 2: real test of Linux "port reuse / same-target multi-process" attribution.
 //!
-//! 同一监听目标上两个独立进程（同 uid）各自建立 TCP 连接——四元组靠
-//! 本地端口区分，`/proc/net/tcp` 两行 inode 不同，`ProcOwnerResolver` 必须
-//! 把每条连接归因到各自的进程，且带启动身份（PID 复用防护）。这正是
-//! RIL-085 验收里「PID/端口复用均实测」的 Linux 面（此前仅 Windows 有
-//! P4/P4b 真机证据）。
+//! Two independent processes (same uid) each establish a TCP connection to the same
+//! listening target — the 4-tuples are distinguished by local port, the two rows in
+//! `/proc/net/tcp` have different inodes, and `ProcOwnerResolver` must attribute each
+//! connection to its own process with start identity (PID reuse protection). This is the
+//! Linux surface of RIL-085 acceptance "PID/port reuse both tested" (previously only
+//! Windows had P4/P4b real-device evidence).
 
 #![cfg(target_os = "linux")]
 
@@ -23,26 +24,27 @@ const HELPER_REPORT_ENV: &str = "RILLANE_OWNER_REUSE_REPORT";
 const HELPER_HOLD_MS: u64 = 8_000;
 const BOUND_MS: u64 = 5_000;
 
-/// helper 模式：连回目标、把 pid 与本地端口写进报告文件、短暂持住连接。
-/// 无环境变量时空操作，避免被全 workspace 测试误跑成连接持有者。
+/// Helper mode: connect to target, write pid and local port into a report file, hold the
+/// connection briefly. No-op without env vars, to avoid being accidentally run by the
+/// whole-workspace test suite as a connection holder.
 #[test]
 fn helper_same_target_connection() {
     let Some(addr) = std::env::var(HELPER_ADDR_ENV).ok() else {
         return;
     };
-    let report = std::env::var(HELPER_REPORT_ENV).expect("helper 缺报告文件路径");
-    let stream = TcpStream::connect(addr).expect("helper 连回目标");
-    let local = stream.local_addr().expect("本地端口");
+    let report = std::env::var(HELPER_REPORT_ENV).expect("helper missing report file path");
+    let stream = TcpStream::connect(addr).expect("helper connecting to target");
+    let local = stream.local_addr().expect("local port");
     fs::write(
         &report,
         format!("{} {}\n", std::process::id(), local.port()),
     )
-    .expect("helper 写报告");
+    .expect("helper writing report");
     std::thread::sleep(Duration::from_millis(HELPER_HOLD_MS));
     drop(stream);
 }
 
-/// 子进程与报告文件的唯一持有者；Drop 保证任何失败路径都不留残留。
+/// Sole owner of the children and report files; Drop guarantees no leftovers on any failure path.
 struct HelperGuard {
     children: Vec<Child>,
     reports: Vec<PathBuf>,
@@ -63,11 +65,11 @@ impl Drop for HelperGuard {
 fn nonce() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("系统时钟")
+        .expect("system clock")
         .as_nanos()
 }
 
-/// 从 helper 报告文件读 pid 与本地端口（有界轮询）。
+/// Read pid and local port from the helper report file (bounded polling).
 fn read_report(path: &PathBuf, start: Instant) -> (u32, u16) {
     loop {
         if let Ok(raw) = fs::read_to_string(path) {
@@ -80,7 +82,7 @@ fn read_report(path: &PathBuf, start: Instant) -> (u32, u16) {
         }
         assert!(
             start.elapsed() < Duration::from_millis(BOUND_MS),
-            "helper 未在 {BOUND_MS}ms 内交报告 {path:?}"
+            "helper did not deliver report within {BOUND_MS}ms: {path:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -88,11 +90,11 @@ fn read_report(path: &PathBuf, start: Instant) -> (u32, u16) {
 
 #[test]
 fn two_processes_same_target_attribute_to_own_pid() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定目标监听口");
-    listener.set_nonblocking(true).expect("非阻塞");
-    let target = listener.local_addr().expect("目标地址");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind target listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let target = listener.local_addr().expect("target address");
 
-    let exe = std::env::current_exe().expect("测试二进制自身路径");
+    let exe = std::env::current_exe().expect("test binary own path");
     let start = Instant::now();
     let mut guard = HelperGuard {
         children: Vec::new(),
@@ -113,12 +115,13 @@ fn two_processes_same_target_attribute_to_own_pid() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("拉起同目标 helper");
+            .expect("spawn same-target helper");
         guard.children.push(child);
         guard.reports.push(report);
     }
 
-    // 收两条连接（非阻塞 accept 有界轮询）；持住服务端一侧到断言完成。
+    // Accept two connections (bounded nonblocking accept polling); keep the server side
+    // open until assertions finish.
     let mut accepted = Vec::new();
     while accepted.len() < 2 {
         match listener.accept() {
@@ -126,27 +129,34 @@ fn two_processes_same_target_attribute_to_own_pid() {
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     start.elapsed() < Duration::from_millis(BOUND_MS),
-                    "未在 {BOUND_MS}ms 内收齐两条连接"
+                    "did not accept both connections within {BOUND_MS}ms"
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => panic!("accept 失败: {e}"),
+            Err(e) => panic!("accept failed: {e}"),
         }
     }
 
     let mut info = Vec::new();
     for report in &guard.reports {
         let (pid, port) = read_report(report, start);
-        assert_ne!(pid, std::process::id(), "helper 必须是独立进程");
+        assert_ne!(
+            pid,
+            std::process::id(),
+            "helper must be an independent process"
+        );
         info.push((pid, port));
     }
     assert_ne!(
         info[0].1, info[1].1,
-        "两条连接的本地端口应不同（四元组区分）"
+        "the two connections should have different local ports (4-tuple distinction)"
     );
-    assert_ne!(info[0].0, info[1].0, "两个 helper 应是不同进程");
+    assert_ne!(
+        info[0].0, info[1].0,
+        "the two helpers should be different processes"
+    );
 
-    // 每条 (本地端口, 目标) 必须归因到各自的 helper pid，且带启动身份。
+    // Each (local port, target) must be attributed to its own helper pid, with start identity.
     let resolver = ProcOwnerResolver::new();
     for (i, (pid, port)) in info.iter().enumerate() {
         let key = ConnectionKey::new(
@@ -156,21 +166,21 @@ fn two_processes_same_target_attribute_to_own_pid() {
         );
         let out = resolver.resolve(&key, Instant::now() + Duration::from_secs(3));
         let OwnerResolution::Known(identity) = out else {
-            panic!("连接 {i}（本地端口 {port}）应归因到 helper，实际 {out:?}");
+            panic!("connection {i} (local port {port}) should be attributed to the helper, actually {out:?}");
         };
         assert_eq!(
             identity.pid, *pid,
-            "连接 {i}（本地端口 {port}）应归到其 helper pid {pid}，实际 {}",
+            "connection {i} (local port {port}) should go to its helper pid {pid}, actually {}",
             identity.pid
         );
         assert!(
             identity.started_at_unix_ms.is_some(),
-            "连接 {i} 必须带启动身份（PID 复用防护）"
+            "connection {i} must carry start identity (PID reuse protection)"
         );
         assert_ne!(
             identity.pid,
             info[1 - i].0,
-            "连接 {i} 不得串到另一个 helper（同目标多进程零串扰）"
+            "connection {i} must not cross over to the other helper (zero crosstalk with same-target multi-process)"
         );
     }
 }

@@ -1,27 +1,36 @@
-//! RIL-043 第二段：TUN fd 注入面契约（宿主视角集成面，本地可核验）。
+//! RIL-043 segment two: TUN fd injection face contract (host-view integration
+//! face, locally verifiable).
 //!
-//! 验收条款「核心不假定移动 VPN 与宿主同 OS 进程」的注入半边：宿主
-//! （Android VpnService）持 tun fd，经 `rillane_ffi_tun_start(handle, fd)`
-//! 移交所有权。本门钉注入面在故障 fd 下的行为（经公共导出面调用，
-//! 补 lib.rs 单测已有的 -1 返回/挂载成功面）：
-//! 具名拒绝——NULL 句柄 / 负 fd 必须留点名 last_error（宿主可诊断）；
-//! 确定性坏 fd——远超 RLIMIT/nr_open 的 fd 号进程内不可能打开（无竞态），
-//! 失败必须具名且句柄不被污染：观测面 tun_fd 保持未挂载标记 -1、
-//! 重挂载真实 fd 照常成功（不留半挂载状态）、stop 收尾照常；
-//! 幂等——未挂载 tun_stop 重复调用恒 0。
+//! The acceptance clause "the core does not assume the mobile VPN shares the
+//! host's OS process" on the injection side: the host (Android VpnService)
+//! holds the tun fd and hands it over via `rillane_ffi_tun_start(handle, fd)`.
+//! This gate pins the injection face's behavior under faulty fds (called via
+//! the public export surface, complementing the -1 returns / successful-mount
+//! surface already covered by the lib.rs unit tests):
+//! named rejection — a NULL handle / negative fd must leave a named
+//! last_error (the host can diagnose it);
+//! deterministic bad fd — an fd number far beyond RLIMIT/nr_open that no
+//! process in this host could open (no race): failure must be named and must
+//! not taint the handle — the observation face `tun_fd` stays at the
+//! unmounted marker -1, remounting a real fd still succeeds (no half-mounted
+//! state), stop cleanup still works;
+//! idempotent — calling tun_stop on an unmounted tun always returns 0.
 //!
-//! 源纪律文本门：try_clone 必须先于 tun_fd 挂载（EBADF 走不到 store），
-//! 句柄初始与 TUN 线程退出都以 -1 为未挂载标记。
+//! Source-discipline text gate: try_clone must precede tun_fd mounting (EBADF
+//! never reaches the store), and the handle's initial value as well as the
+//! TUN thread's exit both use -1 as the unmounted marker.
 //!
-//! 诚实边界：真实 TUN 设备数据通路（ICMP 轮转 + 真隧道流量）属真机
-//! 批次，RIL-043 主勾选保持关闭；此处 socketpair 只作可挂载性证明。
+//! Honest boundary: the real TUN device data path (ICMP rotation + real tunnel
+//! traffic) belongs to the device batch; the RIL-043 main checkbox stays
+//! unchecked. Here socketpair only proves mountability.
 
 use std::ffi::CStr;
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::UnixStream;
 
-/// 远超 RLIMIT_NOFILE/nr_open 的 fd 号：进程内不可能打开（无竞态），
-/// dup 确定性失败，close(EBADF) 亦无副作用
+/// An fd number far beyond RLIMIT_NOFILE/nr_open: impossible for a process in
+/// this host to open (no race), dup fails deterministically, and close(EBADF)
+/// is also a no-op.
 const IMPOSSIBLE_FD: i32 = 1_000_000_000;
 
 fn test_config(control: u16, socks: u16) -> String {
@@ -53,7 +62,7 @@ routing:
 unsafe fn start(control: u16, socks: u16) -> *mut rillane_ffi::FfiHandle {
     let yaml = test_config(control, socks);
     let h = unsafe { rillane_ffi::rillane_ffi_start(yaml.as_ptr().cast(), yaml.len()) };
-    assert!(!h.is_null(), "契约配置应启动成功");
+    assert!(!h.is_null(), "contract config should start successfully");
     h
 }
 
@@ -63,13 +72,13 @@ unsafe fn read_json(s: *mut std::os::raw::c_char) -> serde_json::Value {
         .expect("UTF-8 JSON")
         .to_string();
     unsafe { rillane_ffi::rillane_ffi_free_string(s) };
-    serde_json::from_str(&raw).expect("合法 JSON")
+    serde_json::from_str(&raw).expect("valid JSON")
 }
 
-/// 取走一次性 last_error（读后即清语义）
+/// Consumes the one-shot last_error (read-then-clear semantics)
 unsafe fn last_error_msg() -> String {
     let err = unsafe { rillane_ffi::rillane_ffi_last_error() };
-    assert!(!err.is_null(), "应留 last_error");
+    assert!(!err.is_null(), "last_error should be left");
     let msg = unsafe { CStr::from_ptr(err) }
         .to_string_lossy()
         .into_owned();
@@ -79,92 +88,124 @@ unsafe fn last_error_msg() -> String {
 
 unsafe fn stats_tun_fd(h: *const rillane_ffi::FfiHandle) -> i64 {
     let v = unsafe { read_json(rillane_ffi::rillane_ffi_stats_json(h)) };
-    v["tun_fd"].as_i64().expect("stats 应携带 tun_fd 观测面")
+    v["tun_fd"]
+        .as_i64()
+        .expect("stats should carry the tun_fd observation face")
 }
 
-/// 具名拒绝：NULL 句柄 / 负 fd 的拒绝必须留点名理由（宿主 lastError 可
-/// 诊断），拒绝路径不得触碰 tun_fd 观测面；tun_stop 的 NULL 缺席同样具名。
+/// Named rejection: a NULL handle / negative fd rejection must leave a named
+/// reason (the host's lastError can diagnose it); the rejection path must not
+/// touch the tun_fd observation face; the NULL absence for tun_stop is likewise
+/// named.
 #[test]
 fn invalid_injections_are_named_rejections() {
     unsafe {
         assert_eq!(
             rillane_ffi::rillane_ffi_tun_start(std::ptr::null_mut(), 7),
             -1,
-            "NULL 句柄应被拒"
+            "NULL handle should be rejected"
         );
         let msg = last_error_msg();
         assert!(
             msg.contains("invalid handle or fd"),
-            "NULL 注入缺席理由应点名，实际 {msg:?}"
+            "NULL injection absence reason should be named, got {msg:?}"
         );
 
-        // 真实句柄 + 负 fd：同一条具名拒绝路径
+        // Real handle + negative fd: the same named rejection path
         let h = start(27998, 27595);
         assert_eq!(
             rillane_ffi::rillane_ffi_tun_start(h, -1),
             -1,
-            "负 fd 应被拒"
+            "negative fd should be rejected"
         );
         let msg = last_error_msg();
         assert!(
             msg.contains("invalid handle or fd"),
-            "负 fd 缺席理由应点名 fd，实际 {msg:?}"
+            "negative fd absence reason should name the fd, got {msg:?}"
         );
-        assert_eq!(stats_tun_fd(h), -1, "拒绝路径不得写 tun_fd 观测面");
+        assert_eq!(
+            stats_tun_fd(h),
+            -1,
+            "rejection path must not write the tun_fd observation face"
+        );
 
-        // tun_stop NULL：具名缺席（幂等收尾的文档化路径）
+        // tun_stop NULL: named absence (the documented path for idempotent cleanup)
         assert_eq!(rillane_ffi::rillane_ffi_tun_stop(std::ptr::null_mut()), -1);
         let msg = last_error_msg();
         assert!(
             msg.contains("null handle"),
-            "tun_stop NULL 应点名句柄：{msg:?}"
+            "tun_stop NULL should name the handle: {msg:?}"
         );
         assert_eq!(rillane_ffi::rillane_ffi_stop(h), 0);
     }
 }
 
-/// 确定性坏 fd：远超 nr_open 的 fd 号进程内不可能打开（无竞态面），
-/// dup 必失败 → 具名「TUN 启动失败」。失败后句柄不被污染：观测面保持
-/// -1、句柄仍存活、未挂载 tun_stop 幂等、重挂载真实 fd 照常成功
-/// （socketpair 替身，EOF 自然收尾）——不留半挂载状态。
+/// Deterministic bad fd: an fd number far beyond nr_open that this process
+/// could not open (no race), dup must fail → a named "TUN start failed". After
+/// the failure the handle is not tainted: the observation face stays at -1, the
+/// handle remains alive, unmounted tun_stop is idempotent, and remounting a real
+/// fd still succeeds (socketpair stand-in, natural EOF cleanup) — no
+/// half-mounted state is left behind.
 #[test]
 fn impossible_fd_fails_named_without_tainting_handle() {
     unsafe {
         let h = start(27999, 27596);
-        assert_eq!(stats_tun_fd(h), -1, "初始观测面 = 未挂载标记 -1");
+        assert_eq!(
+            stats_tun_fd(h),
+            -1,
+            "initial observation face = unmounted marker -1"
+        );
 
         assert_eq!(
             rillane_ffi::rillane_ffi_tun_start(h, IMPOSSIBLE_FD),
             -1,
-            "进程内不可能打开的 fd 必须确定性失败"
+            "an fd impossible for the process to open must fail deterministically"
         );
         let msg = last_error_msg();
         assert!(
             msg.contains("TUN start failed"),
-            "坏 fd 失败理由应具名，实际 {msg:?}"
+            "bad fd failure reason should be named, got {msg:?}"
         );
 
-        // 失败路径不污染：观测面不动、句柄存活、tun_stop 幂等
-        assert_eq!(stats_tun_fd(h), -1, "EBADF 路径不得写 tun_fd 观测面");
-        assert_eq!(rillane_ffi::rillane_ffi_is_running(h), 1, "句柄应仍存活");
-        assert_eq!(rillane_ffi::rillane_ffi_tun_stop(h), 0, "未挂载 stop 幂等");
+        // The failure path does not taint anything: observation face unchanged,
+        // handle alive, tun_stop idempotent
+        assert_eq!(
+            stats_tun_fd(h),
+            -1,
+            "EBADF path must not write the tun_fd observation face"
+        );
+        assert_eq!(
+            rillane_ffi::rillane_ffi_is_running(h),
+            1,
+            "handle should still be alive"
+        );
+        assert_eq!(
+            rillane_ffi::rillane_ffi_tun_stop(h),
+            0,
+            "unmounted stop is idempotent"
+        );
 
-        // 重挂载照常成功（坏 fd 不得留下半挂载状态）
+        // Remount still succeeds (a bad fd must leave no half-mounted state)
         let (a, b) = UnixStream::pair().expect("socketpair");
-        drop(a); // 关掉测试侧半边，轮转线程读尽 EOF 自然退出
+        drop(a); // close the test-side half; the rotation thread exits on EOF
         assert_eq!(
             rillane_ffi::rillane_ffi_tun_start(h, b.into_raw_fd()),
             0,
-            "坏 fd 失败后重挂载必须成功"
+            "remount must succeed after a bad fd failure"
         );
         std::thread::sleep(std::time::Duration::from_millis(500));
-        assert_eq!(stats_tun_fd(h), -1, "EOF 收束后观测面复位 -1");
+        assert_eq!(
+            stats_tun_fd(h),
+            -1,
+            "observation face resets to -1 after EOF"
+        );
         assert_eq!(rillane_ffi::rillane_ffi_tun_stop(h), 0);
         assert_eq!(rillane_ffi::rillane_ffi_stop(h), 0);
     }
 }
 
-/// 幂等：未挂载句柄上 tun_stop 重复调用恒 0，观测面不动，收尾照常。
+/// Idempotence: repeated tun_stop calls on an unmounted handle always return 0,
+/// the observation face does not move, and cleanup still works.
 #[test]
 fn unmounted_tun_stop_is_repeatable() {
     unsafe {
@@ -173,81 +214,92 @@ fn unmounted_tun_stop_is_repeatable() {
         assert_eq!(
             rillane_ffi::rillane_ffi_tun_stop(h),
             0,
-            "未挂载首次 stop 应 0"
+            "first stop on unmounted should be 0"
         );
         assert_eq!(
             rillane_ffi::rillane_ffi_tun_stop(h),
             0,
-            "重复 stop 仍 0（幂等）"
+            "repeated stop is still 0 (idempotent)"
         );
-        assert_eq!(stats_tun_fd(h), -1, "幂等 stop 不得动观测面");
+        assert_eq!(
+            stats_tun_fd(h),
+            -1,
+            "idempotent stop must not move the observation face"
+        );
         assert_eq!(rillane_ffi::rillane_ffi_stop(h), 0);
     }
 }
 
-/// 源纪律文本门：挂载顺序 + 未挂载标记。
-/// unix `tun_start_inner` 必须 try_clone 在前、`tun_fd.store(fd)` 在后
-/// （EBADF 失败路径走不到 store，观测面才不被污染）；句柄构造初始与
-/// TUN 线程退出都必须落未挂载标记 -1。
+/// Source-discipline text gate: mount order + unmounted marker.
+/// unix `tun_start_inner` must try_clone first and `tun_fd.store(fd)` after
+/// (an EBADF failure path never reaches the store, so the observation face is
+/// not tainted); both handle construction and TUN thread exit must land on the
+/// unmounted marker -1.
 #[test]
 fn fd_mount_discipline_is_pinned_in_source() {
     let lib = std::fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
     )
-    .expect("读取 lib.rs");
+    .expect("read lib.rs");
 
     assert!(
         lib.contains("tun_fd: Arc::new(AtomicI32::new(-1))"),
-        "句柄初始 tun_fd 必须是未挂载标记 -1（观测面口径）"
+        "initial handle tun_fd must be the unmounted marker -1 (observation face convention)"
     );
-    let body_start = lib.find("fn tun_start_inner").expect("缺 tun_start_inner");
+    let body_start = lib
+        .find("fn tun_start_inner")
+        .expect("missing tun_start_inner");
     let body = &lib[body_start..];
     let body_end = body
         .find("\n}\n")
-        .expect("tun_start_inner 函数体未闭合（扫描器边界）");
+        .expect("tun_start_inner body not closed (scanner boundary)");
     let body = &body[..body_end];
     let clone_pos = body
         .find("file.try_clone()?")
-        .expect("tun_start_inner 必须先 try_clone 确认 fd 可用");
+        .expect("tun_start_inner must try_clone first to confirm the fd is usable");
     let store_pos = body
         .find("h.tun_fd.store(fd")
-        .expect("tun_start_inner 必须挂载 tun_fd 观测面");
+        .expect("tun_start_inner must mount the tun_fd observation face");
     assert!(
         clone_pos < store_pos,
-        "tun_fd 只能在 try_clone 成功后挂载（EBADF 失败路径不得污染观测面）"
+        "tun_fd may only be mounted after try_clone succeeds (EBADF failure path must not taint the observation face)"
     );
 
     let tun = std::fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/tun.rs"),
     )
-    .expect("读取 tun.rs");
+    .expect("read tun.rs");
     assert!(
         tun.contains("tun_fd.store(-1"),
-        "TUN 线程退出必须复位未挂载标记 -1（观测面收回口径）"
+        "TUN thread exit must reset the unmounted marker -1 (observation face reclamation convention)"
     );
 }
 
-/// 对账器自证：挂载前丢了 try_clone 验证 → 本门必须点名失败。
+/// Comparator self-test: losing the try_clone verification before mounting →
+/// this gate must name the failure.
 #[test]
-#[should_panic(expected = "tun_start_inner 必须先 try_clone")]
+#[should_panic(expected = "tun_start_inner must try_clone first")]
 fn comparator_bites_on_mount_without_clone() {
     let lib = std::fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
     )
-    .expect("读取 lib.rs");
-    // 模拟回归：抹掉 try_clone 验证行后重放顺序门
+    .expect("read lib.rs");
+    // Simulate a regression: erase the try_clone verification line, then replay the order gate
     let tampered = lib.replacen("let writer = file.try_clone()?;", "", 1);
     let body_start = tampered
         .find("fn tun_start_inner")
-        .expect("缺 tun_start_inner");
+        .expect("missing tun_start_inner");
     let body = &tampered[body_start..];
-    let body_end = body.find("\n}\n").expect("tun_start_inner 函数体未闭合");
+    let body_end = body.find("\n}\n").expect("tun_start_inner body not closed");
     let body = &body[..body_end];
     let clone_pos = body
         .find("file.try_clone()?")
-        .expect("tun_start_inner 必须先 try_clone 确认 fd 可用");
+        .expect("tun_start_inner must try_clone first to confirm the fd is usable");
     let store_pos = body
         .find("h.tun_fd.store(fd")
-        .expect("必须挂载 tun_fd 观测面");
-    assert!(clone_pos < store_pos, "tun_fd 只能在 try_clone 成功后挂载");
+        .expect("must mount the tun_fd observation face");
+    assert!(
+        clone_pos < store_pos,
+        "tun_fd may only be mounted after try_clone succeeds"
+    );
 }

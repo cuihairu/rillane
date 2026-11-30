@@ -1,6 +1,8 @@
-//! RIL-054 纯 Explain 服务契约测试（debug-and-mcp.md §3.1）：
-//! 生产求值器推演与 `route()` 同源；证据缺失 → 条件性结果；输入快照
-//! 可离线重放；无 DNS/拨号/OS 身份查询（推演主体是纯函数）。
+//! RIL-054 pure Explain service contract tests (debug-and-mcp.md §3.1):
+//! the production evaluator drives explanations from the same source as
+//! `route()`; missing evidence -> conditional result; input snapshots can be
+//! replayed offline; no DNS/dial/OS identity queries (the explanation core is
+//! a pure function).
 
 use std::collections::BTreeMap;
 
@@ -65,8 +67,9 @@ fn snapshot_with(groups: Vec<FrozenGroup>) -> ExplainSnapshot {
     }
 }
 
-/// 规则命中带来源位置：评估序逐项记录（含未命中项）、决策来源、
-/// 预测节点、摘要锚
+/// Rule hits carry source position: the evaluation order is recorded item by
+/// item (including non-matches), along with decision source, predicted node,
+/// and digest anchor
 #[test]
 fn rule_hit_reports_source_position() {
     let mut config = base_config();
@@ -108,11 +111,11 @@ fn rule_hit_reports_source_position() {
                 matched: true
             },
         ],
-        "评估序含未命中项——为什么不是那条规则可直接读出"
+        "evaluation order includes non-matches — why another rule did not win is directly readable"
     );
-    // 命中规则即返回——不再评估 default
+    // A matched rule returns immediately — default is not evaluated
     assert_eq!(out.evaluated.len(), 2);
-    // 摘要锚：与独立计算一致、64 位十六进制
+    // Digest anchor: consistent with an independent computation, 64 hex chars
     assert_eq!(out.input_digest, input("example.com").digest());
     assert_eq!(out.input_digest.len(), 64);
     assert_eq!(out.generation_id, "gen-1");
@@ -120,7 +123,7 @@ fn rule_hit_reports_source_position() {
     assert_eq!(out.target.proto, "tcp");
 }
 
-/// 场景目标不可用 + fallback：落回规则面（说明显式，不静默）
+/// Scenario target unavailable + fallback: fall back to the rule surface (explicit note, no silence)
 #[test]
 fn scenario_target_unavailable_falls_back_to_rules() {
     let mut config = base_config();
@@ -151,15 +154,15 @@ fn scenario_target_unavailable_falls_back_to_rules() {
     assert_eq!(
         out.matched_by.as_deref(),
         Some("rule-b"),
-        "fallback 落回规则面"
+        "fallback falls back to the rule surface"
     );
     assert!(out.reject.is_none() && out.error.is_none());
-    assert_eq!(out.notes.len(), 1, "落回说明显式记录");
+    assert_eq!(out.notes.len(), 1, "fallback note is recorded explicitly");
     assert!(out.notes[0].contains("fallback"));
     assert_eq!(out.predicted.unwrap().node.as_deref(), Some("B"));
 }
 
-/// 场景 reject：显式拒绝终止推演，不落回规则面
+/// Scenario reject: explicit rejection terminates the explanation, no fallback to rules
 #[test]
 fn scenario_reject_is_explicit() {
     let mut config = base_config();
@@ -189,19 +192,24 @@ fn scenario_reject_is_explicit() {
     let out = engine.explain(&snap, &input("example.com")).unwrap();
     assert!(
         out.reject.as_deref().unwrap().contains("work"),
-        "拒绝原因点名场景"
+        "rejection reason names the scenario"
     );
     assert!(out.predicted.is_none());
-    assert_eq!(out.evaluated.len(), 1, "reject 显式终止——不评估规则面");
+    assert_eq!(
+        out.evaluated.len(),
+        1,
+        "reject terminates explicitly — rules are not evaluated"
+    );
     assert_eq!(
         out.certainty,
         EgressCertainty::Definitive,
-        "显式拒绝是确定结论"
+        "explicit rejection is a definitive conclusion"
     );
 }
 
-/// 证据缺失 → 条件性结果：进程注解缺席按恒不命中评估并标注缺口；
-/// 证据到位后同一推演给出确定结论
+/// Missing evidence -> conditional result: an absent process annotation is
+/// evaluated as never matching and the gap is flagged; with evidence present
+/// the same explanation gives a definitive conclusion
 #[test]
 fn missing_process_evidence_is_conditional() {
     let mut config = base_config();
@@ -215,13 +223,14 @@ fn missing_process_evidence_is_conditional() {
     let engine = RoutingEngine::new(config.clone());
     let snap = ExplainSnapshot::default();
 
-    // 无进程证据：规则不命中 → default；缺口显式列出
+    // No process evidence: the rule does not match -> default; the gap is
+    // listed explicitly
     let out = engine.explain(&snap, &input("example.com")).unwrap();
     assert_eq!(out.matched_by.as_deref(), Some("default"));
     assert_eq!(out.certainty, EgressCertainty::Conditional);
     assert!(out.unknowns.iter().any(|u| u.field == "process.name"));
 
-    // 证据到位：同一推演给出确定命中
+    // Evidence present: the same explanation gives a definitive hit
     let mut with_process = input("example.com");
     with_process.process = Some(ProcessEvidence {
         name: Some("chrome".to_string()),
@@ -232,12 +241,13 @@ fn missing_process_evidence_is_conditional() {
     assert_eq!(out.predicted.unwrap().node.as_deref(), Some("B"));
     assert_eq!(out.certainty, EgressCertainty::Definitive);
     assert!(out.unknowns.is_empty());
-    // 摘要区分不同输入
+    // The digest distinguishes different inputs
     assert_ne!(out.input_digest, input("example.com").digest());
 }
 
-/// GeoIP 证据缺口：数据库未加载 / 域名不解析 DNS——条件按恒不命中
-/// 评估，结论条件性（不伪装确定）
+/// GeoIP evidence gap: database not loaded / domain does not resolve via DNS —
+/// the condition is evaluated as never matching and the result is conditional
+/// (not disguised as definitive)
 #[test]
 fn geoip_marks_missing_evidence() {
     let mut config = base_config();
@@ -250,25 +260,27 @@ fn geoip_marks_missing_evidence() {
     )];
     let snap = ExplainSnapshot::default();
 
-    // 域名目标（无数据库——离线形态 geo=None）
+    // Hostname target (no database — offline form geo=None)
     let out = explain_offline(&config, None, &snap, &input("example.com")).unwrap();
     assert_eq!(out.matched_by.as_deref(), Some("default"));
     assert_eq!(out.certainty, EgressCertainty::Conditional);
     assert!(out.unknowns.iter().any(|u| u.field == "geoip.db"));
 
-    // IP 字面量目标：库仍缺席——缺口点名数据库而非 DNS
+    // IP literal target: the database is still absent — the gap names the
+    // database rather than DNS
     let out = explain_offline(&config, None, &snap, &input("1.2.3.4")).unwrap();
     assert_eq!(out.certainty, EgressCertainty::Conditional);
     assert!(out.unknowns.iter().any(|u| u.field == "geoip.db"));
     assert!(
         !out.unknowns.iter().any(|u| u.field == "dns"),
-        "IP 目标不产生 DNS 缺口"
+        "IP targets produce no DNS gap"
     );
 }
 
-/// Fixed 组选择面（RIL-011 推演镜像）：无选择 → 首健康；手动点选
-/// 不健康成员被尊重（全成员集）；陈旧选择回落 + 显式说明，且只读
-/// ——不修改快照
+/// Fixed group selection surface (RIL-011 explanation mirror): no selection ->
+/// first healthy member; a manual pick of an unhealthy member is honored
+/// (full member set); stale selection falls back with an explicit note, and
+/// the explanation is read-only — it does not modify the snapshot
 #[test]
 fn fixed_group_selection_and_stale_recovery() {
     let snap = snapshot_with(vec![frozen_group(
@@ -281,12 +293,13 @@ fn fixed_group_selection_and_stale_recovery() {
     let engine = RoutingEngine::new(config);
     let inp = input("example.com");
 
-    // 无选择 → 首健康
+    // No selection -> first healthy member
     let out = engine.explain(&snap, &inp).unwrap();
     assert_eq!(out.predicted.as_ref().unwrap().node.as_deref(), Some("A"));
     assert!(out.predicted.as_ref().unwrap().note.is_none());
 
-    // 手动点选不健康成员——显式点选不被健康门槛二次猜测
+    // Manual pick of an unhealthy member — explicit selection is not
+    // second-guessed by the health gate
     let mut snap_sel = snap.clone();
     snap_sel
         .selections
@@ -295,7 +308,8 @@ fn fixed_group_selection_and_stale_recovery() {
     assert_eq!(out.predicted.as_ref().unwrap().node.as_deref(), Some("B"));
     assert!(out.predicted.as_ref().unwrap().note.is_none());
 
-    // 陈旧选择 → 回落首健康 + 说明；Explain 只读——快照选择不被清除
+    // Stale selection -> fall back to first healthy + note; Explain is
+    // read-only — the snapshot selection is not cleared
     let mut snap_stale = snap;
     snap_stale
         .selections
@@ -303,15 +317,18 @@ fn fixed_group_selection_and_stale_recovery() {
     let out = engine.explain(&snap_stale, &inp).unwrap();
     assert_eq!(out.predicted.as_ref().unwrap().node.as_deref(), Some("A"));
     let note = out.predicted.as_ref().unwrap().note.clone().unwrap();
-    assert!(note.contains("falling back"), "回落原因显式: {note}");
+    assert!(
+        note.contains("falling back"),
+        "fallback reason is explicit: {note}"
+    );
     assert_eq!(
         snap_stale.selections.get("pick").map(String::as_str),
         Some("GONE"),
-        "Explain 无副作用——不修改快照"
+        "Explain has no side effects — the snapshot is unchanged"
     );
 }
 
-/// Fallback 策略：首健康成员（不健康跳过，声明序）
+/// Fallback strategy: first healthy member (unhealthy skipped, declaration order)
 #[test]
 fn fallback_strategy_skips_unhealthy() {
     let snap = snapshot_with(vec![frozen_group(
@@ -327,8 +344,9 @@ fn fallback_strategy_skips_unhealthy() {
     assert_eq!(out.certainty, EgressCertainty::Definitive);
 }
 
-/// 带冻结质量的 latency 组：门 + 评分与生产同口径（无门最低分；
-/// SLO 门把超门 real 成员出局）
+/// Latency group with frozen quality: gates + scoring match production
+/// semantics (no gate -> lowest score; an SLO gate eliminates real members
+/// that exceed it)
 fn latency_snapshot(p95_gate: Option<u32>) -> ExplainSnapshot {
     let mut g = frozen_group(
         "lat",
@@ -376,18 +394,19 @@ fn latency_group_gate_and_pick_with_frozen_quality() {
     let engine = RoutingEngine::new(config);
     let inp = input("example.com");
 
-    // 无门：score = p95 + loss × 1000 → A(100) < B(200) < C(550)
+    // No gate: score = p95 + loss × 1000 -> A(100) < B(200) < C(550)
     let out = engine.explain(&latency_snapshot(None), &inp).unwrap();
     assert_eq!(out.predicted.as_ref().unwrap().node.as_deref(), Some("A"));
     assert_eq!(out.certainty, EgressCertainty::Definitive);
 
-    // 门 p95 ≤ 80：A/B（real 源受门）出局，C 过门 → C
+    // Gate p95 <= 80: A/B (real source is gated) are out, C passes -> C
     let out = engine.explain(&latency_snapshot(Some(80)), &inp).unwrap();
     assert_eq!(out.predicted.as_ref().unwrap().node.as_deref(), Some("C"));
     assert_eq!(out.certainty, EgressCertainty::Definitive);
 }
 
-/// latency 组无质量数据：回落首健康（显式说明 + 证据缺口 → 条件性）
+/// Latency group without quality data: falls back to first healthy (explicit
+/// note + evidence gap -> conditional)
 #[test]
 fn latency_group_without_quality_data_is_conditional() {
     let snap = snapshot_with(vec![frozen_group(
@@ -403,7 +422,7 @@ fn latency_group_without_quality_data_is_conditional() {
     assert_eq!(
         out.predicted.as_ref().unwrap().node.as_deref(),
         Some("A"),
-        "无数据回落首健康（生产同口径）"
+        "no data falls back to first healthy (production semantics)"
     );
     assert!(out
         .predicted
@@ -417,7 +436,8 @@ fn latency_group_without_quality_data_is_conditional() {
     assert!(out.unknowns.iter().any(|u| u.field == "link_quality:lat"));
 }
 
-/// 随机/计数策略：只给健康候选池 + NonDeterministic——绝不假装选中
+/// Random/counting strategies: report only the healthy candidate pool +
+/// NonDeterministic — never pretend a node was picked
 #[test]
 fn nondeterministic_strategies_report_pool_only() {
     for strategy in ["random", "weighted", "round_robin"] {
@@ -436,22 +456,26 @@ fn nondeterministic_strategies_report_pool_only() {
         let out = engine.explain(&snap, &input("example.com")).unwrap();
 
         let pred = out.predicted.as_ref().unwrap();
-        assert_eq!(pred.node, None, "{strategy}: 不假装选中");
+        assert_eq!(
+            pred.node, None,
+            "{strategy}: do not pretend a node was picked"
+        );
         assert_eq!(
             pred.member_pool,
             vec!["A".to_string(), "B".to_string()],
-            "{strategy}: 候选池 = 健康集（声明序）"
+            "{strategy}: candidate pool = healthy set (declaration order)"
         );
         assert!(pred.unavailable_reason.is_none());
         assert_eq!(out.certainty, EgressCertainty::NonDeterministic);
         assert!(
             pred.note.as_deref().unwrap().contains(strategy),
-            "原因点名策略"
+            "reason names the strategy"
         );
     }
 }
 
-/// 一致性哈希：确定性可重放（同输入同节点），节点必在健康候选内
+/// Consistent hash: deterministic and replayable (same input -> same node),
+/// the node is always in the healthy candidate set
 #[test]
 fn consistent_hash_is_replayable() {
     let snap = snapshot_with(vec![frozen_group(
@@ -474,12 +498,13 @@ fn consistent_hash_is_replayable() {
     assert_eq!(
         node1,
         out2.predicted.as_ref().unwrap().node.as_deref().unwrap(),
-        "同快照同输入必得同节点（纯函数）"
+        "same snapshot and input must yield the same node (pure function)"
     );
     assert!(["A", "B", "C"].contains(&node1.as_str()));
     assert_eq!(out1.certainty, EgressCertainty::Definitive);
 
-    // 哈希键 = 目标主机（生产同键）：不同 host 落在候选内
+    // Hash key = target host (same key in production): different hosts land
+    // within the candidate set
     let other = engine
         .explain(&snap, &input("other.org"))
         .unwrap()
@@ -490,8 +515,9 @@ fn consistent_hash_is_replayable() {
     assert!(["A", "B", "C"].contains(&other.as_str()));
 }
 
-/// 离线重放：同一 (config, snapshot, input) 序列化往返后经
-/// `explain_offline` 重放，结论逐字段一致
+/// Offline replay: after a serialization roundtrip of the same
+/// (config, snapshot, input), `explain_offline` reproduces the conclusion
+/// field-for-field
 #[test]
 fn deterministic_replay_roundtrip() {
     let mut config = base_config();
@@ -512,19 +538,26 @@ fn deterministic_replay_roundtrip() {
     let engine = RoutingEngine::new(config.clone());
     let first = engine.explain(&snap, &inp).unwrap();
     let second = engine.explain(&snap, &inp).unwrap();
-    assert_eq!(first, second, "同三元组必得同一结论");
+    assert_eq!(
+        first, second,
+        "the same triple must yield the same conclusion"
+    );
 
     let snap_json = serde_json::to_string(&snap).unwrap();
     let inp_json = serde_json::to_string(&inp).unwrap();
     let snap2: ExplainSnapshot = serde_json::from_str(&snap_json).unwrap();
     let inp2: ExplainInput = serde_json::from_str(&inp_json).unwrap();
     let replayed = explain_offline(&config, None, &snap2, &inp2).unwrap();
-    assert_eq!(replayed, first, "序列化往返后离线重放一致");
+    assert_eq!(
+        replayed, first,
+        "offline replay after serialization roundtrip is consistent"
+    );
     assert_eq!(replayed.certainty, EgressCertainty::Definitive);
     assert!(replayed.predicted.unwrap().node.is_some());
 }
 
-/// 嵌套组：组链外→内逐级记录，终至节点
+/// Nested groups: the group chain is recorded level by level, outer -> inner,
+/// ending at the node
 #[test]
 fn nested_group_chain_is_traced() {
     let inner = frozen_group(
@@ -550,16 +583,21 @@ fn nested_group_chain_is_traced() {
     let out = engine.explain(&snap, &input("example.com")).unwrap();
     let pred = out.predicted.unwrap();
     assert_eq!(pred.node.as_deref(), Some("X"));
-    assert_eq!(pred.group.as_deref(), Some("outer"), "group = 最外层命中组");
+    assert_eq!(
+        pred.group.as_deref(),
+        Some("outer"),
+        "group = outermost matched group"
+    );
     assert_eq!(
         pred.group_chain,
         vec!["outer".to_string(), "inner".to_string()],
-        "组链外→内"
+        "group chain outer -> inner"
     );
     assert_eq!(out.certainty, EgressCertainty::Definitive);
 }
 
-/// 引擎冻结：健康位/质量/带宽/选择在冻结时刻烙定，推演在冻结态重放
+/// Engine freeze: health/quality/bandwidth/selection are stamped at freeze
+/// time, and explanation replays the frozen state
 #[test]
 fn engine_freeze_freezes_group_state() {
     let mut config = base_config();
@@ -586,7 +624,7 @@ fn engine_freeze_freezes_group_state() {
 
     let snap = engine.freeze_explain_snapshot();
     let g = snap.groups.get("g").unwrap();
-    assert_eq!(g.strategy, "fallback", "策略机器口径");
+    assert_eq!(g.strategy, "fallback", "strategy machine semantics");
     assert_eq!(
         g.members[0],
         FrozenMember::Node {
@@ -594,22 +632,24 @@ fn engine_freeze_freezes_group_state() {
             weight: 1,
             healthy: false
         },
-        "健康位烙定"
+        "health bit stamped"
     );
     assert_eq!(snap.quality.get("B").unwrap().p95_ms, 42);
     assert_eq!(snap.bandwidth.get("B"), Some(&9000));
     assert_eq!(snap.selections.get("g").map(String::as_str), Some("B"));
 
-    // 冻结态推演：A 已摘除 → fallback 首健康 = B
+    // Explanation on frozen state: A is removed -> fallback first healthy = B
     let out = engine.explain(&snap, &input("example.com")).unwrap();
     assert_eq!(out.predicted.unwrap().node.as_deref(), Some("B"));
     assert_eq!(out.certainty, EgressCertainty::Definitive);
 }
 
-// ---------- RIL-140 选路模式：推演镜像模式入口 ----------
+// ---------- RIL-140 selection modes: explanation mirror of the mode entry ----------
 
-/// 全局模式：推演短路场景/规则面——求值序为空（不得宣称普通规则
-/// 「正在生效」）、matched_by 带 mode:global、预测走显式全局出口。
+/// Global mode: explanation short-circuits scenarios/rules — the evaluation
+/// order is empty (it must not claim normal rules are "in effect"),
+/// matched_by carries mode:global, and prediction uses the explicit global
+/// egress.
 #[test]
 fn global_mode_explain_skips_rules_and_scenarios() {
     let mut config = base_config();
@@ -636,7 +676,7 @@ fn global_mode_explain_skips_rules_and_scenarios() {
     assert_eq!(out.matched_by.as_deref(), Some("mode:global"));
     assert!(
         out.evaluated.is_empty(),
-        "普通场景/规则面暂停——推演不得宣称正在生效: {:?}",
+        "normal scenarios/rules are paused — explanation must not claim they are in effect: {:?}",
         out.evaluated
     );
     assert_eq!(
@@ -646,7 +686,8 @@ fn global_mode_explain_skips_rules_and_scenarios() {
     assert_eq!(out.certainty, EgressCertainty::Definitive);
 }
 
-/// 直连模式：推演走显式直连出口，matched_by 带 mode:direct。
+/// Direct mode: explanation uses the explicit direct egress, matched_by
+/// carries mode:direct.
 #[test]
 fn direct_mode_explain_uses_explicit_direct_node() {
     let mut config = base_config();
@@ -671,8 +712,9 @@ fn direct_mode_explain_uses_explicit_direct_node() {
     );
 }
 
-/// 模式出口缺席：推演给确定性失败（生产面同路径上抛），不静默落
-/// 规则面/默认节点。
+/// Missing mode egress: explanation gives a definitive failure (the same
+/// path raises in production), never silently falling back to rules or the
+/// default node.
 #[test]
 fn mode_explain_missing_target_is_definitive_error() {
     let mut config = base_config();
@@ -689,19 +731,22 @@ fn mode_explain_missing_target_is_definitive_error() {
     let out = engine.explain(&snap, &input("example.com")).unwrap();
 
     assert_eq!(out.matched_by.as_deref(), Some("mode:global"));
-    let err = out.error.expect("缺模式出口须确定性失败");
+    let err = out
+        .error
+        .expect("missing mode egress must fail definitively");
     assert!(
         err.contains("global_node"),
-        "错误须点名 routing.global_node: {err}"
+        "error must name routing.global_node: {err}"
     );
     assert_eq!(out.certainty, EgressCertainty::Definitive);
     assert!(out.predicted.is_none());
 }
 
-// ---------- RIL-141 区域预设：Explain 面照常推演预设规则 ----------
+// ---------- RIL-141 region presets: Explain evaluates preset rules as usual ----------
 
-/// 区域预设展开产物是普通规则——Explain 面按同一求值器推演：LAN IP
-/// 流命中 region-lan → 直连侧目标（预设规则可解释，不是黑盒）。
+/// Region preset expansion produces ordinary rules — Explain evaluates them
+/// with the same evaluator: a LAN IP flow hits region-lan -> direct-side
+/// target (preset rules are explainable, not a black box).
 #[test]
 fn region_preset_rules_are_explained_like_rules() {
     use rillane_config::RegionPresetBlock;
@@ -715,7 +760,7 @@ fn region_preset_rules_are_explained_like_rules() {
     let engine = RoutingEngine::new(config);
     let snap = ExplainSnapshot::default();
 
-    // LAN 目标命中 region-lan（规则集载荷已注入）
+    // LAN target hits region-lan (rule-set payload is injected)
     let out = engine.explain(&snap, &input("192.168.1.10")).unwrap();
     assert_eq!(out.matched_by.as_deref(), Some("region-lan"));
     assert_eq!(
@@ -723,7 +768,8 @@ fn region_preset_rules_are_explained_like_rules() {
         Some("DIRECT")
     );
 
-    // 非局域网、非 CN 样例域名的流不命中预设面 → 落默认出口
+    // A flow to a non-LAN, non-CN sample domain misses the preset surface
+    // -> falls back to the default egress
     let out = engine.explain(&snap, &input("example.org")).unwrap();
     assert_eq!(out.matched_by.as_deref(), Some("default"));
 }

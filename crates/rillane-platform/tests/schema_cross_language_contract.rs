@@ -1,13 +1,16 @@
-//! RIL-083 第三段：schema_v1 跨语言 CI 契约门。
+//! RIL-083 part 3: schema_v1 cross-language CI contract gate.
 //!
-//! `contracts/schema_v1/README.md` 自述五面分别由五个 crate 的门钉死；本门
-//! 验证这条声明的结构事实：五个样本文件在场且 `schema_version: 1`；README
-//! 点名的五个测试门源码在场且都真的读取对应样本；CI 的工作流确实运行
-//! `cargo test --workspace`（门不是只在本地跑的孤儿测试）。
+//! `contracts/schema_v1/README.md` states that each of the five surfaces is pinned by a
+//! crate gate; this gate verifies the structural facts behind that claim: five sample
+//! files are present with `schema_version: 1`; the five test gates named in the README are
+//! present in source and each actually loads its corresponding sample; CI workflows really
+//! run `cargo test --workspace` (the gates are not orphan tests run only locally).
 //!
-//! 「Rust、宿主桥接和 MCP 工具对同一版本有一致解释」的本地可核验面 = .schema
-//! 目录单版本 + 五个门各自 load 同一版本样本 + CI 跑全 workspace 测试；
-//! 宿主桥接真机批次 / MCP 官方协议层不在本门（见 schema_v1/README 边界）。
+//! The locally verifiable surface of "Rust, host bridge, and MCP tools share one
+//! interpretation of the same version" = a single version in the .schema directory + each
+//! of the five gates loading the same-version sample + CI running the whole workspace test
+//! suite; real-device host bridge batches / the official MCP protocol layer are outside
+//! this gate (see schema_v1/README boundaries).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -19,16 +22,17 @@ fn repo_root(rel: &str) -> PathBuf {
 }
 
 fn read_text(rel: &str) -> String {
-    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("读取 {rel}: {e}"))
+    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// schema_version 冻结检查（RIL-083 第五段提取为可调用对账器）：任一面
-/// 版本漂移（升 v2 未走整目录复制事务）即以「版本漂移」点名失败。
+/// schema_version freeze check (extracted as a callable comparator in RIL-083 part 5):
+/// any surface version drift (bump to v2 without the whole-directory copy transaction)
+/// fails with a named "version drift" message.
 fn assert_face_version_frozen(v: &serde_json::Value, path: &str) {
     assert_eq!(
         v["schema_version"],
         serde_json::json!(1u32),
-        "{path} 版本漂移"
+        "{path} version drift"
     );
 }
 
@@ -54,31 +58,35 @@ fn schema_v1_faces_and_gates_are_wired() {
         ),
     ];
 
-    // 目录里恰好是这五面：多出样本＝有面没门，少一面＝有门没样本。
+    // The directory contains exactly these five surfaces: an extra sample = a surface
+    // with no gate; a missing one = a gate with no sample.
     let dir = repo_root("contracts/schema_v1");
     let on_disk: BTreeSet<String> = std::fs::read_dir(&dir)
-        .expect("schema_v1 目录")
-        .map(|e| e.expect("条目").file_name().to_string_lossy().into_owned())
+        .expect("schema_v1 directory")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".json"))
         .collect();
     let wired: BTreeSet<String> = gates.iter().map(|(_, f)| f.to_string()).collect();
-    assert_eq!(on_disk, wired, "schema_v1 样本面与已接线的门不成一一对应");
+    assert_eq!(
+        on_disk, wired,
+        "schema_v1 sample surfaces and wired gates are not one-to-one"
+    );
 
     let readme = read_text("contracts/schema_v1/README.md");
     for (gate, face) in gates {
         let path = format!("contracts/schema_v1/{face}");
         let raw = read_text(&path);
         let v: serde_json::Value =
-            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{path} JSON 解析失败: {e}"));
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{path} JSON parse failed: {e}"));
         assert_face_version_frozen(&v, &path);
         assert!(
             readme.contains(face) && readme.contains(gate),
-            "schema_v1 README 未登记 {face} ↔ {gate} 的门"
+            "schema_v1 README does not register the {face} ↔ {gate} gate"
         );
         let src = read_text(gate);
         assert!(
             src.contains(face),
-            "门 {gate} 未读取 {face}（README 声明的门与实现脱节）"
+            "gate {gate} does not load {face} (README-declared gate detached from implementation)"
         );
     }
 }
@@ -87,8 +95,8 @@ fn schema_v1_faces_and_gates_are_wired() {
 fn schema_v1_is_the_only_frozen_directory() {
     let root = repo_root("contracts");
     let mut versions = BTreeSet::new();
-    for e in std::fs::read_dir(&root).expect("contracts 目录") {
-        let p = e.expect("条目").path();
+    for e in std::fs::read_dir(&root).expect("contracts directory") {
+        let p = e.expect("entry").path();
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if name.starts_with("schema_v") && p.is_dir() {
             versions.insert(name.to_string());
@@ -97,7 +105,7 @@ fn schema_v1_is_the_only_frozen_directory() {
     assert_eq!(
         versions,
         BTreeSet::from(["schema_v1".to_string()]),
-        "schema 目录只允许 v1 冻结；升级须整目录复制 + 五门同提交更新"
+        "schema directory allows only v1 frozen; upgrades require whole-directory copy + all five gates updated in one commit"
     );
 }
 
@@ -106,8 +114,8 @@ fn ci_runs_full_workspace_tests() {
     let mut found = false;
     for workflow in [".github/workflows/ci.yml", ".github/workflows/nightly.yml"] {
         let raw = read_text(workflow);
-        // 命令可带 --verbose / --all-features 等修饰——只要求同一行同时出现
-        // `cargo test` 与 `--workspace`。
+        // The command may carry modifiers such as --verbose / --all-features — only
+        // require `cargo test` and `--workspace` on the same line.
         if raw.lines().any(|l| {
             let l = l.trim();
             l.starts_with("run: cargo test") && l.contains("--workspace")
@@ -117,27 +125,29 @@ fn ci_runs_full_workspace_tests() {
     }
     assert!(
         found,
-        "CI 未跑 cargo test --workspace——schema 契约门不在 CI（跨语言门成孤儿）"
+        "CI does not run cargo test --workspace — schema contract gates are not in CI (cross-language gates are orphaned)"
     );
 }
 
-/// 对账器自证：门源码丢失样本引用 → 本门必须点名失败。
+/// Comparator self-check: a gate source loses its sample reference → this gate must fail
+/// with a named message.
 #[test]
-#[should_panic(expected = "门 crates/rillane-ffi/tests/contract_query_face.rs 未读取")]
+#[should_panic(expected = "gate crates/rillane-ffi/tests/contract_query_face.rs does not load")]
 fn comparator_bites_on_unwired_face() {
     let gate = "crates/rillane-ffi/tests/contract_query_face.rs";
     let face = "ffi_face_v1.json";
     let src = read_text(gate).replace(face, "");
     assert!(
         src.contains(face),
-        "门 {gate} 未读取 {face}（README 声明的门与实现脱节）"
+        "gate {gate} does not load {face} (README-declared gate detached from implementation)"
     );
 }
 
-/// 对账器自证（RIL-083 第五段）：面样本版本升到 2 而未走整目录复制事务
-/// → 版本冻结检查必须点名失败。
+/// Comparator self-check (RIL-083 part 5): a face sample bumps to version 2 without the
+/// whole-directory copy transaction → the version freeze check must fail with a named
+/// message.
 #[test]
-#[should_panic(expected = "contracts/schema_v1/ffi_face_v1.json 版本漂移")]
+#[should_panic(expected = "contracts/schema_v1/ffi_face_v1.json version drift")]
 fn comparator_bites_on_version_bump() {
     let bumped = serde_json::json!({ "schema_version": 2u32 });
     assert_face_version_frozen(&bumped, "contracts/schema_v1/ffi_face_v1.json");

@@ -1,5 +1,5 @@
-//! network::filter 规则模型单测（覆盖率批次 1：文件此前 0%）。
-//! 纯逻辑，不依赖 OS——覆盖进程/端口/IP/域名规则与预定义网段。
+//! network::filter rule model unit tests (coverage batch 1: file previously at 0%).
+//! Pure logic, no OS dependency — covers process/port/IP/domain rules and predefined IP ranges.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -23,21 +23,21 @@ fn process_rule_matches_by_name_pid_uid_and_respects_disabled() {
         .with_process_id(42)
         .with_user_id(1000);
 
-    // 名称不符
+    // Name mismatch
     assert!(!rule.matches_process("other.exe", Some(42), Some(1000)));
-    // pid/uid 任一不符
+    // Either pid/uid mismatches
     assert!(!rule.matches_process("game.exe", Some(43), Some(1000)));
     assert!(!rule.matches_process("game.exe", Some(42), Some(1001)));
-    // 全符
+    // All match
     assert!(rule.matches_process("game.exe", Some(42), Some(1000)));
-    // 规则未带 pid/uid 时不比对（Option 双 Some 才比）
+    // No pid/uid in rule means no comparison (only compare when both Options are Some)
     let loose = ProcessRule::new("loose".into(), "app".into(), FilterAction::Deny);
     assert!(loose.matches_process("app", None, None));
     assert!(loose.matches_process("app", Some(9), Some(9)));
-    // 禁用即不匹配
+    // Disabled rule never matches
     let off = rule.clone().with_enabled(false);
     assert!(!off.matches_process("game.exe", Some(42), Some(1000)));
-    // 空名规则匹配任意名称
+    // Empty name rule matches any name
     let wildcard = ProcessRule::new("w".into(), String::new(), FilterAction::Deny);
     assert!(wildcard.matches_process("anything", None, None));
 }
@@ -58,7 +58,7 @@ fn port_range_variants_and_rule_matching() {
     assert!(range.matches_port(40000));
     assert!(!range.matches_port(29999));
 
-    assert!(PortRange::range(10, 9).is_err(), "start>end 必须报错");
+    assert!(PortRange::range(10, 9).is_err(), "start>end must error");
 
     let list = PortRange::list(vec![80, 8080]);
     assert!(list.contains(80));
@@ -103,19 +103,19 @@ fn ip_range_contains_for_every_variant() {
     assert!(IpRange::single(v4("1.2.3.4")).contains(v4("1.2.3.4")));
     assert!(!IpRange::single(v4("1.2.3.4")).contains(v4("1.2.3.5")));
 
-    // Network：掩码边界（前缀 24 命中同段、不命中邻段）
+    // Network: mask boundary (prefix 24 matches same subnet, not adjacent)
     let net = IpRange::network(v4("10.0.0.0"), 24).unwrap();
     assert!(net.contains(v4("10.0.0.199")));
     assert!(!net.contains(v4("10.0.1.1")));
     let v6net = IpRange::network(v6("2001:db8::"), 32).unwrap();
     assert!(v6net.contains(v6("2001:db8::1")));
     assert!(!v6net.contains(v6("2001:db9::1")));
-    // 版本不匹配恒 false
+    // Version mismatch is always false
     assert!(!net.contains(v6("2001:db8::1")));
     assert!(IpRange::network(v4("10.0.0.0"), 33).is_err());
     assert!(IpRange::network(v6("2001:db8::"), 129).is_err());
 
-    // Range：同版本可建、跨版本拒绝
+    // Range: same version can be built, cross-version rejected
     let r = IpRange::range(v4("10.0.0.1"), v4("10.0.0.9")).unwrap();
     assert!(r.contains(v4("10.0.0.5")));
     assert!(!r.contains(v4("10.0.0.10")));
@@ -128,7 +128,7 @@ fn ip_range_contains_for_every_variant() {
     assert!(l.contains(v4("8.8.8.8")));
     assert!(!l.contains(v4("9.9.9.9")));
 
-    // IpRule 包装：enabled 门控
+    // IpRule wrapper: enabled gating
     let rule = IpRule::new("cn".into(), net, FilterAction::Deny);
     assert!(rule.matches_ip(v4("10.0.0.7")));
     assert!(!rule.clone().with_enabled(false).matches_ip(v4("10.0.0.7")));
@@ -160,7 +160,7 @@ fn ip_range_as_string_rendering() {
 #[test]
 fn predefined_ip_ranges_classify_representative_addresses() {
     use PredefinedIpRange as P;
-    // Private：10/8、172.16/12、192.168/16；v6 fc00::/7
+    // Private: 10/8, 172.16/12, 192.168/16; v6 fc00::/7
     assert!(P::Private.contains(v4("10.1.2.3")));
     assert!(P::Private.contains(v4("172.16.0.1")));
     assert!(P::Private.contains(v4("172.31.255.255")));
@@ -184,7 +184,7 @@ fn predefined_ip_ranges_classify_representative_addresses() {
 
     assert!(P::Broadcast.contains(v4("255.255.255.255")));
     assert!(!P::Broadcast.contains(v4("255.255.255.254")));
-    assert!(!P::Broadcast.contains(v6("::1")), "v6 无广播");
+    assert!(!P::Broadcast.contains(v6("::1")), "v6 has no broadcast");
 
     assert!(P::Documentation.contains(v4("192.0.2.1")));
     assert!(P::Documentation.contains(v4("198.51.100.7")));
@@ -220,7 +220,7 @@ fn predefined_ip_ranges_classify_representative_addresses() {
             ]
             .iter()
             .any(|p| p.as_string() == name),
-            "缺少预定义名 {name}"
+            "missing predefined name {name}"
         );
     }
 }
@@ -236,8 +236,11 @@ fn domain_pattern_variants() {
     let re = DomainPattern::regex(r"^gw-\d+\.example\.com$".into()).unwrap();
     assert!(re.matches("gw-1.example.com"));
     assert!(!re.matches("gw-x.example.com"));
-    assert!(DomainPattern::regex("([".into()).is_err(), "坏正则必须报错");
-    // matches 内部容忍坏正则（false 而非 panic）
+    assert!(
+        DomainPattern::regex("([".into()).is_err(),
+        "bad regex must error"
+    );
+    // matches tolerates a bad regex internally (false rather than panic)
     assert!(!DomainPattern::Regex {
         pattern: "([".into()
     }
@@ -250,7 +253,7 @@ fn domain_pattern_variants() {
     let wc = DomainPattern::wildcard("gw-*.example.com".into());
     assert!(wc.matches("gw-01.example.com"));
     assert!(!wc.matches("api.example.com"));
-    // 单段无 * = 等值匹配；多段 * 不支持 = false
+    // Single segment without * = exact match; multiple * segments unsupported = false
     assert!(DomainPattern::wildcard("a.com".into()).matches("a.com"));
     assert!(!DomainPattern::wildcard("a*b*c".into()).matches("abc"));
 

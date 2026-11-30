@@ -1,10 +1,11 @@
-//! RIL-140 装配面验收：统一选路模式（rule/global/direct）的出口装配门。
-//! 验收面：
-//! 规则模式（默认）装配零差异；
-//! 全局模式出口须引用已声明组或已声明出口（含 reject 出口），未声明
-//!       装配期点名拒绝，缺声明（global_node 缺席）配置校验期点名拒绝；
-//! 直连模式出口须为 Direct 类型出口节点——代理类型出口/缺席均装配期
-//!       点名拒绝（无静默直连：坏引用不流到建连期才失败）。
+//! RIL-140 assembly-surface acceptance: egress assembly gate for unified selection modes (rule/global/direct).
+//! Acceptance surfaces:
+//! rule mode (default) assembles with zero differences;
+//! global-mode egress must reference a declared group or declared egress (including reject egress); an
+//!       undeclared reference is named and rejected at assembly time, a missing declaration (global_node absent)
+//!       is named and rejected during config validation;
+//! direct-mode egress must be a Direct-type egress node — a proxy-type egress or a missing node is named and
+//!       rejected at assembly time (no silent direct fallback: a bad reference does not survive until connect time).
 
 use rillane_config::{
     ControlConfig, EgressConfig, EgressDescriptor, IngressConfig, IngressDescriptor, RillaneConfig,
@@ -12,7 +13,7 @@ use rillane_config::{
 };
 use rillane_runtime::{RuntimeBuilder, RuntimeConfig};
 
-/// 可装配配置外壳（订阅产物无关——本验收直接手写 IR 面）
+/// Assemblable config shell (independent of subscription output — this acceptance writes the IR surface by hand)
 fn shell(
     mode: SelectionMode,
     global_node: Option<&str>,
@@ -102,76 +103,77 @@ fn build(cfg: RillaneConfig) -> Result<(), anyhow::Error> {
         .map(|_| ())
 }
 
-// ---------- 规则模式（默认）：装配零差异 ----------
+// ---------- rule mode (default): assembles unchanged ----------
 
 #[test]
 fn rule_mode_assembles_unchanged() {
-    build(shell(SelectionMode::Rule, None, None)).expect("规则模式（默认）装配成功");
+    build(shell(SelectionMode::Rule, None, None))
+        .expect("rule mode (default) assembled successfully");
 }
 
-// ---------- 全局模式：出口存在性 ----------
+// ---------- global mode: egress existence ----------
 
 #[test]
 fn global_mode_assembles_with_declared_targets() {
-    // 全局出口 = 已声明组
+    // global egress = declared group
     build(shell(SelectionMode::Global, Some("global-group"), None))
-        .expect("全局出口指向已声明组装配成功");
-    // 全局出口 = 已声明出口节点（含 reject 出口）
+        .expect("global egress pointing at a declared group assembled successfully");
+    // global egress = declared egress node (including reject egress)
     build(shell(SelectionMode::Global, Some("proxy-out"), None))
-        .expect("全局出口指向已声明出口装配成功");
+        .expect("global egress pointing at a declared egress assembled successfully");
     build(shell(SelectionMode::Global, Some("reject-out"), None))
-        .expect("全局出口指向 reject 出口装配成功");
+        .expect("global egress pointing at a reject egress assembled successfully");
 }
 
 #[test]
 fn global_mode_refuses_undeclared_target() {
     let Err(err) = build(shell(SelectionMode::Global, Some("ghost-node"), None)) else {
-        panic!("全局出口未声明须装配期拒绝");
+        panic!("undeclared global egress must be rejected at assembly time");
     };
     assert!(
         err.to_string().contains("is undeclared"),
-        "拒绝须点名未声明出口: {err}"
+        "rejection must name the undeclared egress: {err}"
     );
 }
 
 #[test]
 fn global_mode_refuses_missing_target() {
     let Err(err) = build(shell(SelectionMode::Global, None, None)) else {
-        panic!("全局模式缺 global_node 须拒绝");
+        panic!("global mode missing global_node must be rejected");
     };
     assert!(
         err.to_string().contains("global_node"),
-        "拒绝须点名 global_node 字段: {err}"
+        "rejection must name the global_node field: {err}"
     );
 }
 
-// ---------- 直连模式：存在性 + Direct 类型面 ----------
+// ---------- direct mode: existence + Direct-type check ----------
 
 #[test]
 fn direct_mode_assembles_with_direct_egress() {
     build(shell(SelectionMode::Direct, None, Some("direct-out")))
-        .expect("直连出口指向 Direct 出口装配成功");
+        .expect("direct egress pointing at a Direct egress assembled successfully");
 }
 
 #[test]
 fn direct_mode_refuses_proxy_egress() {
-    // proxy-out 是 socks5 代理出口——直连模式点名类型不符
+    // proxy-out is a socks5 proxy egress — direct mode must name the type mismatch
     let Err(err) = build(shell(SelectionMode::Direct, None, Some("proxy-out"))) else {
-        panic!("直连出口指向代理出口须装配期拒绝");
+        panic!("direct egress pointing at a proxy egress must be rejected at assembly time");
     };
     assert!(
         err.to_string().contains("Direct-type"),
-        "拒绝须点名 Direct 类型面: {err}"
+        "rejection must name the Direct-type requirement: {err}"
     );
 }
 
 #[test]
 fn direct_mode_refuses_missing_target() {
     let Err(err) = build(shell(SelectionMode::Direct, None, None)) else {
-        panic!("直连模式缺 direct_node 须拒绝");
+        panic!("direct mode missing direct_node must be rejected");
     };
     assert!(
         err.to_string().contains("direct_node"),
-        "拒绝须点名 direct_node 字段: {err}"
+        "rejection must name the direct_node field: {err}"
     );
 }
