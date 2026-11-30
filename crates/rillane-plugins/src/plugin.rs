@@ -1,5 +1,5 @@
-//! 插件适配器（plugin-loader.md §2.1/§3）：`Store` Mutex 串行化 +
-//! fuel/trap 双隔离面 + per-plugin 计数。
+//! Plugin adapter (plugin-loader.md §2.1/§3): `Store` Mutex serialization +
+//! dual fuel/trap isolation surfaces + per-plugin counters.
 
 use std::{
     sync::{
@@ -21,7 +21,7 @@ use crate::{
     replay::ReplayIo,
 };
 
-/// per-plugin 观测计数（plugin-loader.md §0 计数面；Relaxed——诊断面）
+/// Per-plugin observation counters (plugin-loader.md §0 stats surface; Relaxed — diagnostics only)
 #[derive(Debug, Default)]
 pub struct PluginStats {
     pub calls: AtomicU64,
@@ -49,9 +49,11 @@ impl PluginStats {
     }
 }
 
-/// 单实例虚拟机面（plugin-loader.md §2.1）：Store/实例/导出函数打包互斥。
-/// `Mutex` 串行化 = 同实例全部流共享插件全局状态（令牌桶语义正确性所在）；
-/// 守卫不跨 await（`invoke` 全同步，§9 偏差 4）。
+/// Single-instance VM surface (plugin-loader.md §2.1): Store/instance/export functions
+/// bundled under one mutex.
+/// `Mutex` serialization = all flows on the same instance share the plugin's global
+/// state (where token-bucket semantics get their correctness);
+/// the guard is never held across await (`invoke` is fully synchronous, §9 deviation 4).
 pub struct WasmVm {
     pub store: wasmtime::Store<()>,
     pub alloc_fn: TypedFunc<u32, u32>,
@@ -59,26 +61,27 @@ pub struct WasmVm {
     pub memory: wasmtime::Memory,
 }
 
-/// trap/fuel 分类（§3 隔离表）：OutOfFuel 与一般 trap 分记，其余原样冒泡。
-/// wasmtime 49 自有 `Error` 类型（非 anyhow re-export）——分类后 `.into()` 过桥。
+/// trap/fuel classification (§3 isolation table): OutOfFuel and generic traps are counted
+/// separately, everything else bubbles up as-is.
+/// wasmtime 49 has its own `Error` type (not an anyhow re-export) — classified, then bridged with `.into()`.
 fn classify_call_err(err: wasmtime::Error, stats: &PluginStats) -> anyhow::Error {
     if err.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) {
         stats.fuel_exhausted.fetch_add(1, Ordering::Relaxed);
         return err
-            .context("fuel 耗尽（指令预算打满，plugin-loader.md §3；wall-clock 只观测不中止）")
+            .context("fuel exhausted (instruction budget spent, plugin-loader.md §3; wall-clock is observed but not enforced)")
             .into();
     }
     if err.downcast_ref::<wasmtime::Trap>().is_some() {
         stats.traps.fetch_add(1, Ordering::Relaxed);
         return err
-            .context("WASM trap（plugin-loader.md §3：Store 未毒化，后续流照常）")
+            .context("WASM trap (plugin-loader.md §3: Store not poisoned, subsequent flows continue normally)")
             .into();
     }
     err.into()
 }
 
 pub struct WasmPluginMiddleware {
-    /// `plugin_name()` 固化名（§7 R-name：Box::leak 一次，生命周期进程级）
+    /// Frozen `plugin_name()` name (§7 R-name: Box::leak once, process lifetime)
     name: &'static str,
     vm: Mutex<WasmVm>,
     opts: crate::PluginLoadOptions,
@@ -87,7 +90,8 @@ pub struct WasmPluginMiddleware {
 }
 
 impl std::fmt::Debug for WasmPluginMiddleware {
-    // trait 对象面同款（MiddlewareChain 先例）：以名字/预算/首块声明/计数呈现
+    // Same as the trait-object face (following the MiddlewareChain precedent): show
+    // name/budget/first-chunk declaration/counters
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WasmPluginMiddleware")
             .field("name", &self.name)
@@ -118,7 +122,8 @@ impl WasmPluginMiddleware {
         self.stats.snapshot()
     }
 
-    /// `plugin_name()` 固化名（观测面取数：控制面 /plugins/stats 以名标识插件）
+    /// Frozen `plugin_name()` name (observation surface: the control plane's
+    /// /plugins/stats identifies plugins by name)
     pub fn name(&self) -> &str {
         self.name
     }
@@ -127,16 +132,17 @@ impl WasmPluginMiddleware {
         self.wants_payload
     }
 
-    /// 单次裁决（全同步）：fuel 重置 → ctx 写入 → on_flow → 决策解析。
+    /// Single adjudication (fully synchronous): fuel reset -> ctx write -> on_flow -> decision parse.
     fn invoke(&self, ctx_json: &str) -> Result<PluginDecision> {
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
-        // 宿主 panic（如序列化）毒化锁时恢复底层值继续——wasm 调用本身经
-        // classify_call_err 转为 Err 不 panic，poison 仅示宿主侧异常；恢复
-        // 后 store/memory 状态仍可复用（invoke 每次 set_fuel/重写 ctx）。
+        // If a host panic (e.g. serialization) poisons the lock, recover the inner value and
+        // continue — wasm calls themselves go through classify_call_err into Err without
+        // panicking, so poison only signals a host-side anomaly; after recovery the
+        // store/memory state is still reusable (invoke does set_fuel/ctx rewrite every call).
         let mut guard = match self.vm.lock() {
             Ok(g) => g,
             Err(p) => {
-                tracing::warn!(target: "rillane::plugins", name = self.name, "vm mutex 曾被毒化，恢复使用");
+                tracing::warn!(target: "rillane::plugins", name = self.name, "vm mutex was poisoned, recovering and continuing");
                 p.into_inner()
             }
         };
@@ -146,11 +152,11 @@ impl WasmPluginMiddleware {
             on_flow_fn,
             memory,
         } = &mut *guard;
-        // 预算按调用计（§2.1）：每调用重置
+        // Budget counted per call (§2.1): reset on every call
         store
             .set_fuel(self.opts.fuel)
             .map_err(anyhow::Error::from)
-            .context("fuel 预算设置失败（engine 须 consume_fuel(true)）")?;
+            .context("failed to set the fuel budget (engine must consume_fuel(true))")?;
         let ctx_len = ctx_json.len() as u32;
         let ctx_ptr = alloc_fn
             .call(&mut *store, ctx_len)
@@ -158,7 +164,7 @@ impl WasmPluginMiddleware {
         memory
             .write(&mut *store, ctx_ptr as usize, ctx_json.as_bytes())
             .map_err(anyhow::Error::from)
-            .context("ctx 写入插件线性内存失败")?;
+            .context("failed to write ctx into plugin linear memory")?;
         let out_ptr = alloc_fn
             .call(&mut *store, DECISION_OUT_CAP)
             .map_err(|e| classify_call_err(e, &self.stats))?;
@@ -166,12 +172,12 @@ impl WasmPluginMiddleware {
             .call(&mut *store, (ctx_ptr, ctx_len, out_ptr, DECISION_OUT_CAP))
             .map_err(|e| classify_call_err(e, &self.stats))?;
         if written < 0 {
-            bail!("插件 {} 返回错误码 {written}", self.name);
+            bail!("plugin {} returned error code {written}", self.name);
         }
-        // 宿主侧上界钳制（§3 内存行）：不信插件返回值
+        // Host-side upper clamp (§3 memory row): never trust the plugin's return value
         anyhow::ensure!(
             written <= i32::try_from(DECISION_OUT_CAP).unwrap(),
-            "插件 {} 决策长度越界：{written} > {DECISION_OUT_CAP}",
+            "plugin {} decision length out of bounds: {written} > {DECISION_OUT_CAP}",
             self.name
         );
         let written = written as usize;
@@ -179,12 +185,12 @@ impl WasmPluginMiddleware {
         memory
             .read(&mut *store, out_ptr as usize, &mut out)
             .map_err(anyhow::Error::from)
-            .context("决策读取越界")?;
+            .context("decision read out of bounds")?;
         serde_json::from_slice(&out)
-            .with_context(|| format!("插件 {} 决策 JSON 解析失败", self.name))
+            .with_context(|| format!("failed to parse decision JSON from plugin {}", self.name))
     }
 
-    /// ctx JSON（§1.3）：宿主注入 now_ms；wants_payload=1 时 base64 首块。
+    /// ctx JSON (§1.3): host-injected now_ms; base64 first chunk when wants_payload=1.
     fn build_ctx(&self, flow: &Flow, first_chunk: Option<&[u8]>) -> String {
         let ctx = FlowContextJson {
             flow_id: flow.id.as_uuid().to_string(),
@@ -202,7 +208,7 @@ impl WasmPluginMiddleware {
             annotations: &flow.metadata.annotations,
             first_chunk: first_chunk.map(|c| base64::engine::general_purpose::STANDARD.encode(c)),
         };
-        serde_json::to_string(&ctx).expect("ctx 序列化不失败（纯 JSON 值类型）")
+        serde_json::to_string(&ctx).expect("ctx serialization cannot fail (pure JSON value types)")
     }
 }
 
@@ -213,10 +219,15 @@ impl FlowMiddleware for WasmPluginMiddleware {
     }
 
     async fn handle(&self, mut flow: Flow) -> Result<Flow> {
-        // 首块探测（§2.2）：单次 read 至多 FIRST_CHUNK_CAP；链内首读者假设（§6 偏差 6）
+        // First-chunk peek (§2.2): a single read of at most FIRST_CHUNK_CAP;
+        // assumes this middleware is the first reader in the chain (§6 deviation 6)
         let first_chunk = if self.wants_payload {
             let mut buf = vec![0u8; FIRST_CHUNK_CAP];
-            let n = flow.io.read(&mut buf).await.context("首块探测读失败")?;
+            let n = flow
+                .io
+                .read(&mut buf)
+                .await
+                .context("first-chunk peek read failed")?;
             Some(buf[..n].to_vec())
         } else {
             None
@@ -226,19 +237,19 @@ impl FlowMiddleware for WasmPluginMiddleware {
         if decision.is_deny() {
             self.stats.denied.fetch_add(1, Ordering::Relaxed);
             bail!(
-                "插件 {} 拒绝流（{}）",
+                "plugin {} denied the flow ({})",
                 self.name,
-                decision.note.as_deref().unwrap_or("无 note")
+                decision.note.as_deref().unwrap_or("no note")
             );
         }
-        // 注解写面（§1.3 契约同款）
+        // Annotation write surface (same contract as §1.3)
         for (k, v) in &decision.set_annotations {
             flow.metadata.annotations.insert(k.clone(), v.clone());
         }
         for k in &decision.remove_annotations {
             flow.metadata.annotations.remove(k);
         }
-        // allow + 探测过 → 回放包装（§2.2）；IoStream blanket impl 自动适配
+        // allow + peeked -> wrap with replay (§2.2); the IoStream blanket impl adapts automatically
         if let Some(chunk) = first_chunk {
             flow.io = Box::new(ReplayIo::new(chunk, flow.io));
         }

@@ -1,9 +1,11 @@
-//! P3-2 插件动态加载：WASM `FlowMiddleware` 载入器（wasmtime）。
+//! P3-2 plugin dynamic loading: WASM `FlowMiddleware` loader (wasmtime).
 //!
-//! 设计定稿：[docs/design/plugin-loader.md](../../../../docs/design/plugin-loader.md)
-//! ——载具裁决 §1.1（WASM-only，动态库直载归 V2）、ABI §1.2/§1.3（JSON over
-//! 线性内存，宿主注入 `now_ms`）、宿主侧 §2（载入器/首块回放/配置面）、隔离
-//! §3（fuel 指令预算 + trap 收敛）、测试 §4（内联 WAT 单测与示例产物同 ABI 面）。
+//! Design final draft: [docs/design/plugin-loader.md](../../../../docs/design/plugin-loader.md)
+//! — vehicle ruling §1.1 (WASM-only, direct native-library loading deferred to V2), ABI
+//! §1.2/§1.3 (JSON over linear memory, host-injected `now_ms`), host side §2
+//! (loader / first-chunk replay / configuration surface), isolation §3 (fuel instruction
+//! budget + trap containment), tests §4 (inline WAT unit tests share the ABI surface with
+//! the example artifacts).
 
 mod abi;
 mod loader;
@@ -15,10 +17,11 @@ pub use loader::{load_plugin, load_plugin_from_bytes, load_plugin_with_stats};
 pub use plugin::{PluginStats, PluginStatsSnapshot, WasmPluginMiddleware};
 pub use replay::ReplayIo;
 
-/// 每调用 fuel 指令预算缺省值（plugin-loader.md §2.3 配置块）
+/// Default fuel instruction budget per call (plugin-loader.md §2.3 configuration block)
 pub const DEFAULT_PLUGIN_FUEL: u64 = 100_000_000;
 
-/// 载入选项（plugin-loader.md §2.1）：fuel 预算按调用计（每调用重置，§3）。
+/// Load options (plugin-loader.md §2.1): the fuel budget is counted per call
+/// (reset on every call, §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PluginLoadOptions {
     pub fuel: u64,
@@ -39,14 +42,17 @@ mod tests {
 
     use super::*;
 
-    // ---- 内联 WAT 脚手架（plugin-loader.md §4.1：零外部文件，与示例插件同 ABI 面）----
+    // ---- Inline WAT scaffolding (plugin-loader.md §4.1: zero external files, same ABI
+    // surface as the example plugins) ----
 
     const NOOP_DECISION: &str = r#"{"action":"allow","note":"ok","set_annotations":{"plugin.noop.seen":"1"},"remove_annotations":["drop.me"]}"#;
-    const DENY_DECISION: &str = r#"{"action":"deny","note":"关键词命中"}"#;
+    const DENY_DECISION: &str = r#"{"action":"deny","note":"keyword hit"}"#;
 
-    /// 生成完整插件模块（bump alloc + 名字/首块声明 + on_flow）。
-    /// `decision` 提供时 data 段落位 64 并生成标准 on_flow（越界钳制 + memory.copy 回写）；
-    /// `custom_on_flow` 提供时覆盖标准体（trap/fuel 用例走自定义，data 段仍按 decision 落位）。
+    /// Generate a complete plugin module (bump alloc + name/first-chunk declaration + on_flow).
+    /// When `decision` is provided, the data segment is placed at offset 64 and a standard
+    /// on_flow body is generated (bounds clamp + memory.copy write-back);
+    /// `custom_on_flow` overrides the standard body when provided (trap/fuel cases use a
+    /// custom body; the data segment is still placed according to `decision`).
     fn plugin_wat(
         name: &str,
         wants_payload: bool,
@@ -88,8 +94,10 @@ mod tests {
         )
     }
 
-    /// 首调 trap、次调正常的条件 trap 体（Store 未毒化断言的载体，§4.1）。
-    /// 插件全局 `$calls` 在 trap 前已自增——若 Store 被毒化/重置则次调再 trap。
+    /// Conditional trap body that traps on the first call and succeeds on the second
+    /// (carrier for the Store-not-poisoned assertion, §4.1).
+    /// The plugin global `$calls` is incremented before the trap — if the Store were
+    /// poisoned/reset, the second call would trap again.
     fn counting_trap_on_flow(len: usize) -> String {
         format!(
             r#"(global $calls (mut i32) (i32.const 0))
@@ -135,7 +143,7 @@ mod tests {
         buf
     }
 
-    // ---- §4.1 用例 ----
+    // ---- §4.1 cases ----
 
     #[tokio::test]
     async fn noop_plugin_allows_and_patches_annotations() {
@@ -147,18 +155,19 @@ mod tests {
         assert_eq!(mw.name(), "noop-test");
         let (flow, mut test_side) = make_flow(b"hello").await;
         let flow = mw.handle(flow).await.unwrap();
-        // §1.3 注解写面：set/remove 往返
+        // §1.3 annotation write surface: set/remove round trip
         assert_eq!(
             flow.metadata.annotations.get("plugin.noop.seen").unwrap(),
             "1"
         );
         assert!(!flow.metadata.annotations.contains_key("drop.me"));
-        // 无首块声明（wants_payload=0）→ io 原样透传
+        // No first-chunk declaration (wants_payload=0) -> io passed through as-is
         let mut io = flow.io;
         let mut buf = vec![0u8; 5];
         io.read_exact(&mut buf).await.unwrap();
         assert_eq!(buf, b"hello");
-        // 决策 JSON 是静态 data 段回写——再读一块应从对端透传（不重复回放）
+        // The decision JSON is written back from a static data segment — reading one more
+        // chunk should pass through from the peer (no repeated replay)
         test_side.write_all(b"more").await.unwrap();
         assert_eq!(read_exact(&mut io, 4).await, b"more");
     }
@@ -173,13 +182,14 @@ mod tests {
         let (flow, _test_side) = make_flow(b"payload").await;
         let err = mw.handle(flow).await.unwrap_err();
         assert!(err.to_string().contains("deny-test"), "{err:#}");
-        assert!(err.to_string().contains("关键词命中"), "{err:#}");
+        assert!(err.to_string().contains("keyword hit"), "{err:#}");
         let stats = mw.stats();
         assert_eq!(stats.denied, 1);
         assert_eq!(stats.calls, 1);
     }
 
-    /// §4.1 核心断言：trap 收敛于该次调用 + Store 未毒化（次调用同实例仍成功）。
+    /// §4.1 core assertion: the trap is contained to that call and the Store is not poisoned
+    /// (a second call on the same instance still succeeds).
     #[tokio::test]
     async fn trap_is_contained_and_store_survives() {
         let wat = plugin_wat(
@@ -196,14 +206,18 @@ mod tests {
             "{err:#}"
         );
         let stats = mw.stats();
-        assert_eq!(stats.traps, 1, "trap 计 1");
-        // 次调：若 Store 被毒化/实例重置，$calls 归零 → 再 trap 而非 Ok
+        assert_eq!(stats.traps, 1, "traps counted as 1");
+        // Second call: if the Store were poisoned/instance reset, $calls resets to zero
+        // -> it would trap again instead of returning Ok
         let (flow, test_side) = make_flow(b"second").await;
-        let flow = mw.handle(flow).await.expect("trap 后 Store 应仍可用");
+        let flow = mw
+            .handle(flow)
+            .await
+            .expect("Store should still be usable after a trap");
         assert_eq!(
             flow.metadata.annotations.get("plugin.noop.seen").unwrap(),
             "1",
-            "trap 后决策面仍生效"
+            "decision surface still takes effect after a trap"
         );
         let mut io = flow.io;
         let mut buf = vec![0u8; 6];
@@ -211,12 +225,12 @@ mod tests {
         assert_eq!(buf, b"second");
         drop(io);
         let stats = mw.stats();
-        assert_eq!(stats.traps, 1, "次调不再计 trap");
+        assert_eq!(stats.traps, 1, "no trap counted on the second call");
         assert_eq!(stats.calls, 2);
         drop(test_side);
     }
 
-    /// §4.1：死循环 → fuel 耗尽 Err（隔离面 §3 第二行）。
+    /// §4.1: infinite loop -> Err from fuel exhaustion (isolation surface §3, second row).
     #[tokio::test]
     async fn infinite_loop_hits_fuel_budget() {
         let wat = plugin_wat("spin-test", false, None, Some(SPIN_ON_FLOW));
@@ -229,7 +243,7 @@ mod tests {
         assert_eq!(stats.fuel_exhausted, 1);
     }
 
-    /// §4.1/§2.2：wants_payload=1 → 首块探测 + allow 回放 + 后续透传。
+    /// §4.1/§2.2: wants_payload=1 -> first-chunk peek + allow replay + subsequent pass-through.
     #[tokio::test]
     async fn first_chunk_peek_replays_on_allow() {
         let mw = load_plugin_from_bytes(
@@ -239,21 +253,25 @@ mod tests {
         .unwrap();
         let (flow, mut test_side) = make_flow(b"PEEKDATA-rest").await;
         let flow = mw.handle(flow).await.unwrap();
-        assert_eq!(mw.name(), "peek-allow", "name() 应回 plugin_name 固化名");
+        assert_eq!(
+            mw.name(),
+            "peek-allow",
+            "name() should return the frozen plugin_name"
+        );
         assert_eq!(
             flow.metadata.annotations.get("plugin.noop.seen").unwrap(),
             "1",
-            "探测后决策面生效"
+            "decision surface takes effect after peeking"
         );
         let mut io = flow.io;
-        // 探测字节完好回放（§2.2）
+        // Peeked bytes replayed intact (§2.2)
         assert_eq!(read_exact(&mut io, 13).await, b"PEEKDATA-rest");
-        // 回放尽后透传对端
+        // Pass through from the peer once replay is exhausted
         test_side.write_all(b"live").await.unwrap();
         assert_eq!(read_exact(&mut io, 4).await, b"live");
     }
 
-    /// §4.1/§2.2：wants_payload=1 + deny → Err（探测字节随流丢弃）。
+    /// §4.1/§2.2: wants_payload=1 + deny -> Err (peeked bytes are discarded with the flow).
     #[tokio::test]
     async fn first_chunk_deny_bails() {
         let mw = load_plugin_from_bytes(
@@ -266,15 +284,15 @@ mod tests {
         assert_eq!(mw.stats().denied, 1);
     }
 
-    /// §4.1 负路径：坏 magic。
+    /// §4.1 negative path: bad magic.
     #[test]
     fn loader_rejects_bad_magic() {
         let err =
             load_plugin_from_bytes(b"not-wasm-at-all", PluginLoadOptions::default()).unwrap_err();
-        assert!(err.to_string().contains("编译失败"), "{err:#}");
+        assert!(err.to_string().contains("compilation failed"), "{err:#}");
     }
 
-    /// §4.1 负路径：缺必备导出（ABI §1.2）。
+    /// §4.1 negative path: missing required exports (ABI §1.2).
     #[test]
     fn loader_rejects_missing_exports() {
         let wat = r#"(module (memory (export "memory") 1))"#;
@@ -286,7 +304,8 @@ mod tests {
         );
     }
 
-    /// 决策缓冲上界（§3 内存行）：插件谎报写入长度 > out_cap → 宿主侧 Err。
+    /// Decision buffer upper bound (§3 memory row): a plugin that lies about the written
+    /// length > out_cap -> Err on the host side.
     #[tokio::test]
     async fn lying_decision_length_bails() {
         let liar = r#"(func (export "on_flow") (param i32 i32 i32 i32) (result i32)
@@ -298,6 +317,6 @@ mod tests {
         .unwrap();
         let (flow, _test_side) = make_flow(b"x").await;
         let err = mw.handle(flow).await.unwrap_err();
-        assert!(err.to_string().contains("越界"), "{err:#}");
+        assert!(err.to_string().contains("out of bounds"), "{err:#}");
     }
 }

@@ -1,5 +1,5 @@
-//! 载入器（plugin-loader.md §2.1）：进程级 engine 单例（D-10 同法——
-//! 编译器/JIT 全局一份，插件间共享；每插件独立 Store/Instance）。
+//! Loader (plugin-loader.md §2.1): process-wide engine singleton (same approach as D-10 —
+//! one compiler/JIT shared by all plugins; each plugin has its own Store/Instance).
 
 use std::{
     path::Path,
@@ -18,85 +18,90 @@ use crate::{
     PluginLoadOptions,
 };
 
-/// 进程级 engine 单例（§1.1）：fuel 预算是隔离面（§3），engine 全局开启
-/// consume_fuel，per-call `set_fuel` 重置（plugin.rs invoke）。
+/// Process-level engine singleton (§1.1): the fuel budget is the isolation surface (§3);
+/// the engine enables consume_fuel globally, reset per call via `set_fuel` (plugin.rs invoke).
 ///
-/// 存 `Result`：engine 初始化失败（平台不支持 JIT/编译器 feature 缺失等）时
-/// 不 panic（原 `LazyLock::expect` 首插件加载即进程级崩溃），而是让加载调用
-/// 返回 Err——插件为可选特性，失败应可观测可降级而非杀进程。
+/// Stores a `Result`: if engine initialization fails (platform without JIT support,
+/// missing compiler feature, etc.) we do not panic (the original `LazyLock::expect`
+/// would crash the whole process on the first plugin load); instead the load call
+/// returns Err — plugins are an optional feature, failure should be observable and
+/// degradable rather than kill the process.
 static ENGINE: LazyLock<Result<wasmtime::Engine, String>> = LazyLock::new(|| {
     let mut cfg = wasmtime::Config::new();
     cfg.consume_fuel(true);
-    wasmtime::Engine::new(&cfg).map_err(|e| format!("wasmtime engine 初始化失败: {e}"))
+    wasmtime::Engine::new(&cfg).map_err(|e| format!("wasmtime engine initialization failed: {e}"))
 });
 
 fn engine() -> Result<&'static wasmtime::Engine> {
     ENGINE.as_ref().map_err(|e| anyhow::anyhow!(e.clone()))
 }
 
-/// 从文件载入插件 → `FlowMiddleware` 适配器（同步调用；JIT 编译发生在本调用，
-/// 位于 build_middleware_chain 装配期，不占运行期）。
+/// Load a plugin from a file into a `FlowMiddleware` adapter (synchronous; JIT compilation
+/// happens during this call, at build_middleware_chain assembly time, not at runtime).
 pub fn load_plugin(path: &Path, opts: PluginLoadOptions) -> Result<Arc<dyn FlowMiddleware>> {
     Ok(load_plugin_with_stats(path, opts)?.0)
 }
 
-/// 从文件载入并同时返回擦除前后两个句柄（观测轮：trait 对象入链、
-/// 具体类型旁路给 Runtime 计数面取数——同一实例，不二次 JIT）。
+/// Load from a file and return both the erased and concrete handles (observation round:
+/// the trait object goes into the chain, the concrete type is bypassed to the Runtime
+/// stats surface — same instance, no second JIT).
 pub fn load_plugin_with_stats(
     path: &Path,
     opts: PluginLoadOptions,
 ) -> Result<(Arc<dyn FlowMiddleware>, Arc<WasmPluginMiddleware>)> {
-    let bytes = std::fs::read(path).with_context(|| format!("读取插件文件 {path:?} 失败"))?;
-    let mw =
-        load_plugin_from_bytes(&bytes, opts).with_context(|| format!("载入插件 {path:?} 失败"))?;
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read plugin file {path:?}"))?;
+    let mw = load_plugin_from_bytes(&bytes, opts)
+        .with_context(|| format!("failed to load plugin {path:?}"))?;
     let erased: Arc<dyn FlowMiddleware> = mw.clone();
     Ok((erased, mw))
 }
 
-/// 从内存载入（§4.1：单测内联 WAT 与生产二进制同一 ABI 面）。
-/// 返回具体适配器类型（stats/首块声明可观测；load_plugin 侧再擦除为 trait 对象）。
+/// Load from memory (§4.1: inline WAT in unit tests shares the ABI surface with production binaries).
+/// Returns the concrete adapter type (stats/first-chunk declaration observable; load_plugin erases it to a trait object).
 pub fn load_plugin_from_bytes(
     bytes: &[u8],
     opts: PluginLoadOptions,
 ) -> Result<Arc<WasmPluginMiddleware>> {
-    let engine = engine().context("获取 wasmtime 引擎失败")?;
-    // wasmtime 49 自有 Error 类型：map_err 过桥 anyhow 后再挂上下文
+    let engine = engine().context("failed to get the wasmtime engine")?;
+    // wasmtime 49 has its own Error type: map_err to bridge into anyhow, then attach context
     let module = wasmtime::Module::new(engine, bytes)
         .map_err(anyhow::Error::from)
-        .context("wasm 模块编译失败（坏 magic 或非法 wat）")?;
+        .context("wasm module compilation failed (bad magic or invalid wat)")?;
     let mut store = wasmtime::Store::new(engine, ());
-    // 载入期探测调用（wants_payload/plugin_name）的燃料池：consume_fuel 引擎下
-    // store 初始 fuel=0，任何调用即 OutOfFuel——此处放开；每调用预算重置语义
-    // 在 invoke（plugin.rs §2.1），不归载入期
+    // Fuel pool for load-time probe calls (wants_payload/plugin_name): with a
+    // consume_fuel engine the store starts at fuel=0 and any call is OutOfFuel —
+    // release it here; the per-call budget reset semantics live in invoke
+    // (plugin.rs §2.1), not at load time
     store
         .set_fuel(u64::MAX)
         .map_err(anyhow::Error::from)
-        .context("载入期 fuel 池设置失败")?;
-    // 零 import 面（§0 载具裁决：纯计算、无 WASI）——有 import 在此拦截
+        .context("failed to set the load-time fuel pool")?;
+    // Zero-import surface (§0 vehicle ruling: pure computation, no WASI) — any import is rejected here
     let instance = wasmtime::Instance::new(&mut store, &module, &[])
         .map_err(anyhow::Error::from)
-        .context("插件实例化失败（含未满足 import？插件须零 import）")?;
+        .context("plugin instantiation failed (unmet import? plugins must be zero-import)")?;
     let memory = instance
         .get_memory(&mut store, EXPORT_MEMORY)
-        .context("缺 memory 导出（plugin-loader.md §1.2 ABI）")?;
+        .context("missing memory export (plugin-loader.md §1.2 ABI)")?;
     let alloc_fn = instance
         .get_typed_func::<u32, u32>(&mut store, EXPORT_ALLOC)
         .map_err(anyhow::Error::from)
-        .context("缺 alloc 导出（plugin-loader.md §1.2 ABI）")?;
+        .context("missing alloc export (plugin-loader.md §1.2 ABI)")?;
     let on_flow_fn = instance
         .get_typed_func::<(u32, u32, u32, u32), i32>(&mut store, EXPORT_ON_FLOW)
         .map_err(anyhow::Error::from)
-        .context("缺 on_flow 导出（plugin-loader.md §1.2 ABI）")?;
-    // wants_payload 可选（§1.2：缺席视为 0）——先探导出存在再取类型化句柄
+        .context("missing on_flow export (plugin-loader.md §1.2 ABI)")?;
+    // wants_payload is optional (§1.2: absence counts as 0) — probe export existence first, then grab the typed handle
     let wants_payload = match instance.get_export(&mut store, EXPORT_WANTS_PAYLOAD) {
         Some(_) => {
             instance
                 .get_typed_func::<(), u32>(&mut store, EXPORT_WANTS_PAYLOAD)
                 .map_err(anyhow::Error::from)
-                .context("wants_payload 导出签名须为 () -> u32")?
+                .context("wants_payload export signature must be () -> u32")?
                 .call(&mut store, ())
                 .map_err(anyhow::Error::from)
-                .context("wants_payload 调用失败")?
+                .context("wants_payload call failed")?
                 != 0
         }
         None => false,
@@ -104,10 +109,10 @@ pub fn load_plugin_from_bytes(
     let name_fn = instance
         .get_typed_func::<(), u32>(&mut store, EXPORT_PLUGIN_NAME)
         .map_err(anyhow::Error::from)
-        .context("缺 plugin_name 导出（plugin-loader.md §1.2 ABI）")?;
+        .context("missing plugin_name export (plugin-loader.md §1.2 ABI)")?;
     let name_ptr = name_fn.call(&mut store, ())?;
-    let name = read_cstr(&mut store, &memory, name_ptr).context("plugin_name 读取失败")?;
-    // §7 R-name：载入一次、生命周期进程级——泄漏量 = 插件数 × 名字长
+    let name = read_cstr(&mut store, &memory, name_ptr).context("plugin_name read failed")?;
+    // §7 R-name: loaded once, process lifetime — leak amount = plugin count x name length
     let name: &'static str = Box::leak(name.into_boxed_str());
     Ok(Arc::new(WasmPluginMiddleware::new(
         name,
@@ -122,7 +127,7 @@ pub fn load_plugin_from_bytes(
     )))
 }
 
-/// 读 NUL 结尾 UTF-8 串（上限 PLUGIN_NAME_CAP，防裸奔模块无界读）。
+/// Read a NUL-terminated UTF-8 string (capped at PLUGIN_NAME_CAP, guards against unbounded reads by rogue modules).
 fn read_cstr(
     store: &mut wasmtime::Store<()>,
     memory: &wasmtime::Memory,
@@ -132,10 +137,10 @@ fn read_cstr(
     memory
         .read(store, ptr as usize, &mut buf)
         .map_err(anyhow::Error::from)
-        .context("越界（内存过小或指针非法）")?;
+        .context("out of bounds (memory too small or invalid pointer)")?;
     let end = buf
         .iter()
         .position(|&b| b == 0)
-        .context("plugin_name 未 NUL 结尾或超 256 字节")?;
-    String::from_utf8(buf[..end].to_vec()).context("plugin_name 非合法 UTF-8")
+        .context("plugin_name not NUL-terminated or longer than 256 bytes")?;
+    String::from_utf8(buf[..end].to_vec()).context("plugin_name is not valid UTF-8")
 }

@@ -1,7 +1,8 @@
-//! 首块探测回放 io（plugin-loader.md §2.2）：探测字节先回放、后续透传。
+//! First-chunk peek/replay io (plugin-loader.md §2.2): peeked bytes are replayed first,
+//! everything after that is passed through.
 //!
-//! `IoStream` blanket impl（rillane-core lib.rs:18）对本类型自动生效——
-//! 装回 `BoxedIo` 无需任何适配。
+//! The `IoStream` blanket impl (rillane-core lib.rs:18) applies to this type automatically —
+//! no adaptation is needed to put it back into a `BoxedIo`.
 
 use std::{
     pin::Pin,
@@ -34,7 +35,8 @@ impl AsyncRead for ReplayIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        // 回放未尽：从探测字节拷贝（单次至多 buf 容量），拷完再透传
+        // Replay not exhausted: copy from the peeked bytes (at most buf capacity per call),
+        // then pass through once they are used up
         if self.pos < self.replay.len() {
             let n = (self.replay.len() - self.pos).min(buf.remaining());
             let end = self.pos + n;
@@ -68,8 +70,9 @@ impl AsyncWrite for ReplayIo {
 mod tests {
     use super::*;
 
-    /// 回放与透传的边界：回放尽后必须交还 inner。DuplexStream 经 blanket
-    /// impl 即 IoStream，直接入 ReplayIo；主路径覆盖见 lib.rs §4.1 用例。
+    /// Boundary between replay and pass-through: once replay is exhausted, inner must take over.
+    /// DuplexStream is an IoStream via the blanket impl, so it goes straight into ReplayIo;
+    /// main-path coverage is in the lib.rs §4.1 cases.
     #[tokio::test]
     async fn replay_then_delegate() {
         use tokio::io::AsyncReadExt;
@@ -83,7 +86,8 @@ mod tests {
             done += n;
         }
         assert_eq!(&buf[..2], b"AB");
-        // 再读进入透传面（对端无数据则 Pending/阻塞——此处只验回放面收口）
+        // Further reads enter the pass-through surface (Pending/blocked if the peer has no
+        // data — this test only verifies the replay surface winds down)
         assert_eq!(io.pos, io.replay.len());
         drop(server);
     }

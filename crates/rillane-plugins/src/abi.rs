@@ -1,27 +1,30 @@
-//! 插件 ABI 常量与 wire 类型（plugin-loader.md §1.2/§1.3）。
+//! Plugin ABI constants and wire types (plugin-loader.md §1.2/§1.3).
 
 use std::collections::BTreeMap;
 
-/// 线性内存导出名（宿主读写参数/结果区的唯一面）
+/// Linear memory export name (the single surface for host reads/writes of the
+/// parameter/result area)
 pub const EXPORT_MEMORY: &str = "memory";
-/// bump 分配导出：`alloc(size) -> ptr`（每次调用前分配，生命周期单次调用）
+/// Bump allocation export: `alloc(size) -> ptr` (allocated before each call,
+/// lifetime spans a single call)
 pub const EXPORT_ALLOC: &str = "alloc";
-/// 插件名导出：`plugin_name() -> ptr`（NUL 结尾 UTF-8，载入时读一次）
+/// Plugin name export: `plugin_name() -> ptr` (NUL-terminated UTF-8, read once at load time)
 pub const EXPORT_PLUGIN_NAME: &str = "plugin_name";
-/// 首块需求声明导出：`wants_payload() -> 0|1`（缺席视为 0）
+/// First-chunk demand declaration export: `wants_payload() -> 0|1` (absence counts as 0)
 pub const EXPORT_WANTS_PAYLOAD: &str = "wants_payload";
-/// 流裁决入口：`on_flow(ctx_ptr, ctx_len, out_ptr, out_cap) -> i32`（≥0 写出长度）
+/// Flow adjudication entry point: `on_flow(ctx_ptr, ctx_len, out_ptr, out_cap) -> i32`
+/// (>= 0 is the written length)
 pub const EXPORT_ON_FLOW: &str = "on_flow";
 
-/// 首块探测上限（字节；§1.3/§2.2——单次 read，内核按到达即返）
+/// First-chunk peek cap (bytes; §1.3/§2.2 — a single read, the kernel returns as data arrives)
 pub const FIRST_CHUNK_CAP: usize = 4096;
-/// 决策 JSON 输出缓冲（字节；宿主侧上界钳制，§3 内存行）
+/// Decision JSON output buffer (bytes; host-side upper clamp, §3 memory row)
 pub const DECISION_OUT_CAP: u32 = 4096;
-/// plugin_name 读取上限（防裸奔模块无界读，§7 R-name）
+/// plugin_name read cap (guards against unbounded reads by rogue modules, §7 R-name)
 pub const PLUGIN_NAME_CAP: usize = 256;
 
-/// 宿主 → 插件上下文（§1.3 JSON over 线性内存；`now_ms` 宿主注入——
-/// wasm32-unknown-unknown 无时钟，§0 载具裁决）
+/// Host -> plugin context (§1.3 JSON over linear memory; `now_ms` injected by the host —
+/// wasm32-unknown-unknown has no clock, §0 vehicle ruling)
 #[derive(Debug, serde::Serialize)]
 pub struct FlowContextJson<'a> {
     pub flow_id: String,
@@ -30,13 +33,13 @@ pub struct FlowContextJson<'a> {
     pub proto: &'static str,
     pub now_ms: i64,
     pub annotations: &'a BTreeMap<String, String>,
-    /// base64；仅 `wants_payload=1` 且探测到 ≥0 字节时携带
+    /// base64; present only when `wants_payload=1` and >= 0 bytes were peeked
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_chunk: Option<String>,
 }
 
-/// 插件 → 宿主决策（§1.3）：deny → 适配器 bail（E8 既有语义）；
-/// set/remove_annotations 写 `metadata.annotations`（§1.4 契约同款）。
+/// Plugin -> host decision (§1.3): deny -> adapter bails (existing E8 semantics);
+/// set/remove_annotations write `metadata.annotations` (same contract as §1.4).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PluginDecision {
     pub action: String,
