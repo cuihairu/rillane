@@ -66,7 +66,15 @@ jobs:
       with:
         targets: ${{ matrix.target }}
 
+    - name: Install cross (windows-gnu pinned main rev)
+      # 同 ci.yml cross-compile 注：v0.2.5 release 的 windows-gnu 流程在
+      # 托管 runner 静默 exit 1（cross-rs/cross#1819，修复只在 main），
+      # nightly 的 windows-gnu 产物依赖此修复。
+      if: matrix.target == 'x86_64-pc-windows-gnu'
+      run: cargo install cross --git https://github.com/cross-rs/cross --rev a9301e91f72bba3850460512685f6b16062015ff
+
     - name: Install cross
+      if: matrix.target != 'x86_64-pc-windows-gnu'
       uses: taiki-e/install-action@v2
       with:
         tool: cross
