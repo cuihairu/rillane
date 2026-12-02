@@ -11,13 +11,14 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # 全部 job 跑现有自托管 runner（标签集 self-hosted+rillane，
-  # 一实例一并发，主机安装路径与实例名不依赖仓库名）：私有仓走 GitHub-hosted 分钟数被
-  # 账号计费拦死（job 秒失败 "recent account payments have failed"），自托管
-  # 不耗计费分钟。扩容=runner 主机再加同标签实例。
+  # Jobs run on GitHub-hosted ubuntu-latest by default (repo is PUBLIC, so
+  # the old private-repo billing wall no longer applies; the self-hosted
+  # rillane runner went offline 2026-11-30 and stalled the nightly gate).
+  # Set the CI_RUNNER repo variable to reroute everything back to a
+  # self-hosted runner without touching this file.
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     # nightly 工具链每日漂移，第三方依赖（defguard_boringtun 等）撞 rustc ICE
     # 不可控——nightly 失败标黄不置红、不连坐 stable/beta；stable/beta 红照红
     continue-on-error: ${{ matrix.rust == 'nightly' }}
@@ -80,7 +81,7 @@ jobs:
   # （small 依赖图无 wasmtime/JIT 是验收项，不钉 CI 就会无声倒退）。
   small:
     name: Small build (no wasmtime)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -114,7 +115,7 @@ jobs:
 
   coverage:
     name: Code coverage
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -161,7 +162,7 @@ jobs:
 
   audit:
     name: Security audit
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -192,7 +193,7 @@ jobs:
 
   msrv:
     name: Check MSRV
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -214,7 +215,7 @@ jobs:
 
   cross-compile:
     name: Cross compile
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     strategy:
       # 单目标失败不连环取消其余目标（此前 fail-fast 默认把另外 4 个
       # 目标遮在 cancelled 态，掩盖真实信号）
@@ -269,7 +270,7 @@ jobs:
 
   docker:
     name: Docker build
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
