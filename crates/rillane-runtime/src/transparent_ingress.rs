@@ -700,18 +700,18 @@ mod tests {
         let applies = exec.calls();
         assert_eq!(applies.len(), 2, "one port → PREROUTING + OUTPUT");
         assert_eq!(applies[0][0], "iptables");
-        assert!(applies[0].contains(&"-A".to_string()));
-        assert!(applies[0].contains(&"PREROUTING".to_string()));
-        assert!(applies[0].contains(&"--to-ports".to_string()));
-        assert!(applies[0].contains(&"12345".to_string()));
+        assert!(applies[0].iter().any(|i| i == "-A"));
+        assert!(applies[0].iter().any(|i| i == "PREROUTING"));
+        assert!(applies[0].iter().any(|i| i == "--to-ports"));
+        assert!(applies[0].iter().any(|i| i == "12345"));
 
         exec.clear();
         t.undo_rules().expect("injected executor should be Ok");
         let undos = exec.calls();
         assert_eq!(undos.len(), 2, "undo runs fully in reverse");
-        assert!(undos[0].contains(&"-D".to_string()));
+        assert!(undos[0].iter().any(|i| i == "-D"));
         assert!(
-            undos[0].contains(&"OUTPUT".to_string()),
+            undos[0].iter().any(|i| i == "OUTPUT"),
             "undo should be reversed: OUTPUT first"
         );
     }
@@ -831,7 +831,7 @@ mod tests {
         let t = plan_rules(&cfg("0.0.0.0:12345", TransparentMode::Tproxy));
         assert_eq!(t.len(), 3);
         assert_eq!(t[0].label, "tproxy:mangle:443");
-        assert!(t[1].apply.contains(&"fwmark".to_string()));
+        assert!(t[1].apply.iter().any(|i| i == "fwmark"));
     }
 
     /// Block mapping: TransparentBlockConfig → TransparentIngressConfig (listen

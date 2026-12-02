@@ -92,7 +92,7 @@ fn check_bilingual_rows(en_doc: &str, zh_doc: &str) {
         "outbound-table row count shrank, likely a whole table loss"
     );
     assert!(
-        en.contains(&"MASQUE".to_string()) && zh.contains(&"MASQUE".to_string()),
+        en.iter().any(|i| i == "MASQUE") && zh.iter().any(|i| i == "MASQUE"),
         "both outbound tables must list MASQUE (delivered under RIL-120; present in EN but dropped in ZH is drift)"
     );
 }
