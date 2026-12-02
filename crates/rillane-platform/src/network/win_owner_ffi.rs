@@ -17,7 +17,7 @@
 //!   error would leave the probe unable to find its own row by known
 //!   port, surfacing immediately on the machine.
 //! - **Identity source** `OpenProcess`(PROCESS_QUERY_LIMITED_INFORMATION)
-//!   + `GetProcessTimes`(creation time FILETIME→Unix ms) +
+//!   and `GetProcessTimes`(creation time FILETIME→Unix ms) +
 //!   `QueryFullProcessImageNameW`(full path). OpenProcess failure (process
 //!   already exited / protected process PPL refusal) → `None` — contract
 //!   criterion (win_owner module header): any identity source miss is

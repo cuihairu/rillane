@@ -130,7 +130,7 @@ pub struct SideEffectHint {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ConfigPreview {
     /// Whether the patched config passes all validation (deserialization + whole-chain validation
-    /// + capability gate)
+    /// and capability gate)
     pub applicable: bool,
     /// Normalized diff (redacted)
     pub diff: Vec<DiffEntry>,

@@ -4,7 +4,7 @@
 //! surface (gun reuse production path). Covers three surfaces:
 //!
 //! 1. Reuse main surface: two flows >= exactly 1 TCP accept (single connection, many streams)
-//!    + per-flow byte-exact echo + path `/{svc}/Tun` + VLESS request-header semantics + pool
+//!    and per-flow byte-exact echo + path `/{svc}/Tun` + VLESS request-header semantics + pool
 //!    accounting (the reuse surface dials through the pool once, the lease lives with the
 //!    connection and is never returned);
 //! 2. Stale surface: server closes right after the first flow finishes -> the next flow's

@@ -1568,7 +1568,7 @@ mod tests {
 
     /// §2.7 auto-bypass set assembly (§4.1): tun network ∪ extra injected set
     /// (runtime-injected forms from egress literals + api_bind + mesh listen)
-    /// + both states of the `is_auto_bypass_ip` in-process fallback test
+    /// and both states of the `is_auto_bypass_ip` in-process fallback test
     #[test]
     fn merged_auto_bypass_and_ip_check() {
         let routing = RoutingConfig {

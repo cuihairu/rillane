@@ -16,7 +16,7 @@
 //! Driving (§2.9 single poll drive point + event-driven, no separate timer
 //! tasks):
 //! - Uplink: run loop reads packets → [`TunTcpStack::ingest`] (feed phy queue
-//!   + one `iface.poll`) → downlink segments produced by poll are written to
+//!   and one `iface.poll`) → downlink segments produced by poll are written to
 //!   tun by the run loop;
 //! - Downlink injection: egress writes [`SmolTcpStream`] → data enters the
 //!   socket send buffer → `kick` (`tokio::sync::Notify`) wakes the run loop

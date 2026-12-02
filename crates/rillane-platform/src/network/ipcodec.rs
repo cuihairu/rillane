@@ -5,11 +5,11 @@
 //!   (E9: drop + count, never interrupt the flow);
 //! - [`build_udp_packet`]: construct the reverse TUN downstream packet
 //!   (IP(src=dst,dst=src) + reverse UDP header)
-//!   -- real IPv4 header/UDP checksum implementation (RFC 1071), IPv6 UDP checksum mandatory
+//!   — real IPv4 header/UDP checksum implementation (RFC 1071), IPv6 UDP checksum mandatory
 //!   (0 is illegal -> 0xFFFF fallback), TTL 64, DF set, externally incremented IP id, no fragmentation;
 //! - [`parse_tcp_segment`]: extract a TCP segment from a TUN upstream packet (§2.4,
 //!   for T4 demux decisions -- 5-tuple + control flags + sequence numbers)
-//!   -- IPv4 only (the smoltcp stack face enables proto-ipv4 only for MVP); truncated/
+//!   — IPv4 only (the smoltcp stack face enables proto-ipv4 only for MVP); truncated/
 //!   illegal header length/non-first-fragment are all rejected;
 //! - [`build_tcp_packet`]: test/loopback-side TCP segment construction (IPv4 header +
 //!   pseudo-header checksums fully implemented), used by §4.1 unprivileged full-path
@@ -616,7 +616,7 @@ mod tests {
     }
 
     /// §4.1 golden: IPv6 UDP downstream packet byte layout (2001:db8::1 -> 2001:db8::2)
-    /// + UDP checksum pseudo-header re-verification + parse round-trip.
+    /// and UDP checksum pseudo-header re-verification + parse round-trip.
     #[test]
     fn golden_v6_udp_packet_bytes() {
         let pkt = build_udp_packet(

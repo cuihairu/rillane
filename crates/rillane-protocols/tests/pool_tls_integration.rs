@@ -2,7 +2,7 @@
 //! rustls acceptor, unprivileged loopback) x serial N >= 10 same-target forwards -> §0.2 criteria:
 //! acquires hit >= N-1, reuse_ratio >= (N-1)/N, foreground dial delta <= 1,
 //! and `rillane_tls_handshakes_total` source (factory handshake observation) shows resumed >= 1
-//! -- end-to-end evidence that D-5 shared ClientConfig session resumption works.
+//! — end-to-end evidence that D-5 shared ClientConfig session resumption works.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

@@ -868,10 +868,10 @@ impl FakeIpConfig {
     }
 
     /// v6 pool deep checks (RIL-142): valid IPv6 CIDR, prefix 1..=126 (pool
-    /// >= 4 addresses), host bits cleared; reserved-segment conflict rejected
-    /// -- loopback ::1/128, link-local fe80::/10, documentation 2001:db8::/32.
-    /// ULA (fc00::/7) is allowed (canonical fake-v6 space; the docs recommend
-    /// choosing a subnet that is not a home-internal one).
+    /// of at least 4 addresses), host bits cleared; reserved-segment conflict
+    /// rejected (loopback ::1/128, link-local fe80::/10, documentation
+    /// 2001:db8::/32). ULA (fc00::/7) is allowed (canonical fake-v6 space;
+    /// the docs recommend choosing a subnet that is not a home-internal one).
     fn validate_range6(range6: &str) -> Result<()> {
         let (ip_part, prefix_part) = range6.split_once('/').ok_or_else(|| {
             anyhow::anyhow!("network.dns.fake_ip.range6 missing prefix length: {range6:?}")
@@ -1510,8 +1510,8 @@ pub struct TimingBlockConfig {
     #[serde(default)]
     pub max_ms: u64,
     /// Hard gate: cap for truncating the decision value (E2: must be >= 1 and
-    /// >= the usable uniform minimum -- 0 counts as unconfigured and is
-    /// rejected, avoiding a fake "enabled but always 0" switch)
+    /// no less than the usable uniform minimum -- 0 counts as unconfigured and
+    /// is rejected, avoiding a fake "enabled but always 0" switch)
     #[serde(default)]
     pub max_delay_ms: u64,
 }
@@ -1885,7 +1885,7 @@ pub struct ProbeLimitsConfig {
 /// services to probe; submit rejects unregistered services with
 /// `streaming.service.unknown`). **No credential fields** (structurally
 /// impossible to collect passwords / install certificates / promise unlocking
-/// -- scope comes only from operator declarations).
+/// — scope comes only from operator declarations).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StreamingConfigBlock {
@@ -2597,8 +2597,8 @@ pub enum IngressConfig {
     /// Hysteria2 ingress (RIL-138): self-written server surface (evaluation in
     /// the hysteria2 server section of both-language protocol-backends.md --
     /// neither hysteria2 nor rsteria2 has a server surface; crapthings/
-    /// hysteria-rust has a server face but publish=false unauditable + rc-level
-    /// + MSRV coupling, rejected per the earlier ruling). The QUIC endpoint is
+    /// hysteria-rust has a server face but publish=false unauditable with
+    /// rc-level + MSRV coupling, rejected per the earlier ruling). The QUIC endpoint is
     /// the listen surface -- TLS material inlined with the IR (PEM), parsed at
     /// assembly (errors surface at startup), ALPN always h3; password compared
     /// in constant time. obfs/masquerade/ACME/Brutal not delivered, no fields
@@ -3166,7 +3166,7 @@ pub enum EgressConfig {
     /// the userspace smoltcp L3 bridge (sharing the stack with the OpenConnect
     /// connector), DNS resolved via the dns servers pushed in PUSH_REPLY.
     /// Evaluation with a standard peer (apt openvpn 2.7.0 in the lab: TLS 1.3
-    /// + KeyMethodV2 + PUSH_REPLY + full data-channel key-derivation chain
+    /// with KeyMethodV2 + PUSH_REPLY + full data-channel key-derivation chain
     /// passing) evidenced in protocol-backends.md#openvpn. TCP application
     /// surface only (UDP/QUIC application surface not delivered -- catalog
     /// udp=false; the server surface and system-TUN route are not delivered).
@@ -3369,7 +3369,7 @@ pub enum EgressConfig {
     },
     /// SS over shadow-tls v2 combined egress (RIL-110): the inner shadowsocks
     /// TCP surface carried over a shadow-tls v2 vehicle (same shape as mihomo
-    /// -- shadow-tls is an SS plugin). The vehicle has no addressing surface:
+    /// — shadow-tls is an SS plugin). The vehicle has no addressing surface:
     /// target addressing belongs to the inner SS protocol; the vehicle has no
     /// UDP surface: the node is judged as having no UDP connector (named at
     /// build time, not silent). `plugin` (SIP003) does not coexist with this
@@ -4512,7 +4512,7 @@ pub enum MatchCondition {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuleSetLibrary {
     /// Flattened serialization: `rule_sets: { <name>: { conditions: [...] } }`
-    /// -- the config surface is a direct name-to-condition mapping, no wrapper
+    /// — the config surface is a direct name-to-condition mapping, no wrapper
     /// layer
     #[serde(flatten)]
     sets: BTreeMap<String, RuleSetEntry>,

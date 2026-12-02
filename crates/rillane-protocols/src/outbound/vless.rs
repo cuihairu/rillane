@@ -82,7 +82,7 @@ fn gate_vless_flow(flow: &Option<String>, tls: bool, network: &str) -> Result<()
 
 /// Request header bytes (shared by TCP/UDP, G0-4): Version(0x00) + UUID +
 /// OptLen(0) + Command (0x01 TCP / 0x02 UDP, xray RequestCommand) + Port(BE)
-/// + Address. AddressType uses the xray values (common/net/destination.go):
+/// and Address. AddressType uses the xray values (common/net/destination.go):
 /// 1=IPv4 2=domain 3=IPv6 (corrected against the real peer in the RIL-107
 /// contract test: the previous Trojan/SOCKS5 convention of 3=domain 4=IPv6
 /// would always cross streams for domain targets on a real Xray server).

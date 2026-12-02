@@ -17,8 +17,8 @@
 //!   after the handshake the KeyMethodV2 plaintext is flushed in the same batch as TLS Finished (server
 //!   processes it in a single round);
 //! - KeyMethodV2 client format: 0x00 + 0x02 + pre_master(48) + random1(32)
-//!   + random2(32) + length-prefixed options/username/password/peer_info;
-//!     the server format has no pre_master (`parse_from_server`);
+//!   and random2(32) + length-prefixed options/username/password/peer_info;
+//!   the server format has no pre_master (`parse_from_server`);
 //! - PRF derivation: master_secret = PRF(pre_master, "OpenVPN master secret",
 //!   client_r1‖server_r1, 48); key_block = PRF(master_secret, "OpenVPN key
 //!   expansion", client_r2‖server_r2‖client_sid‖server_sid, 256);

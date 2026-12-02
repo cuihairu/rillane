@@ -294,7 +294,7 @@ pub struct ExplainSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum EgressCertainty {
     /// Same input always yields the same conclusion (deterministic strategy
-    /// + complete evidence)
+    /// and complete evidence)
     Definitive,
     /// The conclusion depends on missing evidence — may change once evidence
     /// arrives (`unknowns` lists the gaps)

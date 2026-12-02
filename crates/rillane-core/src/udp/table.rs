@@ -1,5 +1,5 @@
 //! UDP session table: one global table (DashMap) + per-session target mappings
-//! + sticky decision cache.
+//! and a sticky decision cache.
 //! Implementation basis: `docs/design/udp-session-table-api.md` (§3 interface /
 //! §5 concurrency contract); design basis: `docs/design/udp-session-table.md`
 //! §3-§5.

@@ -3,9 +3,9 @@
 //!
 //! Both approaches mirror the mesh_transport frame format `[len: u32 BE][payload]`:
 //! - `two_segment`: pre-R2 behavior -- `write_all(len_be)` + `write_all(payload)`;
-//! - `vectored`: R2 behavior -- two IoSlice segments submitted in one `write_vectored` call
-//!   + short-write advancement (isomorphic with mesh_transport::write_frame; the function
-//!   is private, mirrored here to measure the syscall pattern).
+//! - `vectored`: R2 behavior -- two IoSlice segments submitted in one `write_vectored`
+//!   call with short-write advancement (isomorphic with mesh_transport::write_frame;
+//!   the function is private, mirrored here to measure the syscall pattern).
 //!
 //! Run locally; noise is not a CI gate (§5/§7.5).
 

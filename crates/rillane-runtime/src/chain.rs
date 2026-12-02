@@ -1178,7 +1178,7 @@ pub struct ChainManagerStats {
 
 /// Last-hop quality probe (slo-scoring.md §2 D-5 data plane): bidirectional match (reported direction may
 /// oppose path direction); p95 from the RTT ring, loss from errors/connections (denominator 0 counts as 0
-/// -- no observation means no penalty). No RTT samples -> None (watcher skips, §6 E3).
+/// — no observation means no penalty). No RTT samples -> None (watcher skips, §6 E3).
 fn link_quality_between(registry: &MeshRegistry, from: &str, to: &str) -> Option<(u32, f64)> {
     let p95 = registry
         .get_all_link_rtt()

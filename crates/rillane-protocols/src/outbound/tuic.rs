@@ -11,7 +11,7 @@
 //! TCP side: Connect command over a QUIC bidirectional stream (the protocol has
 //! no response surface - unreachable targets surface via stream teardown); UDP side:
 //! Packet command over QUIC unreliable datagrams (native mode) + Dissociate teardown
-//! + Heartbeat keepalive. v4 is not implemented and not silently interchangeable:
+//! and Heartbeat keepalive. v4 is not implemented and not silently interchangeable:
 //! the client always sends VER=0x05 and explicitly rejects server VER!=0x05
 //! (mirrored-peer acceptance).
 

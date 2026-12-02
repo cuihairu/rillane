@@ -3136,7 +3136,7 @@ fn parse_diagnose_scope(scope: &str, no_redact: bool) -> Result<DiagnoseScope> {
 }
 
 /// Subscription/URL-like JSON egress (RIL-058): URLs inside any string value have secrets stripped
-/// -- userinfo credentials and token/password/secret/key/sign-style query parameters are removed
+/// — userinfo credentials and token/password/secret/key/sign-style query parameters are removed
 /// wholesale. Same semantics as RIL-057 `Redactor::url` (Detailed-tier strip surface):
 /// secrets never leave the boundary in diagnostics exports (identity fields kept verbatim for local inspection).
 fn strip_json_url_secrets(v: &mut serde_json::Value) {
@@ -3166,7 +3166,7 @@ fn strip_json_url_secrets(v: &mut serde_json::Value) {
 }
 
 /// Error log/event egress (RIL-058): strip private-key blocks and key=value secret pairs line by line
-/// + sanitize untrusted text (same semantics as RIL-057 `Redactor::error_message`).
+/// and sanitize untrusted text (same semantics as RIL-057 `Redactor::error_message`).
 ///
 /// Logs are untrusted data: they cannot be part of a diagnostics bundle in raw form.
 fn sanitize_diagnostic_log(text: &str) -> String {
@@ -3860,7 +3860,7 @@ fn render_trace_flow(v: &serde_json::Value) -> String {
 
 /// Interactive path inspection text (RIL-063): header + config source attribution (generation +
 /// plan-plane events verbatim -- attribution reads the trace, rules are not re-evaluated in the CLI)
-/// + lane expansion (same lane grouping `lane_of_stage` as the path diagram; unknown stages listed
+/// and lane expansion (same lane grouping `lane_of_stage` as the path diagram; unknown stages listed
 /// explicitly, never guessed) + per-lane drill-down pointers (incremental page/path diagram --
 /// no second data-fetch path is invented for the inspection surface)
 fn render_trace_inspect(v: &serde_json::Value) -> String {

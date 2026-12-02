@@ -1461,7 +1461,7 @@ impl MeshDataPlane {
     }
 
     /// P2-7 M0 §2.1: effective revocation snapshot (None = not assembled with mTLS
-    /// -- pure plaintext TCP face). `GET /mtls/revoked` data source, exposed via the
+    /// — pure plaintext TCP face). `GET /mtls/revoked` data source, exposed via the
     /// runtime observation seam (runtime_builder.rs).
     pub async fn revoked_snapshot(&self) -> Option<RevokedSnapshot> {
         match &self.tls {

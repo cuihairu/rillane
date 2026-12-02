@@ -210,7 +210,7 @@ async fn resolve_edge_ip(hostname: &str) -> Result<std::net::IpAddr> {
 }
 
 /// Cloudflare DoH query (A first, AAAA fallback): GET /dns-query?name=..&type=A
-/// + Accept: application/dns-json (RFC 8484's JSON face), parse Answer[].data.
+/// and Accept: application/dns-json (RFC 8484's JSON face), parse Answer[].data.
 async fn doh_lookup(hostname: &str) -> Result<std::net::IpAddr> {
     let server_name = ServerName::try_from("1.1.1.1".to_string())
         .map_err(|e| anyhow!("invalid DoH server name: {e}"))?;

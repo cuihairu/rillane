@@ -1,7 +1,7 @@
 //! OpenConnect / Cisco AnyConnect (CSTP) egress connector (RIL-121).
 //!
 //! Layer-3 VPN client face (WireGuard family, not an address-oriented proxy). Carrier: rustls TLS
-//! + HTTP/1.1 control channel (form auth POST /auth → CONNECT /CSCOSSLC/tunnel);
+//! and HTTP/1.1 control channel (form auth POST /auth → CONNECT /CSCOSSLC/tunnel);
 //!   data plane = a stream of CSTP frames (each frame carries one raw IP packet). Peer evidence
 //!   for evaluation and acceptance is in protocol-backends.md#openconnect (real peer = apt
 //!   ocserv 1.3.0, local /home/cui/ocpeer service, 127.0.0.1:4433; wire format cross-checked

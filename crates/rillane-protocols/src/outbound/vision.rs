@@ -117,7 +117,7 @@ impl FrameBuilder {
     }
 
     /// Build one frame: `[UUID(first frame once)] + [command, contentLen(2), paddingLen(2)]
-    /// + content + padding` (xray XtlsPadding order; padding is zero-filled, same
+    /// and content + padding` (xray XtlsPadding order; padding is zero-filled, same
     /// `buf.Extend` convention).
     pub fn frame(&mut self, command: u8, content: &[u8], long_padding: bool) -> Vec<u8> {
         let plen = padding_len(content.len(), long_padding, &DEFAULT_TESTSEED);

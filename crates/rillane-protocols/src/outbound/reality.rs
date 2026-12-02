@@ -8,7 +8,7 @@
 //! - auth_key = HKDF-SHA256(ikm=shared, salt=ClientRandom[..20], info="REALITY")
 //! - session-id = AES-256-GCM(auth_key).seal(pt16, nonce=ClientRandom[20..],
 //!   aad=ClientHello with the session-id slot zeroed); pt16 = version(1,26,3)+0+timestamp u32 BE
-//!   + short_id ≤8 bytes zero-padded
+//!   and short_id ≤8 bytes zero-padded
 //! - Server proof = HMAC certificate: the leaf certificate signature field =
 //!   HMAC-SHA512(auth_key, ed25519 public key) — only a server able to open the session-id
 //!   (holding the static private key) can produce it; the client CertificateVerify is a real

@@ -751,7 +751,7 @@ pub(crate) mod tests {
 
     /// Build an encrypted QUIC v1 Initial packet (synthetic loopback: encrypt →
     /// decrypt → extract SNI). Covers the full chain of RFC 9001 §5.2 key derivation
-    /// + §5.4 header protection + §5.4.1 AEAD, proving the decryption side is
+    /// and §5.4 header protection + §5.4.1 AEAD, proving the decryption side is
     /// implemented correctly.
     pub(crate) fn build_quic_initial(dcid: &[u8], name: &[u8]) -> Vec<u8> {
         let hs = build_client_hello(name);

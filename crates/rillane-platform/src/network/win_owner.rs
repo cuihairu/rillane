@@ -137,7 +137,7 @@ impl WinOwnerResolver {
     }
 
     /// Real-machine assembly (RIL-034 machine batch): iphlpapi table probe
-    /// + kernel32 identity source (`win_owner_ffi` module header: error
+    /// and kernel32 identity source (`win_owner_ffi` module header: error
     /// mapping and byte order notes; real-machine evidence belongs to
     /// `examples/win_owner_probe.rs` machine batch)
     #[cfg(windows)]

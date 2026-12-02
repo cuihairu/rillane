@@ -2121,7 +2121,7 @@ impl ControlPlane {
     }
 
     /// Pure route explanation (RIL-065 shared application service surface): production evaluator
-    /// + frozen-at-call-time snapshot (RIL-054) — no DNS/dial/OS queries, zero side effects.
+    /// and frozen-at-call-time snapshot (RIL-054) — no DNS/dial/OS queries, zero side effects.
     /// Untrusted echo fields in the body (host/generation/ingress/process evidence/annotations)
     /// are sanitized field by field before entering the evaluation — the output is constructed
     /// from sanitized input, so the explanation surface is clean by construction. Input
@@ -5822,7 +5822,7 @@ mod tests {
     }
 
     /// RIL-060: /trace/flows empty state is honest — schema_version=1 + total_matching=0
-    /// + empty items (no traffic → no traces to report, no fabricated numbers; once the TCP ingress
+    /// and empty items (no traffic → no traces to report, no fabricated numbers; once the TCP ingress
     /// flows are wired, any traffic makes it non-empty; live-surface forensics belong to the ffi
     /// contract_query_face)
     #[tokio::test]

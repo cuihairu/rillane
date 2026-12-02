@@ -794,7 +794,7 @@ mod rollback_tests {
 
     /// Capability-attestation contract: executor artifacts without capability
     /// re-validation attestation are recorded as failure (no Applied receipt
-    /// -- no impersonation of validation).
+    /// — no impersonation of validation).
     #[test]
     fn capability_unattested_refuses_applied() {
         let mut ledger = ApplyLedger::new();

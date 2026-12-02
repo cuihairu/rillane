@@ -323,7 +323,7 @@ pub enum ResumeOutcome {
     },
     /// Snapshot disagrees with the ledger (receipt pruned / not Applied /
     /// artifact generation differs)
-    /// -- the transactional state has changed, so confirmation is voided and
+    /// — the transactional state has changed, so confirmation is voided and
     /// the window is dropped (the snapshot's word alone is not trusted)
     TargetGone {
         /// Receipt key under test

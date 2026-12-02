@@ -2267,7 +2267,7 @@ impl Runtime {
     }
 
     /// Explicit diagnostic history purge (RIL-064): control plane `DELETE /trace/history` triggers it
-    /// -- only deletes closed traces (active flows are not torn down), absence replies now carry
+    /// — only deletes closed traces (active flows are not torn down), absence replies now carry
     /// `collector.flow.purged`. Returns the number of entries deleted.
     pub fn trace_history_purge(&self, now_wall_ms: u64) -> usize {
         self.trace_collector
@@ -7793,7 +7793,7 @@ routing:
 
     /// G0-5 UDP face (audit finding 2026-11-04): the reject egress registers as a UDP connector
     /// (RejectUdpConnector), so a reachable reject node is no longer voted negative by scan_udp_capability
-    /// -- ad/blacklist targets + udp.enabled no longer fail the whole build.
+    /// — ad/blacklist targets + udp.enabled no longer fail the whole build.
     #[test]
     fn udp_capability_scan_passes_with_reject_reachable() {
         let egress = vec![

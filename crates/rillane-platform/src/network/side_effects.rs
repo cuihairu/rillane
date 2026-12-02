@@ -173,7 +173,7 @@ impl SideEffectJournal {
     }
 
     /// Registers a change this instance applied successfully (called after a successful apply
-    /// -- failed steps do not enter the journal)
+    /// — failed steps do not enter the journal)
     pub fn record_owned(
         &mut self,
         area: SystemArea,

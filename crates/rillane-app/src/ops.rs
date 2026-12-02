@@ -206,7 +206,7 @@ pub enum AppOperation {
         ttl_ms: u64,
     },
     /// Config audit (GET /config/receipts — receipt chain by seq descending
-    /// + reconcile summaries, read-only. RIL-081)
+    /// and reconcile summaries, read-only. RIL-081)
     ConfigAudit,
     /// Apply a config proposal (POST /config/apply — consumes an approval
     /// credential **issued by the operator**; the idempotency key defaults

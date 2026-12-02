@@ -674,7 +674,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SnellStream<S> {
     }
 
     /// Write-side close: drain in-flight frames + zero-chunk record (official WriteZeroChunk, at most once)
-    /// + underlying shutdown. The read side is unaffected (the peer may still send until it sends a zero chunk or closes).
+    /// and underlying shutdown. The read side is unaffected (the peer may still send until it sends a zero chunk or closes).
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         while !this.tx.pending.is_empty() {

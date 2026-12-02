@@ -6,7 +6,7 @@
 //! (VmessConnector / VmessUdpRelay raw single-target), with a real TCP/UDP echo service upstream.
 //! Acceptance surface:
 //! success — TCP 4KB roundtrip through the ingress (AES-GCM/ChaCha20, both securities client-chosen)
-//!       + metadata (tags/annotations) + stats; UDP datagrams roundtrip via the ingress session table;
+//!       and metadata (tags/annotations) + stats; UDP datagrams roundtrip via the ingress session table;
 //! cancel/resource release — client closes the association (TCP EOF) which evicts the session at once;
 //!       idle session reclamation (driven by sweep_once) evicts likewise;
 //! failure — wrong-UUID-derived cmdKey makes AEAD opening of the sealed length block fail outright,
