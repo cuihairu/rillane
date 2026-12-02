@@ -146,6 +146,13 @@ jobs:
         rm -rf ~/.cargo/registry/src/*/zstd-sys-* 2>/dev/null || true
         rm -rf ~/.cargo/registry/cache/*/zstd-sys-* 2>/dev/null || true
 
+    - name: Build rillane-mcp bin for contract tests
+      # usage_bridge_contract 会 spawn `rillane-mcp --help` 与 tools/list 探针；
+      # `cargo test --tests` 只产 unittest harness、不产裸二进制，测试内三级
+      # 回退找不到任何一份（本地 target/debug 有裸二进制故不现形）。先在
+      # llvm-cov 独立 target dir 里补出裸二进制，喂给测试的探测路径。
+      run: cargo build -p rillane-mcp --target-dir target/llvm-cov-target
+
     - name: Generate coverage report
       # 行覆盖率硬门禁：低于 80% 直接失败本 job（本地同命令必须先绿再推）。
       # 只做上传不做门禁等于没有门禁——报告再好看也不会拦住倒退。
