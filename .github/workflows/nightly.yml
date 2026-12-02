@@ -148,7 +148,14 @@ jobs:
         # 实证；此步此前从未跑到过，同样会 127）。改走 REST API：
         # 删旧 release -> 建新 rolling release（tag 不存在则自动在默认分支建）->
         # 逐个上传资产。curl 必须存在（构建链路已依赖网络工具）。
+        #
+        # 2026-12-02 run 46981378536 exit 22 实证（release published_at =
+        # 脚本启动 +1s，资产为 0）：资产上传必须打 uploads.github.com
+        # （create 响应的 upload_url 同源）；api.github.com 无该路由，
+        # 返回 404，-sf 静默吞掉现场。上传带上 http code 与失败回包，
+        # 并对瞬时失败重试。
         API="https://api.github.com/repos/${{ github.repository }}"
+        UPLOAD="https://uploads.github.com/repos/${{ github.repository }}"
         AUTH="Authorization: Bearer $GH_TOKEN"
         command -v curl >/dev/null || { echo 'curl not found on runner' >&2; exit 127; }
         RID=$(curl -sf -H "$AUTH" "$API/releases/tags/nightly" \
@@ -161,6 +168,17 @@ jobs:
           "$API/releases" | grep -o '"id": *[0-9]*' | head -1 | grep -o '[0-9]*')
         test -n "$RID"
         for f in release/*.tar.gz release/SHA256SUMS; do
-          curl -sf -X POST -H "$AUTH" --data-binary @"$f" \
-            "$API/releases/$RID/assets?name=$(basename "$f")" >/dev/null
+          name=$(basename "$f")
+          ok=""
+          for i in 1 2 3; do
+            code=$(curl -sS -o /tmp/asset-reply -w '%{http_code}' -X POST \
+              -H "$AUTH" -H 'Content-Type: application/octet-stream' \
+              --data-binary @"$f" \
+              "$UPLOAD/releases/$RID/assets?name=$name")
+            if [ "$code" = "201" ]; then ok=1; break; fi
+            echo "::warning::upload $name attempt $i: HTTP $code"
+            cat /tmp/asset-reply || true
+            sleep 15
+          done
+          [ -n "$ok" ] || { echo "upload $name failed after 3 attempts (last HTTP $code)" >&2; exit 1; }
         done
