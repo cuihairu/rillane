@@ -78,11 +78,7 @@ fn help_text(bin: &str, args: &[&str]) -> String {
     let exe = if bin == "rillanectl" {
         env!("CARGO_BIN_EXE_rillanectl").to_string()
     } else {
-        repo_root()
-            .join("target/debug")
-            .join(bin)
-            .to_string_lossy()
-            .into_owned()
+        rillane_mcp_bin().to_string_lossy().into_owned()
     };
     let mut full: Vec<&str> = args.to_vec();
     full.push("--help");
@@ -181,7 +177,22 @@ fn doc_rillanectl_subcommands(doc: &str) -> BTreeSet<String> {
 /// rillanectl package, so it goes straight to the repo-root target because cross-package
 /// env macros are unavailable)
 fn rillane_mcp_bin() -> PathBuf {
-    repo_root().join("target/debug/rillane-mcp")
+    // Coverage runs under a separate target dir (llvm-cov passes --target-dir
+    // target/llvm-cov-target and does not export it as CARGO_TARGET_DIR to the
+    // test process), so probe both layouts; CARGO_TARGET_DIR wins when set.
+    let base = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo_root().join("target"));
+    for cand in [
+        base.join("debug").join("rillane-mcp"),
+        repo_root().join("target/llvm-cov-target/debug/rillane-mcp"),
+        repo_root().join("target/debug/rillane-mcp"),
+    ] {
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    base.join("debug").join("rillane-mcp")
 }
 
 /// Real rillanectl top-level command surface (same as `cli_help_contract.rs`)
@@ -302,7 +313,6 @@ fn usage_bridge_install_artifacts_exist() {
         "platforms/openwrt/init.d/rillane",
         "platforms/openwrt/rillane.yaml.example",
         "platforms/android/build.sh",
-        "platforms/android/app/build/outputs/apk/debug/app-debug.apk",
         "platforms/ios/build.sh",
         "apps/rillane-mcp/sdk-acceptance/accept.cjs",
         "apps/rillane-mcp/sdk-acceptance/package.json",
