@@ -102,7 +102,7 @@ fn check_overhead_scope(lang: &str, doc: &str) {
     for phrase in STALE_WIRING_PHRASES {
         assert!(
             !doc.contains(phrase),
-            "{lang} diagnostics-overhead still has stale wording "{phrase}" — RIL-083 production wiring has landed"
+            "{lang} diagnostics-overhead still has stale wording \"{phrase}\" — RIL-083 production wiring has landed"
         );
     }
     assert!(
