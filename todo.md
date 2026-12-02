@@ -651,3 +651,6 @@ RIL-154 交付证据（2026-11-17，commit 62e554a）：`resolve_first` 改 `res
   9. windows-gnu 钉 cross main rev 后不再是静默退——真实跑起来了，但拉 `ghcr.io/cross-rs/x86_64-pc-windows-gnu:main` 镜像 EOF（docker exit 125）。同窗口 musl/aarch64 三个 linux cross 目标同样 manifest/blob EOF（此前全绿）——ghcr.io 从托管 runner 拉镜像偶发每请求级 EOF（x86_64-gnu 同窗成功佐证）。修法：ci.yml+nightly.yml cross 步骤整体重试 ×3（`0e4b800`；target/ 缓存使二次尝试只补拉镜像）。
   10. Test (nightly) 红：nightly 工具链的 clippy 更新，多出 `unnecessary_to_owned`（`removed.contains(&id.to_string())`）；stable clippy 不报。修 `0e4b800` af3be4e（`iter().any(|i| i == …)`）；教训=验证 clippy 要 stable+nightly 双跑（nightly lint 面更宽）。
   11. 推 0e4b800 后 GitHub Actions major_outage（status 官方实证）——push 事件不触发 workflow；ghcr EOF 高概率同属该事故窗。待 Actions 恢复后 run 出现再收口。
+- 第四轮（run 46946499881 @0e4b800）：
+  12. **windows-gnu cross 首绿**（钉 cross main rev 修复 CI 实证成功），全部 linux cross 亦绿（ghcr EOF 已过 + 重试兜底）；仅 armv7 双目标按设计 allow_fail 红。
+  13. 四测试 job 齐红根因：artifact_matrix_contract.rs 元契约用 step 字面串（含 `run: ` 前缀）当锚定位 cross 步骤——ghcr 重试循环把命令挪进多行 script 使锚消失。修 be54b21（锚去 `run: ` 前缀，契约本义=目标与 manifest 同步不受影响）；本地 10/10 绿。教训已入 KB lessons/workflow-edits-have-meta-contracts.md：改工作流必跑该契约。
