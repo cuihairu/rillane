@@ -293,7 +293,22 @@ jobs:
       # ring/aws-lc-sys 的 build script 会以 host cc 编 C 并打目标专属
       # 旗标必炸（此前 darwin 15 连红的根因）；cross 以 docker 镜像携带
       # 各目标的完整 C 工具链
-      run: cross check --target ${{ matrix.target }}
+      #
+      # ghcr.io 从托管 runner 拉镜像偶发 EOF（2026-12-02 18:2x 实证：同
+      # 窗口 x86_64-gnu 成功、musl/aarch64/windows-gnu 各在 manifest 或
+      # blob 请求上 EOF，docker exit 125）——每请求级瞬时断流，对命令
+      # 整体重试即可（target/ 缓存使二次尝试只补拉镜像，代价小）
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          if cross check --target ${{ matrix.target }}; then
+            exit 0
+          fi
+          echo "::warning::cross check attempt $i failed (likely ghcr.io pull EOF); retrying"
+          sleep 20
+        done
+        echo "cross check failed after 3 attempts"
+        exit 1
 
   docker:
     name: Docker build

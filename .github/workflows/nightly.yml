@@ -80,7 +80,19 @@ jobs:
         tool: cross
 
     - name: Build release binaries
-      run: cross build --release --target ${{ matrix.target }} --workspace
+      # ghcr.io 拉镜像偶发 EOF（同 ci.yml cross-compile 注，2026-12-02
+      # 实证）：整体重试，target/ 缓存使二次尝试只补拉镜像
+      shell: bash
+      run: |
+        for i in 1 2 3; do
+          if cross build --release --target ${{ matrix.target }} --workspace; then
+            exit 0
+          fi
+          echo "::warning::cross build attempt $i failed (likely ghcr.io pull EOF); retrying"
+          sleep 20
+        done
+        echo "cross build failed after 3 attempts"
+        exit 1
 
     - name: Stage artifacts
       run: |
