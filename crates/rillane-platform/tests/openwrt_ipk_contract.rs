@@ -60,7 +60,11 @@ impl IpkUnpack {
             .current_dir(&dir)
             .output()
             .expect("tar 解包");
-        assert!(out.status.success(), "tar 解包失败：{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "tar 解包失败：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let mut members = Vec::new();
         for name in ["debian-binary", "control.tar.gz", "data.tar.gz"] {
             let p = dir.join(name);
