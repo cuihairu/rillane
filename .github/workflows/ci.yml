@@ -17,7 +17,7 @@ jobs:
   # 不耗计费分钟。扩容=runner 主机再加同标签实例。
   test:
     name: Test
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     # nightly 工具链每日漂移，第三方依赖（defguard_boringtun 等）撞 rustc ICE
     # 不可控——nightly 失败标黄不置红、不连坐 stable/beta；stable/beta 红照红
     continue-on-error: ${{ matrix.rust == 'nightly' }}
@@ -80,7 +80,7 @@ jobs:
   # （small 依赖图无 wasmtime/JIT 是验收项，不钉 CI 就会无声倒退）。
   small:
     name: Small build (no wasmtime)
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -114,7 +114,7 @@ jobs:
 
   coverage:
     name: Code coverage
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -161,7 +161,7 @@ jobs:
 
   audit:
     name: Security audit
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -192,7 +192,7 @@ jobs:
 
   msrv:
     name: Check MSRV
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
@@ -214,7 +214,7 @@ jobs:
 
   cross-compile:
     name: Cross compile
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     strategy:
       # 单目标失败不连环取消其余目标（此前 fail-fast 默认把另外 4 个
       # 目标遮在 cancelled 态，掩盖真实信号）
@@ -269,7 +269,7 @@ jobs:
 
   docker:
     name: Docker build
-    runs-on: [self-hosted, rillane]
+    runs-on: ubuntu-latest
     steps:
     - name: Checkout source code
       uses: actions/checkout@v7.0.1
