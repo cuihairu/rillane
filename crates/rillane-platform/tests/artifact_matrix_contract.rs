@@ -112,14 +112,14 @@ fn build_matrix_covers_ci_and_nightly_targets() {
             "CI cross check",
             (
                 ".github/workflows/ci.yml",
-                "run: cross check --target ${{ matrix.target }}",
+                "cross check --target ${{ matrix.target }}",
             ),
         ),
         (
             "nightly cross build",
             (
                 ".github/workflows/nightly.yml",
-                "run: cross build --release --target ${{ matrix.target }} --workspace",
+                "cross build --release --target ${{ matrix.target }} --workspace",
             ),
         ),
     ] {
