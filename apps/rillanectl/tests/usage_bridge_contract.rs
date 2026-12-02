@@ -179,12 +179,17 @@ fn doc_rillanectl_subcommands(doc: &str) -> BTreeSet<String> {
 fn rillane_mcp_bin() -> PathBuf {
     // Coverage runs under a separate target dir (llvm-cov passes --target-dir
     // target/llvm-cov-target and does not export it as CARGO_TARGET_DIR to the
-    // test process), so probe both layouts; CARGO_TARGET_DIR wins when set.
+    // test process) and `cargo test --tests` builds no plain binaries, so the
+    // coverage job pre-builds one into target/contract-bins (a dir llvm-cov
+    // never manages — a cache-restored stale llvm-cov-target has been observed
+    // losing a pre-built binary before the tests ran). CARGO_TARGET_DIR wins
+    // when set; plain-layout candidates follow.
     let base = std::env::var("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| repo_root().join("target"));
     for cand in [
         base.join("debug").join("rillane-mcp"),
+        repo_root().join("target/contract-bins/debug/rillane-mcp"),
         repo_root().join("target/llvm-cov-target/debug/rillane-mcp"),
         repo_root().join("target/debug/rillane-mcp"),
     ] {
