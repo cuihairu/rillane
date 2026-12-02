@@ -1,13 +1,14 @@
-# install-service.ps1 —— RILLANE Windows 服务安装（sc.exe 模板级，platform-packaging.md §3）
+# install-service.ps1 —— RILLANE Windows service install (sc.exe template level, platform-packaging.md §3)
 #
-# 以管理员身份在 PowerShell 运行：
-#   .\install-service.ps1                                  # 缺省安装目录=脚本所在目录
+# Run in PowerShell as Administrator:
+#   .\install-service.ps1                                  # default install dir = the script's directory
 #   .\install-service.ps1 -InstallDir C:\rillane -ConfigPath C:\ProgramData\rillane\rillane.yaml
 #
-# 已知边界（platform-packaging.md §3.3）：rillaned 尚未实现 SCM 控制协议
-# （windows-service crate 集成归后续增量），`sc.exe start rillane` 会被 SCM
-# 判定错误 1053（服务未及时响应启动请求）并停止。可行替代：WinSW/NSSM
-# 外部包装（见 README.txt / 仓内 platforms/windows/README.md）。
+# Known boundary (platform-packaging.md §3.3): rillaned does not implement the SCM
+# control protocol yet (the windows-service crate integration is a later increment),
+# so `sc.exe start rillane` is judged by SCM as error 1053 (the service did not respond
+# to the start request in time) and is stopped. A workable alternative: WinSW/NSSM
+# external wrappers (see README.txt / platforms/windows/README.md in this repo).
 
 param(
     [string]$InstallDir = $PSScriptRoot,
@@ -24,14 +25,15 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "run as Administrator (sc.exe requires elevation)"
 }
 
-# 配置落位：包内仅带示例；目标配置缺席时复制（对应 Linux deb 的 conffiles 语义）
+# Config placement: the package ships only the example; copied when the target config is
+# absent (mirrors the Linux deb conffiles semantics)
 New-Item -ItemType Directory -Force -Path (Split-Path $ConfigPath -Parent) | Out-Null
 if (-not (Test-Path $ConfigPath)) {
     Copy-Item (Join-Path $InstallDir "rillane.yaml.example") $ConfigPath
     Write-Host "placed example config at $ConfigPath (edit admin_token before use)"
 }
 
-# 服务创建 + 崩溃恢复三段退避（systemd Restart=on-failure 对应面）
+# Service creation + three-stage crash-recovery backoff (the systemd Restart=on-failure counterpart)
 sc.exe create rillane binPath= "`"$Rillaned`"" start= auto DisplayName= "RILLANE Proxy" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed (exit $LASTEXITCODE)" }
 sc.exe description rillane "RILLANE smart egress proxy daemon" | Out-Null
@@ -39,8 +41,8 @@ if ($LASTEXITCODE -ne 0) { throw "sc.exe description failed (exit $LASTEXITCODE)
 sc.exe failure rillane reset= 86400 actions= restart/5000/restart/5000/restart/30000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed (exit $LASTEXITCODE)" }
 
-# 配置路径注入：服务级注册表 Environment 键（sc.exe 无环境参数面；
-# rillaned 无 --config 旗标，仅读 RILLANE_CONFIG 环境变量）
+# Config path injection: the service-level registry Environment value (sc.exe has no
+# environment parameter face; rillaned has no --config flag and reads only RILLANE_CONFIG)
 $svcKey = "HKLM:\SYSTEM\CurrentControlSet\Services\rillane"
 New-ItemProperty -Path $svcKey -Name Environment -PropertyType MultiString `
     -Value @("RILLANE_CONFIG=$ConfigPath") -Force | Out-Null

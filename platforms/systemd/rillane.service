@@ -8,24 +8,26 @@ Wants=network-online.target
 Type=simple
 User=rillane
 Group=rillane
-# rillaned 无 --config 旗标（platform-packaging.md §1.1）：配置路径环境变量注入
+# rillaned has no --config flag (platform-packaging.md §1.1): the config path is injected via an environment variable
 Environment=RILLANE_CONFIG=/etc/rillane/rillane.yaml
 ExecStart=/usr/bin/rillaned
 Restart=on-failure
 RestartSec=5
-# 优雅退出窗口（RIL-031）：stop 发 SIGTERM → runtime.stop 完成 TUN
-# teardown（路由回滚/DNS 停服）；超时才 SIGKILL，避免路由/解析器残留
+# Graceful shutdown window (RIL-031): stop sends SIGTERM so runtime.stop completes the
+# TUN teardown (route rollback / DNS shutdown); SIGKILL only after the timeout, to avoid
+# leftover routes/resolvers
 TimeoutStopSec=30
-# 最低权限面：低端口绑定（入口 0-1023）+ TUN 设备创建（P1-2 已落地）。
-# 纯代理部署（无 TUN）可用 drop-in 收窄：systemctl edit rillane 后覆写两行去掉
-# CAP_NET_ADMIN。缺省按全功能口径给齐。
+# Minimum privilege face: low-port binding (ingress 0-1023) + TUN device creation
+# (P1-2 landed). Pure-proxy deployments (no TUN) can narrow via drop-in: systemctl edit
+# rillane and overwrite these two lines removing CAP_NET_ADMIN. The default grants the
+# full-featured set.
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# PrivateDevices 不可开：TUN 面（P1-2）需访问 /dev/net/tun
+# PrivateDevices cannot be enabled: the TUN face (P1-2) needs /dev/net/tun
 PrivateDevices=no
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
@@ -33,9 +35,11 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 LockPersonality=yes
 RestrictRealtime=yes
-# 有意不设 MemoryDenyWriteExecute=yes：wasmtime JIT（P3-2 插件面）需要 W→X
-# 映射的代码页，该旗标会使插件载入/实例化失败（platform-packaging.md §6 边界 3）。
-# 有意不设 SystemCallFilter：过紧易误伤 aws-lc-sys/io_uring 面，收紧归后续。
+# Deliberately NOT setting MemoryDenyWriteExecute=yes: the wasmtime JIT (P3-2 plugin
+# face) needs W->X mapped code pages, and that flag would break plugin load/instantiation
+# (platform-packaging.md §6 boundary 3).
+# Deliberately NOT setting SystemCallFilter: too tight would falsely trip aws-lc-sys/
+# io_uring; tightening belongs to later work.
 
 [Install]
 WantedBy=multi-user.target

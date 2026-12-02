@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <!-- 流 ID 查询（未知 ID 走详情路径：found:false + 稳定码） -->
+    <!-- Flow ID lookup (unknown IDs go through the detail path: found:false + stable code) -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

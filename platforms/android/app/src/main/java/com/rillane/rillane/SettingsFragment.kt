@@ -11,9 +11,10 @@ import com.google.android.material.snackbar.Snackbar
 import org.json.JSONObject
 
 /**
- * 设置 Tab（RIL-150）：网络与 DNS 卡——dnsStatsJson + dnsResolversJson。
- * 无 network.dns 块 → enabled:false →「DNS 未启用」如实。待应用变更 →
- * 控制面配置事务（移动端只读，Snackbar 说明）。
+ * Settings tab (RIL-150): network & DNS card — dnsStatsJson + dnsResolversJson.
+ * No network.dns block → enabled:false → an honest "DNS 未启用". Pending
+ * changes → a control-plane config transaction (read-only on mobile, explained
+ * in a Snackbar).
  */
 class SettingsFragment : Fragment() {
     private var statsText: TextView? = null
@@ -55,6 +56,7 @@ class SettingsFragment : Fragment() {
         renderResolvers(try { RillaneFfi.dnsResolversJson(h) } catch (t: Throwable) { null })
     }
 
+    // i18n-keep: assembled labels below are user-visible DNS stats copy
     private fun renderStats(raw: String?) {
         val text = statsText ?: return
         if (raw == null) {
@@ -84,6 +86,7 @@ class SettingsFragment : Fragment() {
         }
     }
 
+    // i18n-keep: assembled labels below are user-visible resolver copy
     private fun renderResolvers(raw: String?) {
         val text = resolversText ?: return
         if (raw == null) {
@@ -112,6 +115,7 @@ class SettingsFragment : Fragment() {
         }
     }
 
+    // i18n-keep: "（无）" is user-visible empty-list copy
     private fun joinList(o: JSONObject, key: String): String {
         val arr = o.optJSONArray(key) ?: return "（无）"
         return if (arr.length() == 0) "（无）" else (0 until arr.length()).joinToString(" ") { arr.optString(it) }

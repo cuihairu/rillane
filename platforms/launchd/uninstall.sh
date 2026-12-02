@@ -1,13 +1,13 @@
 #!/bin/bash
-# uninstall.sh —— RILLANE macOS 卸载（须在 macOS 以 sudo 运行；对称 install.sh）
+# uninstall.sh —— RILLANE macOS uninstall (run with sudo on macOS; symmetric to install.sh)
 #
-#   sudo ./uninstall.sh          # 卸载 LaunchDaemon 与二进制（配置保留）
-#   sudo ./uninstall.sh --purge  # 连同 /usr/local/etc/rillane 一并清理
+#   sudo ./uninstall.sh          # unload the LaunchDaemon and binaries (config kept)
+#   sudo ./uninstall.sh --purge  # also remove /usr/local/etc/rillane
 
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "请以 sudo 运行" >&2
+    echo "run with sudo" >&2
     exit 1
 fi
 
@@ -17,8 +17,8 @@ rm -f /usr/local/bin/rillaned /usr/local/bin/rillanectl
 
 if [ "${1:-}" = "--purge" ]; then
     rm -rf /usr/local/etc/rillane
-    echo "配置已清理"
+    echo "config cleaned up"
 else
-    echo "配置保留于 /usr/local/etc/rillane（--purge 一并清理）"
+    echo "config kept at /usr/local/etc/rillane (--purge removes it too)"
 fi
-echo "完成：LaunchDaemon 已卸载"
+echo "done: LaunchDaemon unloaded"

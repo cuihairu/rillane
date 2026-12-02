@@ -1,16 +1,17 @@
-# Rillane 场景示例 —— web（网页加速，P2-3 scenario-profiles.md §4 矩阵行）
-# 用法：RILLANE_CONFIG=examples/profile-web.yaml rillaned
+# Rillane scenario example — web (web acceleration, P2-3 scenario-profiles.md §4 matrix row)
+# Usage: RILLANE_CONFIG=examples/profile-web.yaml rillaned
 #
-# 三份场景示例（profile-proxy / profile-game / profile-web）间仅策略块
-# 差异（routing / obfuscation / egress_pool / udp / profile 行），
-# ingress / egress / control / telemetry 同构——把 egress 占位换成你的
-# 节点即可运行。多成员组写法见 docs/design/scenario-profiles.md §2-D5。
+# The three scenario examples (profile-proxy / profile-game / profile-web) differ only in their
+# policy blocks (routing / obfuscation / egress_pool / udp / profile lines);
+# ingress / egress / control / telemetry are identical in shape — swap the egress placeholder
+# for your own node and it runs. Multi-member group syntax: docs/design/scenario-profiles.md
+# §2-D5.
 #
-# profile: web 展开效果（routing.groups/rules 留空时）：
-#   组 web-auto = latency 策略，成员 [default_node]，无 SLO 目标
-#   规则 cn     = geoip CN → web-auto（未命中落 default_node）
-#   连接池      = egress_pool enabled（网页短连接复用 + TLS 会话恢复，
-#                 P1-5；其余参数缺省）
+# What profile: web expands to (when routing.groups/rules are left empty):
+#   group web-auto = latency strategy, members [default_node], no SLO target
+#   rule cn        = geoip CN -> web-auto (a miss falls to default_node)
+#   connection pool = egress_pool enabled (web short-connection reuse + TLS session resumption,
+#                     P1-5; other parameters at defaults)
 
 control:
   api_bind: 127.0.0.1:9090
@@ -39,7 +40,7 @@ egress:
 
 routing:
   default_node: direct-main
-  groups: []   # 留空 = 由 profile 展开场景组模板；显式组恒优先（不覆盖）
-  rules: []    # 留空 = 由 profile 展开场景规则模板；显式规则恒优先
+  groups: []   # empty = the profile expands the scenario group template; explicit groups always win (no overwrite)
+  rules: []    # empty = the profile expands the scenario rules template; explicit rules always win
 
 profile: web

@@ -1,84 +1,92 @@
 package com.rillane.rillane
 
 /**
- * JNI 桥（Rust 侧 crates/rillane-ffi/src/jni_bridge.rs，符号
- * Java_com_rillane_rillane_RillaneFfi_*）。句柄以 Long 承载指针；0 = 无效/失败。
+ * JNI bridge (Rust side: crates/rillane-ffi/src/jni_bridge.rs, symbols
+ * Java_com_rillane_rillane_RillaneFfi_*). The handle is carried as a Long
+ * pointer; 0 = invalid/failed.
  */
 object RillaneFfi {
     init {
         System.loadLibrary("rillane_ffi")
     }
 
-    /** 版本串（进程级静态） */
+    /** Version string (process-level static) */
     external fun version(): String
 
-    /** 同线程最近一次错误（读后即清；无错误返回 null） */
+    /** Most recent error on this thread (cleared on read; null when no error) */
     external fun lastError(): String?
 
-    /** 以配置 YAML 启动完整 runtime；返回句柄，0 = 失败（取 lastError） */
+    /** Start the full runtime from a config YAML; returns a handle, 0 = failed (see lastError) */
     external fun start(configYaml: String): Long
 
     /**
-     * 以配置 YAML + 秘密引用表启动（RIL-044）：YAML 内 `${secret:name}` 由
-     * secretsJson（JSON 对象，值全为字符串）解析替换——单遍非递归（替换值不
-     * 重扫）；缺引用/坏引用/表非法 fail-closed（稳定码 secret.ref.* /
-     * secret.map.*），秘密值不进日志、不进查询面。返回句柄，0 = 失败
-     * （取 lastError）。
+     * Start from a config YAML + secret-reference table (RIL-044): inside the
+     * YAML, `${secret:name}` is resolved against secretsJson (a JSON object
+     * whose values are all strings) — single-pass, non-recursive (substituted
+     * values are not rescanned); missing/malformed references or an invalid
+     * table fail closed (stable codes secret.ref.* / secret.map.*); secret
+     * values never enter logs or the query face. Returns a handle, 0 = failed
+     * (see lastError).
      */
     external fun startWithSecrets(configYaml: String, secretsJson: String): Long
 
     /**
-     * 通知核心宿主底层网络已变化（RIL-044）：冲刷 DNS 缓存（换网后旧网
-     * 缓存应答不再复用）；DNS 缺席/关闭 = 诚实 no-op 仍 0。可重复调用
-     * （幂等）；在途流不主动斩断（排空归消费侧边界）。0 成功 / -1 句柄无效。
+     * Tell the core that the underlying network changed (RIL-044): flush the
+     * DNS cache (answers cached from the old network are not reused after a
+     * switch); DNS absent/disabled = honest no-op, still 0. Safe to call
+     * repeatedly (idempotent); in-flight flows are not torn down (draining
+     * belongs to the consumer-side boundary). 0 on success / -1 invalid handle.
      */
     external fun networkChanged(handle: Long): Int
 
-    /** 停止并释放句柄（句柄此后不得复用）。0 成功 / -1 失败 */
+    /** Stop and release the handle (the handle must not be reused afterwards). 0 on success / -1 on failure */
     external fun stop(handle: Long): Int
 
-    /** 运行状态：1 运行 / 0 停止 / -1 句柄无效 */
+    /** Running state: 1 running / 0 stopped / -1 invalid handle */
     external fun isRunning(handle: Long): Int
 
-    /** 运行统计 JSON（与 rillaned 控制面 /stats 同形字段）；null = 句柄无效 */
+    /** Runtime stats JSON (same field shape as the rillaned control plane /stats); null = invalid handle */
     external fun statsJson(handle: Long): String?
 
-    // RIL-150 查询面：与 rillaned 控制面同字段口径（schema_version=1）；
-    // 全部 null = 句柄无效（取 lastError）。
+    // RIL-150 query face: same field shape as the rillaned control plane
+    // (schema_version=1); null everywhere = invalid handle (see lastError).
 
-    /** 路由概要 JSON（mode/default_node/global_node/direct_node/groups/rules_count） */
+    /** Routing summary JSON (mode/default_node/global_node/direct_node/groups/rules_count) */
     external fun routingJson(handle: Long): String?
 
-    /** 节点 JSON（组实时质量 + 出口节点 name/type + 订阅源） */
+    /** Nodes JSON (per-group live quality + egress node name/type + subscription sources) */
     external fun nodesJson(handle: Long): String?
 
-    /** DNS 统计 JSON（/dns/stats 同形；network.dns 缺席 = enabled:false） */
+    /** DNS stats JSON (same shape as /dns/stats; network.dns absent = enabled:false) */
     external fun dnsStatsJson(handle: Long): String?
 
-    /** DNS 解析器 JSON（/dns/resolvers 同形；块缺席 = enabled:false 空形态） */
+    /** DNS resolver JSON (same shape as /dns/resolvers; block absent = enabled:false empty form) */
     external fun dnsResolversJson(handle: Long): String?
 
-    /** 活动/近期连接分页 JSON（/trace/flows 同形信封；limit=0 → error 信封） */
+    /** Paged active/recent connections JSON (same envelope as /trace/flows; limit=0 → error envelope) */
     external fun flowsJson(handle: Long, offset: Long, limit: Long): String?
 
-    /** 单流详情 JSON（/trace/flow 同形；未知/无效 ID = found:false + 稳定码） */
+    /** Single flow detail JSON (same shape as /trace/flow; unknown/invalid ID = found:false + stable code) */
     external fun flowJson(handle: Long, flowId: String): String?
 
     /**
-     * 有界诊断 IPC（RIL-044 第四段）：在宿主自选 UDS 路径上起只读诊断桥
-     * ——进程默认零监听面，本调用前无监听。行帧（一请求一行）、动词白名单
-     * 只读（stats/routing/nodes/dns_stats/dns_resolvers/flows）、双向长度
-     * 上限、一连接一请求；与 C 查询面逐字同形状。重复路径/空路径/坏路径/
-     * 绑定失败 = -1（取 lastError，稳定码 ipc.start.*）。0 成功。
+     * Bounded diagnostic IPC (RIL-044 part four): brings up a read-only
+     * diagnostic bridge on a host-chosen UDS path — the process listens on
+     * nothing by default, and nothing listens before this call. Line frames
+     * (one request per line), read-only verb whitelist
+     * (stats/routing/nodes/dns_stats/dns_resolvers/flows), bidirectional
+     * length caps, one request per connection; byte-for-byte the same shape as
+     * the C query face. Duplicate path/empty path/bad path/bind failure = -1
+     * (see lastError, stable codes ipc.start.*). 0 on success.
      */
     external fun diagnosticIpcStart(handle: Long, path: String): Int
 
-    /** 停止诊断桥（幂等；未运行返回 -1 + ipc.stop.already_stopped） */
+    /** Stop the diagnostic bridge (idempotent; returns -1 + ipc.stop.already_stopped when not running) */
     external fun diagnosticIpcStop(): Int
 
-    /** 挂载 TUN fd（所有权移交 Rust，Java 侧 detachFd 后传入）。0 成功 / -1 失败 */
+    /** Attach a TUN fd (ownership moves to Rust; passed in after Java-side detachFd). 0 on success / -1 on failure */
     external fun tunStart(handle: Long, fd: Int): Int
 
-    /** 停 TUN 线程（幂等）。0 成功 / -1 失败 */
+    /** Stop the TUN thread (idempotent). 0 on success / -1 on failure */
     external fun tunStop(handle: Long): Int
 }

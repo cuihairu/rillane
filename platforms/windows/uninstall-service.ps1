@@ -1,8 +1,8 @@
-# uninstall-service.ps1 —— RILLANE Windows 服务卸载（platform-packaging.md §3）
+# uninstall-service.ps1 —— RILLANE Windows service uninstall (platform-packaging.md §3)
 #
-# 以管理员身份在 PowerShell 运行：
-#   .\uninstall-service.ps1            # 停止并删除服务（配置保留）
-#   .\uninstall-service.ps1 -RemoveConfig   # 连同 C:\ProgramData\rillane 一并清理
+# Run in PowerShell as Administrator:
+#   .\uninstall-service.ps1            # stop and delete the service (config kept)
+#   .\uninstall-service.ps1 -RemoveConfig   # also remove C:\ProgramData\rillane
 
 param(
     [switch]$RemoveConfig
@@ -17,7 +17,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 sc.exe stop rillane | Out-Null
-# 1060=服务未安装、1062=服务未启动：均为幂等卸载的可接受退出码
+# 1060=service not installed, 1062=service not started: both are acceptable exit codes for an idempotent uninstall
 sc.exe delete rillane | Out-Null
 if ($LASTEXITCODE -notin 0, 1060, 1062) {
     throw "sc.exe delete failed (exit $LASTEXITCODE)"

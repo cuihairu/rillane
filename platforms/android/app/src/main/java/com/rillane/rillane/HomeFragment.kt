@@ -16,9 +16,10 @@ import com.google.android.material.snackbar.Snackbar
 import org.json.JSONObject
 
 /**
- * 首页（RIL-150）：VPN 状态卡（StateBus 即时同步 + 触觉/读屏播报）、
- * 选路模式只读面（routing_json；切模式需配置事务，移动端只读）、
- * 用量面板（1s statsJson 轮询，缺席字段不落 0）、快捷工具。
+ * Home tab (RIL-150): VPN status card (instant StateBus sync + haptic/talkback
+ * announcements), read-only routing-mode face (routing_json; switching modes
+ * needs a config transaction, read-only on mobile), usage panel (1s statsJson
+ * polling, absent fields never fall back to 0), quick tools.
  */
 class HomeFragment : Fragment() {
     private var _stateText: TextView? = null
@@ -54,7 +55,7 @@ class HomeFragment : Fragment() {
 
         _startBtn?.setOnClickListener {
             (activity as? MainActivity)?.let { main ->
-                // VPN consent 在 Activity 层统一（弹窗/结果回传）
+                // VPN consent is handled uniformly at the Activity layer (dialog / result callback)
                 val consent = android.net.VpnService.prepare(main)
                 if (consent != null) {
                     main.startActivityForResult(consent, 1)
@@ -86,7 +87,7 @@ class HomeFragment : Fragment() {
         super.onStart()
         unsubscribe = StateBus.subscribe { snap ->
             renderState(snap)
-            // 读屏：状态变化即时播报（非颜色/非视觉依赖）
+            // Talkback: announce state changes instantly (not color/vision dependent)
             if (snap.state != lastAnnounced) {
                 lastAnnounced = snap.state
                 _stateText?.announceForAccessibility(stateLabel(snap.state))
@@ -116,7 +117,7 @@ class HomeFragment : Fragment() {
         val text = _stateText ?: return
         val label = stateLabel(snap.state)
         text.text = label
-        // 状态色 + 文字双通道（不靠颜色唯一传达）
+        // Status color + text dual channel (color is never the sole signal)
         val colorRes = when (snap.state) {
             VpnState.CONNECTED -> R.color.status_connected
             VpnState.ERROR -> R.color.status_error
@@ -124,8 +125,8 @@ class HomeFragment : Fragment() {
             else -> R.color.status_disconnected
         }
         text.setTextColor(resources.getColor(colorRes, null))
-        // 读屏状态描述（uiautomator stateDescription 可见；ViewCompat 兼容
-        // minSdk 24——API<30 no-op，API30+ 生效）
+        // Talkback state description (visible to uiautomator stateDescription; ViewCompat
+        // tolerates minSdk 24 — no-op below API 30, effective on API 30+)
         ViewCompat.setStateDescription(
             text, label + (snap.reason?.let { "（$it）" } ?: ""),
         )
@@ -136,7 +137,7 @@ class HomeFragment : Fragment() {
         _stopBtn?.isEnabled = connected
     }
 
-    /** 用量面板：缺席字段显示「未知」不落 0（statsJson 恒含键；句柄无效 = 无数据） */
+    /** Usage panel: absent fields show "未知" and never fall back to 0 (statsJson always carries the keys; invalid handle = no data) */
     private fun refreshUsage() {
         val usage = _usageText ?: return
         val h = RillaneVpnService.ffiHandle
@@ -156,7 +157,7 @@ class HomeFragment : Fragment() {
         usage.text = formatStats(raw)
     }
 
-    /** 选路模式只读面：routing_json().mode 高亮，三个钮恒 disabled（tap 不生效） */
+    /** Read-only routing-mode face: routing_json().mode is highlighted, all three buttons stay disabled (taps have no effect) */
     private fun refreshMode() {
         val group = _modeGroup ?: return
         val h = RillaneVpnService.ffiHandle
@@ -179,12 +180,13 @@ class HomeFragment : Fragment() {
         if (group.checkedButtonId != checkedId) {
             group.check(checkedId)
         }
-        // 只读：三钮全部禁用（caption 已注明原因）
+        // Read-only: all three buttons disabled (the caption explains why)
         listOf(R.id.mode_rule, R.id.mode_global, R.id.mode_direct).forEach { id ->
             group.findViewById<MaterialButton>(id)?.isEnabled = false
         }
     }
 
+    // i18n-keep: the labels assembled below are user-visible usage copy
     private fun formatStats(raw: String): String = try {
         val o = JSONObject(raw)
         buildString {

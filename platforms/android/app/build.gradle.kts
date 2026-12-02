@@ -10,9 +10,10 @@ android {
     defaultConfig {
         applicationId = "com.rillane.rillane"
         minSdk = 24
-        // demo 面 targetSdk 33：VPN 服务运行期即可完成一轮流量验收；
-        // Android 14+ 前台服务类型/通知权限样板与后台常驻面归正式客户端
-        // 批次（见 platforms/android/README.md 边界）
+        // demo face targetSdk 33: one full round of traffic acceptance can complete while
+        // the VPN service runs; the Android 14+ foreground-service-type/notification-permission
+        // boilerplate and the background-resident face belong to the production client batch
+        // (see platforms/android/README.md boundaries)
         targetSdk = 33
         versionCode = 1
         versionName = "0.1.0"
@@ -30,13 +31,13 @@ android {
         viewBinding = true
     }
 
-    // Rust 产物（app/src/main/jniLibs/<abi>/librillane_ffi.so）由 build.sh 预置，
-    // gradle 只做打包，不依赖 NDK（无 externalNativeBuild）
+    // Rust artifacts (app/src/main/jniLibs/<abi>/librillane_ffi.so) are staged by build.sh;
+    // gradle only packages them and does not depend on the NDK (no externalNativeBuild)
 }
 
 dependencies {
-    // RIL-150 四 Tab Material 3 UI：版本与 AGP 8.7.3 / compileSdk 35 /
-    // minSdk 24 兼容面（Material 组件 + Fragment + RecyclerView）
+    // RIL-150 four-tab Material 3 UI: versions compatible with AGP 8.7.3 / compileSdk 35 /
+    // minSdk 24 (Material components + Fragment + RecyclerView)
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")

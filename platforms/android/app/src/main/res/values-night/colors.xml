@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Rillane 品牌 teal（Material 3 深色调色，深底浅字；主题 DayNight 切换） -->
+    <!-- Rillane brand teal (Material 3 dark palette, light text on dark surfaces; the theme switches via DayNight) -->
     <color name="rillane_primary">#4DD8DC</color>
     <color name="rillane_on_primary">#003739</color>
     <color name="rillane_primary_container">#004F53</color>
@@ -14,7 +14,7 @@
     <color name="rillane_outline">#899394</color>
     <color name="rillane_background">#101414</color>
     <color name="rillane_on_background">#DEE4E3</color>
-    <!-- 状态色（深底浅字，不单独用颜色传达状态） -->
+    <!-- Status colors (light text on dark surfaces; color alone never conveys state) -->
     <color name="status_connected">#4DD8DC</color>
     <color name="status_disconnected">#899394</color>
     <color name="status_error">#FFB4AB</color>

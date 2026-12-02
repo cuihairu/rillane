@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Rillane 品牌 teal（Material 3 浅/深调色） -->
+    <!-- Rillane brand teal (Material 3 light/dark palette) -->
     <color name="rillane_primary">#00696E</color>
     <color name="rillane_on_primary">#FFFFFF</color>
     <color name="rillane_primary_container">#9CF2F7</color>
@@ -14,7 +14,7 @@
     <color name="rillane_outline">#6F797A</color>
     <color name="rillane_background">#FAFDFD</color>
     <color name="rillane_on_background">#191C1C</color>
-    <!-- 状态色：图标与文字配色，不单独用颜色传达状态 -->
+    <!-- Status colors: icon and text tinting; color alone never conveys state -->
     <color name="status_connected">#00696E</color>
     <color name="status_disconnected">#6F797A</color>
     <color name="status_error">#BA1A1A</color>

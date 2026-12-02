@@ -15,10 +15,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 连接 Tab（RIL-150）：flows_json(0,20) 列表 + 点开 FlowDetailSheet。
- * demo 数据面仅 ICMP → 真实空列表如实「无连接记录」（collector 已启用，
- * 非「追踪关闭」）。流 ID 查询框经 flowJson(id) 走详情路径——未知 ID →
- * found:false + query.flow.unknown + 收集器计数。
+ * Connections tab (RIL-150): flows_json(0,20) list + tap to open FlowDetailSheet.
+ * The demo data path is ICMP-only, so a genuinely empty list honestly shows
+ * "no connection records" (the collector is enabled — not "tracing off").
+ * The flow-ID query box goes through flowJson(id) into the detail path —
+ * unknown ID → found:false + query.flow.unknown + collector counters.
  */
 class ConnectionsFragment : Fragment() {
     private var list: RecyclerView? = null
@@ -83,7 +84,7 @@ class ConnectionsFragment : Fragment() {
         } catch (t: Throwable) {
             return rows
         }
-        // limit=0 错误信封：error 字段在场 → 空列表（连接 Tab 如实空态）
+        // limit=0 error envelope: an error field present → empty list (the connections tab shows the honest empty state)
         if (o.has("error")) return rows
         val items = o.optJSONArray("items") ?: JSONArray()
         for (i in 0 until items.length()) {
@@ -103,7 +104,7 @@ class ConnectionsFragment : Fragment() {
     }
 }
 
-/** 连接行模型 */
+/** Connection row model */
 data class FlowRow(
     val flow: String,
     val origin: String,
@@ -148,7 +149,7 @@ class ConnectionsAdapter : RecyclerView.Adapter<ConnectionsAdapter.Holder>() {
         fun bind(row: FlowRow) {
             name.text = row.flow
             state.text = row.state
-            meta.text = "${row.origin} · 事件 ${row.events} · ${row.lastCode}"
+            meta.text = "${row.origin} · 事件 ${row.events} · ${row.lastCode}" // i18n-keep: user-visible copy
         }
     }
 }

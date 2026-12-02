@@ -13,9 +13,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 节点 Tab（RIL-150）：nodes_json 的组/成员/出口/订阅四段。
- * 空态如实：无组「未配置分组」、无出口「无出口节点」、无订阅「无订阅源」——
- * 空列表不冒充加载中。
+ * Nodes tab (RIL-150): the four segments of nodes_json — groups/members/egress/
+ * subscriptions. Honest empty states: no groups → "未配置分组", no egress →
+ * "无出口节点", no subscriptions → "无订阅源" — an empty list never pretends
+ * to be loading.
  */
 class NodesFragment : Fragment() {
     private var list: RecyclerView? = null
@@ -64,7 +65,8 @@ class NodesFragment : Fragment() {
         }
     }
 
-    /** nodes_json → 展平行（组头/成员/出口段/订阅段） */
+    /** nodes_json → display rows (group headers/members/egress segment/subscription segment) */
+    // i18n-keep: assembled labels below are user-visible node list copy
     private fun parseRows(raw: String): List<NodeRow> {
         val rows = mutableListOf<NodeRow>()
         val o = try {
@@ -132,6 +134,7 @@ class NodesFragment : Fragment() {
         return rows
     }
 
+    // i18n-keep: assembled labels below are user-visible member meta copy
     private fun memberMeta(m: JSONObject): String = buildString {
         append(getString(R.string.nodes_p95)).append(" ")
         if (m.isNull("p95_ms")) append("未知") else append(m.optLong("p95_ms")).append("ms")
@@ -140,7 +143,7 @@ class NodesFragment : Fragment() {
     }
 }
 
-/** 展平行模型（Header = 组头/段标题；Member = 组成员；Plain = 出口/订阅行） */
+/** Display row model (Header = group header/segment title; Member = group member; Plain = egress/subscription row) */
 sealed interface NodeRow {
     data class Header(val name: String, val meta: String) : NodeRow
     data class Member(
@@ -204,7 +207,7 @@ class NodesAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
             meta.isVisible = metaText.isNotEmpty()
             meta.text = metaText
             status.isVisible = statusText.isNotEmpty()
-            // 健康/异常以文字表达（不单靠颜色）
+            // Healthy/unhealthy is expressed in text (never color alone)
             status.text = statusText
         }
     }

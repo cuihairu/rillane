@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# platforms/windows/build.sh —— RILLANE Windows zip 交付包产线（P3-3，platform-packaging.md §3）
+# platforms/windows/build.sh —— RILLANE Windows zip delivery-package production line (P3-3, platform-packaging.md §3)
 #
-# 用法：
-#   platforms/windows/build.sh                    # x86_64-pc-windows-gnu（缺省）
+# Usage:
+#   platforms/windows/build.sh                    # x86_64-pc-windows-gnu (default)
 #   OUT_DIR=/tmp/rillane-win platforms/windows/build.sh
 #
-# 依赖：cross（容器内 MinGW C 工具链；CI 同款目标，aws-lc-sys 已证可编）、python3（zip 组装/断言）。
-# 产物：$OUT_DIR/rillane_<版本>_x86_64_windows.zip（rillaned.exe + rillanectl.exe +
-#       rillane.yaml.example + install/uninstall-service.ps1 + README.txt）+
-#       .build-log.txt（PE 静态核验 + zip 布局断言记录）。
-# 验证分层：L1/L2 本机全跑；L3 运行冒烟与 L4 服务安装需 Windows——边界见 README。
+# Dependencies: cross (in-container MinGW C toolchain; same target as CI, aws-lc-sys proven
+# to build), python3 (zip assembly/assertions).
+# Artifacts: $OUT_DIR/rillane_<version>_x86_64_windows.zip (rillaned.exe + rillanectl.exe +
+#       rillane.yaml.example + install/uninstall-service.ps1 + README.txt) +
+#       .build-log.txt (PE static verification + zip layout assertion record).
+# Verification tiers: L1/L2 run fully on the host; L3 run smoke and L4 service install need
+# Windows — see the README for boundaries.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -22,22 +24,24 @@ ZIP="$OUT_DIR/rillane_${PKG_VERSION}_x86_64_windows.zip"
 BUNDLE="rillane-${PKG_VERSION}-x86_64-windows"
 
 mkdir -p "$OUT_DIR"
-echo "=== rillane windows zip 打包 $(date -Is) ===" > "$LOG"
+echo "=== rillane windows zip packaging $(date -Is) ===" > "$LOG"
 
 env -u CARGO_TARGET_DIR CARGO_PROFILE_RELEASE_STRIP=symbols \
     cross build --release --target "$TARGET" -p rillaned -p rillanectl 2>&1 | tail -2
 echo "[$TARGET] build ok" | tee -a "$LOG"
 BIN="target/$TARGET/release"
 
-# ---- 静态核验（L2：PE32+ x86-64 断言；file 输出措辞随版本浮动，拆双断言；
-#      断言 grep 不带 -q——匹配即退会让上游 file 收 SIGPIPE 误杀）----
+# ---- Static verification (L2: PE32+ x86-64 assertions; file's wording drifts across versions,
+#      so a split double assertion;
+#      the assertion grep runs without -q — an immediate exit on match would make the upstream file
+#      process receive SIGPIPE and get killed) ----
 file "$BIN/rillaned.exe" | tee -a "$LOG"
 file "$BIN/rillaned.exe" | grep "PE32+ executable" >/dev/null || {
-    echo "file 核验失败：非 PE32+ 可执行" >&2; exit 1; }
+    echo "file verification failed: not a PE32+ executable" >&2; exit 1; }
 file "$BIN/rillaned.exe" | grep "x86-64" >/dev/null || {
-    echo "file 核验失败：非 x86-64" >&2; exit 1; }
+    echo "file verification failed: not x86-64" >&2; exit 1; }
 
-# ---- zip 组装（python3 zipfile，免装 zip 包）----
+# ---- zip assembly (python3 zipfile, no zip package needed) ----
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$BUNDLE"
@@ -59,7 +63,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(p, os.path.relpath(p, stage))
 EOF
 
-# ---- zip 布局断言（L2）----
+# ---- zip layout assertion (L2) ----
 python3 - "$ZIP" "$BUNDLE" <<'EOF'
 import sys, zipfile
 zpath, bundle = sys.argv[1], sys.argv[2]
@@ -69,8 +73,8 @@ need = {f"{bundle}/{n}" for n in (
     "install-service.ps1", "uninstall-service.ps1", "README.txt")}
 missing = need - names
 if missing:
-    sys.exit(f"zip 布局缺件：{sorted(missing)}")
+    sys.exit(f"zip layout missing members: {sorted(missing)}")
 EOF
-echo "[$TARGET] zip 布局断言通过" | tee -a "$LOG"
+echo "[$TARGET] zip layout assertion passed" | tee -a "$LOG"
 ls -la "$ZIP" | tee -a "$LOG"
-echo "=== 完成：$ZIP ===" | tee -a "$LOG"
+echo "=== done: $ZIP ===" | tee -a "$LOG"

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Rillane 主题：Material 3 DayNight（NoActionBar——底部导航承载导航面） -->
+    <!-- Rillane theme: Material 3 DayNight (NoActionBar — the bottom navigation bar carries navigation) -->
     <style name="Theme.Rillane" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="colorPrimary">@color/rillane_primary</item>
         <item name="colorOnPrimary">@color/rillane_on_primary</item>

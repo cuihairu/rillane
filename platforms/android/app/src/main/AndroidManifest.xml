@@ -2,11 +2,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- 切网标签：registerDefaultNetworkCallback 读取当前网络类型 -->
+    <!-- Network-switch label: registerDefaultNetworkCallback reads the current network type -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- API 33+：前台服务通知可见性（无权限 FGS 仍运行，仅通知不可见） -->
+    <!-- API 33+: foreground-service notification visibility (without the permission the FGS
+         still runs, only the notification is invisible) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- API 34+：connectedDevice 前台服务类型须显式声明，否则启动即 SecurityException -->
+    <!-- API 34+: the connectedDevice foreground service type must be declared explicitly,
+         otherwise startup raises SecurityException -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 
@@ -25,9 +27,9 @@
             </intent-filter>
         </activity>
 
-        <!-- VpnService：系统以 BIND_VPN_SERVICE 守卫；consent 弹窗经
-             VpnService.prepare() 或 appops ACTIVATE_VPN 放行（CI 自动化路径）。
-             foregroundServiceType 供 Android 14+ 前台服务类型校验。 -->
+        <!-- VpnService: guarded by the system via BIND_VPN_SERVICE; the consent dialog is
+             granted through VpnService.prepare() or appops ACTIVATE_VPN (the CI automation
+             path). foregroundServiceType feeds the Android 14+ foreground service type check. -->
         <service
             android:name=".RillaneVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"

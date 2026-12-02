@@ -17,21 +17,26 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
- * VpnService 面（RIL-150）：establish() 建 TUN → fd detach 后交 Rust
- * （rillane-ffi tun_start 持有并跑最小数据通路）。
+ * VpnService face (RIL-150): establish() builds the TUN, then the fd is
+ * detached and handed to Rust (rillane-ffi tun_start owns it and runs the
+ * minimal data path).
  *
- * 生命周期（验收核心）：
- * - 前台服务：onStartCommand 第一动作 startForeground（CONNECTED_DEVICE 类型，
- *   渠道 rillane_vpn/IMPORTANCE_LOW）。
- * - onRevoke：系统撤销授权 → 先关 TUN 再停 runtime（绝不事后触碰 fd）→
- *   stopForeground → StateBus REVOKED → stopSelf。
- * - onTrimMemory：**不拆 VPN**（低内存提示非终止；拆了会掉连），只重发
- *   StateBus 快照让 UI 重读 FFI。
- * - 切网：registerDefaultNetworkCallback → 网络标签（忽略 VPN 自身）→ StateBus。
+ * Lifecycle (acceptance core):
+ * - Foreground service: onStartCommand's first action is startForeground
+ *   (CONNECTED_DEVICE type, channel rillane_vpn/IMPORTANCE_LOW).
+ * - onRevoke: the system withdraws authorization, so tear down the TUN first,
+ *   then stop the runtime (never touch the fd afterwards), then
+ *   stopForeground, StateBus REVOKED, stopSelf.
+ * - onTrimMemory: do NOT tear down the VPN (a low-memory hint is not a
+ *   termination; tearing down would drop the connection) — only republish the
+ *   StateBus snapshot so the UI re-reads FFI.
+ * - Network switch: registerDefaultNetworkCallback, network label (ignoring
+ *   the VPN itself), StateBus.
  *
- * demo 路由面：仅接管 10.111.0.0/24 测试网段（ping 10.111.0.1 走隧道，
- * ICMP echo 由 FFI 应答）；0.0.0.0/0 全局接管随 P1-2 TunIngress 真实
- * 代理路径落地后再开。**不引入 UID 名单**（无 addAllowedApplication）。
+ * demo routing face: only the 10.111.0.0/24 test segment is taken over
+ * (ping 10.111.0.1 goes through the tunnel; the ICMP echo is answered by
+ * FFI); 0.0.0.0/0 global takeover opens only after the real proxy path lands
+ * with P1-2 TunIngress. No UID list (no addAllowedApplication).
  */
 class RillaneVpnService : VpnService() {
     companion object {
@@ -40,7 +45,7 @@ class RillaneVpnService : VpnService() {
         private const val CHANNEL_ID = "rillane_vpn"
         private const val NOTIFICATION_ID = 1001
 
-        /** FFI 句柄（服务生命周期内复用；0 = 未启动） */
+        /** FFI handle (reused across the service lifetime; 0 = not started) */
         @Volatile
         var ffiHandle: Long = 0
     }
@@ -54,7 +59,8 @@ class RillaneVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 前台服务第一动作（通知渠道就绪后立即置前台——FGS 类型 API 29+）
+        // First action of the foreground service (go foreground right after the
+        // notification channel is ready — FGS type is API 29+)
         startForegroundCompat(buildNotification())
 
         if (intent?.action == ACTION_STOP) {
@@ -70,24 +76,25 @@ class RillaneVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    /** 系统撤销 VPN 授权（用户关闭 VPN / appops deny）：完整有序收尾 */
+    /** The system withdrew VPN authorization (user turned VPN off / appops deny): full ordered teardown */
     override fun onRevoke() {
-        Log.i(TAG, "onRevoke：授权被系统撤销")
+        Log.i(TAG, "onRevoke: authorization revoked by the system")
         stopVpn()
         stopForegroundCompat()
         StateBus.update(state = VpnState.REVOKED, reason = "revoked")
         stopSelf()
     }
 
-    /** 低内存提示：非终止信号——不拆 VPN（拆了会掉连），只重发快照 */
+    /** Low-memory hint: not a termination signal — keep the VPN up, only republish the snapshot */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        Log.i(TAG, "onTrimMemory(level=$level)：不拆 VPN，仅重发状态快照")
+        Log.i(TAG, "onTrimMemory(level=$level): VPN kept up, republishing state snapshot only")
         StateBus.publish()
     }
 
     private fun startVpn() {
-        // runtime 一次起、跨重建复用；config 走 assets（免存储权限样板）
+        // The runtime starts once and is reused across re-creations; config comes
+        // from assets (skips the storage-permission boilerplate)
         if (ffiHandle == 0L || RillaneFfi.isRunning(ffiHandle) != 1) {
             if (ffiHandle != 0L) {
                 RillaneFfi.stop(ffiHandle)
@@ -96,59 +103,60 @@ class RillaneVpnService : VpnService() {
             val config = assets.open("rillane.yaml").bufferedReader().use { it.readText() }
             ffiHandle = RillaneFfi.start(config)
             if (ffiHandle == 0L) {
-                Log.e(TAG, "rillane runtime 启动失败: ${RillaneFfi.lastError() ?: "未知错误"}")
+                Log.e(TAG, "rillane runtime start failed: ${RillaneFfi.lastError() ?: "unknown error"}")
                 StateBus.update(state = VpnState.ERROR, reason = RillaneFfi.lastError())
                 stopSelf()
                 return
             }
-            Log.i(TAG, "rillane runtime 已启动 (rillane-ffi ${RillaneFfi.version()})")
+            Log.i(TAG, "rillane runtime started (rillane-ffi ${RillaneFfi.version()})")
         }
 
         val tun: ParcelFileDescriptor = Builder()
             .addAddress("10.111.0.2", 24)
-            .addRoute("10.111.0.0", 24) // demo 只接管测试网段，见类注释
+            .addRoute("10.111.0.0", 24) // demo takes over the test segment only, see class doc
             .setMtu(1500)
             .setSession("RILLANE demo")
             .establish()
             ?: run {
-                Log.e(TAG, "establish() 返回 null（VPN consent 未放行或接口异常）")
-                StateBus.update(state = VpnState.ERROR, reason = "establish 失败")
+                Log.e(TAG, "establish() returned null (VPN consent not granted or interface error)")
+                StateBus.update(state = VpnState.ERROR, reason = "establish 失败") // i18n-keep: user-visible state reason
                 stopSelf()
                 return
             }
 
-        // 一轮流量的关键交接：detachFd 后所有权归 Rust，JNI tunStart 持有
-        // 并起 ICMP echo 轮转（crates/rillane-ffi/src/tun.rs）
+        // The key handoff of one round of traffic: after detachFd the fd belongs
+        // to Rust; JNI tunStart owns it and starts the ICMP echo rotation
+        // (crates/rillane-ffi/src/tun.rs)
         val fd = tun.detachFd()
         if (RillaneFfi.tunStart(ffiHandle, fd) != 0) {
-            Log.e(TAG, "TUN 挂载失败: ${RillaneFfi.lastError() ?: "未知错误"}")
+            Log.e(TAG, "TUN attach failed: ${RillaneFfi.lastError() ?: "unknown error"}")
             StateBus.update(state = VpnState.ERROR, reason = RillaneFfi.lastError())
             stopSelf()
             return
         }
         tunStarted = true
         StateBus.update(state = VpnState.CONNECTED)
-        Log.i(TAG, "TUN 已挂载（fd=$fd），ping 10.111.0.1 可验一轮流量")
+        Log.i(TAG, "TUN attached (fd=$fd); ping 10.111.0.1 verifies one round of traffic")
     }
 
-    /** 有序收尾：先停 TUN（join 线程、fd 随线程关闭）再停 runtime——绝不事后触碰 fd */
+    /** Ordered teardown: stop the TUN first (join the thread; the fd closes with it), then stop the runtime — never touch the fd afterwards */
     private fun stopVpn() {
         if (ffiHandle != 0L) {
-            RillaneFfi.stop(ffiHandle) // 内部先停 TUN 线程（fd 随之关闭）
+            RillaneFfi.stop(ffiHandle) // stops the TUN thread first internally (fd closes with it)
             ffiHandle = 0
             tunStarted = false
-            Log.i(TAG, "rillane runtime 已停止")
+            Log.i(TAG, "rillane runtime stopped")
         }
     }
 
     override fun onDestroy() {
-        stopVpn() // 幂等兜底
+        stopVpn() // idempotent fallback
         unregisterNetworkCallback()
         super.onDestroy()
     }
 
     // ------------------------------------------------------------------
-    // 前台服务通知
+    // Foreground service notification
     // ------------------------------------------------------------------
 
     private fun createNotificationChannel() {
@@ -170,8 +178,8 @@ class RillaneVpnService : VpnService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("RILLANE VPN 已连接")
-            .setContentText("接管 10.111.0.0/24（demo 数据面）")
+            .setContentTitle("RILLANE VPN 已连接") // i18n-keep: user-visible notification copy
+            .setContentText("接管 10.111.0.0/24（demo 数据面）") // i18n-keep: user-visible notification copy
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -195,12 +203,12 @@ class RillaneVpnService : VpnService() {
     }
 
     // ------------------------------------------------------------------
-    // 切网标签（忽略 VPN 自身；UI 经 StateBus 即时同步）
+    // Network-switch label (ignores the VPN itself; UI syncs instantly via StateBus)
     // ------------------------------------------------------------------
 
     private var connectivityManager: ConnectivityManager? = null
     @Volatile
-    private var lastNetworkLabel: String = "未知"
+    private var lastNetworkLabel: String = "未知" // i18n-keep: user-visible label
 
     private fun registerNetworkCallback() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -216,7 +224,7 @@ class RillaneVpnService : VpnService() {
                     refreshNetworkLabel(cm)
             })
         } catch (t: Throwable) {
-            Log.w(TAG, "registerDefaultNetworkCallback 失败：${t.message}")
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${t.message}")
         }
         refreshNetworkLabel(cm)
     }
@@ -230,33 +238,37 @@ class RillaneVpnService : VpnService() {
     }
 
     /**
-     * 切网通知核心（RIL-044）：onAvailable 即新底层网络就绪的语义时刻——
-     * 冲刷 DNS 缓存，旧网缓存应答不再复用。守卫非零句柄；-1 只记日志不
-     * 动句柄（本调用不改变句柄有效性）。首次注册的当下网络回调也走此路
-     * （幂等冲刷，无害）。真机切换（Wi-Fi↔蜂窝）验收归 RIL-046 批次。
+     * Core of the network-change notification (RIL-044): onAvailable is the
+     * semantic moment the new underlying network becomes ready — flush the DNS
+     * cache so answers cached from the old network are not reused. Guards a
+     * non-zero handle; -1 is only logged, the handle is untouched (this call
+     * does not change handle validity). The current-network callback fired at
+     * first registration also goes through here (idempotent flush, harmless).
+     * Real-device switch (Wi-Fi ↔ cellular) acceptance belongs to the RIL-046 batch.
      */
     private fun notifyNetworkChanged(cause: String) {
         val h = ffiHandle
         if (h == 0L) return
         val rc = RillaneFfi.networkChanged(h)
         if (rc != 0) {
-            Log.w(TAG, "networkChanged($cause) 失败 rc=$rc: ${RillaneFfi.lastError() ?: "未知错误"}")
+            Log.w(TAG, "networkChanged($cause) failed rc=$rc: ${RillaneFfi.lastError() ?: "unknown error"}")
         }
     }
 
-    /** 当前默认网络标签；忽略 VPN 自身（TRANSPORT_VPN），避免显示「VPN」 */
+    /** Label of the current default network; ignores the VPN itself (TRANSPORT_VPN) so "VPN" is not displayed */
     private fun networkTypeLabel(cm: ConnectivityManager): String {
-        val network = cm.activeNetwork ?: return "无网络"
-        val caps = cm.getNetworkCapabilities(network) ?: return "未知"
+        val network = cm.activeNetwork ?: return "无网络" // i18n-keep: user-visible label
+        val caps = cm.getNetworkCapabilities(network) ?: return "未知" // i18n-keep: user-visible label
         return when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "蜂窝"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "以太网"
-            else -> "其他"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "蜂窝" // i18n-keep: user-visible label
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "以太网" // i18n-keep: user-visible label
+            else -> "其他" // i18n-keep: user-visible label
         }
     }
 
     private fun unregisterNetworkCallback() {
-        // DefaultNetworkCallback 随服务销毁由系统注销；此处无需显式 unregister
+        // The DefaultNetworkCallback is unregistered by the system when the service
+        // is destroyed; no explicit unregister needed here
     }
 }

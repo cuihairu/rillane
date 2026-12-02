@@ -13,9 +13,10 @@ import androidx.fragment.app.Fragment
 import com.rillane.rillane.databinding.ActivityMainBinding
 
 /**
- * 主界面（RIL-150）：四 Tab（首页/节点/连接/设置）Material 3。
- * 承载 BottomNavigationView + Fragment 容器；VPN consent 弹窗、FGS 启动
- * 与 POST_NOTIFICATIONS 运行时请求；autostart 自动化入口保留。
+ * Main screen (RIL-150): four tabs (home/nodes/connections/settings), Material 3.
+ * Hosts the BottomNavigationView + Fragment container; VPN consent dialog, FGS
+ * start and POST_NOTIFICATIONS runtime request; the autostart automation entry
+ * is kept.
  */
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
@@ -43,8 +44,9 @@ class MainActivity : AppCompatActivity() {
 
         requestNotificationPermissionIfNeeded()
 
-        // 自动化入口：`adb shell am start -n com.rillane.rillane/.MainActivity --ez autostart true`
-        // 直接走 startVpn()（配合 appops ACTIVATE_VPN allow 免弹窗，CI/模拟器验收路径）
+        // Automation entry: `adb shell am start -n com.rillane.rillane/.MainActivity --ez autostart true`
+        // goes straight to startVpn() (paired with appops ACTIVATE_VPN allow to skip the
+        // dialog — the CI/emulator acceptance path)
         if (intent?.getBooleanExtra("autostart", false) == true) {
             startVpn()
         }
@@ -67,7 +69,7 @@ class MainActivity : AppCompatActivity() {
             else -> return false
         }
         supportFragmentManager.beginTransaction().apply {
-            // show/hide 保留各 Tab 状态（切换不回跳回顶部）
+            // show/hide keeps each tab's state (switching does not scroll back to the top)
             listOf(home, nodes, connections, settings).forEach { f ->
                 if (f.isAdded) hide(f)
             }
@@ -87,14 +89,14 @@ class MainActivity : AppCompatActivity() {
         else -> "settings"
     }
 
-    /** 首页快捷工具跳 Tab */
+    /** Jump to a tab from the home quick tools */
     fun showTab(itemId: Int) {
         binding.bottomNav.selectedItemId = itemId
     }
 
     private fun startVpn() {
-        // consent 弹窗一次放行后 prepare 恒 null；CI/自动化可用
-        // `adb shell appops set com.rillane.rillane ACTIVATE_VPN allow` 免弹窗
+        // After the consent dialog is granted once, prepare is always null; CI/automation
+        // can use `adb shell appops set com.rillane.rillane ACTIVATE_VPN allow` to skip it
         val consent = VpnService.prepare(this)
         if (consent != null) {
             startActivityForResult(consent, REQUEST_CONSENT)
@@ -110,11 +112,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 启动 VPN 前台服务（HomeFragment 按钮/consent 回传共用入口） */
+    /** Start the VPN foreground service (shared entry for the HomeFragment button / consent callback) */
     fun connectNow() {
         val intent = Intent(this, RillaneVpnService::class.java)
-        // Android 12+ 前台服务从后台启动限制：ContextCompat.startForegroundService
-        // 保证应用处前台（点击/自动化触发）时合法
+        // Android 12+ restricts starting foreground services from the background:
+        // ContextCompat.startForegroundService keeps it legal while the app is in the
+        // foreground (tap/automation triggered)
         androidx.core.content.ContextCompat.startForegroundService(this, intent)
     }
 

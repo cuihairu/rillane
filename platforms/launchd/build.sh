@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# platforms/launchd/build.sh —— RILLANE macOS universal2 tar.gz 产线（P3-3，platform-packaging.md §4）
+# platforms/launchd/build.sh —— RILLANE macOS universal2 tar.gz production line (P3-3, platform-packaging.md §4)
 #
-# 用法（**须在 macOS 原生运行**——Apple SDK 再分发限制，Linux 不可交叉产出
-# Mach-O，与 CI darwin 排除同一口径；本仓 Linux 侧验证仅 bash -n + plist
-# 结构面，见 README「验证边界」）：
+# Usage (**must run natively on macOS** — Apple SDK redistribution restrictions mean
+# Linux cannot cross-produce Mach-O, the same rationale as the CI darwin exclusion;
+# Linux-side verification in this repo is only bash -n + the plist structural face,
+# see README "验证边界" — i18n-keep: zh README heading needle):
 #   platforms/launchd/build.sh
 #   OUT_DIR=/tmp/rillane-mac platforms/launchd/build.sh
 #
-# 产物：$OUT_DIR/rillane_<版本>_macos_universal2.tar.gz
-#       （rillaned + rillanectl + com.rillane.rillaned.plist + install/uninstall.sh +
-#       rillane.yaml.example）
+# Artifacts: $OUT_DIR/rillane_<version>_macos_universal2.tar.gz
+#       (rillaned + rillanectl + com.rillane.rillaned.plist + install/uninstall.sh +
+#       rillane.yaml.example)
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -17,7 +18,7 @@ cd "$(dirname "$0")/../.."
 HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 case "$HOST_TARGET" in
     *darwin*) ;;
-    *) echo "本脚本须在 macOS 原生运行（当前 host=$HOST_TARGET；Apple SDK 许可限制，Linux 不可交叉产出 Mach-O）" >&2; exit 1 ;;
+    *) echo "this script must run natively on macOS (current host=$HOST_TARGET; Apple SDK licensing prevents Linux from cross-producing Mach-O)" >&2; exit 1 ;;
 esac
 
 OUT_DIR=${OUT_DIR:-dist/launchd}
@@ -36,15 +37,15 @@ for target in "${TARGETS[@]}"; do
         cargo build --release --target "$target" -p rillaned -p rillanectl 2>&1 | tail -2
 done
 
-# ---- universal2 合并 + Mach-O 断言 ----
+# ---- universal2 merge + Mach-O assertion ----
 for binname in rillaned rillanectl; do
     lipo -create \
         -output "$stage/$BUNDLE/$binname" \
         "target/aarch64-apple-darwin/release/$binname" \
         "target/x86_64-apple-darwin/release/$binname"
-    # 断言 grep 不带 -q（同 deb 产线 SIGPIPE 教训）
+    # the assertion grep runs without -q (same SIGPIPE lesson as the deb production line)
     lipo -info "$stage/$BUNDLE/$binname" | grep "arm64 x86_64" >/dev/null || {
-        echo "lipo 断言失败：$binname 非 universal2" >&2; exit 1; }
+        echo "lipo assertion failed: $binname is not universal2" >&2; exit 1; }
     chmod 755 "$stage/$BUNDLE/$binname"
 done
 
@@ -54,4 +55,4 @@ install -m755 platforms/launchd/uninstall.sh "$stage/$BUNDLE/uninstall.sh"
 install -m644 platforms/launchd/rillane.yaml.example "$stage/$BUNDLE/rillane.yaml.example"
 
 tar -czf "$TARBALL" -C "$stage" "$BUNDLE"
-echo "=== 完成：$TARBALL ==="
+echo "=== done: $TARBALL ==="

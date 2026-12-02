@@ -11,8 +11,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 连接详情（RIL-150）：flowJson(id) 渲染——命中 = 轨迹字段 + 事件；
- * 未知/无效 ID = found:false + 稳定码 + 收集器计数（从不「未发包」）。
+ * Flow detail (RIL-150): rendered from flowJson(id) — a hit = trace fields +
+ * events; unknown/invalid ID = found:false + stable code + collector counters
+ * (never "no packet sent").
  */
 class FlowDetailSheet : BottomSheetDialogFragment() {
     private var flowId: String = ""
@@ -46,6 +47,7 @@ class FlowDetailSheet : BottomSheetDialogFragment() {
                 null
             }
         } else null
+        // i18n-keep: body text assembled below is user-visible detail copy
         if (raw == null) {
             body.text = "句柄无效：${RillaneFfi.lastError() ?: "未知错误"}"
             eventsTitle.isVisible = false

@@ -3,10 +3,12 @@ name = "rillane-runtime"
 version = "0.1.0"
 edition = "2021"
 
-# 构建档位（RIL-040）：`plugins` 挂 wasmtime/JIT（WASM 插件中间件）。
-# default = full 档；small/mobile 档须 `--no-default-features --features small`
-# （cargo feature 叠加语义下，small 不关 default 仍是全量）——small 依赖图
-# 无 wasmtime/JIT；obfs.plugins 声明在 small 档点名硬错误，不是隐藏配置入口。
+# Build profiles (RIL-040): `plugins` pulls in wasmtime/JIT (WASM plugin middleware).
+# default = the full profile; small/mobile profiles need
+# `--no-default-features --features small`
+# (under cargo's additive feature semantics, small without turning off default is
+# still the full set) — the small dependency graph has no wasmtime/JIT; declaring
+# obfs.plugins under the small profile is a named hard error, not a hidden config entry.
 [features]
 default = ["plugins"]
 plugins = ["dep:rillane-plugins"]
@@ -51,10 +53,11 @@ tokio-rustls.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
-# P3-2（plugin-loader.md §4.3）：链装配测试以最小 wat 内联模块产出 .wasm 落盘；
-# 版本随 wasmtime 所引（Cargo.lock wat 1.261.0），复用同份缓存
+# P3-2 (plugin-loader.md §4.3): chain-assembly tests produce .wasm files on disk
+# from minimal inline wat modules; version follows what wasmtime pulls in
+# (Cargo.lock wat 1.261.0) so both share one cache entry
 wat = "1.261"
-# mesh mTLS 重载路径回归测试以 rcgen 自签证书为夹具。
+# mesh mTLS reload-path regression tests use rcgen self-signed certs as fixtures.
 rcgen.workspace = true
-# RIL-134：SS2022 password 形状装配拒绝测试以 base64 编码密钥样本
+# RIL-134: SS2022 password-shape admission-rejection tests use base64-encoded key samples
 base64.workspace = true
