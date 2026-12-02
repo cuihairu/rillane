@@ -1,3 +1,12 @@
+// clap's generated parse arms for the full subcommand tree allocate a large
+// dev-profile stack frame; the codegen is not ours to reshape and the frame is
+// benign for a short-lived CLI. The lint fires on the derive site itself and
+// ignores item-level allows, so this is scoped at crate level. `unknown_lints`
+// keeps older stable clippy (which predates the lint) from erroring on the
+// allow itself under -D warnings.
+#![allow(unknown_lints)]
+#![allow(clippy::large_unopt_stack_frames)]
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
