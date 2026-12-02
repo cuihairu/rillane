@@ -654,3 +654,6 @@ RIL-154 交付证据（2026-11-17，commit 62e554a）：`resolve_first` 改 `res
 - 第四轮（run 46946499881 @0e4b800）：
   12. **windows-gnu cross 首绿**（钉 cross main rev 修复 CI 实证成功），全部 linux cross 亦绿（ghcr EOF 已过 + 重试兜底）；仅 armv7 双目标按设计 allow_fail 红。
   13. 四测试 job 齐红根因：artifact_matrix_contract.rs 元契约用 step 字面串（含 `run: ` 前缀）当锚定位 cross 步骤——ghcr 重试循环把命令挪进多行 script 使锚消失。修 be54b21（锚去 `run: ` 前缀，契约本义=目标与 manifest 同步不受影响）；本地 10/10 绿。教训已入 KB lessons/workflow-edits-have-meta-contracts.md：改工作流必跑该契约。
+- 第五轮（run 46952221957 @c87664c 在跑，修 7c3b5fa + 3d8d96a）：
+  14. Test (nightly) 又红于 nightly clippy `unnecessary_to_owned`：`Vec<String>.contains(&"lit".to_string())` 还剩 9 处（rillanectl doc_artifact_alignment_contract ×2、rillane-runtime transparent_ingress ×7——上轮只修了 `removed.contains` 一处）。修 7c3b5fa 统一改 `iter().any(|i| i == …)`；全仓 grep 复核其余 `contains(&"lit")` 均为 `Vec<&str>` 不触 lint。
+  15. Code coverage 连红 ≥7 次（至少自 d827dc78）：usage_bridge_contract 4 测试 spawn `rillane-mcp` 报 ENOENT——`cargo test --tests` 只产 unittest harness、**不产裸二进制**（实证：unittest exe 落 `build/<pkg>/<hash>/out/`），测试内三级回退全空；本地不现形因共享 target/debug 常驻裸二进制。修 3d8d96a：coverage job 在 llvm-cov 步前 `cargo build -p rillane-mcp --target-dir target/llvm-cov-target` 补出裸二进制喂探测路径。本地等价复现（同 target dir、无 CARGO_TARGET_DIR）9/9 绿；artifact_matrix_contract 10/10 绿。
