@@ -361,7 +361,7 @@ fn disk_faults_reopen_consistent_and_uncompensated_visible() {
     );
     let removed = coord2.reclaim(2).expect("convergence");
     assert!(
-        removed.contains(&g1.generation_id().to_string()),
+        removed.iter().any(|i| i == g1.generation_id()),
         "unaccounted orphan converged: {removed:?}"
     );
     assert_eq!(
