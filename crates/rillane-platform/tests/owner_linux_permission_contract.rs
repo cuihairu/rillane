@@ -56,7 +56,18 @@ impl Drop for HelperGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.pid_file);
+        if fs::remove_file(&self.pid_file).is_err() {
+            // The helper (nobody) owns the pid file; in the sticky /tmp a
+            // same-dir remove by this uid is refused — fall back to sudo rm
+            // so no residue accumulates across runs.
+            let _ = Command::new("sudo")
+                .args(["-n", "rm", "-f"])
+                .arg(&self.pid_file)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -104,7 +115,13 @@ fn cross_uid_connection_is_permission_denied_not_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
     listener.set_nonblocking(true).expect("set nonblocking");
     let listen_addr = listener.local_addr().expect("listen address");
-    let pid_file = std::env::temp_dir().join(format!(
+    // /tmp explicitly, NOT std::env::temp_dir(): the helper runs as nobody
+    // (65534) and must CREATE the pid file there. `temp_dir()` follows TMPDIR,
+    // which is user-private on harnesses that set it (0700 home-local cache
+    // dir) — nobody cannot even traverse it, so the cross-uid spawn would
+    // never report readiness. The sticky world-writable /tmp is the only
+    // portable shared space for this uid-boundary contract.
+    let pid_file = std::path::PathBuf::from("/tmp").join(format!(
         "rillane-owner-perm-{}-{}.pid",
         std::process::id(),
         nonce()
