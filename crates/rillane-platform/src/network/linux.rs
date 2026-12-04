@@ -559,6 +559,24 @@ impl TunProvider for LinuxTunProvider {
 /// reverse order
 const ESCAPE_TABLE: u32 = 100;
 
+/// Pinned policy-rule priority for the `ip rule fwmark <mark> table
+/// <ESCAPE_TABLE>` face. Same value and rationale as
+/// `transparent::TPROXY_RULE_PRIO` (shared home keeps the two faces from drifting):
+/// without a priority `ip rule add` auto-assigns a fresh one per call, so a
+/// respawn re-adds a duplicate instead of hitting the kernel's identical-rule
+/// EEXIST (verified on this kernel in an isolated netns: no-prio duplicates
+/// succeed silently, a pinned-prio re-add returns `File exists`); a pinned `del`
+/// also removes exactly this rule, never another program's same-fwmark rule.
+/// The two faces share the priority but never the spec (different fwmark), so
+/// their pinned re-adds cannot collide.
+pub(super) const FWMARK_RULE_PRIO: u32 = super::transparent::TPROXY_RULE_PRIO;
+// Stay clear of the system-reserved main priority (32766) so the pinned rule is
+// actually consulted; a compile-time guard keeps the bound honest.
+const _: () = assert!(
+    FWMARK_RULE_PRIO < 32766,
+    "FWMARK_RULE_PRIO must stay below the main rule priority 32766"
+);
+
 /// Parses the first line of `ip route show default table main` output into the
 /// escape-table default-route template (the part after `default `, e.g.
 /// `via 192.168.1.1 dev eth0 proto dhcp`); no default route (empty / not a
@@ -588,10 +606,11 @@ pub enum AppliedStep {
         interface: String,
         metric: u32,
     },
-    /// `ip rule add fwmark <mark> table <escape>` (EEXIST tolerated = idempotent;
-    /// iproute2 has no rule replace, a repeated add reporting File exists is
-    /// considered in effect)
-    FwmarkRule { mark: u32, table: u32 },
+    /// `ip rule add fwmark <mark> table <escape> prio <prio>` (pinned priority
+    /// makes the re-add hit EEXIST, which is tolerated = idempotent; iproute2 has
+    /// no rule replace, a repeated add reporting File exists is considered in
+    /// effect; `prio` is kept in the step so undo deletes exactly this rule)
+    FwmarkRule { mark: u32, table: u32, prio: u32 },
     /// `ip route replace default <via_dev> table <escape>` (escape table's
     /// default route, with via_dev taken from the main table's first default
     /// route - marked packets need an exit in the escape table or they are
@@ -620,7 +639,7 @@ impl AppliedStep {
                 interface,
                 metric,
             } => ip_argv_route_replace(cidr, interface, *metric),
-            AppliedStep::FwmarkRule { mark, table } => vec![
+            AppliedStep::FwmarkRule { mark, table, prio } => vec![
                 "ip".into(),
                 "rule".into(),
                 "add".into(),
@@ -628,6 +647,8 @@ impl AppliedStep {
                 mark.to_string(),
                 "table".into(),
                 table.to_string(),
+                "prio".into(),
+                prio.to_string(),
             ],
             AppliedStep::EscapeRoute { table, via_dev } => vec![
                 "ip".into(),
@@ -650,7 +671,7 @@ impl AppliedStep {
             AppliedStep::RouteReplaced {
                 cidr, interface, ..
             } => ip_argv_route_del(cidr, interface),
-            AppliedStep::FwmarkRule { mark, table } => vec![
+            AppliedStep::FwmarkRule { mark, table, prio } => vec![
                 "ip".into(),
                 "rule".into(),
                 "del".into(),
@@ -658,6 +679,8 @@ impl AppliedStep {
                 mark.to_string(),
                 "table".into(),
                 table.to_string(),
+                "prio".into(),
+                prio.to_string(),
             ],
             AppliedStep::EscapeRoute { table, .. } => vec![
                 "ip".into(),
@@ -690,8 +713,8 @@ impl fmt::Display for AppliedStep {
                 interface,
                 metric,
             } => write!(f, "RouteReplaced({cidr} dev {interface} metric {metric})"),
-            AppliedStep::FwmarkRule { mark, table } => {
-                write!(f, "FwmarkRule(fwmark {mark:#x} table {table})")
+            AppliedStep::FwmarkRule { mark, table, prio } => {
+                write!(f, "FwmarkRule(fwmark {mark:#x} table {table} prio {prio})")
             }
             AppliedStep::EscapeRoute { table, via_dev } => {
                 write!(f, "EscapeRoute(default {via_dev} table {table})")
@@ -990,6 +1013,7 @@ impl LinuxRouteManager {
                 planned.push(AppliedStep::FwmarkRule {
                     mark,
                     table: ESCAPE_TABLE,
+                    prio: FWMARK_RULE_PRIO,
                 });
                 planned.push(AppliedStep::EscapeRoute {
                     table: ESCAPE_TABLE,
@@ -1854,18 +1878,28 @@ mod tests {
         let rule = AppliedStep::FwmarkRule {
             mark: 0x5E45,
             table: ESCAPE_TABLE,
+            prio: FWMARK_RULE_PRIO,
         };
         assert_eq!(
             rule.argv(),
-            ["ip", "rule", "add", "fwmark", "24133", "table", "100"]
+            ["ip", "rule", "add", "fwmark", "24133", "table", "100", "prio", "27000"]
         );
+        // The undo carries the same priority: a pinned del removes exactly this
+        // rule and never another program's same-fwmark rule.
         assert_eq!(
             rule.undo_argv(),
-            ["ip", "rule", "del", "fwmark", "24133", "table", "100"]
+            ["ip", "rule", "del", "fwmark", "24133", "table", "100", "prio", "27000"]
         );
         assert!(
             rule.eexist_ok(),
             "ip rule add idempotency requires tolerating EEXIST"
+        );
+        // The escape face shares one pinned policy-rule priority with the
+        // transparent face, so a drift between the two is a compile error.
+        assert_eq!(
+            FWMARK_RULE_PRIO,
+            crate::network::transparent::TPROXY_RULE_PRIO,
+            "the two faces must share one pinned policy-rule priority"
         );
 
         let route = AppliedStep::EscapeRoute {
@@ -1911,7 +1945,10 @@ mod tests {
         assert!(!route_replaced.eexist_ok());
 
         // Display rendering
-        assert_eq!(rule.to_string(), "FwmarkRule(fwmark 0x5e45 table 100)");
+        assert_eq!(
+            rule.to_string(),
+            "FwmarkRule(fwmark 0x5e45 table 100 prio 27000)"
+        );
         assert_eq!(
             route.to_string(),
             "EscapeRoute(default via 192.168.1.1 dev eth0 proto dhcp table 100)"
@@ -1942,7 +1979,7 @@ mod tests {
         );
         assert_eq!(
             out.planned[0].argv(),
-            ["ip", "rule", "add", "fwmark", "24133", "table", "100"]
+            ["ip", "rule", "add", "fwmark", "24133", "table", "100", "prio", "27000"]
         );
         assert_eq!(
             out.planned[1].argv(),
@@ -1978,7 +2015,7 @@ mod tests {
         assert_eq!(undone.len(), 4);
         assert_eq!(
             undone[3].undo_argv(),
-            ["ip", "rule", "del", "fwmark", "24133", "table", "100"]
+            ["ip", "rule", "del", "fwmark", "24133", "table", "100", "prio", "27000"]
         );
         rillane_core::net_mark::set_egress_fwmark(0);
     }

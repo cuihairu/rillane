@@ -418,9 +418,20 @@ pub fn parse_step_payload(payload: &str) -> Result<AppliedStep> {
                 metric: metric.parse().map_err(|_| bad())?,
             }
         }
+        ["ip", "rule", "add", "fwmark", mark, "table", table, "prio", prio] => {
+            AppliedStep::FwmarkRule {
+                mark: mark.parse().map_err(|_| bad())?,
+                table: table.parse().map_err(|_| bad())?,
+                prio: prio.parse().map_err(|_| bad())?,
+            }
+        }
+        // Legacy shape written before the escape face pinned its priority:
+        // replay it with the pinned prio (the step was produced with the
+        // same spec the pinned add emits, so the undo stays exact).
         ["ip", "rule", "add", "fwmark", mark, "table", table] => AppliedStep::FwmarkRule {
             mark: mark.parse().map_err(|_| bad())?,
             table: table.parse().map_err(|_| bad())?,
+            prio: super::linux::FWMARK_RULE_PRIO,
         },
         ["ip", "route", "replace", "default", iface, "table", table] => AppliedStep::EscapeRoute {
             table: table.parse().map_err(|_| bad())?,
@@ -1040,6 +1051,7 @@ nameserver not-an-ip
                 step_payload(&AppliedStep::FwmarkRule {
                     mark: TAKEOVER_FWMARK,
                     table: 100,
+                    prio: crate::network::linux::FWMARK_RULE_PRIO,
                 }),
             ),
         ]
@@ -1110,7 +1122,7 @@ nameserver not-an-ip
         assert_eq!(calls.len(), 3);
         assert!(calls[0].starts_with("ip link set dev tun0 up"));
         assert!(calls[1].starts_with("ip route replace 10.66.0.0/24 dev tun0 metric 0"));
-        assert!(calls[2].starts_with("ip rule add fwmark 24133 table 100"));
+        assert!(calls[2].starts_with("ip rule add fwmark 24133 table 100 prio 27000"));
         drop(calls);
 
         // rollback undoes in reverse order (fwmark del -> route del ->
@@ -1166,6 +1178,45 @@ nameserver not-an-ip
         tx.prepare(takeover_changes()).expect("prepare");
         tx.apply().expect("EEXIST is idempotent fwmark success");
         assert_eq!(tx.applied().len(), 3);
+    }
+
+    /// Payload replay must carry the pinned priority back into the undo: the
+    /// unpinned legacy shape (written before the escape face pinned its prio)
+    /// also parses to the pinned prio, so a journal replay deletes the exact
+    /// rule the pinned add emits instead of a foreign one.
+    #[test]
+    fn fwmark_rule_payload_roundtrip_and_legacy_replay() {
+        use crate::network::linux::FWMARK_RULE_PRIO;
+
+        let pinned: Vec<&str> = vec![
+            "ip", "rule", "add", "fwmark", "24133", "table", "100", "prio", "27000",
+        ];
+        let step = parse_step_payload(&pinned.join(" ")).expect("pinned payload");
+        assert_eq!(
+            step.argv().join(" "),
+            pinned.join(" "),
+            "undo_argv must re-emit the same prio, or the undo is not exact"
+        );
+
+        let legacy: Vec<&str> = vec!["ip", "rule", "add", "fwmark", "24133", "table", "100"];
+        let step = parse_step_payload(&legacy.join(" "))
+            .expect("legacy payload without prio still replays");
+        assert_eq!(
+            step.argv().join(" "),
+            pinned.join(" "),
+            "the legacy shape replays with the pinned prio"
+        );
+        assert!(
+            step.undo_argv()
+                .join(" ")
+                .starts_with("ip rule del fwmark 24133 table 100 prio"),
+            "the replayed undo stays exact: {:?}",
+            step.undo_argv()
+        );
+        assert_eq!(
+            FWMARK_RULE_PRIO, 27000,
+            "the pinned value is asserted verbatim"
+        );
     }
 
     /// rollback idempotency criterion: missing targets count as already
