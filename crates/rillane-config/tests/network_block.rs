@@ -186,6 +186,7 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             intercept_ports: vec![80],
             rule_table: 100,
             rule_backend: Default::default(),
+            route_by_rules: false,
         }),
     };
     cfg.validate().expect("transparent with a block must pass");
@@ -204,6 +205,7 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             intercept_ports: vec![443],
             rule_table: 100,
             rule_backend: Default::default(),
+            route_by_rules: false,
         }),
     };
     let err = cfg

@@ -823,10 +823,19 @@ impl RuntimeBuilder {
                     );
                 }
             }
-            let t = TransparentIngress::new(TransparentIngressConfig::from_block(
-                block,
-                configured_egress_mark,
-            )?)?;
+            let t = TransparentIngress::new(
+                TransparentIngressConfig::from_block(block, configured_egress_mark)?,
+                // RIL-041 opt-in rule face: same sniff policy source as TUN
+                // (network.sniff, absent = on-demand default).
+                config_snapshot
+                    .network
+                    .as_ref()
+                    .and_then(|n| n.sniff.clone())
+                    .unwrap_or_default(),
+                // Fake-ip reverse lookup for the opt-in rule face (same table
+                // handle the socks5/TUN faces use; None = pool not enabled).
+                dns_service.as_ref().and_then(|d| d.fake_ip()),
+            )?;
             self.ingress_endpoints
                 .insert("transparent".to_string(), t.clone());
             Some(t)
@@ -7162,6 +7171,7 @@ routing:
                 intercept_ports: vec![],
                 rule_table: 100,
                 rule_backend: Default::default(),
+                route_by_rules: false,
             }),
             ..Default::default()
         });
@@ -7221,6 +7231,7 @@ routing:
                     intercept_ports: vec![],
                     rule_table: 100,
                     rule_backend: Default::default(),
+                    route_by_rules: false,
                 }),
                 egress_fwmark: fwmark,
                 ..Default::default()
@@ -7303,6 +7314,7 @@ routing:
                 intercept_ports: vec![],
                 rule_table: 100,
                 rule_backend: Default::default(),
+                route_by_rules: false,
             }),
             ..Default::default()
         });

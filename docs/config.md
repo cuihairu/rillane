@@ -180,6 +180,12 @@ network:
     intercept_ports: [80, 443]   # optional; empty = all destination ports
     rule_table: 100              # optional; tproxy ip rule/route table (default 100)
     rule_backend: nft            # optional; iptables | nft (default iptables; nft for OpenWrt fw4 generation, RIL-041)
+    route_by_rules: false        # optional; default false = pinned-target contract (RIL-139): taken-over traffic always
+                                 # egresses via `target`, never re-routed. true = opt-in rule face (RIL-041): each connection
+                                 # is evaluated by the routing engine with device/IP/port/domain evidence (client.cidr,
+                                 # net.src_port, IP-CIDR/Port on the original destination, dns.fakeip reverse lookup,
+                                 # sniff.domain via the shared network.sniff policy); on engine error the connection falls
+                                 # back to `target` (named warn, never silent). DNS answers are unchanged either way.
   routing:
     include: ["10.111.0.0/16"]   # prefixes brought into the tun (include semantics; the negative is bypass)
   dns:                           # see the table below; fields described here

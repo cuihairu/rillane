@@ -180,6 +180,11 @@ network:
     intercept_ports: [80, 443]   # 可选；空 = 全端口接管
     rule_table: 100              # 可选；tproxy ip rule/route 表号（缺省 100）
     rule_backend: nft            # 可选；iptables | nft（缺省 iptables；OpenWrt fw4 世代选 nft，RIL-041）
+    route_by_rules: false        # 可选；缺省 false = 钉死目标契约（RIL-139）：被接管流量永远走 target 出口，不经路由
+                                 # 引擎重选。true = 按规则路由（RIL-041，透明面规则面）：每条连接携带证据交路由引擎
+                                 # 评估 —— 设备/IP/端口/域名级（client.cidr、net.src_port、原目的 IP-CIDR/Port、
+                                 # dns.fakeip 反查、共享 network.sniff 策略的 sniff.domain）；引擎报错回落 target
+                                 # （具名 warn，不静默）。两种取值下 DNS 应答均不变。
   routing:
     include: ["10.111.0.0/16"]   # 纳入 tun 的前缀（include 语义；负向即 bypass）
   dns:                           # 见下表；字段见本节

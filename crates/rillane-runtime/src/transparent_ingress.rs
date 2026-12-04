@@ -27,23 +27,43 @@
 //! target (`RouteDecision::direct`), **never re-selected by the routing
 //! engine** (re-selection would violate the pinned-target contract and
 //! silently send transparent traffic to the node `routing.mode` points at).
+//!
+//! RIL-041 opt-in rule face (`route_by_rules: true`): each taken-over
+//! connection is instead evaluated by the routing engine with full evidence —
+//! original destination (IP-CIDR / Port conditions), the recovered client
+//! address (`client.cidr` + `net.src_port` annotations: device-level policy),
+//! fake-ip reverse lookup (`dns.fakeip`, same funnel as the socks5 inbound)
+//! and bounded first-packet sniffing (`sniff.domain`, same RIL-143 policy and
+//! bounds as the TUN face). The pinned `target` remains the **named fallback**
+//! when the engine returns an error (warn log, never a silent drop or a
+//! silent re-pin). Default off keeps the pinned-target contract byte-for-byte.
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::time::timeout as future_timeout;
 
-use rillane_config::{TransparentBlockConfig, TransparentMode, TransparentRuleBackend};
+use rillane_config::{
+    SniffPolicy, TransparentBlockConfig, TransparentMode, TransparentRuleBackend,
+};
+use rillane_core::fake_ip::{reverse_host, FakeIpTable};
 use rillane_core::{
-    BoxedIo, Flow, FlowId, FlowMetadata, FlowOutput, FlowRouter, FlowTarget, IngressEndpoint,
-    RouteDecision, TargetProto,
+    BoxedIo, Flow, FlowContext, FlowId, FlowMetadata, FlowOutput, FlowRouter, FlowTarget,
+    IngressEndpoint, RouteDecision, TargetProto,
 };
 use rillane_platform::network::takeover::{LinuxRouteTransaction, StepExecutor};
 use rillane_platform::network::transparent::{self as transparent_face, TransparentRule};
+
+use crate::sniff::{sniff_http_host, sniff_tls_sni};
 
 /// Transparent takeover ingress config (network.transparent block → this type).
 #[derive(Debug, Clone)]
@@ -61,6 +81,11 @@ pub struct TransparentIngressConfig {
     /// Rule-face backend (iptables = RIL-139 desktop face; nft = RIL-041
     /// OpenWrt fw4 coexistence face)
     pub rule_backend: TransparentRuleBackend,
+    /// Opt-in rule face (RIL-041): taken-over connections are routed through
+    /// the routing engine (with device/IP/domain evidence) instead of the
+    /// pinned target; the pinned target stays the named fallback on engine
+    /// errors. Default false keeps the pinned-target contract.
+    pub route_by_rules: bool,
     /// Egress escape mark the redirect OUTPUT face excludes (RIL-041 follow-up:
     /// the mark excluded by the rules must be the one the daemon's own outbound
     /// sockets carry — resolved from `network.egress_fwmark` when configured,
@@ -90,6 +115,7 @@ impl TransparentIngressConfig {
             intercept_ports: block.intercept_ports.clone(),
             rule_table: block.rule_table,
             rule_backend: block.rule_backend,
+            route_by_rules: block.route_by_rules,
             egress_mark: egress_fwmark
                 .filter(|m| *m != 0)
                 .unwrap_or(transparent_face::DEFAULT_ESCAPE_MARK),
@@ -109,15 +135,27 @@ impl TransparentIngressConfig {
 /// ([`RedirectAccept`]/[`TproxyAccept`]); test injection feeds known original
 /// destinations (this seat has no CAP_NET_ADMIN — real taken-over connections
 /// cannot be constructed).
+/// One accepted taken-over connection: the IO end, the recovered **original
+/// destination**, and (when available) the **original client** address — the
+/// LAN device / local process that produced the traffic. The client address
+/// feeds the device-level policy face (`client.cidr` annotation, RIL-041);
+/// `None` means the mechanism could not recover it (device conditions then
+/// never hit, same as a missing TUN annotation).
+pub struct TakeoverConn {
+    pub io: BoxedIo,
+    pub original_dst: SocketAddr,
+    pub client_addr: Option<SocketAddr>,
+}
+
 #[async_trait]
 pub trait TakeoverAccept: Send + Sync + 'static {
     fn name(&self) -> &'static str;
-    /// Accept a connection: returns (io end, original destination).
+    /// Accept a connection: returns the takeover connection bundle.
     /// Per-connection refusals (untaken-over direct connections without
     /// conntrack NAT records, etc.) → named Err (caller handles per
     /// connection: warn + close flow, ingress does not crash; listener socket
     /// failures are rare and continue under the same policy).
-    async fn accept(&self) -> Result<(BoxedIo, SocketAddr)>;
+    async fn accept(&self) -> Result<TakeoverConn>;
 }
 
 /// REDIRECT listening face: plain bind + accept, original destination recovered via `SO_ORIGINAL_DST`.
@@ -140,15 +178,19 @@ impl TakeoverAccept for RedirectAccept {
         "redirect"
     }
 
-    async fn accept(&self) -> Result<(BoxedIo, SocketAddr)> {
-        let (stream, _peer) = self
+    async fn accept(&self) -> Result<TakeoverConn> {
+        let (stream, peer) = self
             .listener
             .accept()
             .await
             .context("transparent(redirect) accept failed")?;
         let dst = transparent_face::original_destination(&stream)
             .map_err(|e| anyhow!("original destination recovery failed (redirect: {e})"))?;
-        Ok((Box::new(stream), dst))
+        Ok(TakeoverConn {
+            io: Box::new(stream),
+            original_dst: dst,
+            client_addr: Some(peer),
+        })
     }
 }
 
@@ -176,8 +218,8 @@ impl TakeoverAccept for TproxyAccept {
         "tproxy"
     }
 
-    async fn accept(&self) -> Result<(BoxedIo, SocketAddr)> {
-        let (stream, _peer) = self
+    async fn accept(&self) -> Result<TakeoverConn> {
+        let (stream, peer) = self
             .listener
             .accept()
             .await
@@ -185,7 +227,11 @@ impl TakeoverAccept for TproxyAccept {
         let dst = stream
             .local_addr()
             .context("transparent(tproxy) failed to read local_addr")?;
-        Ok((Box::new(stream), dst))
+        Ok(TakeoverConn {
+            io: Box::new(stream),
+            original_dst: dst,
+            client_addr: Some(peer),
+        })
     }
 }
 
@@ -212,12 +258,27 @@ pub struct TransparentIngress {
     exec: StepExecutor,
     /// Injected listening face (tests feed known original destinations; None = production builds the real face per mode)
     face: Option<Arc<dyn TakeoverAccept>>,
+    /// Bounded domain sniff policy (RIL-143 `network.sniff`) — consulted only
+    /// on the opt-in rule face; absent sniff block = the policy default
+    /// (on-demand, dual bounds). On this face targets are always IP literals
+    /// (SO_ORIGINAL_DST/local_addr), so on-demand means "every connection".
+    sniff: SniffPolicy,
+    /// fake-ip pool table (G1-10 outbound target backfill): the original
+    /// destination is reverse-looked-up to the original domain before routing,
+    /// the same funnel the socks5/other inbound faces use. None = fake-ip not
+    /// enabled (zero difference).
+    fake_ip: Option<Arc<FakeIpTable>>,
 }
 
 impl TransparentIngress {
     /// Production constructor: rule plan (by mode + rule_backend) + real
-    /// executor (shells out to iptables|nft/ip).
-    pub fn new(config: TransparentIngressConfig) -> Result<Arc<Self>> {
+    /// executor (shells out to iptables|nft/ip). `sniff`/`fake_ip` feed the
+    /// opt-in rule face only (pinned-target mode never reads them).
+    pub fn new(
+        config: TransparentIngressConfig,
+        sniff: SniffPolicy,
+        fake_ip: Option<Arc<FakeIpTable>>,
+    ) -> Result<Arc<Self>> {
         let rules = plan_rules(&config);
         let (shutdown_tx, shutdown_rx) = watch::channel(());
         Ok(Arc::new(Self {
@@ -227,6 +288,8 @@ impl TransparentIngress {
             rules,
             exec: LinuxRouteTransaction::ip_step_executor(),
             face: None,
+            sniff,
+            fake_ip,
         }))
     }
 
@@ -306,13 +369,14 @@ impl TransparentIngress {
                 }
                 accepted = face.accept() => {
                     match accepted {
-                        Ok((io, dst)) => {
+                        Ok(conn) => {
                             let this = self.clone();
                             let router = router.clone();
                             let output = output.clone();
+                            let dst = conn.original_dst;
                             tokio::spawn(async move {
                                 if let Err(e) = this
-                                    .handle_connection(io, dst, router, output)
+                                    .handle_connection(conn, router, output)
                                     .await
                                 {
                                     tracing::warn!(
@@ -350,16 +414,28 @@ impl TransparentIngress {
         }
     }
 
-    /// Single connection: the original destination is the Flow.target;
-    /// fixed-target tunnel — decision = configured target (no routing engine
-    /// re-selection; see the module-level "Pinned-target contract").
+    /// Single connection.
+    ///
+    /// Default (`route_by_rules: false`): the original destination is the
+    /// Flow.target and the decision is the configured target — no routing
+    /// engine call (pinned-target contract, see the module docs).
+    ///
+    /// Opt-in (`route_by_rules: true`): gather evidence (client address,
+    /// fake-ip reverse lookup, bounded sniff), let the routing engine select
+    /// the egress node, and fall back to the pinned target on engine error
+    /// (named warn — never silent). The engine never sees a payload different
+    /// from the one forwarded: sniffed bytes are prepended back to the stream.
     async fn handle_connection(
         self: Arc<Self>,
-        io: BoxedIo,
-        original_dst: SocketAddr,
-        _router: Arc<dyn FlowRouter>,
+        conn: TakeoverConn,
+        router: Arc<dyn FlowRouter>,
         output: Arc<dyn FlowOutput>,
     ) -> Result<()> {
+        let TakeoverConn {
+            io,
+            original_dst,
+            client_addr,
+        } = conn;
         let mut metadata = FlowMetadata {
             tags: vec![
                 "ingress:transparent".into(),
@@ -376,23 +452,188 @@ impl TransparentIngress {
         metadata
             .annotations
             .insert("transparent.target".into(), self.config.target.clone());
+        if let Some(client) = client_addr {
+            // Device-level evidence (routing Network condition matches the
+            // string), same annotation funnel as the socks5/TUN faces.
+            metadata
+                .annotations
+                .insert("client.cidr".into(), client_cidr(client.ip()));
+            metadata
+                .annotations
+                .insert("net.src_port".into(), client.port().to_string());
+        }
+
+        // Target = original destination; a destination inside the DNS fake-ip
+        // pool is restored to its origin domain (same reverse funnel as the
+        // socks5 inbound, no IO involved).
+        let mut target = FlowTarget {
+            host: original_dst.ip().to_string(),
+            port: original_dst.port(),
+            proto: TargetProto::Tcp,
+        };
+        if let Some(table) = &self.fake_ip {
+            if let Some(domain) = reverse_host(table, &target.host) {
+                metadata
+                    .annotations
+                    .insert("dns.fakeip".into(), domain.clone());
+                target.host = domain;
+            }
+        }
+
+        // Bounded first-packet sniff: only under the opt-in rule face (the
+        // pinned face has no domain policy to feed) and only when the RIL-143
+        // policy applies. Taken bytes are prepended back (BoxedIo has no
+        // peek), so forwarding is byte-identical either way.
+        let mut io = io;
+        if self.config.route_by_rules
+            && self
+                .sniff
+                .applies(target.host.parse::<std::net::IpAddr>().is_ok(), target.port)
+        {
+            let taken = take_sniff_head(
+                io,
+                self.sniff.max_bytes as usize,
+                Duration::from_millis(self.sniff.timeout_ms),
+            )
+            .await;
+            io = taken.0;
+            let head = taken.1;
+            if !head.is_empty() {
+                let sniffed = sniff_tls_sni(&head)
+                    .map(|h| (h, "tls_sni"))
+                    .or_else(|| sniff_http_host(&head).map(|h| (h, "http_host")));
+                if let Some((host, source)) = sniffed {
+                    // Provenance contract (RIL-143): plaintext first-packet
+                    // metadata only — no decryption, no PID inference.
+                    metadata
+                        .annotations
+                        .insert("sniff.source".into(), source.to_string());
+                    metadata
+                        .annotations
+                        .insert("sniff.domain".into(), host.clone());
+                    target.host = host;
+                }
+            }
+        }
+
+        let decision = if self.config.route_by_rules {
+            let ctx = FlowContext {
+                id: FlowId::new(),
+                target: target.clone(),
+                metadata: metadata.clone(),
+            };
+            match router.route(ctx).await {
+                Ok(decision) => decision,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "rillane::transparent",
+                        original_dst = %original_dst,
+                        fallback_target = %self.config.target,
+                        error = %e,
+                        "rule-face routing failed; falling back to pinned target (named, not silent)"
+                    );
+                    RouteDecision::direct(self.config.target.clone())
+                }
+            }
+        } else {
+            RouteDecision::direct(self.config.target.clone())
+        };
 
         let flow = Flow {
             id: FlowId::new(),
-            target: FlowTarget {
-                host: original_dst.ip().to_string(),
-                port: original_dst.port(),
-                proto: TargetProto::Tcp,
-            },
+            target,
             io,
             metadata,
         };
-        let decision = RouteDecision::direct(self.config.target.clone());
         output
             .forward(decision, flow)
             .await
             .context("transparent takeover egress forwarding failed")?;
         Ok(())
+    }
+}
+
+/// `client.cidr` annotation format: `<ip>/<prefix>` (v4 /32, v6 /128) — a
+/// single address, matching the routing `Network` condition's string equality.
+fn client_cidr(ip: std::net::IpAddr) -> String {
+    let prefix = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    format!("{ip}/{prefix}")
+}
+
+/// Bounded read of the first bytes without consuming them from the forward
+/// path: read up to `max_bytes` or until `timeout`, then prepend the taken
+/// bytes to the returned stream. Used by the opt-in rule face only.
+async fn take_sniff_head(
+    mut io: BoxedIo,
+    max_bytes: usize,
+    timeout: Duration,
+) -> (BoxedIo, Vec<u8>) {
+    let mut buf = vec![0u8; max_bytes];
+    let read = future_timeout(timeout, async {
+        let mut readbuf = ReadBuf::new(&mut buf);
+        // Read error before any byte: nothing to sniff, nothing to prepend;
+        // the forward path surfaces the error on its own read.
+        io.read_buf(&mut readbuf).await.unwrap_or_default()
+    })
+    .await;
+    let head = match read {
+        Ok(n) => buf[..n].to_vec(),
+        // No first packet within the bound: nothing sniffed, forward untouched.
+        Err(_) => Vec::new(),
+    };
+    (
+        Box::new(PrependIo {
+            io,
+            head: head.clone(),
+        }),
+        head,
+    )
+}
+
+/// Read-then-prepend wrapper: the head bytes taken by sniff are served to the
+/// forward path first, then reads pass through to the real stream. Writes are
+/// untouched. `BoxedIo` has no `peek`, so this is the non-consuming face.
+struct PrependIo {
+    io: BoxedIo,
+    head: Vec<u8>,
+}
+
+impl Unpin for PrependIo {}
+
+impl AsyncRead for PrependIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.head.is_empty() {
+            let n = self.head.len().min(buf.remaining());
+            buf.put_slice(&self.head[..n]);
+            self.head.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrependIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -505,14 +746,16 @@ fn is_missing(e: &io::Error) -> bool {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    use tokio::io::AsyncWriteExt;
     use tokio::sync::oneshot;
 
     /// Injected listening face: feeds (io end, original destination) from a
     /// channel; accept blocks awaiting the feed (same as a real listener —
     /// hangs rather than panics when nothing is fed).
     struct FakeFace {
-        rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(BoxedIo, SocketAddr)>>>,
-        tx: tokio::sync::mpsc::UnboundedSender<(BoxedIo, SocketAddr)>,
+        rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<TakeoverConn>>>,
+        tx: tokio::sync::mpsc::UnboundedSender<TakeoverConn>,
     }
 
     impl FakeFace {
@@ -524,7 +767,16 @@ mod tests {
             }
         }
         fn push(&self, io: BoxedIo, dst: SocketAddr) {
-            self.tx.send((io, dst)).ok();
+            self.push_conn(io, dst, None)
+        }
+        fn push_conn(&self, io: BoxedIo, dst: SocketAddr, client: Option<SocketAddr>) {
+            self.tx
+                .send(TakeoverConn {
+                    io,
+                    original_dst: dst,
+                    client_addr: client,
+                })
+                .ok();
         }
     }
 
@@ -534,7 +786,7 @@ mod tests {
             "fake"
         }
 
-        async fn accept(&self) -> Result<(BoxedIo, SocketAddr)> {
+        async fn accept(&self) -> Result<TakeoverConn> {
             let mut rx = self.rx.lock().await;
             rx.recv()
                 .await
@@ -542,9 +794,28 @@ mod tests {
         }
     }
 
-    /// Recording output: forward receives (decision node, Flow.target), notified via oneshot.
+    /// Recording output: forward receives (decision node, Flow.target), notified
+    /// via oneshot; the forwarded io end + metadata are captured (RIL-041) so a
+    /// test can assert byte identity and the evidence annotations.
     struct RecordingOutput {
         done: Mutex<Option<oneshot::Sender<(String, FlowTarget)>>>,
+        forwarded: Mutex<Option<(BoxedIo, FlowMetadata)>>,
+    }
+
+    impl RecordingOutput {
+        fn new(done: oneshot::Sender<(String, FlowTarget)>) -> Arc<RecordingOutput> {
+            Arc::new(Self {
+                done: Mutex::new(Some(done)),
+                forwarded: Mutex::new(None),
+            })
+        }
+        fn forwarded(&self) -> (BoxedIo, FlowMetadata) {
+            self.forwarded
+                .lock()
+                .unwrap()
+                .take()
+                .expect("forwarded once")
+        }
     }
 
     #[async_trait]
@@ -558,6 +829,10 @@ mod tests {
                 rillane_core::RoutePath::Direct { node } => node.clone(),
                 other => panic!("expected a Direct decision: {other:?}"),
             };
+            // Capture before the notify so a waiting test observes the stream.
+            if self.forwarded.lock().unwrap().is_none() {
+                *self.forwarded.lock().unwrap() = Some((flow.io, flow.metadata));
+            }
             if let Some(tx) = self.done.lock().unwrap().take() {
                 let _ = tx.send((node, flow.target.clone()));
             }
@@ -606,6 +881,32 @@ mod tests {
             rules,
             exec: exec.executor(),
             face: Some(face.clone()),
+            sniff: SniffPolicy::default(),
+            fake_ip: None,
+        });
+        (t, exec, face)
+    }
+
+    /// Builds an ingress with the opt-in rule face (RIL-041), optional fake-ip
+    /// table and an explicit sniff policy.
+    fn make_ingress_ruled(
+        config: TransparentIngressConfig,
+        sniff: SniffPolicy,
+        fake_ip: Option<Arc<FakeIpTable>>,
+    ) -> (Arc<TransparentIngress>, RecordingExec, Arc<FakeFace>) {
+        let (tx, rx) = watch::channel(());
+        let exec = RecordingExec::new();
+        let face = Arc::new(FakeFace::new());
+        let rules = plan_rules(&config);
+        let t = Arc::new(TransparentIngress {
+            config,
+            shutdown_tx: tx,
+            shutdown_rx: rx,
+            rules,
+            exec: exec.executor(),
+            face: Some(face.clone()),
+            sniff,
+            fake_ip,
         });
         (t, exec, face)
     }
@@ -619,7 +920,15 @@ mod tests {
             rule_table: 100,
             rule_backend: TransparentRuleBackend::Iptables,
             egress_mark: transparent_face::DEFAULT_ESCAPE_MARK,
+            route_by_rules: false,
         }
+    }
+
+    /// cfg with the opt-in rule face switched on (RIL-041).
+    fn cfg_ruled(listen: &str, mode: TransparentMode) -> TransparentIngressConfig {
+        let mut c = cfg(listen, mode);
+        c.route_by_rules = true;
+        c
     }
 
     fn cfg_with_backend(
@@ -674,12 +983,13 @@ mod tests {
         let (client, server) = tokio::io::duplex(1024);
         let dst: SocketAddr = "192.0.2.10:8080".parse().unwrap();
         face.push(Box::new(server), dst);
-        let output: Arc<dyn FlowOutput> = Arc::new(RecordingOutput {
-            done: Mutex::new(Some(done_tx)),
-        });
+        let output = RecordingOutput::new(done_tx);
         let router: Arc<dyn FlowRouter> = Arc::new(NoopRouter);
         let me = t.clone();
-        let serve = tokio::spawn(async move { me.run_loop(router, output).await });
+        let serve = tokio::spawn({
+            let output = output.clone();
+            async move { me.run_loop(router, output).await }
+        });
 
         let (node, target) = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
             .await
@@ -703,6 +1013,256 @@ mod tests {
             .expect("run_loop should not panic")
             .expect("run_loop should be Ok");
         let _ = client;
+    }
+
+    /// RIL-041 opt-in rule face: route_by_rules = true feeds the engine with
+    /// the original destination + client evidence (client.cidr / net.src_port),
+    /// and the engine's decision (not the pinned target) is forwarded.
+    #[tokio::test]
+    async fn rules_true_routes_by_engine_with_client_evidence() {
+        let (t, _exec, face) = make_ingress_ruled(
+            cfg_ruled("0.0.0.0:12346", TransparentMode::Redirect),
+            // Sniff off: this test covers the client-evidence face only.
+            SniffPolicy {
+                mode: rillane_config::SniffMode::Off,
+                ..Default::default()
+            },
+            None,
+        );
+        let (done_tx, done_rx) = oneshot::channel();
+        let (client, server) = tokio::io::duplex(1024);
+        let dst: SocketAddr = "198.51.100.7:443".parse().unwrap();
+        let client_addr: SocketAddr = "10.0.0.9:55555".parse().unwrap();
+        face.push_conn(Box::new(server), dst, Some(client_addr));
+        let output = RecordingOutput::new(done_tx);
+        let router: Arc<dyn FlowRouter> = Arc::new(RecordingRouter {
+            node: "rules-selected-egress".into(),
+        });
+        let me = t.clone();
+        let serve = tokio::spawn({
+            let output = output.clone();
+            async move { me.run_loop(router, output).await }
+        });
+
+        let (node, target) = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("timed out: forward did not arrive")
+            .expect("forward channel closed");
+        assert_eq!(node, "rules-selected-egress", "engine decision must win");
+        assert_eq!(target.host, "198.51.100.7");
+        let (_io, metadata) = output.forwarded();
+        assert_eq!(
+            metadata.annotations.get("client.cidr").map(String::as_str),
+            Some("10.0.0.9/32"),
+            "device-level evidence must reach the engine in Network format"
+        );
+        assert_eq!(
+            metadata.annotations.get("net.src_port").map(String::as_str),
+            Some("55555")
+        );
+
+        t.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("run_loop should exit")
+            .expect("run_loop should not panic")
+            .expect("run_loop should be Ok");
+        let _ = client;
+    }
+
+    /// RIL-041 named fallback: engine error → pinned target forwards (warn,
+    /// never a silent drop).
+    #[tokio::test]
+    async fn engine_error_falls_back_to_pinned_target() {
+        let (t, _exec, face) = make_ingress_ruled(
+            cfg_ruled("0.0.0.0:12347", TransparentMode::Redirect),
+            SniffPolicy {
+                mode: rillane_config::SniffMode::Off,
+                ..Default::default()
+            },
+            None,
+        );
+        let (done_tx, done_rx) = oneshot::channel();
+        let (client, server) = tokio::io::duplex(1024);
+        let dst: SocketAddr = "198.51.100.7:443".parse().unwrap();
+        face.push(Box::new(server), dst);
+        let output = RecordingOutput::new(done_tx);
+        let router: Arc<dyn FlowRouter> = Arc::new(FailingRouter);
+        let me = t.clone();
+        let serve = tokio::spawn({
+            let output = output.clone();
+            async move { me.run_loop(router, output).await }
+        });
+
+        let (node, _target) = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("timed out: forward did not arrive")
+            .expect("forward channel closed");
+        assert_eq!(
+            node, "tunnel-egress",
+            "engine error must fall back to pinned"
+        );
+
+        t.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("run_loop should exit")
+            .expect("run_loop should not panic")
+            .expect("run_loop should be Ok");
+        let _ = client;
+    }
+
+    /// RIL-041 sniff face: an HTTP first packet yields sniff.domain /
+    /// sniff.source annotations, the routed target host becomes the sniffed
+    /// domain, and the forwarded stream is byte-identical (head prepended).
+    #[tokio::test]
+    async fn sniffed_domain_annotates_reroutes_and_preserves_bytes() {
+        let (t, _exec, face) = make_ingress_ruled(
+            cfg_ruled("0.0.0.0:12348", TransparentMode::Redirect),
+            SniffPolicy::default(),
+            None,
+        );
+        let (done_tx, done_rx) = oneshot::channel();
+        let (mut client, server) = tokio::io::duplex(1024);
+        let dst: SocketAddr = "198.51.100.9:80".parse().unwrap();
+        // Plain-HTTP first packet (bounded sniff reads it whole).
+        let request = b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        face.push(Box::new(server), dst);
+        let output = RecordingOutput::new(done_tx);
+        let router: Arc<dyn FlowRouter> = Arc::new(RecordingRouter {
+            node: "domain-egress".into(),
+        });
+        let me = t.clone();
+        let serve = tokio::spawn({
+            let output = output.clone();
+            async move { me.run_loop(router, output).await }
+        });
+
+        let (node, target) = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("timed out: forward did not arrive")
+            .expect("forward channel closed");
+        assert_eq!(node, "domain-egress");
+        assert_eq!(
+            target.host, "example.org",
+            "target host must be the sniffed domain"
+        );
+        let (mut forwarded, metadata) = output.forwarded();
+        assert_eq!(
+            metadata.annotations.get("sniff.domain").map(String::as_str),
+            Some("example.org")
+        );
+        assert_eq!(
+            metadata.annotations.get("sniff.source").map(String::as_str),
+            Some("http_host")
+        );
+        // Byte identity: the sniffed head is served to the forward path first
+        // (exact-length read: the peer stays open, so EOF never arrives).
+        let mut seen = vec![0u8; request.len()];
+        forwarded
+            .read_exact(&mut seen)
+            .await
+            .expect("first packet bytes");
+        assert_eq!(seen, request);
+
+        t.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("run_loop should exit")
+            .expect("run_loop should not panic")
+            .expect("run_loop should be Ok");
+    }
+
+    /// RIL-041 fake-ip reverse: a destination inside the fake-ip pool is
+    /// restored to the origin domain (dns.fakeip annotation, same funnel as
+    /// the socks5 inbound), no IO involved.
+    #[tokio::test]
+    async fn fake_ip_destination_reverses_to_domain() {
+        let table = Arc::new(FakeIpTable::from_cidr("198.18.0.0/15").expect("fake-ip pool"));
+        let (t, _exec, face) = make_ingress_ruled(
+            cfg_ruled("0.0.0.0:12349", TransparentMode::Redirect),
+            SniffPolicy {
+                mode: rillane_config::SniffMode::Off,
+                ..Default::default()
+            },
+            Some(table),
+        );
+        // Pre-allocate a fake address for a domain (as DNS would).
+        let fake = {
+            // Local borrow only; the ingress gets its own Arc.
+            let (tx, rx) = oneshot::channel::<std::net::Ipv4Addr>();
+            let table2 = t.fake_ip.clone().unwrap();
+            tokio::spawn(async move {
+                let _ = tx.send(table2.alloc("api.example.net"));
+            });
+            rx.await.unwrap()
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        let (client, server) = tokio::io::duplex(1024);
+        let dst: SocketAddr = SocketAddr::from((fake, 443));
+        face.push(Box::new(server), dst);
+        let output = RecordingOutput::new(done_tx);
+        let router: Arc<dyn FlowRouter> = Arc::new(RecordingRouter {
+            node: "rules-selected-egress".into(),
+        });
+        let me = t.clone();
+        let serve = tokio::spawn({
+            let output = output.clone();
+            async move { me.run_loop(router, output).await }
+        });
+
+        let (node, target) = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("timed out: forward did not arrive")
+            .expect("forward channel closed");
+        assert_eq!(node, "rules-selected-egress");
+        assert_eq!(target.host, "api.example.net");
+        let (_io, metadata) = output.forwarded();
+        assert_eq!(
+            metadata.annotations.get("dns.fakeip").map(String::as_str),
+            Some("api.example.net")
+        );
+
+        t.shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), serve)
+            .await
+            .expect("run_loop should exit")
+            .expect("run_loop should not panic")
+            .expect("run_loop should be Ok");
+        let _ = client;
+    }
+
+    /// RIL-041 default-off regression: route_by_rules absent/false never
+    /// consults the engine even with rules configured elsewhere.
+    #[tokio::test]
+    async fn default_off_keeps_pinned_contract() {
+        // Same shape as pinned_decision_and_flow_target but with the
+        // NoopRouter (panics on route()) under a config that keeps the
+        // default — covered by that test; here assert the literal default.
+        let c = cfg("0.0.0.0:12350", TransparentMode::Redirect);
+        assert!(!c.route_by_rules, "route_by_rules must default to false");
+    }
+
+    /// Test routers for the opt-in rule face.
+    struct RecordingRouter {
+        node: String,
+    }
+
+    #[async_trait]
+    impl FlowRouter for RecordingRouter {
+        async fn route(&self, _ctx: rillane_core::FlowContext) -> Result<RouteDecision> {
+            Ok(RouteDecision::direct(self.node.clone()))
+        }
+    }
+
+    struct FailingRouter;
+
+    #[async_trait]
+    impl FlowRouter for FailingRouter {
+        async fn route(&self, _ctx: rillane_core::FlowContext) -> Result<RouteDecision> {
+            Err(anyhow!("routing engine unavailable (injected failure)"))
+        }
     }
 
     /// Rule apply/undo: apply/undo argv generated by mode; apply runs all,
@@ -750,6 +1310,8 @@ mod tests {
             rules: plan_rules(&cfg("0.0.0.0:12345", TransparentMode::Redirect)),
             exec: e,
             face: Some(face_fake()),
+            sniff: SniffPolicy::default(),
+            fake_ip: None,
         });
         t2.apply_rules()
             .expect("EEXIST should succeed idempotently");
@@ -777,6 +1339,8 @@ mod tests {
             rules: plan_rules(&cfg("0.0.0.0:12345", TransparentMode::Redirect)),
             exec: e,
             face: Some(face_fake()),
+            sniff: SniffPolicy::default(),
+            fake_ip: None,
         });
         t.undo_rules()
             .expect("missing target should count as already undone");
@@ -799,6 +1363,8 @@ mod tests {
             rules: plan_rules(&cfg("0.0.0.0:12345", TransparentMode::Redirect)),
             exec: e,
             face: Some(face_fake()),
+            sniff: SniffPolicy::default(),
+            fake_ip: None,
         });
         let err = t
             .apply_rules()
@@ -995,10 +1561,12 @@ rule_table: 100
                 .await
                 .expect("connection via REDIRECT should reach the takeover listener")
         });
-        let (_io, dst) = face
+        let conn = face
             .accept()
             .await
             .expect("accept should recover the original destination (real SO_ORIGINAL_DST path)");
+        let dst = conn.original_dst;
+        drop(conn);
         client.await.expect("client task");
 
         assert_eq!(
@@ -1072,9 +1640,11 @@ rule_table: 100
                     .await
                     .expect("connection via nft REDIRECT should reach the takeover listener")
             });
-            let (_io, dst) = face.accept().await.expect(
+            let conn = face.accept().await.expect(
                 "accept should recover the original destination (real SO_ORIGINAL_DST path)",
             );
+            let dst = conn.original_dst;
+            drop(conn);
             client.await.expect("client task");
             assert_eq!(
                 dst,

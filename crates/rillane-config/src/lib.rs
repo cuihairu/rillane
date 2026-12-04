@@ -447,6 +447,18 @@ pub struct TransparentBlockConfig {
     /// Rule backend (iptables by default; OpenWrt fw4 generation uses nft)
     #[serde(default)]
     pub rule_backend: TransparentRuleBackend,
+    /// Route taken-over connections through the routing engine (RIL-041).
+    /// Default false keeps the pinned-target contract: intercepted traffic
+    /// always goes through `target` and the routing engine is never consulted
+    /// (RIL-139 discipline). When true, each connection is evaluated by
+    /// `routing.rules` with the original destination (IP/port), the recovered
+    /// client address (`client.cidr` annotation -- device-level policy) and
+    /// first-packet domain evidence (`sniff.domain` -- domain-level policy);
+    /// `target` remains the named fallback when the engine returns an error.
+    /// Mode switches (routing.mode global/direct) apply through the same
+    /// engine face; DNS answers are unchanged either way.
+    #[serde(default)]
+    pub route_by_rules: bool,
 }
 
 /// transparent.mode (serde name snake_case)
@@ -5049,6 +5061,26 @@ selections:
             TransparentRuleBackend::Iptables,
             "default iptables (old configs without this key still parse -- backward compatible)"
         );
+        // RIL-041: route_by_rules defaults to false (pinned-target contract,
+        // RIL-139 discipline); old configs without the key are zero-difference.
+        assert!(
+            !tp.route_by_rules,
+            "default route_by_rules = false (pinned target)"
+        );
+        // Explicit true parses; unknown keys still rejected.
+        let rules_yaml = "mode: transparent\ntransparent:\n  mode: redirect\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  route_by_rules: true\n";
+        assert!(
+            serde_yaml::from_str::<NetworkBlockConfig>(rules_yaml)
+                .expect("route_by_rules: true parses")
+                .transparent
+                .as_ref()
+                .expect("block")
+                .route_by_rules
+        );
+        assert!(serde_yaml::from_str::<NetworkBlockConfig>(
+            "mode: transparent\ntransparent:\n  mode: redirect\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  route_by_ruls: true\n"
+        )
+        .is_err());
         tp.validate().expect("legal block validates");
         nb.validate()
             .expect("network block (transparent + block) validates");
@@ -5096,6 +5128,7 @@ selections:
                 intercept_ports: vec![],
                 rule_table: 100,
                 rule_backend: Default::default(),
+                route_by_rules: false,
             }),
             ..Default::default()
         };
@@ -5116,6 +5149,7 @@ selections:
             intercept_ports: vec![],
             rule_table: 100,
             rule_backend: Default::default(),
+            route_by_rules: false,
         };
         assert!(bad_listen
             .validate()
@@ -5129,6 +5163,7 @@ selections:
             intercept_ports: vec![],
             rule_table: 100,
             rule_backend: Default::default(),
+            route_by_rules: false,
         };
         assert!(empty_target
             .validate()
@@ -5142,6 +5177,7 @@ selections:
             intercept_ports: vec![0],
             rule_table: 100,
             rule_backend: Default::default(),
+            route_by_rules: false,
         };
         assert!(zero_port
             .validate()
@@ -5155,6 +5191,7 @@ selections:
             intercept_ports: vec![],
             rule_table: 0,
             rule_backend: Default::default(),
+            route_by_rules: false,
         };
         assert!(zero_table
             .validate()
