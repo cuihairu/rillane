@@ -1,12 +1,15 @@
-# 多阶段构建（双层布局 crates/ + apps/）：
-# - 依赖预热层 = 仅根清单 + 全部成员清单 + 虚拟源桩（不依赖 BuildKit cache mount，
-#   旧版构建器亦可跑；成员清单枚举按根 Cargo.toml members 核对，新增成员需同步此处）
-# - 基础镜像 rust:1-bookworm 滚动稳定（对齐 CI 其余 job 的 stable；MSRV 验证归
-#   ci.yml 的 msrv job 独立覆盖——镜像构建目标是产物，不是 MSRV 验证）
-# - 产物：rillaned（daemon，ENTRYPOINT）+ rillanectl（容器内运维/排障）
+# Multi-stage build (two-layer layout crates/ + apps/):
+# - dependency warm-up layer = root manifest + all member manifests + virtual
+#   source stubs (no BuildKit cache mount needed, legacy builders work too;
+#   the member manifest list is cross-checked against the root Cargo.toml
+#   members - keep this in sync when adding a member)
+# - base image rust:1-bookworm rolling stable (aligned with the stable used by
+#   the other CI jobs; MSRV verification is covered separately by the msrv job
+#   in ci.yml - the image build target is an artifact, not MSRV verification)
+# - artifacts: rillaned (daemon, ENTRYPOINT) + rillanectl (ops/troubleshooting in-container)
 FROM rust:1-bookworm AS builder
 
-# 构建依赖（ring/aws-lc 需的 perl/make/cc 基础镜像自带；此处补 pkg-config + openssl 头）
+# Build deps (ring/aws-lc need perl/make/cc, bundled with the base image; add pkg-config + openssl headers here)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
         libssl-dev \
@@ -14,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# ---- 依赖预热：只复制清单与锁文件，虚拟源桩占位（11 lib 桩 + 2 bin 桩）----
+# ---- dependency warm-up: copy manifests and lockfile only, virtual source stubs as placeholders (12 lib stubs + 3 bin stubs) ----
 COPY Cargo.toml Cargo.lock ./
 COPY crates/rillane-config/Cargo.toml      crates/rillane-config/Cargo.toml
 COPY crates/rillane-core/Cargo.toml        crates/rillane-core/Cargo.toml
@@ -46,7 +49,7 @@ RUN for c in rillane-config rillane-core rillane-routing rillane-protocols rilla
     && cargo build --release \
     && rm -rf crates/*/src crates/*/benches apps/*/src
 
-# ---- 真实构建：源码全量拷入，仅 workspace 层重编 ----
+# ---- real build: copy all sources, only the workspace layer recompiles ----
 COPY . .
 RUN touch crates/rillane-config/src/lib.rs crates/rillane-core/src/lib.rs \
       crates/rillane-routing/src/lib.rs crates/rillane-protocols/src/lib.rs \
@@ -58,7 +61,7 @@ RUN touch crates/rillane-config/src/lib.rs crates/rillane-core/src/lib.rs \
     && cargo build --release --bin rillaned --bin rillanectl \
     && cp target/release/rillaned target/release/rillanectl /usr/local/bin/
 
-# 运行镜像：最小化 + iproute2（rillane-platform TUN/路由 shell-out 依赖 `ip` 命令）
+# Runtime image: minimal + iproute2 (rillane-platform TUN/routing shell-out depends on the `ip` command)
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -72,10 +75,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /usr/local/bin/rillaned /usr/local/bin/rillaned
 COPY --from=builder /usr/local/bin/rillanectl /usr/local/bin/rillanectl
-# 样例配置：api_bind 127.0.0.1:9090 / 入口 0.0.0.0:7890，容器内按需挂载覆盖
+# Example config: api_bind 127.0.0.1:9090 / ingress 0.0.0.0:7890, override by mounting in the container
 COPY config/rillane.yaml /etc/rillane/config.yaml
 
-# rillaned 无 --config 参数面，配置路径经 RILLANE_CONFIG 注入（apps/rillaned/src/main.rs）
+# rillaned has no --config argument surface, the config path is injected via RILLANE_CONFIG (apps/rillaned/src/main.rs)
 ENV RILLANE_CONFIG=/etc/rillane/config.yaml
 
 USER rillane

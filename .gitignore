@@ -5,19 +5,19 @@ docs/node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
 
-# 交叉/打包产物（platforms/*/build.sh 产 dist/，不入库）
+# cross/packaging artifacts (platforms/*/build.sh produces dist/, not committed)
 /dist/
-# Android demo 构建产物（build.sh 产 jniLibs/.so 与 gradle build/，不入库）
+# Android demo build artifacts (build.sh produces jniLibs/.so and gradle build/, not committed)
 platforms/android/app/src/main/jniLibs/
 platforms/android/.gradle/
 platforms/android/app/build/
 platforms/android/build/
 platforms/android/local.properties
-# 示例插件 wasm 产物（plugins/build.sh 产 output/，不入库；crate target/ 由顶层 target/ 覆盖不到 plugins/*/target，显式补）
+# sample plugin wasm artifacts (plugins/build.sh produces output/, not committed; the top-level target/ entry does not cover plugins/*/target, so it is listed explicitly)
 plugins/output/
 plugins/*/target/
 
-# 2026-10-17: 依赖目录，禁止任何操作（含 git mv / glob 展开）
+# 2026-10-17: dependency directories, no operations allowed (including git mv / glob expansion)
 node_modules/
 **/node_modules/
 .pnpm-store/
