@@ -388,6 +388,10 @@ pub struct NetworkBlockConfig {
     /// traffic back to direct from the TUN include routes. None by default =
     /// no mark, no behavior change; 0 is the same as None. At runtime on
     /// non-Linux or without CAP_NET_ADMIN, falls back to direct (warns once).
+    /// Exception (RIL-041 follow-up): in transparent **redirect** mode an
+    /// absent (or zero) mark is auto-wired to the redirect escape mark at
+    /// build time — the OUTPUT face excludes exactly that mark, so the daemon
+    /// self-loops unless its own sockets carry it.
     #[serde(default)]
     pub egress_fwmark: Option<u32>,
     /// Bounded domain-sniffing policy (RIL-143): off/on_demand/scope three

@@ -797,7 +797,36 @@ impl RuntimeBuilder {
                 config_snapshot.egress.iter().any(|e| e.name == target),
                 "network.transparent.target `{target}` is undeclared (must be a declared egress node name)"
             );
-            let t = TransparentIngress::new(TransparentIngressConfig::from_block(block)?)?;
+            // RIL-041 follow-up: the redirect OUTPUT face excludes the escape
+            // mark, so the daemon's own outbound sockets must carry that mark
+            // or the router recaptures its own traffic and self-loops on
+            // OUTPUT (iStoreOS 24.10 evidence: tcpdump loop; the acceptance
+            // config worked around it with an explicit egress_fwmark).
+            // network.egress_fwmark wins when configured (and non-zero); absent
+            // auto-wires the rules' escape mark so the pairing holds by
+            // construction. Idempotent with the network.egress_fwmark wiring
+            // above (same value written twice).
+            let configured_egress_mark = config_snapshot
+                .network
+                .as_ref()
+                .and_then(|n| n.egress_fwmark)
+                .filter(|m| *m != 0);
+            let egress_mark =
+                configured_egress_mark.unwrap_or(rillane_platform::network::transparent::DEFAULT_ESCAPE_MARK);
+            if matches!(block.mode, rillane_config::TransparentMode::Redirect) {
+                rillane_core::net_mark::set_egress_fwmark(egress_mark);
+                if configured_egress_mark.is_none() {
+                    tracing::info!(
+                        target: "rillane::transparent",
+                        mark = egress_mark,
+                        "egress fwmark auto-wired to the redirect escape mark (network.egress_fwmark absent)"
+                    );
+                }
+            }
+            let t = TransparentIngress::new(TransparentIngressConfig::from_block(
+                block,
+                configured_egress_mark,
+            )?)?;
             self.ingress_endpoints
                 .insert("transparent".to_string(), t.clone());
             Some(t)
@@ -7152,6 +7181,96 @@ routing:
             runtime.get_transparent_ingress().is_some(),
             "transparent ingress singleton should be assembled"
         );
+        // Redirect mode without egress_fwmark auto-wires the escape mark
+        // (process-global): reset so parallel tests observe the default
+        rillane_core::net_mark::set_egress_fwmark(0);
+    }
+
+    /// RIL-041 follow-up: transparent redirect without `network.egress_fwmark`
+    /// auto-wires the redirect escape mark onto the process's own outbound
+    /// sockets (the OUTPUT face excludes exactly that mark — without the pair
+    /// the router self-loops on OUTPUT, iStoreOS 24.10 evidence). Tproxy has
+    /// no OUTPUT face: no mark is set without explicit configuration.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn transparent_redirect_autowires_escape_mark() {
+        fn transparent_cfg(mode: rillane_config::TransparentMode, fwmark: Option<u32>) -> rillane_config::RillaneConfig {
+            let mut cfg = s5_udp_config(false);
+            cfg.ingress = Vec::new();
+            cfg.network = Some(rillane_config::NetworkBlockConfig {
+                mode: rillane_config::NetworkBlockMode::Transparent,
+                transparent: Some(rillane_config::TransparentBlockConfig {
+                    mode,
+                    listen: "127.0.0.1:39201".to_string(),
+                    target: "direct".to_string(),
+                    intercept_ports: vec![],
+                    rule_table: 100,
+                    rule_backend: Default::default(),
+                }),
+                egress_fwmark: fwmark,
+                ..Default::default()
+            });
+            cfg
+        }
+        fn rc() -> RuntimeConfig {
+            RuntimeConfig {
+                enable_network_virtualization: true,
+                network_config: Some(rillane_platform::network::NetworkConfig {
+                    mode: NetworkMode::Transparent,
+                    tun: None,
+                    routing: None,
+                    filtering: None,
+                    dns: None,
+                }),
+                ..RuntimeConfig::default()
+            }
+        }
+
+        // (1) redirect + absent -> default escape mark auto-wired
+        let default_escape =
+            rillane_platform::network::transparent::DEFAULT_ESCAPE_MARK;
+        RuntimeBuilder::new(transparent_cfg(
+            rillane_config::TransparentMode::Redirect,
+            None,
+        ))
+        .with_runtime_config(rc())
+        .build()
+        .expect("redirect build");
+        assert_eq!(
+            rillane_core::net_mark::egress_fwmark(),
+            default_escape,
+            "absent egress_fwmark should auto-wire the redirect escape mark"
+        );
+        rillane_core::net_mark::set_egress_fwmark(0);
+
+        // (2) tproxy + absent -> untouched (no OUTPUT face, zero difference)
+        RuntimeBuilder::new(transparent_cfg(
+            rillane_config::TransparentMode::Tproxy,
+            None,
+        ))
+        .with_runtime_config(rc())
+        .build()
+        .expect("tproxy build");
+        assert_eq!(
+            rillane_core::net_mark::egress_fwmark(),
+            0,
+            "tproxy without configuration must not set any mark"
+        );
+
+        // (3) redirect + configured -> configured value wins
+        RuntimeBuilder::new(transparent_cfg(
+            rillane_config::TransparentMode::Redirect,
+            Some(24133),
+        ))
+        .with_runtime_config(rc())
+        .build()
+        .expect("redirect build with explicit mark");
+        assert_eq!(
+            rillane_core::net_mark::egress_fwmark(),
+            24133,
+            "configured egress_fwmark wins over the auto-wired default"
+        );
+        rillane_core::net_mark::set_egress_fwmark(0);
     }
 
     /// Transparent takeover fixed target must be declared (RIL-139): config validate only checks block shape,

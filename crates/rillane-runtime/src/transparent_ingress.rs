@@ -61,13 +61,22 @@ pub struct TransparentIngressConfig {
     /// Rule-face backend (iptables = RIL-139 desktop face; nft = RIL-041
     /// OpenWrt fw4 coexistence face)
     pub rule_backend: TransparentRuleBackend,
+    /// Egress escape mark the redirect OUTPUT face excludes (RIL-041 follow-up:
+    /// the mark excluded by the rules must be the one the daemon's own outbound
+    /// sockets carry — resolved from `network.egress_fwmark` when configured,
+    /// otherwise the default escape mark, which the builder auto-wires so the
+    /// pairing holds by construction instead of self-looping on OUTPUT).
+    pub egress_mark: u32,
 }
 
 impl TransparentIngressConfig {
     /// Block → ingress config (listen is already validated as a legal
     /// SocketAddr at block level; parsing again here attributes the error to
     /// the mapping layer — defending against broken invariants).
-    pub fn from_block(block: &TransparentBlockConfig) -> Result<Self> {
+    ///
+    /// `egress_fwmark` = the configured `network.egress_fwmark` (None = absent
+    /// or 0, both mean "not set" per the block's documented discipline).
+    pub fn from_block(block: &TransparentBlockConfig, egress_fwmark: Option<u32>) -> Result<Self> {
         let listen = block.listen.parse::<SocketAddr>().with_context(|| {
             format!(
                 "network.transparent.listen must be a valid SocketAddr (current {:?})",
@@ -81,6 +90,9 @@ impl TransparentIngressConfig {
             intercept_ports: block.intercept_ports.clone(),
             rule_table: block.rule_table,
             rule_backend: block.rule_backend,
+            egress_mark: egress_fwmark
+                .filter(|m| *m != 0)
+                .unwrap_or(transparent_face::DEFAULT_ESCAPE_MARK),
         })
     }
 
@@ -429,7 +441,8 @@ impl IngressEndpoint for TransparentIngress {
     }
 }
 
-/// Plan rules by mode (redirect excludes the escape mark; tproxy includes the
+/// Plan rules by mode (redirect excludes the egress mark — the value carried
+/// by this daemon's own outbound sockets; tproxy includes the
 /// ip rule/route face).
 fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
     match (config.mode, config.rule_backend) {
@@ -437,14 +450,14 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
             transparent_face::plan_redirect_rules(
                 config.listen,
                 &config.intercept_ports,
-                transparent_face::DEFAULT_ESCAPE_MARK,
+                config.egress_mark,
             )
         }
         (TransparentMode::Redirect, TransparentRuleBackend::Nft) => {
             rillane_platform::network::nft::plan_nft_redirect_rules(
                 config.listen,
                 &config.intercept_ports,
-                transparent_face::DEFAULT_ESCAPE_MARK,
+                config.egress_mark,
             )
         }
         (TransparentMode::Tproxy, TransparentRuleBackend::Iptables) => {
@@ -605,6 +618,7 @@ mod tests {
             intercept_ports: vec![443],
             rule_table: 100,
             rule_backend: TransparentRuleBackend::Iptables,
+            egress_mark: transparent_face::DEFAULT_ESCAPE_MARK,
         }
     }
 
@@ -849,11 +863,66 @@ rule_table: 100
         )
         .expect("yaml parse");
         block.validate().expect("block validation");
-        let cfg = TransparentIngressConfig::from_block(&block).expect("mapping");
+        let cfg = TransparentIngressConfig::from_block(&block, None).expect("mapping");
         assert_eq!(cfg.listen, "0.0.0.0:12345".parse::<SocketAddr>().unwrap());
         assert_eq!(cfg.target, "tunnel-egress");
         assert_eq!(cfg.intercept_ports, vec![80, 443]);
         assert_eq!(cfg.rule_table, 100);
+        // Absent egress_fwmark falls back to the default escape mark (the
+        // builder auto-wires it onto the process's own sockets)
+        assert_eq!(cfg.egress_mark, transparent_face::DEFAULT_ESCAPE_MARK);
+        // Configured mark wins; 0 = not set (same-as-None discipline) falls
+        // back to the default too
+        let configured =
+            TransparentIngressConfig::from_block(&block, Some(24133)).expect("mapping");
+        assert_eq!(configured.egress_mark, 24133);
+        let zero = TransparentIngressConfig::from_block(&block, Some(0)).expect("mapping");
+        assert_eq!(zero.egress_mark, transparent_face::DEFAULT_ESCAPE_MARK);
+    }
+
+    /// RIL-041 follow-up: the redirect OUTPUT face excludes exactly the
+    /// resolved egress mark — default (24133) without configuration, the
+    /// configured value when `network.egress_fwmark` is set (both backends).
+    #[test]
+    fn redirect_output_excludes_resolved_egress_mark() {
+        for backend in [TransparentRuleBackend::Iptables, TransparentRuleBackend::Nft] {
+            let default = plan_rules(&cfg_with_backend(
+                "0.0.0.0:3128",
+                TransparentMode::Redirect,
+                backend,
+            ));
+            let out = default
+                .iter()
+                .find(|r| r.label.starts_with("redirect:output:"))
+                .expect("redirect plan carries the OUTPUT face");
+            assert!(
+                out.apply.contains(&transparent_face::DEFAULT_ESCAPE_MARK.to_string()),
+                "{backend:?} OUTPUT rule should exclude the default escape mark"
+            );
+
+            let configured = TransparentIngressConfig {
+                egress_mark: 24133,
+                ..cfg_with_backend("0.0.0.0:3128", TransparentMode::Redirect, backend)
+            };
+            let rules = plan_rules(&configured);
+            let out = rules
+                .iter()
+                .find(|r| r.label.starts_with("redirect:output:"))
+                .expect("redirect plan carries the OUTPUT face");
+            assert!(
+                out.apply.contains(&"24133".to_string()),
+                "{backend:?} OUTPUT rule should exclude the configured egress mark"
+            );
+            // tproxy plans carry no OUTPUT escape face (PREROUTING only)
+            let tproxy = plan_rules(&TransparentIngressConfig {
+                egress_mark: 24133,
+                ..cfg_with_backend("0.0.0.0:3129", TransparentMode::Tproxy, backend)
+            });
+            assert!(
+                !tproxy.iter().any(|r| r.label.starts_with("redirect:output:")),
+                "tproxy plan has no redirect OUTPUT face"
+            );
+        }
     }
 
     /// NoopRouter: run_loop never calls route (pinned-target contract); placeholder only.

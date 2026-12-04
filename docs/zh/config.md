@@ -215,6 +215,7 @@ network:
     max_bytes: 16389             # 首包字节界（1..=65535；缺省容纳最大 TLS 记录 16384+5）
     timeout_ms: 120              # 首包等待界毫秒（1..=1000）
   egress_fwmark: 0               # 0/缺省 = 不打 SO_MARK；非 0 须 root/CAP_NET_ADMIN（降级直连 WARN）
+                                 # transparent redirect 模式：缺省时自动把 escape mark 接线到 rillaned 自身出站 socket（防 OUTPUT 自环）
 ```
 
 - `routing.include` CIDR 须显式 `addr/prefix` 形式（裸 IP 不收，主机路由写 `/32`）。

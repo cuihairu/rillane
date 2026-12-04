@@ -215,6 +215,7 @@ network:
     max_bytes: 16389             # first-packet byte bound (1..=65535; default fits the largest TLS record 16384+5)
     timeout_ms: 120              # first-packet wait bound in ms (1..=1000)
   egress_fwmark: 0               # 0/absent = no SO_MARK; non-zero needs root/CAP_NET_ADMIN (degrades to direct with a WARN)
+                                 # transparent redirect mode: absent auto-wires the escape mark onto rillaned's own sockets (anti OUTPUT self-loop)
 ```
 
 - `routing.include` CIDRs must be in explicit `addr/prefix` form (bare IPs are rejected; write `/32` for host routes).
