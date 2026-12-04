@@ -7,7 +7,7 @@ This page describes current configuration, not completed v1 fields. Definitions 
 - Path: the `RILLANE_CONFIG` environment variable (default `config/rillane.yaml`); rillaned has no `--config` flag.
 - Format: parsed by extension hint (`.yaml`/`.yml`/`.json`/`.toml`); without a hint it tries YAML -> JSON -> TOML.
 - The `profile:` scenario preset is **expanded only at the file-loading entrypoint** (default-filling semantics, see below); programmatic construction such as subscription conversion does not trigger it.
-- New blocks (`network:`/`obfuscation:`/`egress_pool:`/`performance:`) are all `deny_unknown_fields`: a misspelled subfield errors immediately; a missing block = the whole block is off with zero behavioral difference. Two exceptions: `network.dns` is enabled by default when the block is present, and the `udp:` block currently does **not** set `deny_unknown_fields` — a misspelled subfield there is silently ignored (known gap, tracked in `todo.md`).
+- Strict blocks (`network:`/`obfuscation:`/`egress_pool:`/`performance:`/`udp:`) are all `deny_unknown_fields`: a misspelled subfield errors immediately; a missing block = the whole block is off with zero behavioral difference. One exception: `network.dns` is enabled by default when the block is present.
 
 ## Top-level blocks
 

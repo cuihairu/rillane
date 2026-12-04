@@ -109,6 +109,56 @@ fn resolve_udp_enabled_three_states() {
     assert!(resolve_udp_enabled(false, Some(true)));
 }
 
+/// C-05 closure: the `udp:` block is `deny_unknown_fields` — misspelled or
+/// extra subfields fail at parse time naming the key (fail-fast, same
+/// discipline as network/obfuscation/egress_pool/performance). A full block
+/// with every documented field still parses.
+#[test]
+fn udp_config_rejects_unknown_fields() {
+    let base_yaml = r#"
+control:
+  api_bind: 127.0.0.1:9090
+telemetry:
+  log_level: info
+  enable_metrics: true
+  enable_tracing: false
+ingress: []
+egress: []
+routing:
+  default_node: direct
+  groups: []
+  rules: []
+"#;
+    // Misspelled subfield (missing the trailing "s" on session_idle_secs)
+    let typo_yaml = format!("{base_yaml}udp:\n  enabled: true\n  session_idle_sec: 120\n");
+    let err = serde_yaml::from_str::<RillaneConfig>(&typo_yaml)
+        .expect_err("misspelled udp subfield should be rejected");
+    assert!(
+        err.to_string().contains("session_idle_sec"),
+        "error should name the unknown field, got: {err}"
+    );
+
+    // Extra subfield beyond the documented surface
+    let extra_yaml = format!("{base_yaml}udp:\n  enabled: true\n  enabledd: true\n");
+    let err = serde_yaml::from_str::<RillaneConfig>(&extra_yaml)
+        .expect_err("unknown udp subfield should be rejected");
+    assert!(
+        err.to_string().contains("enabledd"),
+        "error should name the unknown field, got: {err}"
+    );
+
+    // Full block: all ten documented fields parse
+    let full_yaml = format!(
+        "{base_yaml}udp:\n  enabled: true\n  strict_udp_source: false\n  session_idle_secs: 120\n  mapping_idle_secs: 30\n  max_sessions: 512\n  sweep_interval_secs: 10\n  max_mappings: 128\n  session_lifetime_secs: 3600\n  downlink_queue_depth: 32\n  max_associates: 64\n"
+    );
+    let cfg: RillaneConfig = serde_yaml::from_str(&full_yaml).expect("full udp block should parse");
+    assert_eq!(cfg.udp.max_sessions, 512);
+    assert_eq!(cfg.udp.sweep_interval_secs, 10);
+    assert_eq!(cfg.udp.session_lifetime_secs, Some(3600));
+    assert_eq!(cfg.udp.downlink_queue_depth, 32);
+    assert_eq!(cfg.udp.max_associates, 64);
+}
+
 /// socks5 and mixed entries with/without udp_enabled serialize round-trip
 /// equivalently (missing field = None).
 #[test]

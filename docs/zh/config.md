@@ -7,7 +7,7 @@
 - 路径：`RILLANE_CONFIG` 环境变量（缺省 `config/rillane.yaml`）；rillaned 无 `--config` 旗标。
 - 格式：按扩展名 hint 解析（`.yaml`/`.yml`/`.json`/`.toml`）；无 hint 依次尝试 YAML → JSON → TOML。
 - `profile:` 场景预设**仅在文件加载入口展开**（缺省填充语义，见下节）；订阅转换等程序化构造不触发。
-- 新增块（`network:`/`obfuscation:`/`egress_pool:`/`performance:`）均为 `deny_unknown_fields`：拼错子字段立刻报错；块缺席 = 整块关闭、行为零差异。两个例外：`network.dns` 块在场即缺省启用；`udp:` 块当前**未**设 `deny_unknown_fields`——该块拼错子字段会被静默忽略（已知缺口，记于 `todo.md`）。
+- 严格块（`network:`/`obfuscation:`/`egress_pool:`/`performance:`/`udp:`）均为 `deny_unknown_fields`：拼错子字段立刻报错；块缺席 = 整块关闭、行为零差异。唯一例外：`network.dns` 块在场即缺省启用。
 
 ## 顶层块
 

@@ -241,8 +241,13 @@ impl PerformanceBlock {
 }
 
 /// UDP data plane config (udp-dataplane.md §5.2 / udp-relay-path.md §2).
+///
+/// `deny_unknown_fields` closes the audit C-05 code side: a misspelled
+/// subfield now errors immediately instead of being silently ignored (same
+/// discipline as the other config blocks; the docs previously claimed this
+/// and the audit caught the drift).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct UdpConfig {
     /// Master switch: when false, socks5 ASSOCIATE replies 0x07 (udp-relay-path.md §2.1)
     #[serde(default)]
