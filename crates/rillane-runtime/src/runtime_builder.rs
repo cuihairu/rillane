@@ -811,8 +811,8 @@ impl RuntimeBuilder {
                 .as_ref()
                 .and_then(|n| n.egress_fwmark)
                 .filter(|m| *m != 0);
-            let egress_mark =
-                configured_egress_mark.unwrap_or(rillane_platform::network::transparent::DEFAULT_ESCAPE_MARK);
+            let egress_mark = configured_egress_mark
+                .unwrap_or(rillane_platform::network::transparent::DEFAULT_ESCAPE_MARK);
             if matches!(block.mode, rillane_config::TransparentMode::Redirect) {
                 rillane_core::net_mark::set_egress_fwmark(egress_mark);
                 if configured_egress_mark.is_none() {
@@ -5212,6 +5212,15 @@ mod tests {
     use rillane_config::{
         GroupMember, MatchCondition, PolicyGroup, RouteRule, RoutingConfig, Strategy,
     };
+
+    /// Serialize the process-level egress fwmark global across tests that
+    /// build runtimes wiring it (same discipline as the net_mark unit tests'
+    /// mark_lock): set→assert→reset windows race otherwise under cargo's
+    /// default parallel execution.
+    fn mark_lock() -> std::sync::MutexGuard<'static, ()> {
+        static MARK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        MARK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
     use std::{
         pin::Pin,
         sync::atomic::{AtomicBool, Ordering},
@@ -7113,6 +7122,7 @@ routing:
     /// in one process do not collide).
     #[test]
     fn egress_fwmark_config_wires_net_mark() {
+        let _lk = mark_lock();
         let mut cfg = s5_udp_config(false);
         cfg.network = Some(rillane_config::NetworkBlockConfig {
             transparent: None,
@@ -7139,6 +7149,7 @@ routing:
     #[test]
     #[cfg(target_os = "linux")]
     fn transparent_mode_builds_ingress_and_exempts_gate() {
+        let _lk = mark_lock();
         let mut cfg = s5_udp_config(false);
         // Empty ordinary ingress: verify transparent mode exempts the ingress gate
         cfg.ingress = Vec::new();
@@ -7194,7 +7205,11 @@ routing:
     #[test]
     #[cfg(target_os = "linux")]
     fn transparent_redirect_autowires_escape_mark() {
-        fn transparent_cfg(mode: rillane_config::TransparentMode, fwmark: Option<u32>) -> rillane_config::RillaneConfig {
+        let _lk = mark_lock();
+        fn transparent_cfg(
+            mode: rillane_config::TransparentMode,
+            fwmark: Option<u32>,
+        ) -> rillane_config::RillaneConfig {
             let mut cfg = s5_udp_config(false);
             cfg.ingress = Vec::new();
             cfg.network = Some(rillane_config::NetworkBlockConfig {
@@ -7227,8 +7242,7 @@ routing:
         }
 
         // (1) redirect + absent -> default escape mark auto-wired
-        let default_escape =
-            rillane_platform::network::transparent::DEFAULT_ESCAPE_MARK;
+        let default_escape = rillane_platform::network::transparent::DEFAULT_ESCAPE_MARK;
         RuntimeBuilder::new(transparent_cfg(
             rillane_config::TransparentMode::Redirect,
             None,

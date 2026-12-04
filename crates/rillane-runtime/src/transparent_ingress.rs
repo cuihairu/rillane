@@ -882,10 +882,18 @@ rule_table: 100
 
     /// RIL-041 follow-up: the redirect OUTPUT face excludes exactly the
     /// resolved egress mark — default (24133) without configuration, the
-    /// configured value when `network.egress_fwmark` is set (both backends).
+    /// configured value when `network.egress_fwmark` is set (both backends;
+    /// OUTPUT label shapes: iptables `redirect:output:*`, nft
+    /// `nft:redirect-output-*`).
     #[test]
     fn redirect_output_excludes_resolved_egress_mark() {
-        for backend in [TransparentRuleBackend::Iptables, TransparentRuleBackend::Nft] {
+        let is_output = |r: &&TransparentRule| {
+            r.label.starts_with("redirect:output:") || r.label.starts_with("nft:redirect-output-")
+        };
+        for backend in [
+            TransparentRuleBackend::Iptables,
+            TransparentRuleBackend::Nft,
+        ] {
             let default = plan_rules(&cfg_with_backend(
                 "0.0.0.0:3128",
                 TransparentMode::Redirect,
@@ -893,10 +901,11 @@ rule_table: 100
             ));
             let out = default
                 .iter()
-                .find(|r| r.label.starts_with("redirect:output:"))
+                .find(is_output)
                 .expect("redirect plan carries the OUTPUT face");
             assert!(
-                out.apply.contains(&transparent_face::DEFAULT_ESCAPE_MARK.to_string()),
+                out.apply
+                    .contains(&transparent_face::DEFAULT_ESCAPE_MARK.to_string()),
                 "{backend:?} OUTPUT rule should exclude the default escape mark"
             );
 
@@ -907,7 +916,7 @@ rule_table: 100
             let rules = plan_rules(&configured);
             let out = rules
                 .iter()
-                .find(|r| r.label.starts_with("redirect:output:"))
+                .find(is_output)
                 .expect("redirect plan carries the OUTPUT face");
             assert!(
                 out.apply.contains(&"24133".to_string()),
@@ -919,7 +928,7 @@ rule_table: 100
                 ..cfg_with_backend("0.0.0.0:3129", TransparentMode::Tproxy, backend)
             });
             assert!(
-                !tproxy.iter().any(|r| r.label.starts_with("redirect:output:")),
+                !tproxy.iter().any(|r| is_output(&r)),
                 "tproxy plan has no redirect OUTPUT face"
             );
         }
