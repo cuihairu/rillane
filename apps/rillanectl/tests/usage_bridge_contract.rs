@@ -197,6 +197,22 @@ fn rillane_mcp_bin() -> PathBuf {
             return cand;
         }
     }
+    // Cargo 1.100 moved artifacts under build/<pkg>/<hash>/out/ and `cargo test
+    // --workspace` no longer builds the plain bin of a package without integration
+    // tests (nor the top-level target/debug/<bin> link). When an explicit
+    // `cargo build -p rillane-mcp` produced one, it sits in out/ under its crate
+    // name (`rillane_mcp`, no hash suffix — the `-<hash>` siblings are libtest
+    // harnesses, never the real CLI).
+    if let Ok(entries) = std::fs::read_dir(base.join("debug/build/rillane-mcp")) {
+        for entry in entries.flatten() {
+            for name in ["rillane-mcp", "rillane_mcp"] {
+                let cand = entry.path().join("out").join(name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
     base.join("debug").join("rillane-mcp")
 }
 
