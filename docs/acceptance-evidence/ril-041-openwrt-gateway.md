@@ -112,3 +112,30 @@ entry pointing the test IP at the seat MAC. Neither touches fw4 config,
 LAN or WAN; the router-side entry is transient neighbor state, not a
 config table. All removed; final router state = redirect mode, rillane
 table at baseline md5, no stray `ip rule` entries.
+
+## Addendum (2026-12-05): non-x86_64 rebuild (fifth-segment gap closure)
+
+- **aarch64 (full profile) artifact produced**: `dist/openwrt/rillane_0.1.0-1_aarch64_generic.ipk`
+  (29 MB) via `platforms/openwrt/build.sh aarch64-unknown-linux-musl` (cross 0.2.5 docker, image
+  pulled direct from ghcr — the rate-limit window had passed). Static verification
+  (`dist/openwrt/.build-log.txt`): `ELF 64-bit LSB executable, ARM aarch64, statically linked,
+  stripped`, no dynamic section (musl static face); ipk is a gzip-tar with the three opkg members
+  and gzip magic verified. Packaging identity: unpacking the shipped ipk shows `etc/init.d/rillane`
+  and `usr/share/rillane/rillane.yaml.example` byte-identical to the repo sources (diff clean).
+  Binaries compile from the same non-test sources as the fifth-segment x86_64 deploy (only docs /
+  comments / test files changed in between), so the `route_by_rules` face is included. No device
+  run face: `istoreos` is x86_64, so this artifact is verified at the static-ELM + ipk-structure +
+  packaging-identity level only (README verification boundary unchanged).
+- **x86_64 re-refresh from the same tree**: `rillane_0.1.0-1_x86_64.ipk` (32 MB, static-pie,
+  stripped) rebuilt, refreshing the packaging-identity face the ipk contract tests consume —
+  `openwrt_ipk_contract` 5/5 green against the fresh artifact.
+- **armv7: blocked, root cause sharpened**. Both full and `RILLANE_SMALL=1` profiles fail inside
+  `mlua-sys` at the LuaJIT `minilua` host build: the cross 0.2.5 armv7 musl image carries no 32-bit
+  host headers (`cc -m32` probe in-image fails: `cannot find -lgcc`, then
+  `bits/libc-header-start.h: No such file or directory`). Sharper than the CI note: the LuaJIT
+  dependency enters via **shadowquic's default features** (`shadowquic/plugin` →
+  `plugin-vendored` → mlua, confirmed by `cargo tree -i mlua` through rillane-protocols), so it
+  compiles in **every** tier — small trims wasmtime but not LuaJIT. Same root as the CI armv7
+  double-target `allow_fail`. Recorded for a follow-up batch (candidates: feature-gate
+  shadowquic's plugin surface, a custom cross image with multilib host headers, or upstream
+  plugin-vendored decoupling). mips stays unsupported (Rust std + aws-lc-sys, build.sh header).

@@ -89,3 +89,27 @@ anti_poison cross_check），出站 direct。mesh 明文豁免
 路由器侧：一条 permanent 邻居表项把测试 IP 指向座位 MAC。均不触碰 fw4
 配置/LAN/WAN；路由器侧属瞬态邻居状态而非配置表。全部移除；路由器终态 =
 redirect 模式、rillane 表回到基线 md5、无残留 `ip rule`。
+
+## 补记（2026-12-05）：非 x86_64 重编（第五段缺口收口）
+
+- **aarch64（full 档）产物落地**：`dist/openwrt/rillane_0.1.0-1_aarch64_generic.ipk`
+  （29 MB），`platforms/openwrt/build.sh aarch64-unknown-linux-musl` 产出（cross 0.2.5
+  docker，镜像直连 ghcr 拉取成功——限速窗已过）。静态核验
+  （`dist/openwrt/.build-log.txt`）：`ELF 64-bit LSB executable, ARM aarch64, statically
+  linked, stripped`，无 dynamic section（musl 静态面）；ipk 为 gzip-tar 三成员、gzip
+  magic 核验通过。装配一致性：拆包核验 `etc/init.d/rillane` 与
+  `usr/share/rillane/rillane.yaml.example` 与仓内源逐字节一致（diff 净）。二进制与
+  第五段 x86_64 部署同源编译（期间变更仅 docs/注释/测试文件），`route_by_rules` 面
+  在内。无真机运行面：`istoreos` 为 x86_64，本产物只到静态 ELF 元数据 + ipk 结构 +
+  装配一致性核验级（README 验证边界不变）。
+- **x86_64 同树刷新**：`rillane_0.1.0-1_x86_64.ipk`（32 MB，static-pie，stripped）重编，
+  刷新 ipk 契约测试消费的装配一致性面——`openwrt_ipk_contract` 对新产物 5/5 绿。
+- **armv7：blocked，根因更准**。full 与 `RILLANE_SMALL=1` 双档都在 `mlua-sys` 的
+  LuaJIT `minilua` 宿主构建处失败：cross 0.2.5 armv7 musl 镜像无 32 位宿主头
+  （镜像内 `cc -m32` 探针失败：`cannot find -lgcc`、`bits/libc-header-start.h: No such
+  file or directory`）。比 CI 记录更准的一层：LuaJIT 依赖经 **shadowquic 缺省 features**
+  进入（`shadowquic/plugin` → `plugin-vendored` → mlua，`cargo tree -i mlua` 经
+  rillane-protocols 实证），即**每个档位**都编译它——small 裁的是 wasmtime，裁不掉
+  LuaJIT。与 CI armv7 双目标 `allow_fail` 同根因。记为后续批次候选修法
+  （shadowquic plugin 面 feature-gate / cross 自定义镜像装 multilib 宿主头 / 上游
+  plugin-vendored 解耦三选一）。mips 维持不支持（Rust std + aws-lc-sys，build.sh 头注）。
