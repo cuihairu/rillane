@@ -1,31 +1,40 @@
 #!/usr/bin/env python3
-"""P1-4 §7.2 padding 帧长分布检查脚本。
+"""P1-4 §7.2 padding frame-length distribution check script.
 
-对采集到的 rillaned mesh 数据面流量做 header 帧长分布统计，验证 padding 已
-实际生效（分布偏离"未开启 = 帧长恒等于明文 header 长度"的单点形，
-obfuscation-middleware.md §0/§7.2）。纯标准库，无第三方依赖。
+Computes a header frame-length distribution over captured rillaned mesh
+data-plane traffic and verifies that padding is actually in effect (the
+distribution must depart from the "off = frame length always equals the
+plaintext header length" single-point shape; obfuscation-middleware.md
+§0/§7.2). Standard library only, no third-party dependencies.
 
-线格式（mesh_transport.rs MeshEnvelope，TCP mesh 数据面前导帧）：
-    [u32 大端 N][N 字节 = header JSON（version/flow_id/target_host/
-    target_port/path[/pad_len]） + pad_len 个 0x00 填充]
-填充帧 version=2 且 pad_len>0；未填充帧与旧行为字节一致（version=1、
-无 pad_len 字段）。载荷在帧后另行流转，故解析采用扫描式：逐偏移试探
-[u32][严格 JSON + 尾零] 帧，命中后跳到帧尾继续。
+Wire format (mesh_transport.rs MeshEnvelope, TCP mesh data-plane leading
+frame):
+    [u32 big-endian N][N bytes = header JSON (version/flow_id/target_host/
+    target_port/path[/pad_len]) + pad_len bytes of 0x00 padding]
+Padded frames carry version=2 and pad_len>0; unpadded frames are
+byte-identical to the legacy behavior (version=1, no pad_len field).
+Payloads flow after the frame, so parsing is scan-based: probe
+[u32][strict JSON + trailing zeros] frames at each offset and, on a hit,
+jump to the end of the frame and continue.
 
-用法：
-    # ① raw 模式：tcpdump/socat 落地的字节流（TCP 流或 datagram 拼接均可）
+Usage:
+    # (1) raw mode: byte stream captured by tcpdump/socat (TCP stream or
+    #     concatenated datagrams both work)
     python3 scripts/obfs_padding_dist.py raw capture.bin --require-padding
 
-    # ② pcap 模式：libpcap 文件（自动抽 TCP/UDP 载荷拼接后扫描；
-    #    跨包截断的帧会被跳过——对分布判定是可容忍的漏采）
+    # (2) pcap mode: libpcap file (TCP/UDP payloads are extracted and
+    #     concatenated automatically; frames truncated across packets are
+    #     skipped - a tolerable under-sample for distribution purposes)
     python3 scripts/obfs_padding_dist.py pcap capture.pcap
 
-    # ③ stdin：tcpdump -w - | ... 或 socat -u TCP-LISTEN:... -
+    # (3) stdin: tcpdump -w - | ... or socat -u TCP-LISTEN:... -
     cat capture.bin | python3 scripts/obfs_padding_dist.py raw -
 
-输出：帧长直方图（min/p50/p90/p99/max/mean + 逐长度计数）+ 填充帧占比。
-判定：--require-padding 时，解析到帧但 pad_len>0 占比为 0 → 退出码 1
-（§7.2 关闭态对照形：分布未偏离默认）；无帧退出码 2。
+Output: frame-length histogram (min/p50/p90/p99/max/mean + per-length
+counts) plus the padded-frame ratio.
+Verdict: with --require-padding, exit code 1 when frames were parsed but
+the pad_len>0 ratio is 0 (§7.2 off-state control shape: distribution did
+not depart from the default); exit code 2 when no frames were found.
 """
 
 import argparse
@@ -39,14 +48,14 @@ REQUIRED_FIELDS = {"version", "flow_id", "target_host", "target_port", "path"}
 
 
 def try_frame(data: bytes, off: int):
-    """在 data[off:] 试探一帧；返回 (声明帧长 N, meta, 错误信息) 或 None。"""
+    """Probe one frame at data[off:]; return (declared length N, meta, error) or None."""
     if off + 4 > len(data):
         return None
     (n,) = struct.unpack_from(">I", data, off)
     if n < 2 or n > 65536 or off + 4 + n > len(data):
         return None
     body = data[off + 4 : off + 4 + n]
-    # 找 JSON 尾（填充为 0x00 尾零；JSON 本身不以 0x00 结尾）
+    # Find the JSON tail (padding is 0x00 trailing zeros; JSON itself never ends with 0x00)
     json_end = n
     while json_end > 0 and body[json_end - 1] == 0:
         json_end -= 1
@@ -59,14 +68,14 @@ def try_frame(data: bytes, off: int):
         return None
     declared_pad = int(meta.get("pad_len", 0))
     if declared_pad != pad_len:
-        return meta, n, f"E7 校验失败：声明 pad_len={declared_pad} 尾零实为 {pad_len}"
+        return meta, n, f"E7 check failed: declared pad_len={declared_pad} but trailing zeros are {pad_len}"
     if declared_pad > 0 and int(meta["version"]) < 2:
-        return meta, n, f"E7 校验失败：version={meta['version']} 却带填充（旧端拒绝口径）"
+        return meta, n, f"E7 check failed: version={meta['version']} yet padded (legacy-peer rejection shape)"
     return meta, n, None
 
 
 def scan_frames(data: bytes):
-    """扫描式全帧提取：命中后跳帧尾，失配则前进 1 字节重试。"""
+    """Scan-based full-frame extraction: on hit skip to frame end, on mismatch advance 1 byte and retry."""
     frames, warnings = [], []
     off = 0
     while off + 6 <= len(data):
@@ -83,14 +92,14 @@ def scan_frames(data: bytes):
 
 
 def extract_pcap_payloads(data: bytes):
-    """libpcap 全局头 + 记录头逐包抽 TCP/UDP 载荷，拼接为一个扫描缓冲。"""
+    """Walk libpcap global header + record headers, extract TCP/UDP payloads per packet into one scan buffer."""
     if len(data) < 24:
         return b""
     magic = data[:4]
     endian = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">",
               b"\x4d\x3c\xb2\xa1": "<", b"\xa1\xb2\x3c\x4d": ">"}.get(magic)
     if endian is None:
-        print("错误：非 libpcap 魔数", file=sys.stderr)
+        print("error: not a libpcap magic number", file=sys.stderr)
         return b""
     out = []
     off = 24
@@ -107,12 +116,12 @@ def extract_pcap_payloads(data: bytes):
 
 
 def extract_l4_payload(pkt: bytes):
-    """Ethernet 或裸 IP → IPv4/IPv6 → TCP/UDP 载荷；无法解析返回 b""。"""
+    """Ethernet or raw IP -> IPv4/IPv6 -> TCP/UDP payload; return b"" when unparseable."""
     if len(pkt) < 40:
         return b""
     l3 = 14
     if pkt[0] >> 4 in (4, 6):
-        l3 = 0  # 裸 IP（无链路层头）
+        l3 = 0  # raw IP (no link-layer header)
     else:
         ethertype = struct.unpack_from(">H", pkt, 12)[0]
         if ethertype not in (0x0800, 0x86DD):
@@ -141,23 +150,23 @@ def percentile(sorted_vals, p):
 
 def report(frames, require_padding):
     padded = sum(1 for (m, _) in frames if int(m.get("pad_len", 0)) > 0)
-    print(f"帧数：{len(frames)}（填充帧 pad_len>0：{padded}，占比 {padded / len(frames):.1%}）")
+    print(f"frames: {len(frames)} (padded pad_len>0: {padded}, ratio {padded / len(frames):.1%})")
     lens = sorted(n for (_, n) in frames)
     print(
-        f"帧长：min={lens[0]} p50={percentile(lens, 50)} p90={percentile(lens, 90)} "
+        f"frame length: min={lens[0]} p50={percentile(lens, 50)} p90={percentile(lens, 90)} "
         f"p99={percentile(lens, 99)} max={lens[-1]} mean={sum(lens) / len(lens):.1f}"
     )
     hist = Counter(lens)
-    print("直方图（帧长 × 计数）：")
+    print("histogram (frame length x count):")
     for length in sorted(hist):
         print(f"  {length:>6}  {hist[length]:>6}  {'#' * min(60, hist[length])}")
-    print(f"不同帧长取值：{len(hist)}")
+    print(f"distinct frame lengths: {len(hist)}")
     if len(hist) == 1 and padded == 0:
-        print("提示：单点分布且零填充——§7.2 关闭态对照形（padding 未生效）")
+        print("hint: single-point distribution with zero padding - §7.2 off-state control shape (padding not in effect)")
     if require_padding and padded == 0:
-        print("判定失败：--require-padding 但填充帧占比 0（分布未偏离默认形）")
+        print("verdict failed: --require-padding but padded-frame ratio is 0 (distribution did not depart from the default shape)")
         return 1
-    print("判定通过：填充帧已现，分布数据如上")
+    print("verdict passed: padded frames present, distribution data above")
     return 0
 
 
@@ -165,12 +174,12 @@ def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("mode", choices=["raw", "pcap"], help="输入格式")
-    ap.add_argument("input", help="文件路径，或 - 表示 stdin")
+    ap.add_argument("mode", choices=["raw", "pcap"], help="input format")
+    ap.add_argument("input", help="file path, or - for stdin")
     ap.add_argument(
         "--require-padding",
         action="store_true",
-        help="判定模式：解析到帧但填充帧占比 0 时退出码 1（§7.2 验收）",
+        help="verdict mode: exit code 1 when frames parse but the padded-frame ratio is 0 (§7.2 acceptance)",
     )
     args = ap.parse_args()
 
@@ -179,12 +188,12 @@ def main():
         data = extract_pcap_payloads(data)
     frames, warnings = scan_frames(data)
     for w in warnings[:10]:
-        print(f"警告：{w}", file=sys.stderr)
+        print(f"warning: {w}", file=sys.stderr)
     if len(warnings) > 10:
-        print(f"警告：共 {len(warnings)} 条校验告警（仅显示前 10）", file=sys.stderr)
+        print(f"warning: {len(warnings)} validation warnings in total (showing first 10)", file=sys.stderr)
     if not frames:
         print(
-            "错误：未解析到任何帧——检查采集过滤条件（mesh 数据面 TCP 流方向）",
+            "error: no frames parsed - check the capture filter (mesh data-plane TCP stream direction)",
             file=sys.stderr,
         )
         return 2

@@ -5,6 +5,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs/public/architecture"
+# i18n-keep: all Chinese below is diagram label/subtitle content rendered into
+# the published SVGs under docs/public/architecture/ - the bilingual labels are
+# the deliverable, not source comments.
 FONT = "'Noto Sans CJK SC','Noto Sans',sans-serif"
 INK, MUTED = "#172c38", "#526674"
 DATA, CONTROL, FEEDBACK = "#197569", "#3469b0", "#b36b20"
