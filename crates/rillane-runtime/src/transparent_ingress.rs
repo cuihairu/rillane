@@ -919,7 +919,7 @@ rule_table: 100
                 .find(is_output)
                 .expect("redirect plan carries the OUTPUT face");
             assert!(
-                out.apply.contains(&"24133".to_string()),
+                out.apply.iter().any(|mark| mark == "24133"),
                 "{backend:?} OUTPUT rule should exclude the configured egress mark"
             );
             // tproxy plans carry no OUTPUT escape face (PREROUTING only)
