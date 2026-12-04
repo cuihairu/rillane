@@ -19,7 +19,9 @@
 //!   (in reverse execution the first delete cleans up; later steps hitting
 //!   missing count as already undone, same semantics as the RIL-029
 //!   is_missing); ip rule/route steps are undone one by one (isomorphic to
-//!   the iptables surface);
+//!   the iptables surface; the policy rule carries a pinned priority —
+//!   respawn after a hard kill re-adds the same rule and the kernel answers
+//!   EEXIST instead of stacking an auto-priority duplicate);
 //! - Re-entry idempotency: repeated `add table`/`add chain` **succeed
 //!   silently** (nft `add` semantics are lenient - EEXIST "File exists" is
 //!   the `create` criterion; verified on real hardware with nftables 1.1.6,
@@ -44,7 +46,7 @@
 
 use std::net::SocketAddr;
 
-use super::transparent::{TransparentRule, TPROXY_MARK};
+use super::transparent::{TransparentRule, TPROXY_MARK, TPROXY_RULE_PRIO};
 
 /// Dedicated table name (same word across the inet/ip/ip6 families - family
 /// namespaces are naturally separate tables; the fw4 table is named `fw4`,
@@ -231,7 +233,11 @@ pub fn plan_nft_tproxy_rules(
     }
     // Marked traffic returns to the local listener: ip rule fwmark + local
     // route, v4/v6 dual stack (undo in reverse order: route before rule
-    // del); v6 is an addition the iptables surface lacks
+    // del); v6 is an addition the iptables surface lacks. Pinned priority
+    // (TPROXY_RULE_PRIO): a respawn after a hard kill re-adds with the same
+    // priority, the kernel answers EEXIST for the identical rule (consumed as
+    // already-applied) — no auto-priority duplicate stacking; the pinned del
+    // also never removes another program's same-fwmark rule.
     for v6 in [false, true] {
         let prefix: &[&str] = if v6 { &["-6"] } else { &[] };
         let dest = if v6 { "::/0" } else { "0.0.0.0/0" };
@@ -240,6 +246,7 @@ pub fn plan_nft_tproxy_rules(
         add_rule.extend(["rule".into(), "add".into(), "fwmark".into()]);
         add_rule.push(TPROXY_MARK.to_string());
         add_rule.extend(["table".into(), rule_table.to_string()]);
+        add_rule.extend(["prio".into(), TPROXY_RULE_PRIO.to_string()]);
         rules.push(TransparentRule {
             label: format!("tproxy:rule-{}", if v6 { "v6" } else { "v4" }),
             apply: add_rule,
@@ -249,6 +256,7 @@ pub fn plan_nft_tproxy_rules(
                 del.extend(["rule".into(), "del".into(), "fwmark".into()]);
                 del.push(TPROXY_MARK.to_string());
                 del.extend(["table".into(), rule_table.to_string()]);
+                del.extend(["prio".into(), TPROXY_RULE_PRIO.to_string()]);
                 del
             },
         });

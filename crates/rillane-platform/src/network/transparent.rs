@@ -47,6 +47,16 @@ const IP_TRANSPARENT: libc::c_int = 19;
 /// physical NIC, the TPROXY mark rides the local table back to the local
 /// listener)
 pub const TPROXY_MARK: u32 = 0x5E46;
+/// Pinned priority for the tproxy policy rule (RIL-041 follow-up, crash-path
+/// dedup): without a priority, `ip rule add` auto-assigns a fresh one per call,
+/// so a hard-killed daemon's respawn adds a duplicate instead of hitting the
+/// kernel's identical-rule EEXIST (verified on this kernel in an isolated
+/// netns: no-prio duplicates succeed silently; a pinned-prio re-add returns
+/// `RTNETLINK answers: File exists`, which the apply-side already-applied
+/// tolerance consumes — net one rule across crash cycles). Pinned del also
+/// removes exactly our rule and never another program's same-fwmark rule.
+/// 27000: before main (32766), clear of local (0) and common low priorities.
+pub const TPROXY_RULE_PRIO: u32 = 27000;
 
 /// Parses an IPv4 `sockaddr_in` from the raw getsockopt buffer (family u16 +
 /// port u16(be) + addr 4B(be) + 8B padding; len>=16).
@@ -280,7 +290,9 @@ pub fn plan_tproxy_rules(
         });
     }
     // ip rule fwmark + local route (marked traffic returns to the local
-    // listener; undo in reverse order)
+    // listener; undo in reverse order). Pinned priority: re-apply after a
+    // hard kill hits the kernel's identical-rule EEXIST (consumed as
+    // already-applied) instead of stacking an auto-priority duplicate.
     rules.push(TransparentRule {
         label: "tproxy:rule".into(),
         apply: vec![
@@ -291,6 +303,8 @@ pub fn plan_tproxy_rules(
             mark.clone(),
             "table".into(),
             table.clone(),
+            "prio".into(),
+            TPROXY_RULE_PRIO.to_string(),
         ],
         undo: vec![
             "ip".into(),
@@ -300,6 +314,8 @@ pub fn plan_tproxy_rules(
             mark.clone(),
             "table".into(),
             table.clone(),
+            "prio".into(),
+            TPROXY_RULE_PRIO.to_string(),
         ],
     });
     rules.push(TransparentRule {
