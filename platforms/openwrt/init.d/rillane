@@ -1,13 +1,13 @@
 #!/bin/sh /etc/rc.common
-# RILLANE daemon procd init 脚本（P3-3，platforms/openwrt）
-# 安装：build.sh 产出的 ipk 自带本文件；手动安装时
+# RILLANE daemon procd init script (P3-3, platforms/openwrt)
+# Install: the ipk built by build.sh ships this file; for a manual install run
 #   install -m755 init.d/rillane /etc/init.d/rillane && /etc/init.d/rillane enable
 #
-# 说明：
-# - rillaned 无 --config 参数面，配置路径经 RILLANE_CONFIG 环境变量注入
-#   （与 Docker 镜像同款口径，见根 Dockerfile）；
-# - TUN 虚拟化需 kmod-tun（ipk Depends 已声明）；仅 socks 入口 + DNS
-#   监听面可不装 kmod-tun 运行（network 块缺席即可）。
+# Notes:
+# - rillaned has no --config flag; the config path is injected via the RILLANE_CONFIG
+#   environment variable (same convention as the Docker image, see the root Dockerfile).
+# - TUN virtualization needs kmod-tun (declared in the ipk Depends); a socks-ingress + DNS
+#   listener-only face runs without kmod-tun (just leave the network block absent).
 
 USE_PROCD=1
 
@@ -26,11 +26,11 @@ start_service() {
 	[ "$enabled" = "1" ] || [ -z "$enabled" ] || return 0
 
 	[ -x "$PROG" ] || {
-		logger -t rillane "rillaned 未安装于 $PROG"
+		logger -t rillane "rillaned not installed at $PROG"
 		return 1
 	}
 	[ -f "$CONF" ] || {
-		logger -t rillane "缺少配置 $CONF（模板见 /usr/share/rillane/rillane.yaml.example）"
+		logger -t rillane "missing config $CONF (template at /usr/share/rillane/rillane.yaml.example)"
 		return 1
 	}
 
