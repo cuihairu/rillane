@@ -1,57 +1,63 @@
-# rillane-mcp SDK 互操作验收（RIL-090）
+# rillane-mcp SDK interoperability acceptance (RIL-090)
 
-固定官方 SDK 的**真实客户端**对 `apps/rillane-mcp` stdio 适配器的互操作
-验收驱动：官方 `StdioClientTransport`（子进程 + stdio 帧）+ 官方
-`Protocol`（请求/答复/取消管理），全程零模型（驱动是脚本，不是 LLM）。
+Interoperability acceptance driver where a **real client** from the fixed
+official SDK talks to the `apps/rillane-mcp` stdio adapter: official
+`StdioClientTransport` (subprocess + stdio framing) + official `Protocol`
+(request/reply/cancellation management), with zero models throughout (the
+driver is a script, not an LLM).
 
-- 固定 SDK：`@modelcontextprotocol/sdk@1.32.2`（官方，2026-10-23 发布体）。
-- 服务端契约：冻结 modern era `2026-07-28`（RIL-066——无 initialize
-  握手，逐请求 `params._meta["io.modelcontextprotocol/protocolVersion"]`
-  声明版本）。
-- 证据与边界发现：见 [EVIDENCE.md](EVIDENCE.md)。
+- Fixed SDK: `@modelcontextprotocol/sdk@1.32.2` (official, 2026-10-23 release).
+- Server contract: frozen modern era `2026-07-28` (RIL-066 - no initialize
+  handshake, each request declares its version via
+  `params._meta["io.modelcontextprotocol/protocolVersion"]`).
+- Evidence and boundary findings: see [EVIDENCE.md](EVIDENCE.md).
 
-## 运行
+## Run
 
 ```sh
-# 1) 构建三件套（可用 CARGO_TARGET_DIR 指向私有 target）
+# 1) Build the three binaries (point CARGO_TARGET_DIR at a private target if needed)
 cargo build -p rillane-mcp -p rillaned -p rillanectl
 
-# 2) 安装固定依赖（node_modules 已被 .gitignore 覆盖）
+# 2) Install the fixed dependency (node_modules is covered by .gitignore)
 npm install
 
-# 3) 跑验收（12 场景；退出码 0 = 全通过）
-CARGO_TARGET_DIR=<你的 target> node accept.cjs   # 或 npm run accept
+# 3) Run acceptance (12 scenarios; exit code 0 = all pass)
+CARGO_TARGET_DIR=<your target> node accept.cjs   # or npm run accept
 ```
 
-前置 Node ≥ 22（开发席位以 v24 验证）。守护进程以临时目录 + 动态空闲
-端口自举（含 `RILLANE_MESH_ALLOW_PLAINTEXT=1` 开发环境明文放行门——
-验收守护仅服务控制面，无 mesh 对端），不触碰 9090 等既有实例。
+Requires Node >= 22 (verified on v24 at the dev seat). The daemon bootstraps
+from a temp dir with a dynamic free port (including the
+`RILLANE_MESH_ALLOW_PLAINTEXT=1` development plaintext gate - the acceptance
+daemon only serves the control plane and has no mesh peer) and never touches
+existing instances such as 9090.
 
-二进制路径可用 `RILLANE_MCP_BIN` / `RILLANE_DAEMON_BIN` /
-`RILLANE_CTL_BIN` 覆盖（缺省取 `CARGO_TARGET_DIR` 或仓根 `target/` 的
-`debug/`）。
+Binary paths can be overridden with `RILLANE_MCP_BIN` / `RILLANE_DAEMON_BIN`
+/ `RILLANE_CTL_BIN` (defaults resolve to `debug/` under `CARGO_TARGET_DIR`
+or the repo-root `target/`).
 
-## 场景（12）
+## Scenarios (12)
 
-| # | 场景 | 验证点 |
+| # | Scenario | Checkpoints |
 |---|---|---|
-| 1 | server/discover | 官方 SDK 请求探测面；supportedVersions/capabilities/`_meta` serverInfo |
-| 2 | tools/list | 16 工具目录；无 nextCursor → 分页循环正确终止；目录不泄漏 scope；官方 schema 校验（记录性） |
-| 3 | 读工具闭环 | runtime_stats/flow_list/routing_quality/config_audit 对活守护进程 isError=false |
-| 4 | 权限拒绝 | 只读档 × apply_config_change → -32001 + `data.code=mcp.scope.denied`；拒绝不进边界 |
-| 5 | 错误面 | 未知名 -32602；缺 name -32602/mcp.input.required；旧版本 -32022（supported 指引重试）；legacy initialize -32601 |
-| 6 | Client.connect()（记录性） | 发布版 SDK 高层 legacy 握手与冻结 modern 面不互通的精确码 |
-| 7 | 取消·AbortSignal | SDK 原生取消路径：在途请求 + notifications/cancelled |
-| 8 | 取消·答复抑制 | 取消先登记 → 该请求答复不写（冻结契约）；对照请求照常 |
-| 9 | 启动退出 | EOF（stdin 关闭）→ 干净退出码 0 |
-| 10 | 断连恢复·守护侧 | kill → 带内 isError 稳定码信封；复活后同一 MCP 会话恢复 |
-| 11 | 断连恢复·服务端侧 | SIGKILL rillane-mcp → 新会话恢复 |
-| 12 | 模型缺席 | 零 LLM 下守护 + `rillanectl stats` 照常运行 |
+| 1 | server/discover | Official SDK request against the probe surface; supportedVersions/capabilities/`_meta` serverInfo |
+| 2 | tools/list | 16-tool catalog; no nextCursor -> pagination loop terminates correctly; catalog does not leak scope; official schema validation (informational) |
+| 3 | Read-tool closed loop | runtime_stats/flow_list/routing_quality/config_audit all isError=false against the live daemon |
+| 4 | Permission refusal | Read-only tier x apply_config_change -> -32001 + `data.code=mcp.scope.denied`; the refusal does not enter the budget |
+| 5 | Error surface | Unknown name -32602; missing name -32602/mcp.input.required; stale version -32022 (supported retry hint); legacy initialize -32601 |
+| 6 | Client.connect() (informational) | Exact code showing the released SDK's high-level legacy handshake does not interop with the frozen modern face |
+| 7 | Cancellation - AbortSignal | SDK native cancellation path: in-flight request + notifications/cancelled |
+| 8 | Cancellation - reply suppression | Cancel registered first -> that request's reply is not written (frozen contract); the control request replies normally |
+| 9 | Startup exit | EOF (stdin closed) -> clean exit code 0 |
+| 10 | Disconnect recovery - daemon side | kill -> in-band isError stable-code envelope; same MCP session recovers after revival |
+| 11 | Disconnect recovery - server side | SIGKILL rillane-mcp -> new session recovers |
+| 12 | No model | Daemon + `rillanectl stats` run normally with zero LLM |
 
-## 已知边界（如实）
+## Known boundaries (as recorded)
 
-- 发布版 SDK 根入口 `dist/esm/index.js` 在 1.20.0–1.32.2 发布体中缺失
-  （npm tarball 实查），须走深路径 require（`./*` 导出映射 require 条件
-  → `dist/cjs/*`，带 `.js` 后缀）。
-- 官方 `Protocol` 是抽象基类（`assertRequestHandlerCapability`），
-  驱动以 modern era 语义将其实现为空（纯客户端无服务端→客户端请求）。
+- The released SDK root entry `dist/esm/index.js` is missing from the
+  1.20.0-1.32.2 release artifacts (verified against the npm tarballs), so
+  deep-path requires are needed (the `./*` export map's require condition
+  -> `dist/cjs/*`, with the `.js` suffix).
+- The official `Protocol` is an abstract base class
+  (`assertRequestHandlerCapability`); the driver implements it as a no-op
+  with modern-era semantics (a pure client has no server->client requests).
