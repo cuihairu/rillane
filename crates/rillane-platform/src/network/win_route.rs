@@ -306,7 +306,10 @@ impl WinRouteManager {
                 destination,
                 mask,
                 gateway: self.tun_gateway(rule.gateway),
-                metric: rule.metric.unwrap_or(0),
+                // route.exe empirically rejects metric 0 ("invalid metric
+                // value", imac RIL-044 run: metric 0 -> exit 1, metric 1 ->
+                // OK) unlike netlink; the floor is 1, explicit 0 clamps up
+                metric: rule.metric.unwrap_or(1).max(1),
                 interface_index: if_index,
             });
         }
@@ -561,7 +564,7 @@ mod tests {
                 destination: "9.9.9.9".to_string(),
                 mask: "255.255.255.255".to_string(),
                 gateway: "10.66.0.1".to_string(),
-                metric: 0,
+                metric: 1,
                 interface_index: 133,
             },
             "step shape: tun address as gateway, resolved If index"
@@ -670,7 +673,7 @@ mod tests {
                 "255.255.255.255",
                 "10.66.0.1",
                 "metric",
-                "0",
+                "1",
                 "if",
                 "133"
             ],
