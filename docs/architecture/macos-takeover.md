@@ -111,6 +111,30 @@ the device batch). The macOS-real constraints the design absorbs:
   from takeover alone" holds because the resolver is a separate contract
   (`OwnerResolver`, RIL-005) with its own evidence.
 
+## Host lifecycle and recovery (RIL-039)
+
+The host face reuses the RIL-031 OS-neutral recovery plane
+(`recovery.rs`: the same `CrashJournal` JSONL ledger, the same
+`plan_for_event` mapping, the same `RecoveryReport` shape) — only the payload
+parser (the macOS route/networksetup shape family from `macos_takeover.rs`)
+and the missing/EEXIST wordings change (`macos_recovery.rs`). Lifecycle map:
+
+| lifecycle event | face | mechanism |
+|---|---|---|
+| quit (clean exit) | rollback | reverse-order undo of every journaled step (routes deleted, DNS services reset to `Empty`, file snapshots restored) |
+| crash / kill -9 | next-start recover | `recover_macos` replays the ledger: reverse undo, missing target = already undone, failures retained and retried |
+| sleep / wake, network switch | event reassert | `handle_network_event_macos`: re-adds route shapes idempotently (EEXIST = in place), **skips DNS hijack shapes** — the networksetup listener may move with the interface; DNS follows the DNS service plane |
+| authorization denied mid-apply | transaction compensation | RIL-037 discipline: already-applied steps compensated in reverse; never a half-applied face |
+| upgrade | binary replace + `launchctl kickstart -k` | the LaunchDaemon plist (existing `platforms/launchd` face) is untouched; the new binary runs, reads the journal, recovers or reasserts |
+| uninstall | `launchctl bootout` + final recover | bootout stops the daemon, then one ledger replay undoes every remaining step; a clean uninstall leaves an empty ledger |
+
+The event **sources** (sleep/wake, interface change → `NetworkEvent`) are the
+device-batch gap: launchd does not deliver them, so the daemon subscribes to
+`SCNetworkReachability`/route-change notifications there. The
+**SMAppService helper upgrade path** keeps the same journal contract — the
+helper appends to the same ledger format, so recovery works across both
+carriers.
+
 ## Device checklist (execute on the first Mac)
 
 1. Run the four probes in `platforms/macos/` — compare every check against

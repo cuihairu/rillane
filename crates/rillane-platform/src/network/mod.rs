@@ -88,6 +88,14 @@ pub mod macos_takeover;
 // local endpoint alone (lsof UDP rows carry no remote) and unprivileged invisibility reports
 // NotFound -- the privileged-tier release constraint is named in the module header
 pub mod macos_owner;
+// macOS lifecycle recovery execution plane (RIL-039 code-first batch): same CrashJournal ledger
+// and plan_for_event mapping as the Linux/Windows planes -- only the payload parser (macOS route/
+// networksetup shape family) and the missing/EEXIST wordings change. Reverse-order undo (missing
+// target = already undone, failures retained for retry), file snapshots restored only when the
+// text differs, network-switch replay re-adds route shapes idempotently and skips DNS hijack
+// shapes (networksetup follows the DNS service plane). OS-free; the launchd event sources
+// (sleep/wake, network switch) and route(8)/networksetup exec belong to the device batch
+pub mod macos_recovery;
 // Windows service management (SCM) real-device plane (RIL-035 device batch): advapi32 dynamic
 // resolution client (install/start/stop/uninstall/failure actions) + server side (scheduler/
 // handler/status reporting); the real-device "service crash -> SCM restart -> recovery"

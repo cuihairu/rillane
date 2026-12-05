@@ -93,6 +93,27 @@ macOS 归属面是 `lsof -nP -Fpn` 输出上的表驱动层（`macos_owner.rs`�
   变化与权限失败有明确结果——「不能用仅能接管证明可归因」成立，因为
   resolver 是独立契约（`OwnerResolver`，RIL-005），证据自有。
 
+## 宿主生命周期与恢复（RIL-039）
+
+宿主面复用 RIL-031 的 OS-neutral 恢复面（`recovery.rs`：同一 `CrashJournal`
+JSONL 账本、同一 `plan_for_event` 映射、同一 `RecoveryReport` 形状）——变化的
+只有 payload 解析器（`macos_takeover.rs` 的 macOS route/networksetup 形状族）
+和 missing/EEXIST 措辞（`macos_recovery.rs`）。生命周期映射：
+
+| 生命周期事件 | 面 | 机制 |
+|---|---|---|
+| 退出（干净退出） | rollback | 全部已入账步骤逆序撤销（路由删除、DNS 服务重置 `Empty`、文件快照回写） |
+| 崩溃 / kill -9 | 下次启动 recover | `recover_macos` 重放账本：逆序撤销、目标已消失=幂等已撤销、失败项保留账本重试 |
+| 睡眠/唤醒、切网 | 事件重断言 | `handle_network_event_macos`：路由形状幂等重加（EEXIST=在位）、**跳过 DNS 劫持形状**——networksetup 监听地址可能随接口移动；DNS 跟随 DNS 服务面 |
+| apply 中途授权拒绝 | 事务补偿 | RIL-037 纪律：已应用步骤逆序补偿；绝无半应用面 |
+| 升级 | 二进制替换 + `launchctl kickstart -k` | LaunchDaemon plist（既有 `platforms/launchd` 面）不动；新二进制起来后读账本、恢复或重断言 |
+| 卸载 | `launchctl bootout` + 终局 recover | bootout 停守护，随后一次账本重放撤销全部残留；干净卸载留下空账本 |
+
+事件**源**（睡眠/唤醒、接口变化 → `NetworkEvent`）是设备批次缺口：launchd
+不投递这些事件，守护进程在设备批次接入
+`SCNetworkReachability`/路由变化通知。**SMAppService helper 升级路径**保持
+同一账本契约——helper 向同一账本格式追加，恢复跨两种载体成立。
+
 ## 真机 checklist（首台 Mac 上执行）
 
 1. 跑 `platforms/macos/` 四个探针——逐项对照 `expected:` 注释；原始输出
