@@ -75,6 +75,24 @@ macOS 的 DNS 按网络**服务**（`networksetup`）配置，不按接口：
   工作；接管不改写代理设置。真机共存（系统代理 + TUN 同时激活）是设备
   批次 checklist 项，不是假设。
 
+## 本机身份（RIL-038）
+
+macOS 归属面是 `lsof -nP -Fpn` 输出上的表驱动层（`macos_owner.rs`，OS-free
+决策层；lsof/ps 执行面归设备批次）。设计吸收的 macOS 真实约束：
+
+- **UDP 行无远端端点**——UDP 流仅按本地端点匹配；TCP 按 local+remote 对
+  匹配。
+- **非特权 lsof 静默省略其他用户的行**——表层面「我看不见」与「不存在」
+  不可区分，两者都报 `NotFound`；`PermissionDenied` 只留给 lsof 硬失败。
+  这一歧义就是把归属放进特权层（root LaunchDaemon，上文 v1 边界）的发布
+  约束——`probe_identity.sh` 的 sudo 差分在真机上确认。
+- **表无起始时间列**——命中再校验只比 pid；TTL 窗口内同 pid 端口复用会
+  滞留到过期（短 TTL 权衡，具名不掩盖）。身份源（`ps -o pid=,lstart=`）
+  携带 PID 复用守卫。
+- 验收语义 OS-free 钉死：同目标两本机应用分别归属（本地端口判别）、身份
+  变化与权限失败有明确结果——「不能用仅能接管证明可归因」成立，因为
+  resolver 是独立契约（`OwnerResolver`，RIL-005），证据自有。
+
 ## 真机 checklist（首台 Mac 上执行）
 
 1. 跑 `platforms/macos/` 四个探针——逐项对照 `expected:` 注释；原始输出

@@ -82,6 +82,12 @@ pub mod win_recovery;
 // batch and is not hand-written here (same discipline as RIL-033/034); error-wording predicates
 // are pinned on device by platforms/macos/probe_route_takeover.sh
 pub mod macos_takeover;
+// macOS process-ownership decision plane (RIL-038 code-first batch): lsof table parse +
+// table-driven OwnerResolver with hit-revalidation cache, OS-free; the real lsof/ps exec faces
+// belong to the device batch (probe_identity.sh archives the fixture shapes); UDP matches by
+// local endpoint alone (lsof UDP rows carry no remote) and unprivileged invisibility reports
+// NotFound -- the privileged-tier release constraint is named in the module header
+pub mod macos_owner;
 // Windows service management (SCM) real-device plane (RIL-035 device batch): advapi32 dynamic
 // resolution client (install/start/stop/uninstall/failure actions) + server side (scheduler/
 // handler/status reporting); the real-device "service crash -> SCM restart -> recovery"

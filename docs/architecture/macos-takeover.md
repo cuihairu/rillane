@@ -87,6 +87,30 @@ interface:
   rewrite proxy settings. Coexistence on a real machine (system proxy + TUN
   active) is a device-batch checklist item, not an assumption.
 
+## Local identity (RIL-038)
+
+The macOS attribution face is table-driven over `lsof -nP -Fpn` output
+(`macos_owner.rs`, OS-free decision layer; the lsof/ps exec faces belong to
+the device batch). The macOS-real constraints the design absorbs:
+
+- **UDP rows carry no remote endpoint** — UDP flows match on the local
+  endpoint alone; TCP matches on local+remote pairs.
+- **an unprivileged lsof silently omits other users' rows** — "invisible"
+  and "absent" are indistinguishable at table level, so both report
+  `NotFound`; `PermissionDenied` is reserved for hard lsof failures. This
+  ambiguity is the release constraint that puts attribution at the
+  privileged tier (root LaunchDaemon, v1 boundary above) — confirmed by
+  the `probe_identity.sh` sudo differential on device.
+- **no start-time column in the table** — hit revalidation compares pids
+  only; same-pid port reuse inside the TTL window lingers until expiry
+  (short-TTL trade-off, named not hidden). The identity source
+  (`ps -o pid=,lstart=`) carries the PID-reuse guard.
+- acceptance semantics pinned OS-free: same-target two local apps
+  attributed separately (local port discriminates), identity change and
+  permission failure produce explicit results — "cannot prove attribution
+  from takeover alone" holds because the resolver is a separate contract
+  (`OwnerResolver`, RIL-005) with its own evidence.
+
 ## Device checklist (execute on the first Mac)
 
 1. Run the four probes in `platforms/macos/` — compare every check against
