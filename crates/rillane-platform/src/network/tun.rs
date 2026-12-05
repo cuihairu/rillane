@@ -440,3 +440,18 @@ pub fn parse_packet_info(data: &[u8]) -> Result<PacketInfo> {
 
     Ok(info)
 }
+
+/// Parse a pure IP packet with no link-layer prefix (the shape TUN devices
+/// hand up: version nibble straight off the first byte, then the IP header).
+/// Ethernet-guessing `parse_packet_info` must not be reused for TUN input:
+/// there is no ethertype, and a misjudgment would treat the first two bytes
+/// of the src IP as one (same criterion as linux/tun.rs `parse_tun_packet`).
+pub fn parse_ip_packet(data: &[u8]) -> Result<PacketInfo> {
+    if data.is_empty() {
+        return Err(anyhow::anyhow!("empty packet"));
+    }
+    let version = (data[0] >> 4) & 0x0F;
+    let mut info = PacketInfo::new(PacketType::from_ip_version(version), data.len());
+    info.parse_ip_header(data)?;
+    Ok(info)
+}

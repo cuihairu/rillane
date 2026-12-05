@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 
-use crate::network::route::{RouteDestination, RouteRule, RoutingConfig};
+use crate::network::route::{overlaps, RouteDestination, RouteRule, RoutingConfig};
 use crate::network::tun::{PacketType, TunConfig, TunProvider};
 
 use nix::libc;

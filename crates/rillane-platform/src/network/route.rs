@@ -17,6 +17,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use super::tun::TunConfig;
+
 /// Helper: whether an IP is a private address
 fn is_ip_private(ip: &IpAddr) -> bool {
     match ip {
@@ -633,5 +635,83 @@ impl RouteManagerFactory {
         {
             return Err(anyhow!("unsupported platform"));
         }
+    }
+}
+
+/// Compute the auto-bypass set (tun-dataplane.md §2.7) — the single source
+/// shared by the Linux route manager and the Windows one (RIL-044; moved
+/// verbatim from linux/route.rs so both platforms keep one semantics):
+/// - the tun's own network (TunConfig.ipv4_addr/ipv6_addr + prefix)
+/// - (the runtime-injected extras — egress literals, mesh, api bind — are
+///   merged on top by each manager's `merged_auto_bypass`)
+///
+/// These prefixes are **not written** into include routes and go into the
+/// in-process fallback list; private/loopback/multicast defaults are carried
+/// by `default_bypass_rules` of the packet loop, not here.
+pub(crate) fn compute_auto_bypass(
+    _routing_config: &RoutingConfig,
+    tun_config: Option<&TunConfig>,
+) -> Vec<RouteDestination> {
+    let mut bypass = Vec::new();
+
+    // The tun's own network (if an address is configured)
+    if let Some(tun) = tun_config {
+        if let Some(v4) = tun.ipv4_addr {
+            if let Some(netmask) = tun.ipv4_netmask {
+                let prefix = u32::from(netmask).leading_ones() as u8;
+                bypass.push(RouteDestination::Ipv4Network {
+                    network: v4,
+                    prefix,
+                });
+            }
+        }
+        if let Some(v6) = tun.ipv6_addr {
+            if let Some(prefix) = tun.ipv6_prefix_len {
+                bypass.push(RouteDestination::Ipv6Network {
+                    network: v6,
+                    prefix,
+                });
+            }
+        }
+    }
+
+    bypass
+}
+
+/// Whether two route destinations overlap (§2.7: the exclusion test between
+/// include rules and the auto-bypass set).
+/// - The pairwise relation of two CIDRs is always "nested or disjoint" ->
+///   checking whether one side's head address falls within the other's mask is
+///   exact;
+/// - Host vs network containment (folded through the same arm in both
+///   directions);
+/// - Default overlaps everything (`0.0.0.0/0`-style inclusion is always
+///   skipped when an auto-bypass is present).
+pub(crate) fn overlaps(a: &RouteDestination, b: &RouteDestination) -> bool {
+    use RouteDestination::*;
+    match (a, b) {
+        (Default, _) | (_, Default) => true,
+        (Host { address }, Host { address: b_addr }) => address == b_addr,
+        (Host { address }, net) | (net, Host { address }) => net.matches(*address),
+        (Ipv4Network { .. }, Ipv6Network { .. }) | (Ipv6Network { .. }, Ipv4Network { .. }) => {
+            false
+        }
+        (net_a, net_b) => match (destination_head(net_a), destination_head(net_b)) {
+            (Some(ha), Some(hb)) => net_a.matches(hb) || net_b.matches(ha),
+            _ => false,
+        },
+    }
+}
+
+/// Take the destination's "head address" (Host is itself, a network is its
+/// network field); Default has no head (moved verbatim with `overlaps` from
+/// linux/route.rs, RIL-044 — the Windows planner uses the same exclusion
+/// test).
+fn destination_head(d: &RouteDestination) -> Option<IpAddr> {
+    match d {
+        RouteDestination::Ipv4Network { network, .. } => Some(IpAddr::V4(*network)),
+        RouteDestination::Ipv6Network { network, .. } => Some(IpAddr::V6(*network)),
+        RouteDestination::Host { address } => Some(*address),
+        RouteDestination::Default => None,
     }
 }

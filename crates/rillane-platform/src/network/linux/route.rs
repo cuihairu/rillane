@@ -23,7 +23,8 @@ use super::tun::{
     ip_argv_route_replace, run_ip,
 };
 use crate::network::route::{
-    parse_cidr, RouteDestination, RouteManager, RouteMonitor, RouteRule, RouteStats, RoutingConfig,
+    compute_auto_bypass, overlaps, parse_cidr, RouteDestination, RouteManager, RouteMonitor,
+    RouteRule, RouteStats, RoutingConfig,
 };
 use crate::network::tun::TunConfig;
 
@@ -237,88 +238,10 @@ pub struct RouteStatus {
     pub applied: Vec<AppliedRecord>,
 }
 
-/// Compute the auto-bypass set (§2.7):
-/// - resolved addresses of the egress server/endpoint
-/// - mesh listen_address and registered peer addresses
-/// - control.api_bind
-/// - the tun's own network (TunConfig.ipv4_addr/ipv6_addr + prefix)
-///
-/// These prefixes are **not written** into include routes and go into the
-/// in-process fallback list.
-fn compute_auto_bypass(
-    _routing_config: &RoutingConfig,
-    tun_config: Option<&TunConfig>,
-) -> Vec<RouteDestination> {
-    let mut bypass = Vec::new();
-
-    // Note: private/loopback/multicast default bypass is not in this set -
-    // those are carried by BypassRule::matches (default_bypass_rules) of packet
-    // loop ②; this set only collects the §2.7 explicit prefixes "not written
-    // into include routes" (tun network + runtime-injected extra).
-
-    // The tun's own network (if an address is configured)
-    if let Some(tun) = tun_config {
-        if let Some(v4) = tun.ipv4_addr {
-            if let Some(netmask) = tun.ipv4_netmask {
-                let prefix = u32::from(netmask).leading_ones() as u8;
-                bypass.push(RouteDestination::Ipv4Network {
-                    network: v4,
-                    prefix,
-                });
-            }
-        }
-        if let Some(v6) = tun.ipv6_addr {
-            if let Some(prefix) = tun.ipv6_prefix_len {
-                bypass.push(RouteDestination::Ipv6Network {
-                    network: v6,
-                    prefix,
-                });
-            }
-        }
-    }
-
-    // TODO: egress/mesh/control address resolution (runtime injection; this is
-    // a static-config placeholder) - RoutingConfig itself does not carry these
-    // fields; the real auto-bypass is assembled by TunIngress at runtime and then filtered
-
-    bypass
-}
-
-/// Take the destination's "head address" (Host is itself, a network is its
-/// network field); Default has no head
-fn destination_head(d: &RouteDestination) -> Option<IpAddr> {
-    match d {
-        RouteDestination::Ipv4Network { network, .. } => Some(IpAddr::V4(*network)),
-        RouteDestination::Ipv6Network { network, .. } => Some(IpAddr::V6(*network)),
-        RouteDestination::Host { address } => Some(*address),
-        RouteDestination::Default => None,
-    }
-}
-
-/// Whether two route destinations overlap (§2.7: the exclusion test between
-/// include rules and the auto-bypass set).
-/// - The pairwise relation of two CIDRs is always "nested or disjoint" ->
-///   checking whether one side's head address falls within the other's mask is
-///   exact;
-/// - Host vs network containment (folded through the same arm in both
-///   directions);
-/// - Default overlaps everything (`0.0.0.0/0`-style inclusion is always
-///   skipped when an auto-bypass is present).
-pub(crate) fn overlaps(a: &RouteDestination, b: &RouteDestination) -> bool {
-    use RouteDestination::*;
-    match (a, b) {
-        (Default, _) | (_, Default) => true,
-        (Host { address }, Host { address: b_addr }) => address == b_addr,
-        (Host { address }, net) | (net, Host { address }) => net.matches(*address),
-        (Ipv4Network { .. }, Ipv6Network { .. }) | (Ipv6Network { .. }, Ipv4Network { .. }) => {
-            false
-        }
-        (net_a, net_b) => match (destination_head(net_a), destination_head(net_b)) {
-            (Some(ha), Some(hb)) => net_a.matches(hb) || net_b.matches(ha),
-            _ => false,
-        },
-    }
-}
+// Note (RIL-044): the auto-bypass computation itself moved to the neutral
+// `crate::network::route` (the Windows route manager shares the one
+// semantics); the runtime-injected extra set (egress literals, mesh, api
+// bind) is still merged by `merged_auto_bypass` below.
 
 /// Linux system route manager (tun-dataplane.md §1.3)
 ///

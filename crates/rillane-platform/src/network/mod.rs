@@ -64,6 +64,16 @@ pub mod win_net;
 pub mod win_takeover;
 #[cfg(target_os = "windows")]
 pub mod win_tun;
+// Windows TUN route manager (RIL-044 production assembly): include-route semantics over
+// WinAppliedStep route-add steps, OS-free with injected exec/If-index seams -- deterministically
+// testable on the Linux seat (same discipline as win_takeover/win_owner); real IO =
+// win_net::win_step_executor + adapter_if_index behind the cfg(windows) constructor
+pub mod win_route;
+// Windows TUN device provider (RIL-044 production assembly): the TunProvider trait over the
+// RIL-033 wintun capture ring, dedicated reader-thread bridge + netsh addressing; real-device
+// verification lands in the RIL-044 imac acceptance batch
+#[cfg(target_os = "windows")]
+pub mod win_tun_provider;
 // Windows process ownership decision plane (RIL-034 code batch): table-driven OwnerResolver +
 // hit re-validation cache, OS-free; real-device tables/identity source FFI (GetExtendedTcpTable/
 // OpenProcess family) see win_owner_ffi
@@ -432,7 +442,14 @@ fn create_tun_provider(config: &TunConfig, mode: NetworkMode) -> Result<Box<dyn 
         let _ = mode;
         Ok(Box::new(linux::LinuxTunProvider::new(config.clone())))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = mode;
+        Ok(Box::new(win_tun_provider::WinTunProvider::new(
+            config.clone(),
+        )))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (config, mode);
         Err(anyhow::anyhow!(
