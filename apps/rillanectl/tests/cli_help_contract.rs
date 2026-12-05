@@ -29,6 +29,33 @@ fn read_repo(rel: &str) -> String {
     std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
+/// Concatenates every .rs file under a repo-relative directory (depth-first, sorted per
+/// directory) so source-reading contracts survive the file-to-module-dir splits
+fn read_repo_dir(rel: &str) -> String {
+    let mut out = String::new();
+    let mut stack = vec![repo_root().join(rel)];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read dir {}: {e}", dir.display()))
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("dir entry: {e}"));
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                out.push_str(
+                    &std::fs::read_to_string(&p)
+                        .unwrap_or_else(|e| panic!("read {}: {e}", p.display())),
+                );
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rillanectl"))
         .args(args)
@@ -313,7 +340,7 @@ fn doc_rest_rows(doc: &str) -> BTreeSet<(String, String)> {
 
 #[test]
 fn rest_table_matches_control_plane_routes() {
-    let src = read_repo("apps/rillaned/src/control_plane.rs");
+    let src = read_repo_dir("apps/rillaned/src/control_plane");
     let (routes, health_in_code) = control_plane_routes(&src);
     assert!(
         !routes.is_empty(),

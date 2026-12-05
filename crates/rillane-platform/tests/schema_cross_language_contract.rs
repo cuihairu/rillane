@@ -47,7 +47,10 @@ fn schema_v1_faces_and_gates_are_wired() {
             "crates/rillane-core/tests/contract_trace_face.rs",
             "trace_face_v1.json",
         ),
-        ("apps/rillaned/src/control_plane.rs", "control_face_v1.json"),
+        (
+            "apps/rillaned/src/control_plane/tests/config_ai.rs",
+            "control_face_v1.json",
+        ),
         (
             "crates/rillane-ffi/tests/contract_query_face.rs",
             "ffi_face_v1.json",

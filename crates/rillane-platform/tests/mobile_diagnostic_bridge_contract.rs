@@ -33,8 +33,35 @@ fn repo_root(rel: &str) -> PathBuf {
         .join(rel)
 }
 
+/// File or directory: a directory is read as every .rs file under it concatenated
+/// (depth-first, sorted per directory) so the ledger survives file-to-module-dir splits
 fn read_text(rel: &str) -> String {
-    std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    let root = repo_root(rel);
+    if !root.is_dir() {
+        return std::fs::read_to_string(&root).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+    }
+    let mut out = String::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read dir {}: {e}", dir.display()))
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("dir entry: {e}"));
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                out.push_str(
+                    &std::fs::read_to_string(&p)
+                        .unwrap_or_else(|e| panic!("read {}: {e}", p.display())),
+                );
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 fn load_ledger() -> Value {
