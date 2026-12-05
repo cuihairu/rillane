@@ -222,6 +222,17 @@ mod win_probe {
     /// omitted" contract as the Linux face; the 30s TTL bounds the
     /// staleness window identically, and every hit carries the start-time
     /// stamp for the PID-reuse audit.
+    ///
+    /// TCP Absent gets a short retry (4 × 5ms): the owner row is created
+    /// at connect() before the SYN is emitted, so a SYN-read-time probe
+    /// should always find it — live-row machine probes hit on the first
+    /// read — but the retry is cheap insurance against a mid-update
+    /// snapshot, and the negative cache bounds the worst case to once per
+    /// tuple per TTL. (The earlier "row lags ~5ms" reading measured curl's
+    /// process startup, not kernel lag; rows persist for the socket's
+    /// lifetime.) Denied skips the retry: a failed table read won't heal
+    /// in 20ms, and the runtime layer re-probes Denied fresh on the next
+    /// query.
     pub(super) fn make_lookup() -> SyncLookup {
         let table_probe = real_table_probe();
         let identity = real_identity_source();
@@ -230,8 +241,23 @@ mod win_probe {
                 SockProto::Tcp => TransportProtocol::Tcp,
                 SockProto::Udp => TransportProtocol::Udp,
             };
-            let pid = match table_probe(&ConnectionKey::new(transport, src, dst)) {
+            let key = ConnectionKey::new(transport, src, dst);
+            let pid = match table_probe(&key) {
                 TableProbe::Pid(pid) => pid,
+                TableProbe::Absent if matches!(proto, SockProto::Tcp) => {
+                    let mut found = None;
+                    for _ in 0..4 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        if let TableProbe::Pid(p) = table_probe(&key) {
+                            found = Some(p);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(p) => p,
+                        None => return None,
+                    }
+                }
                 TableProbe::Absent | TableProbe::Denied => return None,
             };
             let ident = identity(pid)?;
