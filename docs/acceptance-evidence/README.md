@@ -7,6 +7,7 @@ Evidence documents backing `todo.md` acceptance items. Two honest kinds live her
 
 | Item | Evidence | Kind | Status |
 |---|---|---|---|
+| RIL-158 standalone gateway switch tool | [ril-158-gateway-switcher](./ril-158-gateway-switcher) · [zh](./ril-158-gateway-switcher.zh) | Local ledger | netns real-kernel batch: same-interface switch, DHCP/VPN conflict (interface derived), four crash windows converging via receipt, IPv6 switch (metric 1024/pref medium pinned) all green through the real CLI; live DHCP/RA daemon interplay named gap |
 | RIL-032 Windows technical probe | [ril-032-windows-probe](./ril-032-windows-probe) (zh) | Device | Verified on `imac` |
 | RIL-041 OpenWrt gateway wiring | [ril-041-openwrt-gateway](./ril-041-openwrt-gateway) · [zh](./ril-041-openwrt-gateway.zh) | Device | Real-machine batch on `istoreos` (24.10.8 x86_64): fw4 coexistence, redirect/tproxy e2e, DNS split, procd face green; v6 data-path and device/domain policy named gaps |
 | RIL-041 transparent rule face | [ril-041-transparent-policy](./ril-041-transparent-policy) · [zh](./ril-041-transparent-policy.zh) | Device | Real-machine batch on `istoreos`: device/IP/domain/port policy through `route_by_rules` green (each via a distinct `/flows` egress), OpenClash active-interception coexistence, DNS unchanged, pinned contract preserved on restore; v6/UDP/non-x86_64 named gaps |
@@ -28,7 +29,6 @@ Evidence documents backing `todo.md` acceptance items. Two honest kinds live her
 | RIL-084 six-platform artifact matrix | [ril-084-artifact-matrix](./ril-084-artifact-matrix) · [zh](./ril-084-artifact-matrix.zh) | Local ledger | Artifact face aligned; unsupported OpenWrt architectures named with root cause and reopen conditions; build-log claims backed by scripts and dependency provenance (patch table ↔ Cargo.lock ↔ checksums ↔ member versions) pinned with self-proofs; device/signing acceptance unchecked |
 | RIL-085 three-desktop e2e clause matrix | [ril-085-desktop-e2e-matrix](./ril-085-desktop-e2e-matrix) · [zh](./ril-085-desktop-e2e-matrix.zh) | Local ledger | Clause×platform ledger; Linux cross-uid permission + port reuse verified by real processes; browser/game grouped traces not run |
 | RIL-086 six-platform parallel scenario matrix | [ril-086-parallel-scenario-matrix](./ril-086-parallel-scenario-matrix) · [zh](./ril-086-parallel-scenario-matrix.zh) | Local ledger | Clause×platform ledger; Linux dual-stack and parallel DNS loopback verified; real website/QUIC+game parallel matrix not run |
-| RIL-155 standalone traffic analysis library | [ril-155-traffic-lib](./ril-155-traffic-lib) · [zh](./ril-155-traffic-lib.zh) | Local ledger | `rillane-traffic` std-only crate extracted verbatim (records/collection/query/redaction), REST/FFI paths frozen via core re-exports (frozen FFI contract 4/4), published-form offline probe green on Linux + Windows `imac` with a zero-dependency tree; registry publish/tag deliberately not done |
 
 The ledgers' machine-readable sources live outside the docs tree:
 `contracts/build_matrix_v1.json`, `contracts/desktop_e2e_matrix_v1.json`,
