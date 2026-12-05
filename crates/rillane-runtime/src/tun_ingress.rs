@@ -13,7 +13,7 @@
 //! select is not biased (random polling prevents starvation in either direction).
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicU16, Ordering},
         Arc, Mutex, OnceLock,
@@ -71,6 +71,11 @@ type PlatformRouteManager = WinRouteManager;
 const DOWNLINK_CHANNEL_CAP: usize = 1024;
 /// Sweep interval
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// Neighbor-warm interval. Windows NUD refreshes reachability on any
+/// validated inbound packet from the peer and decays back toward Probe
+/// within ~10s of silence (measured on the RIL-044 machine), so the warm
+/// period must sit comfortably below that.
+const NEIGHBOR_WARM_INTERVAL: Duration = Duration::from_secs(5);
 
 /// TunIngress configuration
 #[derive(Debug, Clone)]
@@ -163,6 +168,8 @@ enum LoopEvent {
     Sweep,
     /// §2.9 downlink-injection wake (kick after a SmolTcpStream write): one extra poll to drain segments
     TcpKick,
+    /// Periodic neighbor-reachability warm (Windows NUD-gated media; no-op elsewhere)
+    WarmNeighbors,
 }
 
 /// TunIngress (tun-dataplane.md §2)
@@ -372,6 +379,8 @@ impl TunIngress {
         let (downlink_tx, mut downlink_rx) = mpsc::channel::<Bytes>(DOWNLINK_CHANNEL_CAP);
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut warm = tokio::time::interval(NEIGHBOR_WARM_INTERVAL);
+        warm.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             // No biased: random polling prevents read/write starvation in either direction (the guard is
@@ -382,6 +391,7 @@ impl TunIngress {
                 pkt = downlink_rx.recv() => LoopEvent::Downlink(pkt),
                 _ = sweep.tick() => LoopEvent::Sweep,
                 _ = self.tcp.kick_notify().notified() => LoopEvent::TcpKick,
+                _ = warm.tick() => LoopEvent::WarmNeighbors,
             };
             match event {
                 LoopEvent::Shutdown => {
@@ -420,9 +430,117 @@ impl TunIngress {
                     self.drive_tcp(&downlink_tx).await;
                 }
                 LoopEvent::TcpKick => self.drive_tcp(&downlink_tx).await,
+                LoopEvent::WarmNeighbors => self.warm_neighbors(&downlink_tx).await,
             }
         }
         Ok(())
+    }
+
+    /// Keep the kernel's neighbor entries for observed flow destinations
+    /// Reachable on NUD-gated media (Windows wintun, media=IP). A MAC-less
+    /// adapter never completes neighbor resolution, and Windows queues
+    /// unicast emission behind it — measured on the RIL-044 machine a
+    /// flow's first SYN drains seconds to minutes after the client socket
+    /// died, so attribution (which must run while the socket row is alive)
+    /// never sees a live row and process rules cannot match. One valid
+    /// inbound packet from the destination IP counts as a reachability
+    /// confirmation and releases the queued SYN immediately; periodic
+    /// warmers hold that state across the ~10s NUD decay.
+    ///
+    /// The warm set is observation-driven: the distinct IPv4 unicast
+    /// destinations of live flows. A cold destination (no prior flow) still
+    /// loses its first connection attempt to the gate — the SYN is queued
+    /// before the daemon can know the destination — but the queued SYN
+    /// creates the flow entry, the next warm tick confirms reachability,
+    /// and every later connection to that destination delivers instantly.
+    /// The warmer packet itself is a minimal ICMP echo reply (src =
+    /// destination, dst = the TUN address): the kernel confirms
+    /// reachability on receipt, then drops the reply as unmatched — it is
+    /// invisible to applications. On non-Windows platforms TUN interfaces
+    /// are point-to-point with no neighbor resolution, so this is a no-op.
+    async fn warm_neighbors(&self, downlink_tx: &mpsc::Sender<Bytes>) {
+        #[cfg(not(windows))]
+        {
+            let _ = downlink_tx;
+        }
+        #[cfg(windows)]
+        {
+            let Some(tun_addr) = self.config.tun.ipv4_addr else {
+                return;
+            };
+            let mut dsts: Vec<Ipv4Addr> = Vec::new();
+            for entry in self.flow_table.iter() {
+                let dst = entry.key().dst.ip();
+                if let IpAddr::V4(d) = dst {
+                    if Self::is_warmable_v4(d) && d != tun_addr && !dsts.contains(&d) {
+                        dsts.push(d);
+                    }
+                }
+            }
+            for d in dsts {
+                let pkt = Bytes::copy_from_slice(&Self::craft_neighbor_warmer(d, tun_addr));
+                if downlink_tx.send(pkt).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Build one minimal IPv4 ICMP echo reply used as a neighbor
+    /// reachability warmer: `src` = the destination to confirm, `dst` = the
+    /// TUN address. Header and ICMP checksums are computed so the kernel's
+    /// receive path accepts the packet far enough to record the
+    /// reachability proof before dropping the unmatched reply.
+    fn craft_neighbor_warmer(src: Ipv4Addr, dst: Ipv4Addr) -> [u8; 28] {
+        let mut pkt = [0u8; 28];
+        pkt[0] = 0x45; // IPv4, IHL 5
+        pkt[1] = 0x00; // DSCP/ECN
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes()); // total length
+        pkt[4..6].copy_from_slice(&1u16.to_be_bytes()); // identification
+        pkt[6..8].copy_from_slice(&0u16.to_be_bytes()); // flags/fragment offset
+        pkt[8] = 64; // TTL
+        pkt[9] = 1; // protocol: ICMP
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        // checksum over the full 20-byte header (the csum field itself is
+        // still zero here)
+        let ip_csum = Self::checksum16(&pkt[..20]).to_be_bytes();
+        pkt[10..12].copy_from_slice(&ip_csum);
+        // ICMP echo reply: type 0, code 0, identifier 0, sequence 0; the
+        // checksum covers the full 8-byte header with its own field zeroed
+        pkt[20] = 0;
+        pkt[21] = 0;
+        let icmp_csum = Self::checksum16(&pkt[20..28]).to_be_bytes();
+        pkt[22..24].copy_from_slice(&icmp_csum);
+        pkt
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    /// 16-bit one's-complement checksum over `bytes` (RFC 1071)
+    fn checksum16(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for pair in bytes.chunks(2) {
+            let word = match pair {
+                [a, b] => u16::from_be_bytes([*a, *b]),
+                [a] => u16::from_be_bytes([*a, 0]),
+                _ => 0,
+            };
+            sum += word as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum >> 16) + (sum & 0xFFFF);
+        }
+        !(sum as u16)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Warm candidates exclude broadcast/multicast/unspecified/loopback:
+    /// broadcast and multicast bypass neighbor resolution entirely (they
+    /// arrive unqueued on NUD-gated media — NBNS/LLMNR flows prove it on
+    /// the RIL-044 machine), and loopback never traverses the interface.
+    fn is_warmable_v4(d: Ipv4Addr) -> bool {
+        !(d.is_broadcast() || d.is_multicast() || d.is_unspecified() || d.is_loopback())
     }
 
     /// Uplink packet handling: count -> bypass -> dispatch by proto (TCP dropped before T4 + counted)
@@ -1053,12 +1171,58 @@ impl IngressEndpoint for TunIngress {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
+    use std::net::Ipv4Addr;
 
     use super::*;
     use rillane_core::udp::relay::MockUdpRelay;
     use rillane_platform::network::ipcodec::{build_tcp_packet, TcpFlags, TcpSegment};
     use rillane_platform::network::route::{BypassAction, BypassCondition, BypassRule};
     use rillane_platform::network::tun::PacketType;
+
+    /// Warmer packet: v4/ICMP echo-reply shape with self-verifying checksums
+    #[test]
+    fn neighbor_warmer_packet_shape() {
+        let pkt = TunIngress::craft_neighbor_warmer(
+            Ipv4Addr::new(198, 51, 100, 2),
+            Ipv4Addr::new(198, 51, 100, 1),
+        );
+        assert_eq!(pkt.len(), 28);
+        assert_eq!(pkt[0], 0x45);
+        assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 28);
+        assert_eq!(pkt[8], 64);
+        assert_eq!(pkt[9], 1);
+        assert_eq!(&pkt[12..16], &[198, 51, 100, 2]);
+        assert_eq!(&pkt[16..20], &[198, 51, 100, 1]);
+        // header checksum verifies: checksum over the header with the field
+        // re-zeroed reproduces the stored value
+        let mut hdr = pkt[..20].to_vec();
+        hdr[10] = 0;
+        hdr[11] = 0;
+        assert_eq!(
+            TunIngress::checksum16(&hdr),
+            u16::from_be_bytes([pkt[10], pkt[11]])
+        );
+        // ICMP echo reply (type 0) with its own checksum verified the same way
+        assert_eq!(pkt[20], 0);
+        assert_eq!(pkt[21], 0);
+        let mut icmp = pkt[20..28].to_vec();
+        icmp[2] = 0;
+        icmp[3] = 0;
+        assert_eq!(
+            TunIngress::checksum16(&icmp),
+            u16::from_be_bytes([pkt[22], pkt[23]])
+        );
+    }
+
+    /// Warm set filters non-neighbor-resolving destinations
+    #[test]
+    fn warmable_v4_filter() {
+        assert!(TunIngress::is_warmable_v4(Ipv4Addr::new(198, 51, 100, 2)));
+        assert!(!TunIngress::is_warmable_v4(Ipv4Addr::BROADCAST));
+        assert!(!TunIngress::is_warmable_v4(Ipv4Addr::new(224, 0, 0, 16)));
+        assert!(!TunIngress::is_warmable_v4(Ipv4Addr::UNSPECIFIED));
+        assert!(!TunIngress::is_warmable_v4(Ipv4Addr::LOCALHOST));
+    }
 
     /// Recording router (asserts the ctx target and annotation inputs)
     struct RecordingRouter {
