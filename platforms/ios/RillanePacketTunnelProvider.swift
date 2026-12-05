@@ -17,6 +17,10 @@ class RillanePacketTunnelProvider: NEPacketTunnelProvider {
     /// FFI handle (reused across the session lifetime; 0 = not started)
     private var ffiHandle: UnsafeMutableRawPointer? = nil
 
+    /// RIL-094 experimental engine (public packetFlow batch probe); nil on
+    /// the fd baseline path. The baseline fd handoff below stays untouched.
+    private var ril094Engine: Ril094ProbeEngine? = nil
+
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         // 1) start the full rillane runtime (config delivered via provider preferences,
         //    shared through the App Group)
@@ -45,6 +49,17 @@ class RillanePacketTunnelProvider: NEPacketTunnelProvider {
             guard let self = self, error == nil else {
                 completionHandler(error); return
             }
+            // RIL-094 experimental path: App Group pref `ril094_mode` = "public-batch"
+            // runs the public packetFlow batch probe (readPackets/writePackets echo
+            // plane + throughput/RSS CSV) instead of the fd handoff. Default stays
+            // the RIL-043 fd baseline below — untouched.
+            if Self.ril094Mode() == "public-batch" {
+                let engine = Ril094ProbeEngine(packetFlow: self.packetFlow)
+                self.ril094Engine = engine
+                engine.start()
+                NSLog("ril094: public-batch probe active (fd baseline skipped)")
+                completionHandler(nil); return
+            }
             // 3) fd handoff: packetFlow's socket fd goes to Rust (reading the private
             //    fd via KVC is established practice in the NEPacketTunnelProvider
             //    ecosystem; system revocation ends through stopTunnel)
@@ -60,6 +75,8 @@ class RillanePacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        ril094Engine?.cancel()
+        ril094Engine = nil
         if let handle = ffiHandle {
             rillane_ffi_stop(handle) // stops the TUN thread first internally (fd closes with it)
             ffiHandle = nil
@@ -68,6 +85,15 @@ class RillanePacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     // MARK: - Configuration
+
+    /// RIL-094 probe mode selector (App Group pref `ril094_mode`); absent or
+    /// unknown values fall back to the fd baseline — the probe never wins by
+    /// accident.
+    private static func ril094Mode() -> String {
+        guard let dict = UserDefaults(suiteName: "group.dev.rillane.shared"),
+              let raw = dict["ril094_mode"] as? String else { return "fd" }
+        return raw
+    }
 
     /// Provider preferences (the YAML the host App delivers via saveProviderConfiguration)
     private static func loadConfigYaml() -> String? {
