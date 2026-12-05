@@ -28,7 +28,7 @@ use rillane_platform::network::{NetworkManager, NetworkMode};
 
 #[cfg(target_os = "linux")]
 use crate::transparent_ingress::TransparentIngress;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::tun_ingress::TunIngress;
 use rillane_protocols::{TlsConnectorFactory, TransportPool};
 use rillane_routing::RoutingEngine;
@@ -83,8 +83,9 @@ pub struct Runtime {
     pub(crate) network_manager: Option<Arc<Mutex<NetworkManager>>>,
     /// TUN ingress singleton (tun-dataplane.md §2.6; None = not enabled/not Tun mode).
     /// Shares the same Arc in ingress_endpoints -- this field is for stop() graceful shutdown and
-    /// control-plane metric reads (T5) targeted addressing. Linux gate (platform-packaging.md)
-    #[cfg(target_os = "linux")]
+    /// control-plane metric reads (T5) targeted addressing. RIL-044: Linux + Windows gates
+    /// (both data planes wired; other platforms return explicit Err at build)
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) tun_ingress: Option<Arc<TunIngress>>,
     /// Transparent takeover ingress singleton (RIL-139; None = not enabled/not transparent mode).
     /// Shares the same Arc in ingress_endpoints -- this field is for stop() graceful shutdown
@@ -684,7 +685,7 @@ impl Runtime {
         }
         // TUN graceful shutdown: notify run loop -> teardown (route rollback/device destruction done in
         // the ingress task, tun-dataplane.md §2.6)
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(t) = &self.tun_ingress {
             t.shutdown();
         }
@@ -1010,8 +1011,8 @@ impl Runtime {
     }
 
     /// Get the TUN ingress (tun-dataplane.md T5 observation face: rillane_tun_* metrics and flow table
-    /// state reads; None = not enabled). Linux gate (platform-packaging.md)
-    #[cfg(target_os = "linux")]
+    /// state reads; None = not enabled). RIL-044: Linux + Windows gates
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn get_tun_ingress(&self) -> Option<Arc<TunIngress>> {
         self.tun_ingress.clone()
     }

@@ -1,7 +1,9 @@
 //! TUN ingress (TunIngress): UDP NAT plane + TCP user-space stack plane (tun-dataplane.md §2)
 //!
-//! Ownership decision: TunIngress owns TUN mode -- internally composes LinuxTunProvider + LinuxRouteManager
-//! (device creation/addressing/route setup at run() startup, teardown on exit), **not via NetworkManager**.
+//! Ownership decision: TunIngress owns TUN mode -- internally composes the platform TUN provider +
+//! route manager (Linux: LinuxTunProvider/LinuxRouteManager; Windows RIL-044:
+//! WinTunProvider/WinRouteManager -- device creation/addressing/route setup at run() startup,
+//! teardown on exit), **not via NetworkManager**.
 //!
 //! Run loop architecture (§2.9 deadlock analysis conclusion): the tun guard is held throughout by the run loop (a
 //! single task exclusively owns the device fd); event-enumeration select -- packet reads, downlink writes, and sweeps are
@@ -35,15 +37,35 @@ use tracing::{debug, error, info, warn};
 use rillane_platform::network::ipcodec::{
     build_udp_packet, parse_tcp_segment, parse_udp_datagram, UdpDatagram,
 };
+#[cfg(target_os = "linux")]
 use rillane_platform::network::linux::{LinuxRouteManager, LinuxTunProvider};
 use rillane_platform::network::route::{
     default_bypass_rules, RouteDestination, RoutingConfig as PlatformRoutingConfig,
 };
 use rillane_platform::network::tun::{PacketInfo, TunConfig, TunProvider};
+#[cfg(target_os = "windows")]
+use rillane_platform::network::win_route::WinRouteManager;
+#[cfg(target_os = "windows")]
+use rillane_platform::network::win_tun_provider::WinTunProvider;
 
 use crate::sniff::{sniff_http_host, sniff_tls_sni, QuicCryptoReassembler, QuicSniffStep};
 use crate::tun_process::{ProcessAttributor, ProcessInfo, SockProto};
 use crate::tun_tcp::{EstablishedTcp, SmolTcpStream, TcpFlowKey, TcpOutcome, TunTcpStack};
+
+/// Platform TUN device face (RIL-044): Linux = /dev/net/tun provider, Windows =
+/// Wintun ring provider. No trait object needed -- the control-plane route
+/// endpoints stay linux-gated, and these cfg aliases are the only
+/// cross-platform seam in this file.
+#[cfg(target_os = "linux")]
+type PlatformTunProvider = LinuxTunProvider;
+#[cfg(target_os = "windows")]
+type PlatformTunProvider = WinTunProvider;
+/// Platform route-manager face (RIL-044): Linux = netlink, Windows =
+/// route.exe step executor (same desired-config/journal/rollback contract).
+#[cfg(target_os = "linux")]
+type PlatformRouteManager = LinuxRouteManager;
+#[cfg(target_os = "windows")]
+type PlatformRouteManager = WinRouteManager;
 
 /// Downlink channel capacity (downlink task -> run loop writes to tun)
 const DOWNLINK_CHANNEL_CAP: usize = 1024;
@@ -146,8 +168,8 @@ enum LoopEvent {
 /// TunIngress (tun-dataplane.md §2)
 pub struct TunIngress {
     config: TunIngressConfig,
-    tun: TokioMutex<LinuxTunProvider>,
-    route_manager: Arc<TokioMutex<LinuxRouteManager>>,
+    tun: TokioMutex<PlatformTunProvider>,
+    route_manager: Arc<TokioMutex<PlatformRouteManager>>,
     flow_table: Arc<DashMap<TunFlowKey, TunFlowEntry>>,
     udp_connector: Arc<dyn EgressUdpConnector>,
     /// TUN TCP user-space stack (§2.4/§2.9 T4; pure user space -- device I/O stays in the run loop)
@@ -171,7 +193,7 @@ impl TunIngress {
     /// Create a new TunIngress (touches no device/routes -- all I/O happens in run())
     pub fn new(config: TunIngressConfig, udp_connector: Arc<dyn EgressUdpConnector>) -> Self {
         let route_manager =
-            LinuxRouteManager::new(config.routing.clone()).with_tun_config(config.tun.clone());
+            PlatformRouteManager::new(config.routing.clone()).with_tun_config(config.tun.clone());
         // TCP stack plane (§2.4): the tun local address is the return-route base (prefix = netmask set bits);
         // the stack always keeps a 0.0.0.0/0 fallback as well (any source app address reachable), MTU sizes socket buffers
         let local = config.tun.ipv4_addr.map(|a| {
@@ -184,7 +206,7 @@ impl TunIngress {
         });
         let tcp = Arc::new(TunTcpStack::new(local, config.tun.mtu));
         Self {
-            tun: TokioMutex::new(LinuxTunProvider::new(config.tun.clone())),
+            tun: TokioMutex::new(PlatformTunProvider::new(config.tun.clone())),
             route_manager: Arc::new(TokioMutex::new(route_manager)),
             flow_table: Arc::new(DashMap::new()),
             udp_connector,
@@ -212,7 +234,7 @@ impl TunIngress {
 
     /// Get the route manager (network-route.md §2.3: consumed by control-plane apply/clear/status;
     /// returning an Arc guarantees the same instance as inside run(); per-operation mutual exclusion is handled by the manager's internal Mutex)
-    pub fn route_manager(&self) -> Arc<TokioMutex<LinuxRouteManager>> {
+    pub fn route_manager(&self) -> Arc<TokioMutex<PlatformRouteManager>> {
         Arc::clone(&self.route_manager)
     }
 
@@ -324,7 +346,7 @@ impl TunIngress {
     /// §2.9 packet loop: single loop over three events -- read tun / write downlink / sweep
     async fn packet_loop(
         &self,
-        tun_guard: &mut tokio::sync::MutexGuard<'_, LinuxTunProvider>,
+        tun_guard: &mut tokio::sync::MutexGuard<'_, PlatformTunProvider>,
     ) -> Result<()> {
         let (downlink_tx, mut downlink_rx) = mpsc::channel::<Bytes>(DOWNLINK_CHANNEL_CAP);
         let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
@@ -466,7 +488,7 @@ impl TunIngress {
         // ---- First packet ----
         // 1. Process attribution (§2.5: scan only when Process rules are configured; a miss is counted, not an error)
         let process = if self.config.has_process_rules {
-            let p = self.attributor.attribute(src, SockProto::Udp).await;
+            let p = self.attributor.attribute(src, dst, SockProto::Udp).await;
             if p.is_none() {
                 self.stats.lock().unwrap().process_attr_miss += 1;
             }
@@ -482,6 +504,12 @@ impl TunIngress {
             metadata
                 .annotations
                 .insert("process.pid".to_string(), p.pid.to_string());
+            // Windows face carries the full image path (Linux /proc face leaves it None)
+            if let Some(path) = &p.path {
+                metadata
+                    .annotations
+                    .insert("process.path".to_string(), path.clone());
+            }
         }
 
         // G0-3 sniff: reassemble cross-packet QUIC Initial to extract SNI, overwrite target.host, then route by
@@ -664,7 +692,7 @@ impl TunIngress {
     ) -> Option<(RouteDecision, Option<ProcessInfo>)> {
         let mut process = known;
         if process.is_none() && self.config.has_process_rules {
-            process = self.attributor.attribute(app, SockProto::Tcp).await;
+            process = self.attributor.attribute(app, server, SockProto::Tcp).await;
             if process.is_none() {
                 self.stats.lock().unwrap().process_attr_miss += 1;
             }
@@ -677,6 +705,12 @@ impl TunIngress {
             metadata
                 .annotations
                 .insert("process.pid".to_string(), p.pid.to_string());
+            // Windows face carries the full image path (Linux /proc face leaves it None)
+            if let Some(path) = &p.path {
+                metadata
+                    .annotations
+                    .insert("process.path".to_string(), path.clone());
+            }
         }
         let ctx = FlowContext {
             id: FlowId::new(),
@@ -749,6 +783,12 @@ impl TunIngress {
             metadata
                 .annotations
                 .insert("process.pid".to_string(), p.pid.to_string());
+            // Windows face carries the full image path (Linux /proc face leaves it None)
+            if let Some(path) = &p.path {
+                metadata
+                    .annotations
+                    .insert("process.path".to_string(), path.clone());
+            }
         }
         tokio::spawn(async move {
             // G0-3 sniff: after handoff the ClientHello often arrives in a separate segment after Established

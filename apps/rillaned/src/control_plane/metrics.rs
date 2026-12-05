@@ -560,15 +560,15 @@ impl ControlPlane {
         // the toggle). Direction semantics: up = read from tun (uplink), down = written to tun
         // (downlink); TUN traffic does not enter rillane_udp_* (§2.8 accounting boundary — the
         // two families differ; do not misread zero rillane_udp_* while TUN has traffic as a fault)
-        // TUN metrics retrieval (Linux-gated — platform-packaging.md; always-zero surface on
-        // non-Linux; TunIngressStats is platform-independent, always-rendered convention from
-        // tun-dataplane.md §2.8 unchanged)
-        #[cfg(target_os = "linux")]
+        // TUN metrics retrieval (RIL-044: Linux + Windows gates — both data planes wired;
+        // always-zero surface on other platforms; TunIngressStats is platform-independent,
+        // always-rendered convention from tun-dataplane.md §2.8 unchanged)
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let (tun_stats, tun_flows) = match self.runtime.get_tun_ingress() {
             Some(t) => (t.get_stats(), t.active_flows()),
             None => (rillane_runtime::TunIngressStats::default(), 0),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let (tun_stats, tun_flows) = (rillane_runtime::TunIngressStats::default(), 0);
         push_gauge(
             &mut out,

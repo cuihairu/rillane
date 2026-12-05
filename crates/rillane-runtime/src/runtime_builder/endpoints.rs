@@ -286,8 +286,8 @@ pub(crate) fn build_ingress_endpoints(
 /// forbids `..Default::default()` fallback -- prevents "field added but not wired"; lifetime two-state mapping).
 /// The server host face of an egress (Direct has no remote; Wireguard uses the endpoint field,
 /// all others use the same-named field) -- the egress half of the §2.7 auto-bypass set (literal IP or domain).
-/// Consumed only by the TUN assembly block (Linux-gated face)
-#[cfg(target_os = "linux")]
+/// Consumed only by the TUN assembly block (RIL-044: Linux + Windows faces)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn egress_server_host(e: &EgressConfig) -> Option<&str> {
     match e {
         EgressConfig::Reject => None,

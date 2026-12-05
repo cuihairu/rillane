@@ -25,17 +25,16 @@ pub mod sniff;
 // gating the whole non-Linux build)
 #[cfg(target_os = "linux")]
 pub mod transparent_ingress;
-// TUN ingress + /proc process attribution + TCP userspace stack (tun-dataplane.md
-// §2; Linux data plane).
-// Non-Linux compilation units gated entirely (windows-gnu packaging face,
-// platform-packaging.md; breakage fix: tun_ingress's
-// rillane_platform::network::linux import was ungated, E0432 on
-// x86_64-pc-windows-gnu)
-#[cfg(target_os = "linux")]
+// TUN ingress + process attribution + TCP userspace stack (tun-dataplane.md
+// §2; RIL-044: Linux (/proc + /dev/net/tun) and Windows (iphlpapi + Wintun)
+// data planes; other compilation units gated entirely -- historical note: the
+// windows-gnu packaging face once broke with E0432 when tun_ingress's
+// rillane_platform::network::linux import was left ungated)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod tun_ingress;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod tun_process;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod tun_tcp;
 // Stats snapshots are a platform-independent surface (control plane always renders
 // rillane_tun_*, §2.8)
@@ -70,9 +69,9 @@ pub use runtime_builder::{
 // O-slo1 observation surface: routing group real-time quality (control plane
 // /routing/stats fetches via Runtime getters)
 pub use rillane_routing::{GroupQuality, MemberQuality};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use tun_ingress::{Proto as TunProto, TunIngress, TunIngressConfig};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use tun_process::{ProcessAttributor, ProcessInfo, SockProto};
 pub use tun_stats::TunIngressStats;
 // P0-5 §2.4: client egress-side UDP counters (module-private; the observation

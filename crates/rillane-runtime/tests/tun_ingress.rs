@@ -1,10 +1,13 @@
 //! TUN ingress integration test (tun-dataplane.md §4.2, full chain on a real device)
 //!
-//! The whole group is skipped in unprivileged environments (`/dev/net/tun` missing or no CAP_NET_ADMIN) —
+//! Linux-only face (/dev/net/tun + /proc attribution): the whole file is
+//! compiled out on other targets. The whole group is skipped in unprivileged
+//! environments (`/dev/net/tun` missing or no CAP_NET_ADMIN) —
 //! same criterion as the linux.rs §4.2 guard; under sudo it covers:
 //! device creation → include route installed in the system table → app socket packets enter the TUN → first
 //! packet /proc attribution annotations → routing/association → uplink into the mock relay → downlink injection →
 //! app receives the echo → graceful shutdown with route rollback + device teardown.
+#![cfg(target_os = "linux")]
 
 use std::{
     net::SocketAddr,

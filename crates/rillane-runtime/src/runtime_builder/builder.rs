@@ -19,26 +19,27 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use rillane_config::{IngressConfig, RillaneConfig};
-// TUN assembly block specific (Linux-gated face, platform-packaging.md)
-#[cfg(target_os = "linux")]
+// TUN assembly block specific (RIL-044: Linux + Windows faces; other
+// platforms return explicit Err at build)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use rillane_config::MatchCondition;
 // Protocol catalog admission (RIL-104): check the catalog at assembly time; non-admitted/out-of-catalog types never enter the hot path
 use rillane_core::streaming::{AutoSwitchPolicy, StreamingProbeService};
 use rillane_core::udp::{ChainFailureEvent, EgressUdpConnector};
 use rillane_core::{EgressConnector, FlowOutput, FlowRouter, IngressEndpoint};
 use rillane_mesh::SessionId;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use rillane_platform::network::route::RouteDestination;
 use rillane_platform::network::{NetworkConfig, NetworkManager, NetworkMode};
 use rillane_platform::streaming_exec::{
     DefaultEvidenceRules, OutputStreamingDial, StreamingProbeExecutor,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::net::IpAddr;
 
 #[cfg(target_os = "linux")]
 use crate::transparent_ingress::{TransparentIngress, TransparentIngressConfig};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::tun_ingress::{TunIngress, TunIngressConfig};
 use rillane_protocols::{TlsConnectorFactory, TransportPool};
 use rillane_routing::RoutingEngine;
@@ -665,9 +666,10 @@ impl RuntimeBuilder {
         // into the same FlowRouter (start() ingress loop uniformly spawns run()).
         // Note: validate() allows TUN-only (network.mode=tun exempts empty ingress,
         // tun-dataplane.md "TUN-only standalone startup"; TUN coexisting with socks5 is still typical
-        // form). Linux gate (platform-packaging.md: TUN data plane Linux-only) -- non-Linux
-        // build units with TUN configured return explicit Err; unconfigured always None (same rule as network's four factories).
-        #[cfg(target_os = "linux")]
+        // form). RIL-044 gate: Linux (netlink + /dev/net/tun) and Windows (route.exe + Wintun)
+        // data planes are wired; other build units with TUN configured return explicit Err;
+        // unconfigured always None (same rule as network's four factories).
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         let tun_ingress = match (tun_enabled, tun_udp_connector) {
             (true, Some(connector)) => {
                 let network_cfg = self
@@ -730,12 +732,12 @@ impl RuntimeBuilder {
             }
             _ => None,
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let () = {
             let _ = tun_udp_connector;
             anyhow::ensure!(
                 !tun_enabled,
-                "TUN face is Linux-only (tun-dataplane.md; Windows/macOS packaging face see platform-packaging.md §6)"
+                "TUN face is Linux/Windows-only (tun-dataplane.md; macOS packaging face see platform-packaging.md §6)"
             );
         };
 
@@ -851,7 +853,7 @@ impl RuntimeBuilder {
             network_manager,
             #[cfg(target_os = "linux")]
             transparent_ingress,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             tun_ingress,
             dns_service,
             #[cfg(feature = "plugins")]

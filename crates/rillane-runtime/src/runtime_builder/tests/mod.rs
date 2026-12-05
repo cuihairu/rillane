@@ -25,8 +25,8 @@ use rillane_config::{
     EgressConfig, EgressDescriptor, GroupMember, IngressConfig, IngressDescriptor, PolicyGroup,
     RillaneConfig, RoutingConfig, UdpConfig,
 };
-// TUN assembly block specific (Linux-gated face, platform-packaging.md)
-#[cfg(target_os = "linux")]
+// TUN assembly block specific (RIL-044: Linux + Windows faces)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use rillane_config::MatchCondition;
 // Protocol catalog admission (RIL-104): check the catalog at assembly time; non-admitted/out-of-catalog types never enter the hot path
 use rillane_core::streaming::{ProbeVerdict, SwitchDecision};

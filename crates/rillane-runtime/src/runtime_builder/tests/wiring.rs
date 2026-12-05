@@ -23,7 +23,7 @@ fn parse_mesh_target_supports_mesh_prefix_variants() {
 /// (prevent two devices), UDP block must be built (shared connector for the TUN NAT face), Process rules derive
 /// has_process_rules, api_bind enters the auto-bypass literal set; not enabled -> all defaults.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn t3_tun_mode_build_wiring() {
     let tun_platform_cfg = rillane_platform::network::NetworkConfig {
         mode: NetworkMode::Tun,
@@ -101,7 +101,7 @@ fn t3_tun_mode_build_wiring() {
 /// empty ingress + network.mode=tun -> validate allows, TUN is the sole ingress;
 /// non-Tun mode with empty ingress remains rejected.
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn tun_only_config_builds_with_tun_as_sole_ingress() {
     let tun_platform_cfg = rillane_platform::network::NetworkConfig {
         mode: NetworkMode::Tun,
