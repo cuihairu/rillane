@@ -7,6 +7,7 @@ Evidence documents backing `todo.md` acceptance items. Two honest kinds live her
 
 | Item | Evidence | Kind | Status |
 |---|---|---|---|
+| RIL-156 standalone traffic analyzer | [ril-156-traffic-analyzer](./ril-156-traffic-analyzer) · [zh](./ril-156-traffic-analyzer.zh) | Local ledger | Offline dumps (doc/array/JSONL), pcap/pcapng, live stdin: field gaps / loss / truncation named per source across list/show/aggregate/export/live, 40 unit + 16 binary contract tests green, workspace 2238/0; real-world capture corpus replay named gap |
 | RIL-158 standalone gateway switch tool | [ril-158-gateway-switcher](./ril-158-gateway-switcher) · [zh](./ril-158-gateway-switcher.zh) | Local ledger | netns real-kernel batch: same-interface switch, DHCP/VPN conflict (interface derived), four crash windows converging via receipt, IPv6 switch (metric 1024/pref medium pinned) all green through the real CLI; live DHCP/RA daemon interplay named gap |
 | RIL-032 Windows technical probe | [ril-032-windows-probe](./ril-032-windows-probe) (zh) | Device | Verified on `imac` |
 | RIL-041 OpenWrt gateway wiring | [ril-041-openwrt-gateway](./ril-041-openwrt-gateway) · [zh](./ril-041-openwrt-gateway.zh) | Device | Real-machine batch on `istoreos` (24.10.8 x86_64): fw4 coexistence, redirect/tproxy e2e, DNS split, procd face green; v6 data-path and device/domain policy named gaps |
