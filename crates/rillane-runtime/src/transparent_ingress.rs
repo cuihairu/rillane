@@ -92,6 +92,10 @@ pub struct TransparentIngressConfig {
     /// otherwise the default escape mark, which the builder auto-wires so the
     /// pairing holds by construction instead of self-looping on OUTPUT).
     pub egress_mark: u32,
+    /// UDP application face (RIL-041): tproxy-mechanism UDP/QUIC takeover.
+    /// The pump itself is wired by the builder (egress UDP connector); this
+    /// flag adds the `-p udp` rule family to the tproxy plan.
+    pub udp: bool,
 }
 
 impl TransparentIngressConfig {
@@ -119,6 +123,7 @@ impl TransparentIngressConfig {
             egress_mark: egress_fwmark
                 .filter(|m| *m != 0)
                 .unwrap_or(transparent_face::DEFAULT_ESCAPE_MARK),
+            udp: block.udp,
         })
     }
 
@@ -706,6 +711,7 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
                 config.listen,
                 &config.intercept_ports,
                 config.rule_table,
+                config.udp,
             )
         }
         (TransparentMode::Tproxy, TransparentRuleBackend::Nft) => {
@@ -713,6 +719,7 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
                 config.listen,
                 &config.intercept_ports,
                 config.rule_table,
+                config.udp,
             )
         }
     }
@@ -921,6 +928,7 @@ mod tests {
             rule_backend: TransparentRuleBackend::Iptables,
             egress_mark: transparent_face::DEFAULT_ESCAPE_MARK,
             route_by_rules: false,
+            udp: false,
         }
     }
 

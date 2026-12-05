@@ -503,6 +503,32 @@ fn transparent_block_validate_and_mutual_lock() {
     nb.validate()
         .expect("network block (transparent + block) validates");
 
+    // RIL-041: udp defaults to false (TCP-only RIL-139 contract unchanged);
+    // old configs without the key are zero-difference.
+    assert!(!tp.udp, "default udp = false (TCP face unchanged)");
+    // udp = true under tproxy parses and validates.
+    let tproxy_udp_yaml = "mode: transparent\ntransparent:\n  mode: tproxy\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  udp: true\n";
+    let nb_tproxy_udp: NetworkBlockConfig =
+        serde_yaml::from_str(tproxy_udp_yaml).expect("tproxy + udp parses");
+    let tp_tproxy_udp = nb_tproxy_udp.transparent.as_ref().expect("block");
+    assert!(tp_tproxy_udp.udp, "udp: true parses");
+    tp_tproxy_udp.validate().expect("tproxy + udp validates");
+    // udp = true under redirect is refused by name (SO_ORIGINAL_DST is
+    // TCP-only; TPROXY is the only UDP takeover mechanism).
+    let redirect_udp_yaml = "mode: transparent\ntransparent:\n  mode: redirect\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  udp: true\n";
+    let redirect_udp = serde_yaml::from_str::<NetworkBlockConfig>(redirect_udp_yaml)
+        .expect("yaml parses (shape is legal)")
+        .transparent
+        .expect("block");
+    let err = redirect_udp
+        .validate()
+        .expect_err("redirect + udp must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("udp = true requires mode = tproxy"),
+        "refusal must name the constraint: {msg}"
+    );
+
     // rule_backend: nft (RIL-041 OpenWrt fw4 generation) parses explicitly
     let nft_yaml = "mode: transparent\ntransparent:\n  mode: redirect\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  rule_backend: nft\n";
     let nb_nft: NetworkBlockConfig = serde_yaml::from_str(nft_yaml).expect("should parse");
@@ -547,6 +573,7 @@ fn transparent_block_validate_and_mutual_lock() {
             rule_table: 100,
             rule_backend: Default::default(),
             route_by_rules: false,
+            udp: false,
         }),
         ..Default::default()
     };
@@ -568,6 +595,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 100,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(bad_listen
         .validate()
@@ -582,6 +610,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 100,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(empty_target
         .validate()
@@ -596,6 +625,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 100,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(zero_port
         .validate()
@@ -610,6 +640,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 0,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(zero_table
         .validate()

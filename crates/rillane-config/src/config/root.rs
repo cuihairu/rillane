@@ -310,6 +310,16 @@ pub struct TransparentBlockConfig {
     /// engine face; DNS answers are unchanged either way.
     #[serde(default)]
     pub route_by_rules: bool,
+    /// UDP application face (RIL-041): TPROXY-mechanism UDP/QUIC takeover.
+    /// Default false keeps the TCP-only RIL-139 contract byte-identical.
+    /// REDIRECT cannot carry this face -- conntrack NAT REDIRECT has no UDP
+    /// original-destination recovery surface (SO_ORIGINAL_DST is TCP-only),
+    /// so validation refuses `udp = true` under `mode = redirect` by name;
+    /// TPROXY (IP_TRANSPARENT + recvmsg cmsg original destination) is the
+    /// only UDP mechanism. The UDP face routes exactly like the TCP face:
+    /// pinned `target` by default, opt-in `route_by_rules` engine evaluation.
+    #[serde(default)]
+    pub udp: bool,
 }
 
 /// transparent.mode (serde name snake_case)
@@ -368,6 +378,12 @@ impl TransparentBlockConfig {
             self.rule_table != 0,
             "network.transparent.rule_table must not be 0 (0 = reserved for main table; default 100)"
         );
+        if self.udp {
+            anyhow::ensure!(
+                matches!(self.mode, TransparentMode::Tproxy),
+                "network.transparent.udp = true requires mode = tproxy (REDIRECT has no UDP original-destination recovery surface: SO_ORIGINAL_DST is TCP-only; TPROXY is the only UDP takeover mechanism)"
+            );
+        }
         Ok(())
     }
 }
