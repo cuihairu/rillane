@@ -76,6 +76,12 @@ pub mod win_owner_ffi;
 // with Windows payload-family parsers and predicates forked; SCM/driver dependency/signature
 // real-device plane belongs to the device batch
 pub mod win_recovery;
+// macOS takeover decision plane (RIL-037 code-first batch): route(8)/networksetup step shapes,
+// split-default planner and route transaction, OS-free -- deterministically testable on the Linux
+// seat; real IO (route(8)/networksetup exec, utun kernel-control open) belongs to the device
+// batch and is not hand-written here (same discipline as RIL-033/034); error-wording predicates
+// are pinned on device by platforms/macos/probe_route_takeover.sh
+pub mod macos_takeover;
 // Windows service management (SCM) real-device plane (RIL-035 device batch): advapi32 dynamic
 // resolution client (install/start/stop/uninstall/failure actions) + server side (scheduler/
 // handler/status reporting); the real-device "service crash -> SCM restart -> recovery"
