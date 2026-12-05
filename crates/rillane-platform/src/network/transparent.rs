@@ -235,13 +235,18 @@ pub fn recv_with_origdst(
     control: &mut [u8],
 ) -> io::Result<UdpDatagramRecv> {
     let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast();
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    msg.msg_iov = &mut libc::iovec {
+    let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // The iovec must outlive the recvmsg call: a `&mut` temporary in the
+    // assignment dies at the semicolon and leaves msg.msg_iov dangling
+    // (real-machine evidence: payload landed in stale stack memory = NUL
+    // datagrams on the wire, or EFAULT "Bad address" on the next datagram).
+    msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = control.len() as libc::socklen_t as _;
