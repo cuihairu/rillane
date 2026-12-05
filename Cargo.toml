@@ -7,6 +7,7 @@ members = [
     "crates/rillane-protocols",
     "crates/rillane-telemetry",
     "crates/rillane-platform",
+    "crates/rillane-net",
     "crates/rillane-runtime",
     "apps/rillaned",
     "apps/rillanectl",

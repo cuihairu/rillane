@@ -81,7 +81,7 @@ impl Redactor {
 
     /// Next stable alias (same input, same alias — guaranteed by the dedup
     /// table)
-    fn alias(&mut self, kind: &str, raw: &str) -> String {
+    pub(crate) fn alias(&mut self, kind: &str, raw: &str) -> String {
         if let Some(existing) = self.aliases.get(raw) {
             return existing.clone();
         }

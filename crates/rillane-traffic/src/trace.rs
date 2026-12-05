@@ -4,7 +4,7 @@
 //! wall clock / generation / reason code / evidence type).
 //!
 //! Acceptance requirements:
-//! - **Four evidence kinds never conflated**: each event carries an
+//! - **Four evidence kinds never conflated**: each event carries a
 //!   [`EvidenceKind`] (predicted/observed/inferred/unknown);
 //!   each variant has a distinct, constant machine code — no "unknown treated
 //!   as observed";
@@ -34,13 +34,13 @@
 
 use std::fmt;
 
-/// Evidence kind: what the failure conclusion rests on. Predicted/observed/
-/// inferred/unknown are never conflated (same vocabulary as RIL-026 quality samples).
-///
-/// Moved here from the proxy outbound face (RIL-155): the evidence vocabulary
-/// belongs to the record schema so `rillane-traffic` stays proxy-runtime-free;
-/// proxy crates consume it through the re-export at their old paths.
+#[cfg(feature = "json")]
+use serde::Deserialize;
+
+/// Evidence kind: what an event or failure conclusion rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "json", derive(Deserialize))]
+#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
 pub enum EvidenceKind {
     /// Actually observed error (syscall / protocol return)
     Observed,
@@ -81,6 +81,8 @@ pub const CODE_TRACE_CLOSED: &str = "trace.closed";
 /// Event collection path layer (TCP session and UDP association start/end
 /// semantics are split at the type level)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Deserialize))]
+#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
 pub enum FlowOrigin {
     /// TCP stream session
     Stream,
@@ -101,6 +103,8 @@ impl FlowOrigin {
 /// Event stage: takeover → identity → DNS/sniff → rule → plan → dial attempt →
 /// actual egress → transfer stats → close/failure (traffic.md order)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(Deserialize))]
+#[cfg_attr(feature = "json", serde(rename_all = "snake_case"))]
 pub enum TraceStage {
     /// Takeover (TUN/proxy ingress starts observing this flow)
     Takeover,
@@ -179,13 +183,15 @@ impl fmt::Display for FlowId {
 /// Dial attempt ID: increments within a session when B retries after A fails
 /// (same convention as RIL-097 `OpenContext::attempt_id`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "json", derive(Deserialize))]
 pub struct AttemptId(pub u32);
 
 /// A single trace event: carries sequence, monotonic time, wall clock, reason
 /// code, and evidence type per event (traffic.md). `detail` must
 /// already be redacted.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraceEvent {
+#[cfg_attr(feature = "json", derive(Deserialize))]
+pub struct TraceEvent<Code = &'static str> {
     /// Monotonically increasing sequence within a session (contiguous from 0,
     /// no gaps or duplicates — validated in [`FlowTrace::validate`])
     pub seq: u64,
@@ -195,7 +201,7 @@ pub struct TraceEvent {
     pub attempt: Option<AttemptId>,
     /// Stable reason code (machine-determined, not matched against message
     /// text)
-    pub code: &'static str,
+    pub code: Code,
     /// Evidence type (predicted/observed/inferred/unknown never conflated)
     pub evidence: EvidenceKind,
     /// Monotonic clock (milliseconds; for duration calculations)
@@ -212,7 +218,7 @@ pub struct TraceEvent {
 /// via [`FlowTrace::close`] (after which no further appends are allowed — a
 /// closed trace is a frozen fact).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlowTrace {
+pub struct FlowTrace<Code = &'static str> {
     /// Stable flow ID
     pub flow: FlowId,
     /// Flow/association start/end semantics
@@ -220,7 +226,7 @@ pub struct FlowTrace {
     /// Planned generation ID (RIL-006; events no longer repeat the generation)
     pub generation: String,
     /// Event sequence
-    pub events: Vec<TraceEvent>,
+    pub events: Vec<TraceEvent<Code>>,
     /// Whether the terminal state has been reached (close/failure event written)
     pub closed: bool,
 }
@@ -298,7 +304,9 @@ impl FlowTrace {
         self.closed = true;
         Ok(())
     }
+}
 
+impl<Code> FlowTrace<Code> {
     /// Reader validation: sequences contiguous from 0 and unique; a closed
     /// trace's last event must be close/failure. Reads across boundaries
     /// (IPC/persistence) should all pass through this gate.

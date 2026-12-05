@@ -4,7 +4,7 @@ This module owns inspection, changes, and recovery of operating system networkin
 
 | Capability | Responsibility and scope | Current |
 |---|---|---|
-| Interfaces and routes | Interfaces, address families, system routes, gateways, and effective next hops | Linux and Windows have takeover snapshots and transactions. A general query library is a target |
+| Interfaces and routes | Interfaces, address families, system routes, gateways, and effective next hops | `rillane-net` provides read-only Linux gateway discovery and effective routes. Takeover snapshots and transactions remain platform-specific |
 | Network events | Changes in egress, interfaces, DNS, and connectivity | `NetworkEvents` and platform recovery wiring exist |
 | Capture and attribution | Deliver IP packets or socket flows, recover the original destination, and look up ownership | `CapturePort` and `OwnerResolver` exist, with platform and privilege differences |
 | Socket constraints | Apply binding, marks, or VPN bypass when opening a socket | `SocketBypass`, `net_mark`, and dialer integration exist |
@@ -13,7 +13,7 @@ This module owns inspection, changes, and recovery of operating system networkin
 
 ## Gateway queries and switching
 
-System route lookup reports the address family, interface, next hop, and query conditions. Primary and secondary gateways can share an interface, so looking only at interface names can miss changes. The Linux takeover snapshot primarily records default interfaces and DNS, and `RouteManager::lookup_route` checks applied records. A standalone app needs an operating system lookup for a specific destination. [Policy](policy-config.md) explains Rillane's proxy egress decisions.
+System route lookup reports the address family, interface, next hop, and query conditions. Primary and secondary gateways can share an interface, so looking only at interface names can miss changes. The Linux takeover snapshot primarily records default interfaces and DNS, and `RouteManager::lookup_route` checks applied records. `rillane-net` queries the operating system for the effective route to a destination. [Policy](policy-config.md) explains Rillane's proxy egress decisions.
 
 `apps/gateway-switcher` initially covers the local host's default gateway. It lists candidates, previews IPv4 and IPv6 effects, applies an authorized change, verifies reachability and next hop, and restores via receipt. Results are per address family and surface concurrent DHCP, VPN, or process changes. Native per-application next hops are a separate capability requiring device evidence on Windows and macOS. The app runs without proxy, subscriptions, Mesh, or protocol factories.
 
@@ -42,6 +42,6 @@ Model packets and sockets separately and keep native handles in adapters. Owners
 
 ## Distributable library
 
-The target `rillane-net` starts with read-only queries and the required platform ports, followed by verified change and recovery operations. Platform implementations are target-specific. A read-only consumer needs neither runtime nor engine configuration. Move DNS resolution, streaming probes, and service management out of the platform library's public dependency path. Assign ownership for dialing interfaces and socket implementations before moving `core::net_mark` so dependencies stay one-way.
+`rillane-net` provides Linux `default_routes` and `lookup_route` through the installed iproute2 `ip` utility. Discovery keeps route candidates and next hops distinct. Lookup asks the kernel to resolve the destination in the calling process's network namespace without sending packets. A read-only consumer needs neither runtime nor engine configuration. Write operations and recovery are follow-up work. Move DNS resolution, streaming probes, and service management out of the platform library's public dependency path. Assign ownership for dialing interfaces and socket implementations before moving `core::net_mark` so dependencies stay one-way.
 
 The adapter decisions draw from sing-box host-interface inversion and the separation of device and userspace stack in Rust TUN projects. Upstream benchmarks inform selection. Project evidence establishes delivery. [sing-box TUN](https://sing-box.sagernet.org/configuration/inbound/tun/) · [Apple Network Extension](https://developer.apple.com/documentation/networkextension) · [sing-box conceptual diagram](/architecture/sing-box.svg)

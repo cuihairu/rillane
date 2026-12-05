@@ -1,6 +1,6 @@
 # Traffic analysis
 
-Traffic analysis normalizes packet records, flow events, and correlatable request events for filtering, timelines, aggregation, replay, and export. `FlowTrace`, `FlowCollector`, `FlowQueryService`, and `trace_json` currently live in `rillane-core`. The daemon provides `/trace/flows`, `/trace/flow`, `/trace/events`, and SVG. Legacy `/flows` and its `/connections` alias aggregate by ingress and egress. [CLI reference](../cli.md)
+Traffic analysis normalizes packet records, flow events, and correlatable request events for filtering, timelines, aggregation, replay, and export. `rillane-traffic` owns `FlowTrace`, `FlowCollector`, `FlowQueryService`, and `trace_json`. `rillane-core` re-exports existing paths and owns runtime instrumentation. The daemon provides `/trace/flows`, `/trace/flow`, `/trace/events`, and SVG. Legacy `/flows` and its `/connections` alias aggregate by ingress and egress. [CLI reference](../cli.md)
 
 ## Units of observation
 
@@ -24,6 +24,6 @@ First deliver recent connections, evidence timelines, filters, aggregates, and r
 
 ## Distributable library
 
-The target `rillane-traffic` exposes independently constructible records and queries. Reuse existing collection, redaction, and accounting semantics. Keep conversions dependent on `RoutePlan`, `AttemptRecord`, and live session objects in an engine adapter. Preserve versioned REST and FFI traffic formats and test offline input with a minimal external consumer. Keep capture file adapters and live sources modular. Reading records needs no system capture, DNS, proxy protocols, or privileges.
+`rillane-traffic` exposes independently constructible records, bounded collection, queries, redaction, and optional offline replay of the versioned flow JSON returned by REST and FFI through the `json` feature. The engine supplies events from `RoutePlan`, `AttemptRecord`, and live sessions. Replay uses owned reason codes and preserves event order, actual egress, attempts, and failed-attempt reasons. Reading records needs no system capture, DNS, proxy protocols, or privileges. The default build has no dependencies. Alias export preserves only the reason codes explicitly trusted by the caller. Packet capture adapters and live subscriptions remain application work.
 
 Collect metadata by default and enable payload collection separately. Bound active flows, events per flow, capacity, sampling, TTL, and subscriptions. Distinguish loss, expiry, and truncation. Slow queries, file I/O, and exports must not block forwarding. Redact sensitive domain, process path, node, and address data in exports by default. Credentials stay out of diagnostics and metric labels. [Application control and authorization](control.md)

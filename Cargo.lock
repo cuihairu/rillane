@@ -6404,6 +6404,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rillane-net"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rillane-platform"
 version = "0.1.0"
 dependencies = [
@@ -6627,6 +6636,10 @@ dependencies = [
 [[package]]
 name = "rillane-traffic"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rillanectl"

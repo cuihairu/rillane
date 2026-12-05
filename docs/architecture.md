@@ -6,10 +6,10 @@ Rillane keeps embeddable libraries, a proxy engine, and standalone applications 
 
 | Module | Responsibility | Code ownership |
 |---|---|---|
-| [Host networking](architecture/host-network.md) | Interfaces, gateways, routes, capture, attribution, socket bypass, and recovery | Parts of `rillane-platform` and `core::net_mark` today, target `rillane-net` |
+| [Host networking](architecture/host-network.md) | Interfaces, gateways, routes, capture, attribution, socket bypass, and recovery | `rillane-net` for Linux read-only queries, with takeover and changes in `rillane-platform` |
 | [Policy and configuration](architecture/policy-config.md) | Source isolation, compilation, rules, groups, generations, and explanation | `rillane-config`, `rillane-subscription`, `rillane-routing` |
 | [Proxy engine](architecture/engine.md) | Ingress, channel setup, sessions, protocols, DNS resolution, forwarding, and accounting | `rillane-core`, `rillane-runtime`, `rillane-protocols`, Mesh, and plugins |
-| [Traffic analysis](architecture/traffic.md) | Packet, flow, and request analysis, events, statistics, queries, and replay | Parts of `rillane-core` and runtime wiring today, target `rillane-traffic` |
+| [Traffic analysis](architecture/traffic.md) | Packet, flow, and request analysis, events, statistics, queries, and replay | `rillane-traffic` for flow analysis, `rillane-core` and runtime for instrumentation |
 | [Application control](architecture/control.md) | Product composition, authorization, REST, CLI, MCP, desktop and mobile hosts | `rillane-app`, `rillane-ffi`, `apps/`, `platforms/` |
 | [Delivery and acceptance](architecture/delivery.md) | Library and app releases, six-platform validation, performance evidence, and sequence | Cargo packages, `contracts/`, platform scripts, and acceptance evidence |
 

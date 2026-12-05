@@ -4,7 +4,7 @@
 
 | 能力 | 职责和范围 | 现状 |
 |---|---|---|
-| 网卡与路由 | 接口、地址族、系统路由、网关和指定目标的有效下一跳 | Linux、Windows 有接管快照与事务；通用查询库是目标 |
+| 网卡与路由 | 接口、地址族、系统路由、网关和指定目标的有效下一跳 | `rillane-net` 已提供 Linux 只读网关和实际选路。接管快照与事务由平台实现 |
 | 网络事件 | 观测出口、接口、DNS 与连通性变化，通知调用方重验 | 已有 `NetworkEvents` 和平台恢复接线 |
 | 接管与归因 | 交付 IP 包或 socket 流、恢复原始目标、查询连接身份 | 已有 `CapturePort`、`OwnerResolver`，覆盖随平台与权限变化 |
 | Socket 约束 | 打开 socket 时施加绑定、标记或 VPN 旁路 | 已有 `SocketBypass`、`net_mark` 和拨号接线 |
@@ -13,7 +13,7 @@
 
 ## 网关查询与切换
 
-系统路由查询需报告地址族、接口、下一跳及查询条件。主路由和旁路由可共用同一接口，堆叠在同一接口名下的变化仍须被发现。现有 Linux 接管快照主要记录默认接口与 DNS，`RouteManager::lookup_route` 匹配已应用记录。独立应用需要查询操作系统对指定目标的实际选路。Rillane 代理出口规则由[策略模块](policy-config.md)解释。
+系统路由查询需报告地址族、接口、下一跳及查询条件。主路由和旁路由可共用同一接口，堆叠在同一接口名下的变化仍须被发现。现有 Linux 接管快照主要记录默认接口与 DNS，`RouteManager::lookup_route` 匹配已应用记录。`rillane-net` 可直接查询操作系统对指定目标的实际选路。Rillane 代理出口规则由[策略模块](policy-config.md)解释。
 
 `apps/gateway-switcher` 首期面向本机默认网关。流程为读取候选、预览 IPv4/IPv6 的影响、授权应用、验证下一跳和连通性、按回执恢复。按地址族报告结果，对正在发生的 DHCP、VPN 和并发变更给出冲突状态。按应用指定原生下一跳是单独能力，Windows/macOS 需独立真机验证。网关切换应用无需代理、订阅、Mesh 或协议工厂。
 
@@ -42,6 +42,6 @@
 
 ## 可分发库
 
-目标 `rillane-net` 先提取只读查询和必要的平台接口，再引入具备恢复证据的变更能力。系统实现按目标平台编译，读取网络状态无需代理运行时和配置。现有平台 crate 里的 DNS 引擎、流媒体探测和服务管理逐步归位。抽离 `core::net_mark` 时须先明确拨号接口和 Socket 实现的所有权，保证依赖单向。
+`rillane-net` 已提供 Linux `default_routes` 和 `lookup_route`，使用系统自带或安装的 iproute2 `ip` 命令。查询可区分同网卡的候选下一跳；目标查找使用调用进程所在网络命名空间的内核选路，无需发送探测包。调用方无需代理运行时或配置，写入与恢复属于后续任务。现有平台 crate 里的 DNS 引擎、流媒体探测和服务管理逐步归位。抽离 `core::net_mark` 时须先明确拨号接口和 Socket 实现的所有权，保证依赖单向。
 
 选型吸收 sing-box 的宿主接口倒置和 Rust TUN 项目的设备/栈分层。上游基准可辅助选型，运行能力以本项目验收为准。 [sing-box TUN](https://sing-box.sagernet.org/configuration/inbound/tun/) · [Apple Network Extension](https://developer.apple.com/documentation/networkextension) · [sing-box 概念图](/architecture/sing-box.svg)

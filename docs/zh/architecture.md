@@ -6,10 +6,10 @@ Rillane 在同一工作区维护可嵌入的基础库、完整代理引擎和独
 
 | 模块 | 职责 | 代码落点 |
 |---|---|---|
-| [主机网络](architecture/host-network.md) | 网卡、网关、路由、接管、归因、Socket 旁路与系统变更恢复 | 现有 `rillane-platform` 与 `core::net_mark` 的相关部分；目标 `rillane-net` |
+| [主机网络](architecture/host-network.md) | 网卡、网关、路由、接管、归因、Socket 旁路与系统变更恢复 | `rillane-net` 提供 Linux 只读查询；接管与变更由 `rillane-platform` 管理 |
 | [策略与配置](architecture/policy-config.md) | 来源隔离、配置编译、规则、策略组、代际与决策解释 | `rillane-config`、`rillane-subscription`、`rillane-routing` |
 | [代理引擎](architecture/engine.md) | 接入、通道建立、会话、协议、DNS 解析、转发和计量 | `rillane-core`、`rillane-runtime`、`rillane-protocols`、Mesh 和插件 |
-| [流量分析](architecture/traffic.md) | 包、连接和请求的分析，事件、统计、查询与回放 | 现有 `rillane-core` 和运行时接线；目标 `rillane-traffic` |
+| [流量分析](architecture/traffic.md) | 包、连接和请求的分析，事件、统计、查询与回放 | `rillane-traffic` 提供流分析；`rillane-core` 与运行时负责埋点 |
 | [应用控制](architecture/control.md) | 产品装配、权限、REST、CLI、MCP、桌面与移动宿主 | `rillane-app`、`rillane-ffi`、`apps/`、`platforms/` |
 | [交付与验收](architecture/delivery.md) | 库与应用发布、六平台验证、性能证据和实施顺序 | Cargo 发布面、`contracts/`、平台脚本与验收证据 |
 

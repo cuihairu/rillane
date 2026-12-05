@@ -1,6 +1,6 @@
 # 流量分析
 
-流量分析模块接收包记录、流事件和可关联的请求事件，负责归一化、过滤、时间线、聚合、回放与导出。现有 `FlowTrace`、`FlowCollector`、`FlowQueryService` 和 `trace_json` 在 `rillane-core`，守护进程提供 `/trace/flows`、`/trace/flow`、`/trace/events` 与 SVG。历史 `/flows`、兼容 `/connections` 是入口/出口组合的聚合视图。 [CLI 参考](../cli.md)
+流量分析模块接收包记录、流事件和可关联的请求事件，负责归一化、过滤、时间线、聚合、回放与导出。`rillane-traffic` 持有 `FlowTrace`、`FlowCollector`、`FlowQueryService` 和 `trace_json`。`rillane-core` 保留原有导入路径并负责运行时埋点。守护进程提供 `/trace/flows`、`/trace/flow`、`/trace/events` 与 SVG。历史 `/flows`、兼容 `/connections` 是入口/出口组合的聚合视图。 [CLI 参考](../cli.md)
 
 ## 观察对象
 
@@ -24,6 +24,6 @@ Explain 是基于固定代际与证据的规则推演，Trace 是发生过的连
 
 ## 可分发库
 
-目标 `rillane-traffic` 对外提供可独立构造的记录和查询，复用现有采集、脱敏与数据口径。依赖 `RoutePlan`、`AttemptRecord` 和运行时会话的转换留在引擎适配器。兼容现有 REST/FFI 的流事件版本，离线输入用最小外部消费者验证。具体抓包文件适配和现场来源在各自模块，读记录无需操作系统接管、DNS、代理协议或特权。
+`rillane-traffic` 提供可独立构造的记录、有界采集、查询、脱敏和离线回放。引擎把 `RoutePlan`、`AttemptRecord` 和运行时会话转换成事件。启用 Cargo 的 `json` feature 后可离线读取既有 REST/FFI 的版本化流 JSON，保留事件次序、实际出口、尝试与失败原因码。读记录无需操作系统接管、DNS、代理协议或特权。默认构建没有第三方依赖。脱敏导出只保留调用方明确列出的可信原因码。抓包文件适配和实时订阅属于独立分析应用的后续任务。
 
 采集默认保留元数据，载荷按能力单独启用。活动流、每流事件、容量、采样、TTL 和订阅均有预算，丢失、过期、截断要可区分。慢查询、文件 IO 与导出不得阻塞转发。导出默认脱敏域名、进程路径、节点与地址中的敏感信息。凭证不进入诊断记录或指标标签。 [应用控制和授权](control.md)
