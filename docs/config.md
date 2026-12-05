@@ -186,6 +186,10 @@ network:
                                  # net.src_port, IP-CIDR/Port on the original destination, dns.fakeip reverse lookup,
                                  # sniff.domain via the shared network.sniff policy); on engine error the connection falls
                                  # back to `target` (named warn, never silent). DNS answers are unchanged either way.
+    udp: false                   # optional; UDP/QUIC application face (RIL-041, default off). tproxy mode only —
+                                 # validation refuses `udp: true` under redirect by name (no UDP original-destination
+                                 # recovery on conntrack NAT REDIRECT). Flows route like the TCP face: pinned `target`
+                                 # default, opt-in `route_by_rules`; QUIC passes opaque (no SNI sniff).
   routing:
     include: ["10.111.0.0/16"]   # prefixes brought into the tun (include semantics; the negative is bypass)
   dns:                           # see the table below; fields described here

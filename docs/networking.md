@@ -35,7 +35,7 @@ Rules are system side effects owned by the ingress, the same way TUN ingress own
 Declared limits:
 
 - IPv4 only. Rule planning is IPv4 and `IP_TRANSPARENT` is set on `SOL_IP`; an IPv6 listen address is refused by name. IPv6 needs `IPV6_TRANSPARENT` plus an IPv6 rule plane and is deferred.
-- TCP application face only. The UDP/QUIC app face is not claimed; the `SO_MARK` conclusion in [Bypass and recovery](#bypass-and-recovery) still applies.
+- TCP and UDP application faces. The UDP face (RIL-041) is `tproxy`-mechanism-only — conntrack NAT REDIRECT has no UDP original-destination recovery surface (`SO_ORIGINAL_DST` is TCP-only), so `redirect` mode takes TCP exclusively and refuses the UDP face by name. The UDP pump keeps a per-flow transparent writeback socket bound to the original destination and connected to the client: downlink datagrams go out with the spoofed real-server source, and the kernel steers subsequent client→server datagrams onto that socket for re-injection (the first datagram arrives through the takeover face instead). QUIC payloads pass opaque — the UDP face does not sniff SNI. The `SO_MARK` conclusion in [Bypass and recovery](#bypass-and-recovery) still applies to daemon-originated UDP.
 - Linux only, and the takeover faces need `CAP_NET_ADMIN` (iptables/nftables rules, `IP_TRANSPARENT`). Without the capability the listener setup and rule application fail with a named permission error rather than degrading silently. A gate that applies the rules, connects through them and undoes them runs only where that capability exists.
 - Reuse of existing capture plumbing: the ingress is one more ingress endpoint on the shared flow pipeline, so it inherits the current bypass/recovery limits instead of claiming to solve them.
 
