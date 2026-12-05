@@ -13,6 +13,7 @@ members = [
     "apps/rillane-mcp",
     "crates/rillane-mesh",
     "crates/rillane-subscription",
+    "crates/rillane-traffic",
     "crates/rillane-ffi",
     "crates/rillane-plugins",
 ]

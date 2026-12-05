@@ -14,6 +14,8 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+# Traffic records/collection/query/redaction faces (RIL-155 extraction, std-only; re-exported verbatim)
+rillane-traffic = { path = "../rillane-traffic" }
 # Outbound fwmark (net_mark.rs, used under Linux cfg; set_mark needs the "all" feature)
 socket2 = { version = "0.5", features = ["all"] }
 

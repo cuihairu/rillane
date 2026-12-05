@@ -1,0 +1,9 @@
+[package]
+name = "rillane-traffic"
+version = "0.1.0"
+edition = "2021"
+
+# RIL-155 dependency discipline: std-only. No [dependencies] section — the
+# dependency tree must not contain the proxy runtime, protocol stack, or
+# platform takeover crates, so out-of-workspace consumers can depend on the
+# published package form and run offline queries.

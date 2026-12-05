@@ -55,32 +55,10 @@ impl OpenStage {
     }
 }
 
-/// Evidence kind: what the failure conclusion rests on. Predicted/observed/
-/// inferred/unknown are never conflated (same vocabulary as RIL-026 quality samples).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EvidenceKind {
-    /// Actually observed error (syscall / protocol return)
-    Observed,
-    /// Inferred from observations (e.g. repeated timeouts imply the node is
-    /// unavailable)
-    Inferred,
-    /// Predicted before open (capability table / static validation)
-    Predicted,
-    /// Undeterminable (no observation point in an external library)
-    Unknown,
-}
-
-impl EvidenceKind {
-    /// Stable machine vocabulary (constant string)
-    pub fn as_str(self) -> &'static str {
-        match self {
-            EvidenceKind::Observed => "observed",
-            EvidenceKind::Inferred => "inferred",
-            EvidenceKind::Predicted => "predicted",
-            EvidenceKind::Unknown => "unknown",
-        }
-    }
-}
+// Evidence vocabulary moved to `rillane-traffic::trace` (RIL-155 extraction);
+// re-exported here so `outbound::EvidenceKind` and the crate-root re-export
+// keep their old paths.
+pub use rillane_traffic::trace::EvidenceKind;
 
 /// Stable reason codes.
 pub const CODE_OPEN_TIMEOUT: &str = "outbound.open.timeout";

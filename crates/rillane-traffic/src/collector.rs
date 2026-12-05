@@ -31,7 +31,7 @@
 
 use std::collections::VecDeque;
 
-use crate::outbound::EvidenceKind;
+use crate::trace::EvidenceKind;
 use crate::trace::{AttemptId, FlowId, FlowOrigin, FlowTrace, TraceError, TraceStage};
 
 /// Stable code: invalid collector config (zero capacity/limit/TTL/sample denominator)

@@ -4,8 +4,8 @@
 //! wall clock / generation / reason code / evidence type).
 //!
 //! Acceptance requirements:
-//! - **Four evidence kinds never conflated**: each event carries a
-//!   [`crate::outbound::EvidenceKind`] (predicted/observed/inferred/unknown);
+//! - **Four evidence kinds never conflated**: each event carries an
+//!   [`EvidenceKind`] (predicted/observed/inferred/unknown);
 //!   each variant has a distinct, constant machine code — no "unknown treated
 //!   as observed";
 //! - **Schema version and compatibility rules are explicit**: current version
@@ -34,7 +34,36 @@
 
 use std::fmt;
 
-use crate::outbound::EvidenceKind;
+/// Evidence kind: what the failure conclusion rests on. Predicted/observed/
+/// inferred/unknown are never conflated (same vocabulary as RIL-026 quality samples).
+///
+/// Moved here from the proxy outbound face (RIL-155): the evidence vocabulary
+/// belongs to the record schema so `rillane-traffic` stays proxy-runtime-free;
+/// proxy crates consume it through the re-export at their old paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EvidenceKind {
+    /// Actually observed error (syscall / protocol return)
+    Observed,
+    /// Inferred from observations (e.g. repeated timeouts imply the node is
+    /// unavailable)
+    Inferred,
+    /// Predicted before open (capability table / static validation)
+    Predicted,
+    /// Undeterminable (no observation point in an external library)
+    Unknown,
+}
+
+impl EvidenceKind {
+    /// Stable machine vocabulary (constant string)
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvidenceKind::Observed => "observed",
+            EvidenceKind::Inferred => "inferred",
+            EvidenceKind::Predicted => "predicted",
+            EvidenceKind::Unknown => "unknown",
+        }
+    }
+}
 
 /// Schema version (read compatibility: only equal major versions are readable)
 pub const TRACE_SCHEMA_VERSION: u32 = 1;

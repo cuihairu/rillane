@@ -272,7 +272,7 @@ fn flow_summary(trace: &FlowTrace) -> FlowSummary {
 mod tests {
     use super::*;
     use crate::collector::{CollectorConfig, CODE_TRACE_GONE_SAMPLED_OUT};
-    use crate::outbound::EvidenceKind;
+    use crate::trace::EvidenceKind;
     use crate::trace::{FlowOrigin, TraceStage};
 
     fn collector(capacity: usize, active: usize, sample: u32, enabled: bool) -> FlowCollector {

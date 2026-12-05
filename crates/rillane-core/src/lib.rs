@@ -13,7 +13,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 pub mod budgets;
-pub mod collector;
 pub mod drain;
 pub mod executor;
 pub mod fake_ip;
@@ -28,8 +27,6 @@ pub mod plan;
 pub mod pool;
 pub mod probe;
 pub mod quality;
-pub mod query;
-pub mod redact;
 pub mod resources;
 pub mod schedule;
 pub mod scoring;
@@ -42,7 +39,6 @@ pub mod session_trace;
 // same chain as the RIL-059 named gap) and real-service verification are
 // deferred to later batches
 pub mod streaming;
-pub mod trace;
 // Diagnostic trace -> frozen JSON form (RIL-150): the control-plane `/trace/*`
 // and FFI (Android/iOS clients) share the same emitter, and the wire format of
 // both faces is guaranteed consistent by construction
@@ -50,6 +46,11 @@ pub mod trace_json;
 pub mod trace_svg;
 pub mod udp;
 pub mod underlay;
+// Traffic records / collection / query / redaction faces moved verbatim to the
+// std-only `rillane-traffic` crate (RIL-155); re-exported here so every
+// `rillane_core::trace::…`-style path — and the REST `/flows` + FFI event
+// semantics built on it — stays frozen at its old location.
+pub use rillane_traffic::{collector, query, redact, trace};
 
 pub use budgets::{
     BudgetKind, BudgetLimits, BudgetRejection, BudgetUsage, Budgets, ControlPermit, DialPermit,

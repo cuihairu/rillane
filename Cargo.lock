@@ -6408,6 +6408,7 @@ dependencies = [
  "criterion",
  "dashmap 6.2.1",
  "libc",
+ "rillane-traffic",
  "serde",
  "serde_json",
  "socket2 0.5.10",
@@ -6681,6 +6682,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "rillane-traffic"
+version = "0.1.0"
 
 [[package]]
 name = "rillanectl"
