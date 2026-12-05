@@ -1170,8 +1170,8 @@ impl IngressEndpoint for TunIngress {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex as StdMutex;
     use std::net::Ipv4Addr;
+    use std::sync::Mutex as StdMutex;
 
     use super::*;
     use rillane_core::udp::relay::MockUdpRelay;
