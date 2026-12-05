@@ -91,8 +91,13 @@ fn filetime_unix_ms(ft: &FileTime) -> Option<u64> {
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
-/// TCP_TABLE_OWNER_PID_CONNECTIONS (connected rows only; no LISTEN rows)
-const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+/// TCP_TABLE_OWNER_PID_ALL (all states; LISTEN rows are skipped in the
+/// row walk). OWNER_PID_CONNECTIONS (=4) carries ESTABLISHED rows only,
+/// while TCP attribution runs at the flow's first SYN — the client socket
+/// is still in SYN_SENT then and the row only exists in the ALL table.
+const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
+/// MIB_TCP_STATE_LISTEN (dwState / dw6State value; excluded rows)
+const MIB_TCP_STATE_LISTEN: u32 = 2;
 /// UDP_TABLE_OWNER_PID
 const UDP_TABLE_OWNER_PID: u32 = 1;
 const ERROR_SUCCESS: u32 = 0;
@@ -241,7 +246,7 @@ fn probe_tcp(key: &ConnectionKey, get_fn: GetExtendedTableFn) -> TableProbe {
     if matches!(key.local, SocketAddr::V6(_)) {
         return probe_tcp6(key, get_fn);
     }
-    match read_table(get_fn, TCP_TABLE_OWNER_PID_CONNECTIONS, AF_INET) {
+    match read_table(get_fn, TCP_TABLE_OWNER_PID_ALL, AF_INET) {
         Ok(buf) => {
             let count = u32_at(&buf, 0) as usize;
             let mut zero_pid: Option<TableProbe> = None;
@@ -251,6 +256,9 @@ fn probe_tcp(key: &ConnectionKey, get_fn: GetExtendedTableFn) -> TableProbe {
                     break;
                 }
                 let row = &buf[base..base + TCP_ROW_LEN];
+                if u32_at(row, 0) == MIB_TCP_STATE_LISTEN {
+                    continue;
+                }
                 if v4_sockaddr(row, 4, 8) == key.local && v4_sockaddr(row, 12, 16) == key.remote {
                     let pid = u32_at(row, 20);
                     if pid != 0 {
@@ -266,7 +274,7 @@ fn probe_tcp(key: &ConnectionKey, get_fn: GetExtendedTableFn) -> TableProbe {
 }
 
 fn probe_tcp6(key: &ConnectionKey, get_fn: GetExtendedTableFn) -> TableProbe {
-    match read_table(get_fn, TCP_TABLE_OWNER_PID_CONNECTIONS, AF_INET6) {
+    match read_table(get_fn, TCP_TABLE_OWNER_PID_ALL, AF_INET6) {
         Ok(buf) => {
             let count = u32_at(&buf, 0) as usize;
             let mut zero_pid: Option<TableProbe> = None;
@@ -278,6 +286,9 @@ fn probe_tcp6(key: &ConnectionKey, get_fn: GetExtendedTableFn) -> TableProbe {
                 let row = &buf[base..base + TCP6_ROW_LEN];
                 // localAddr@0 localScope@16 remoteAddr@20 remoteScope@36
                 // state@40 localPort@44 remotePort@48 pid@52
+                if u32_at(row, 40) == MIB_TCP_STATE_LISTEN {
+                    continue;
+                }
                 if v6_sockaddr(row, 0, 44) == key.local && v6_sockaddr(row, 20, 48) == key.remote {
                     let pid = u32_at(row, 52);
                     if pid != 0 {
