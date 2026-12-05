@@ -354,6 +354,17 @@ impl TransparentUdpPump {
         } else {
             RouteDecision::direct(self.config.target.clone())
         };
+        // Per-flow routing evidence (the UDP face has no /flows entries —
+        // the pump's own flow table is private — so the decision line in the
+        // captured log is the only node-level record; the TCP face gets the
+        // same visibility from its /flows entry).
+        tracing::debug!(
+            target: "rillane::transparent",
+            original_dst = %orig_dst,
+            decision = ?decision.path,
+            reason = ?decision.reason,
+            "transparent udp flow routed"
+        );
 
         let relay = self
             .connector
