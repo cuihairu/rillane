@@ -113,3 +113,32 @@ redirect 模式、rillane 表回到基线 md5、无残留 `ip rule`。
   LuaJIT。与 CI armv7 双目标 `allow_fail` 同根因。记为后续批次候选修法
   （shadowquic plugin 面 feature-gate / cross 自定义镜像装 multilib 宿主头 / 上游
   plugin-vendored 解耦三选一）。mips 维持不支持（Rust std + aws-lc-sys，build.sh 头注）。
+
+## 补记二（2026-12-05 续）：armv7 解阻——shadowquic Lua 面剔除（51893bb）
+
+- **根因坐实为 shadowquic 缺省 features，与档位无关**：shadowquic 缺省 features 里链 `plugin`
+  面的是**四个**（`plugin-vendored`、`router-db`、`router-dhcp-lease`、`sniffer`——对 0.4.13
+  的 feature 定义逐一核对所得，不止 plugin-vendored），`plugin` 再拉 mlua → LuaJIT。rillane
+  只用客户端/服务端传输 API，嗅探/路由/DNS 全部自理，Lua 路由面是死重。
+- **修法（51893bb）**：workspace 依赖根部 `shadowquic` 改 `default-features = false`（成员包
+  对 workspace 依赖缺省特性的覆盖在 cargo 里是无效操作）+ rillane-protocols 显式列余下十个缺省
+  features（shadowquic-quinn, sunnyquic-noq, ring, statistics, tproxy, mixed, dns-server, tun,
+  jemalloc, restful-api——逐个核对定义无 `plugin` 元素；dns-server/restful-api 带 `rustls_jls`
+  纯 Rust TLS 库，无 mlua）。Cargo.lock 剔除 lua-src, luajit-src, mlua, mlua-sys, redb, which
+  （−74 行零新增）；`cargo tree -p rillaned -e features -i mlua` 双档均 no match。
+- **契约面完好**：shadowquic 契约测试在精简集下全绿——`wrong_credentials_fail_named`
+  （真回环握手）与 `connector_roundtrip_via_library_server_face`；294 lib + 27 契约套件
+  0 failed，在隔离 worktree 的精确提交树（父提交+本改动）复验，clippy stable+nightly
+  `-D warnings` 与 fmt 净。
+- **armv7 full 档 ipk 产出**（首个 armv7 产物）：`rillane_0.1.0-1_arm_cortex-a7_neon-vfpv4.ipk`
+  （28 MB），cross 0.2.5 armv7 musl 镜像（其 glibc 可跑 build script）。构建 11m16s。
+  wasmtime 49 支持 arm32（build.rs 架构白名单含 `arm`），full 档 wasm 插件面保留；二进制
+  strings 抽检 luajit/minilua/mlua 0 处。静态核验（`dist/openwrt/.build-log.txt`）：
+  `ELF 32-bit LSB executable, ARM, EABI5, statically linked, stripped`，无 dynamic section；
+  gzip-tar 三成员 + gzip magic 通过。无真机运行面（边界同上）。
+- **aarch64/x86_64 同树（无 LuaJIT）刷新**（29 MB / 32 MB，静态核验面同前）；`openwrt_ipk_contract`
+  对新 x86_64 产物 5/5 绿。cross 镜像注记：0.2.5 的 aarch64/x86_64 musl 镜像是 Ubuntu 18.04
+  （glibc 2.27），crate 的 feature 集一变 build script 就重跑，新脚本在镜像内死于
+  `gettid version GLIBC_2.30 not defined`（CI 的 cross 腿此前靠变更前缓存未暴露此雷）；两腿经
+  Cross.toml 换 `:main` 镜像（Ubuntu 24.04，glibc 2.39，linker 名不变）；armv7 维持 0.2.5。
+  mips 维持不支持（build.sh 头注）。

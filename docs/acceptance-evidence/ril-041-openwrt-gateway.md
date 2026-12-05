@@ -139,3 +139,38 @@ table at baseline md5, no stray `ip rule` entries.
   double-target `allow_fail`. Recorded for a follow-up batch (candidates: feature-gate
   shadowquic's plugin surface, a custom cross image with multilib host headers, or upstream
   plugin-vendored decoupling). mips stays unsupported (Rust std + aws-lc-sys, build.sh header).
+
+## Addendum 2 (2026-12-05, later): armv7 unblocked — shadowquic Lua face dropped (51893bb)
+
+- **Root cause confirmed as shadowquic's default features, independent of tier profiles**: four of
+  shadowquic's default features chain to its `plugin` face (`plugin-vendored`, `router-db`,
+  `router-dhcp-lease`, `sniffer` — checked one by one against the 0.4.13 feature definitions; not
+  only `plugin-vendored`), and `plugin` pulls mlua → LuaJIT. rillane drives only the client/server
+  transport APIs and does its own sniffing/routing/DNS, so the Lua router face is dead weight.
+- **Fix (51893bb)**: `default-features = false` on the workspace `shadowquic` dep root
+  (member-level overrides of workspace dep defaults are a no-op in cargo) + the remaining ten
+  default features listed explicitly in rillane-protocols (shadowquic-quinn, sunnyquic-noq, ring,
+  statistics, tproxy, mixed, dns-server, tun, jemalloc, restful-api — each definition checked for
+  no `plugin` element; dns-server/restful-api carry `rustls_jls`, a pure-Rust TLS lib, no mlua).
+  Cargo.lock sheds lua-src, luajit-src, mlua, mlua-sys, redb, which (−74 lines, no additions);
+  `cargo tree -p rillaned -e features -i mlua` reports no match in both tiers.
+- **Face intact**: shadowquic contract tests stay green on the reduced set —
+  `wrong_credentials_fail_named` (real loopback handshake) and
+  `connector_roundtrip_via_library_server_face`; 294 lib + 27 contract suites, 0 failed,
+  re-verified on an isolated worktree at the exact committed tree (parent commit + this change
+  only), clippy stable + nightly `-D warnings` and fmt clean.
+- **armv7 full-profile ipk produced** (first armv7 artifact): `rillane_0.1.0-1_arm_cortex-a7_neon-vfpv4.ipk`
+  (28 MB) via the cross 0.2.5 armv7 musl image (its glibc already runs the build scripts). Build
+  11m16s. wasmtime 49 supports arm32 (build.rs arch allowlist includes `arm`), so the full tier
+  keeps its wasm plugin face; binary string audit: 0 hits for luajit/minilua/mlua. Static
+  verification in `dist/openwrt/.build-log.txt`: `ELF 32-bit LSB executable, ARM, EABI5,
+  statically linked, stripped`, no dynamic section; gzip-tar three members + gzip magic ok. No
+  device run face (same boundary as above).
+- **aarch64/x86_64 refreshed from the same LuaJIT-free tree** (29 MB / 32 MB, same static
+  verification faces); `openwrt_ipk_contract` 5/5 green against the fresh x86_64 artifact. Cross
+  image note: the 0.2.5 aarch64/x86_64 musl images are Ubuntu 18.04 (glibc 2.27), and a crate's
+  build script re-runs whenever its feature set changes — the fresh script died with
+  `gettid version GLIBC_2.30 not defined` inside the image (CI's cross legs had been passing on
+  the cached pre-change script, so the latent incompatibility never surfaced). Both legs now use
+  the `:main` image (Ubuntu 24.04, glibc 2.39, same linker names on PATH) via Cross.toml; armv7
+  stays on 0.2.5. mips stays unsupported (build.sh header).
