@@ -340,10 +340,18 @@ impl WinRouteManager {
         &self,
         dry_run: bool,
     ) -> std::result::Result<WinApplyOutcome, WinApplyFailure> {
-        let planned = self.plan_steps().map_err(|e| WinApplyFailure {
-            error: e,
-            rolled_back: Vec::new(),
-        })?;
+        let planned = self
+            .plan_steps()
+            .map_err(|e| {
+                // Startup races are real here (netsh address set -> adapter row /
+                // route.exe visibility): the full chain must reach the log, the
+                // top-level handler prints only the outermost context
+                debug!(target: "rillane::route", error = %format!("{e:#}"), "plan_steps failed, apply aborted");
+                WinApplyFailure {
+                    error: e,
+                    rolled_back: Vec::new(),
+                }
+            })?;
         if dry_run {
             return Ok(WinApplyOutcome {
                 planned,
@@ -357,6 +365,7 @@ impl WinRouteManager {
                 Ok(()) => executed.push(step.clone()),
                 Err(e) if step.eexist_ok() && is_eexist(&e) => executed.push(step.clone()),
                 Err(e) => {
+                    debug!(target: "rillane::route", step = ?step, error = %format!("{e:#}"), "route apply step failed (E7)");
                     let rolled_back = self.undo_all_reverse(&executed);
                     return Err(WinApplyFailure {
                         error: anyhow::Error::new(e).context(format!(

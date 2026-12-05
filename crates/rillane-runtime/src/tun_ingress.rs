@@ -299,14 +299,35 @@ impl TunIngress {
             .context("failed to configure TUN IP")?;
         // §5 "startup apply = CLI apply": run() applies apply_desired(false) at startup
         // idempotently (same method as rillanectl route apply -- no two route write paths);
-        // device up state is written back (consumed by the status endpoint)
+        // device up state is written back (consumed by the status endpoint).
+        // RIL-044: bounded retry -- on Windows the netsh address set -> adapter row /
+        // route.exe visibility window is real (first imac run hit it), on Linux the
+        // first attempt succeeds and the retry is dead weight. apply_desired is
+        // idempotent and self-rolling-back, so a failed attempt leaves no residue.
         {
             let rm = self.route_manager.lock().await;
             rm.set_device_up(true);
-            rm.apply_desired(false)
-                .await
-                .map_err(|f| f.error)
-                .context("failed to apply routes")?;
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                match rm.apply_desired(false).await {
+                    Ok(_) => break,
+                    Err(f) if attempts < 5 => {
+                        warn!(
+                            target: "rillane::tun",
+                            attempt = attempts,
+                            error = %format!("{:#}", f.error),
+                            "startup route apply failed, retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    Err(f) => {
+                        return Err(f
+                            .error
+                            .context(format!("failed to apply routes ({attempts} attempts)")));
+                    }
+                }
+            }
         }
 
         info!(target: "rillane::tun", name = %iface_name, "TunIngress started");
