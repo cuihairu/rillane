@@ -1,4 +1,4 @@
-//! Flow trace SVG export (RIL-062, debug-and-mcp.md §3): renders a [`FlowTrace`]
+//! Flow trace SVG export (RIL-062, traffic.md): renders a [`FlowTrace`]
 //! as a self-contained SVG path graph. The data comes from the same query
 //! snapshot as the `/trace/flow` JSON — "one snapshot, two renders" gives a
 //! constructive guarantee that the graph and the JSON agree.

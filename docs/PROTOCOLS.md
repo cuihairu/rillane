@@ -1,6 +1,6 @@
 # Protocol support (current implementation)
 
-This page records existing boundaries. Future work follows [v1 design](design/architecture-v1.md) and root `todo.md`. Models and scaffolds alone do not prove capability.
+This page records existing boundaries. Future work follows [proxy engine architecture](architecture/engine.md) and root `todo.md`. Models and scaffolds alone do not prove capability.
 
 ## Inbounds
 
@@ -47,6 +47,6 @@ This page records existing boundaries. Future work follows [v1 design](design/ar
 
 Mesh is managed topology; ordinary subscription nodes do not understand its envelopes. TCP uses versioned envelopes and hop-by-hop mTLS. UDP Mesh without complete secure carriage remains rejected. Replay sequences do not replace integrity/authentication. See [Mesh reference](mesh.md).
 
-Pools, TLS resumption, padding/timing/shaping and WASM middleware are separate configuration capabilities. Proxy prewarming is not website caching. TLS shape presets do not prove exact browser impersonation. Adding delay does not prove game acceleration. See [configuration](config.md) and [v1 measurement/resource design](design/architecture-v1.md).
+Pools, TLS resumption, padding/timing/shaping and WASM middleware are separate configuration capabilities. Proxy prewarming is not website caching. TLS shape presets do not prove exact browser impersonation. Adding delay does not prove game acceleration. See [configuration](config.md) and [v1 measurement/resource design](architecture/engine.md).
 
-Clash/Mihomo compatibility is partial. Validate nodes/groups/rules/transports separately. See [verified gaps](research/proxy-architectures-2026-11-14.md#verified-gaps) for fallback/relay/interval and skipped rules. Import success is not semantic fidelity.
+Clash/Mihomo compatibility is partial. Validate nodes/groups/rules/transports separately. See [conversion matrix](subscription-support.md) for fallback, relay, interval units, and unsupported rules. Import success is not semantic fidelity.

@@ -738,8 +738,7 @@ Every admitted section carries these fields (the contract test checks each one; 
   last_hash[14:16] as u16 LE][rnd_data padding][payload][HMAC[:2]]`, mac_key = user_key + pack_id u32 LE, rnd_data
   through the xorshift128plus PRNG (trapezoid distribution), auth header = timestamp u32 LE + client_id 4B +
   connection_id u32 LE, check_head 4B random + HMAC[:8], uid XOR last_hash[8:12], head encrypted with aes-128-cbc
-  (keyed from base64(user_key)+salt), rc4 stream after the head, http_simple `GET /<head> HTTP/1.1\r\nHost:
-  <host>:<port>\r\n`; the SSR head (`pack_addr`/`get_head_size`) is in common.py. **Judgment**: this IS the breakwa11
+  (keyed from base64(user_key)+salt), rc4 stream after the head, http_simple `GET /<head> HTTP/1.1\r\nHost: <host>:<port>\r\n`; the SSR head (`pack_addr`/`get_head_size`) is in common.py. **Judgment**: this IS the breakwa11
   original (the author's own implementation — stronger than the deleted wiki document, since the code is the normative
   definition of the on-the-wire bytes), and it is an authored byte-level non-GPL (Apache-2.0) truth source — both arms
   of the narrowed condition are satisfied; the prior "byte-level truth only in GPL C source" finding no longer holds

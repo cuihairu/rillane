@@ -1,7 +1,7 @@
 //! RIL-044 segment four: bounded diagnostic IPC contract gate (locally
 //! verifiable face).
 //!
-//! The mobile boundary in `docs/design/debug-and-mcp.md` is "do not run MCP by
+//! The mobile boundary in `docs/architecture/control.md` is "do not run MCP by
 //! default / do not add a phone inbound admin port — authorize host IPC or
 //! sanitized export". This gate pins the bounded semantics after the host
 //! explicitly starts the bridge, via a **real Unix-domain round trip**: zero

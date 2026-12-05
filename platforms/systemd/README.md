@@ -1,7 +1,7 @@
 # platforms/systemd —— Linux systemd + deb 打包
 
 systemd unit + deb 组装产线。设计定稿与验证分层见
-[docs/design/architecture-v1.md](../../docs/design/architecture-v1.md) §2/§5。
+[平台架构与验收](../../docs/zh/architecture/delivery.md)。
 
 ## 模板清单
 

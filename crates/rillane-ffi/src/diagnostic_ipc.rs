@@ -1,6 +1,6 @@
 //! RIL-044 stage 4: bounded diagnostic IPC for mobile hosts (core half).
 //!
-//! Design basis `docs/design/debug-and-mcp.md`: mobile does not run MCP by default; provide
+//! Design basis `docs/architecture/control.md`: mobile does not run MCP by default; provide
 //! authorized host IPC or redacted diagnostic export first, with no new default inbound
 //! management port on the phone. This module implements the core side of that authorized
 //! host IPC: the host (Android VpnService / iOS NE) explicitly calls `start(handle, path)`

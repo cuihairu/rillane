@@ -1,4 +1,4 @@
-//! Desktop client core page models (RIL-148, ui-prototype-v1.md): the
+//! Desktop client core page models (RIL-148, control.md): the
 //! **pure projection layer** for the six pages — Overview / Nodes / Rules /
 //! Network DNS / Connections / Developer. Pages invent no data channels —
 //! every place data can be fetched reuses the closed
@@ -39,7 +39,7 @@ use rillane_config::{ModeOverridePreview, ModeReceipt, SelectionMode};
 // Page entries
 // ---------------------------------------------------------------------------
 
-/// The six desktop page entries (ui-prototype-v1.md information architecture).
+/// The six desktop page entries (control.md information architecture).
 /// Each page declares the closed operation names it needs for data
 /// fetching ([`AppOperation::name`] wording) — pages hold no HTTP stack and
 /// only declare dependencies; execution is done by the caller through the
@@ -909,7 +909,7 @@ mod tests {
         assert_eq!(
             DesktopPage::ALL.len(),
             6,
-            "six page entries (ui-prototype-v1)"
+            "six page entries (application control)"
         );
         for &page in DesktopPage::ALL {
             for op in page.operations() {

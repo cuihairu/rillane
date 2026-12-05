@@ -5,7 +5,7 @@
 `crates/rillane-ffi/tests/diagnostic_ipc_contract.rs` (2/2 green) pins the
 remaining RIL-044 lifecycle clause — authorized host diagnostic IPC — through
 **real Unix-domain-socket round trips** against a live FFI runtime. The design
-boundary comes from `docs/design/debug-and-mcp.md`: mobile VPN extensions do
+boundary comes from `docs/architecture/control.md`: mobile VPN extensions do
 not run MCP by default and gain no inbound management port; authorized host
 IPC or redacted exports are the sanctioned path. This bridge is explicit-start
 only:

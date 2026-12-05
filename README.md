@@ -4,25 +4,21 @@
 
 # Rillane
 
-Rillane is a Rust proxy-core project. The current design baseline is **v1**: one core across six platforms, Clash/Mihomo subscriptions and concurrent game/web traffic. **v1 is a design version, not a completed implementation or a v1 software release.**
+Rillane is a Rust networking project. Its proxy engine supports Clash/Mihomo subscriptions and per-connection diagnostics, with separate acceptance across six platforms. The architecture also defines independently distributable libraries, a gateway switcher, and a traffic analyzer.
 
 ## Documentation
 
-- [v1 design index](docs/design/index.md)
-- [v1 architecture](docs/design/architecture-v1.md)
-- [32 concepts and rationale](docs/design/architecture-concepts.md)
-- [Debug, paths and optional MCP](docs/design/debug-and-mcp.md)
-- [Upstream study and SVGs](docs/research/proxy-architectures-2026-11-14.md)
-- [UI and network-control specification](docs/design/ui-prototype-v1.md) · [10 saved prototypes](docs/design/ui/README.md)
-- [154 atomic tasks with priorities, dependencies and acceptance](todo.md)
-
-Old designs, roadmaps and audits are removed from active documentation; use Git history. Process routing is required only on local Windows/macOS/Linux hosts, not arbitrary app PID lookup on OpenWrt/Android/iOS.
+- [Architecture and module responsibilities](docs/architecture.md)
+- [Host networking and gateway switching](docs/architecture/host-network.md)
+- [Traffic analysis library and tool](docs/architecture/traffic.md)
+- [Platform support and acceptance](docs/platform-support.md)
+- [158 atomic tasks and evidence](todo.md)
 
 ## Implementation and usage
 
 Existing protocols, Linux TUN, presets, subscriptions and aggregates are reusable. Clash/Mihomo compatibility is partial; full platform integration and concurrent scenario policies remain targets. The optional MCP adapter and the Explain/Trace/Probe commands are implemented, with their own honest acceptance boundaries.
 
-[Implementation](docs/architecture.md) · [Configuration](docs/config.md) · [CLI](docs/cli.md) · [Install, recover and debug](docs/usage-bridge.md) · [Protocols](docs/PROTOCOLS.md) · [Subscriptions](docs/subscription.md) · [Capture](docs/networking.md) · [Optional Mesh](docs/mesh.md)
+[Configuration](docs/config.md) · [CLI](docs/cli.md) · [Install, recover and debug](docs/usage-bridge.md) · [Protocols](docs/PROTOCOLS.md) · [Subscriptions](docs/subscription.md) · [Capture](docs/networking.md) · [Optional Mesh](docs/mesh.md)
 
 ```bash
 cargo run -p rillaned
@@ -38,7 +34,7 @@ cargo run -p rillanectl -- route status
 ```text
 apps/        rillaned / rillanectl
 crates/      reusable core, routing, protocols, runtime and adapters
-docs/        v1 design, research and current usage references
+docs/        architecture, module contracts and usage references
 platforms/   hosts, packaging and installation templates
 plugins/     optional WASM examples
 ```

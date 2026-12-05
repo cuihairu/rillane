@@ -88,7 +88,7 @@ overview("mihomo.svg", "Clash / Mihomo — provider-driven proxy kernel", "代�
   ("Platform / 系统差异", ["process lookup / routing", "设备与权限适配", "TUN 本身不携带 PID"]),
   ("Health / 质量观测", ["provider health checks", "URL-test / connection stats", "健康不等于游戏端到端 RTT"]),
   ("Boundary / 吸收重点", ["订阅、规则、选择解耦", "动态成员与策略语义", "逐项兼容，不随机替代回退"])],
-], "Sources M1–M7 · Meta 0455d0d28c45 · 2026-11-14 · references in proxy-architectures-2026-11-14.md")
+], "Sources M1–M7 · Meta 0455d0d28c45 · 2026-11-14 · Mihomo source and official configuration docs")
 
 overview("sing-box.svg", "sing-box — typed adapters and lifecycle composition", "官方 testing 源码快照的模块视图；开发分支存在不等于稳定版均可用。", [
  [("Options / 配置", ["typed option models", "protocol registries", "tag references / rule sets"]),
@@ -120,74 +120,4 @@ overview("surge.svg", "Surge — documented functional architecture", "仅据官
   ("Boundary / 吸收重点", ["可解释诊断与真实反馈", "功能按平台明确声明", "不模仿未知私有内部结构"])],
 ], "Sources G1–G4 · official documented behavior, not source audit · 2026-11-14")
 
-overview("rillane-target.svg", "Rillane v1 — proposed architecture / 目标设计", "所有虚线框均为目标边界，未整体实现；复用现有模块，按迁移门禁逐项交付。", [
- [("Sources / 配置来源", ["Clash / Mihomo + local rules", "provider-scoped stable IDs", "sources never own local policy"]),
-  ("Compiler / 配置编译", ["canonical typed IR + provenance", "validate refs / OS capabilities", "last-known-good on failure"]),
-  ("Generation / 配置代际", ["immutable validated snapshot", "prepare → apply → publish", "new flows pin one generation"]),
-  ("Control / 平台宿主", ["daemon / Android service", "Apple Packet Tunnel extension", "UI / IPC / optional MCP"])],
- [("CapturePort / 接管端口", ["socket / packet-batch inputs", "Linux / OpenWrt / Wintun", "Android VPN / Apple packetFlow"]),
-  ("Flow / 流与应用上下文", ["TCP stream / UDP association", "OwnerResolver + DNS context", "known / unknown / unsupported"]),
-  ("Policy / 并行场景", ["process + domain → route plan", "game / web objectives coexist", "target + queue + fail policy"]),
-  ("Session / 会话执行", ["pin endpoint / bounded queues", "direct / standard proxy", "optional mesh adapter"])],
- [("Ports / 平台服务", ["DNS / owner / socket bypass", "route transaction / permissions", "iOS、路由器不伪造应用身份"]),
-  ("Resources / 资源隔离", ["class budgets / queue bounds", "optional pools / UDP caps", "small build excludes WASM JIT"]),
-  ("Quality / 可解释反馈", ["typed samples + age + source", "new-flow choice / hysteresis", "failure ratio ≠ packet loss"]),
-  ("Mesh / 可选节点网", ["managed capabilities / crypto", "not imposed on subscriptions", "no seamless migration promise"])],
-], "PROPOSED · ADRs A1–A10 and migration RV1 tasks · existing status is documented separately · 2026-11-14", True)
-
-s = frame("Six platforms — shared core, explicit capability boundaries", "同一个 Rust 数据面设计；系统 helper、VPN service 或 extension 可以处于独立进程。", 1220)
-columns = [(255, "CAPTURE / 接管"), (695, "IDENTITY / 应用归因"), (1135, "LIFECYCLE / 验收边界")]
-for x, label in columns:
-    s += text(x, 158, label, 19, MUTED, 600)
-platforms = [
- ("Linux", "baseline → harden", ["TUN + route transaction", "SO_MARK / resolver bypass"], ["local PID / executable / UID", "permission + netns dependent"], ["systemd / cleanup / recovery", "current Linux path is reusable"]),
- ("OpenWrt", "gateway target", ["TUN; fw4/nftables integration", "musl / procd / bounded memory"], ["client IP / device / port", "cannot infer a LAN app PID"], ["router smoke + DNS recovery", "optional endpoint agent later"]),
- ("Windows", "new adapter", ["Wintun packet I/O", "route / DNS / loop prevention"], ["separate owner lookup", "WFP/ALE or owner tables spike"], ["SCM / privileges / signed deps", "cross-build is not runtime proof"]),
- ("macOS", "new adapter", ["supported Apple integration", "packet / app-flow ports differ"], ["host process attribution", "API + entitlement verification"], ["signed app / helper / extension", "no private-fd dependency"]),
- ("Android", "demo → data plane", ["VpnService + TUN fd", "protect sockets / network change"], ["no process-routing requirement", "optional package/UID features"], ["foreground service / revoke", "allowlist ≠ per-flow routing"]),
- ("iOS", "scaffold → extension", ["NEPacketTunnelProvider", "public packetFlow read/write"], ["ordinary VPN: no arbitrary PID", "managed per-app VPN: separate"], ["app + extension / IPC / memory", "game/web by domain/IP/port"]),
-]
-for i, (name, status, capture, identity, lifecycle) in enumerate(platforms):
-    y = 190 + i * 151
-    s += text(50, y + 42, name, 26, weight=700) + text(50, y + 77, status, 17, MUTED)
-    for (x, _), lines in zip(columns, (capture, identity, lifecycle)):
-        s += box(x, y, 410, 130, "Capability / 能力边界", lines, True)
-s += text(50, 1145, "Process-based routing is required only on local Windows, macOS and Linux hosts.", 23, INK, 650)
-s += text(50, 1185, "Proposed platform ports · OS references P1–P9 · OpenWrt / Android / iOS: proxy + concurrent game/web, no desktop PID requirement.", 17, MUTED)
-save("platform-boundaries.svg", s)
-s = frame("Rillane v1 — Debug / MCP / 诊断与 AI 边界", "目标设计，尚未实现；蓝虚线是控制调用，橙虚线是观测，底部绿实线才是业务数据。", 1400)
-# Draw connections before cards. AI/MCP never sit in the forwarding chain.
-s += arrow([(1080, 260), (1038, 260)], "control")
-s += arrow([(797, 360), (797, 445)], "control")
-s += arrow([(282, 360), (282, 445)], "control")
-s += arrow([(565, 540), (523, 540)], "control")
-s += arrow([(1030, 540), (1072, 540)], "control")
-s += arrow([(282, 640), (282, 750)], "control", (65, 700, "explain / 纯推演"))
-s += arrow([(1312, 640), (1312, 750)], "control", (1110, 700, "approved / 授权后"))
-s += arrow([(565, 845), (535, 845), (535, 690), (420, 690), (420, 648)], "feedback")
-s += arrow([(282, 945), (282, 995), (700, 995), (700, 1042)], "control")
-s += arrow([(850, 1050), (850, 953)], "feedback", (870, 1010, "events"))
-s += arrow([(1312, 945), (1312, 995), (1000, 995), (1000, 1042)], "control")
-for x1, x2 in ((515, 565), (1030, 1080)):
-    s += arrow([(x1, 1135), (x2 - 8, 1135)])
-rows = [
- [("CLI / UI", ["shared application service", "text / JSON / path view", "same diagnostic semantics"]),
-  ("MCP adapter / 可选", ["local stdio; disabled by default", "no shell / generic admin proxy", "credentials stay outside model"]),
-  ("AI client / 分析与建议", ["sanitized evidence and diff", "scoped reads / explicit probes", "writes require granted authority"])],
- [("Diagnostics / 诊断服务", ["Explain / Trace / Probe", "redacted field allowlists", "active probes: separate scope"]),
-  ("Authority / 服务端权限", ["read / identity / probe / write", "size / rate / target limits", "annotations are not permission"]),
-  ("Proposal / 配置提案", ["stored patch + base generation", "owner / expiry / exact approval", "conflict + idempotency checks"])],
- [("Explain / 共享求值", ["production routing evaluator", "frozen config / quality snapshot", "no DNS or connection side effect"]),
-  ("Trace / 有界观测", ["flow / attempt / generation IDs", "planned vs actual endpoint", "TTL / sampling / drop counters"]),
-  ("Apply / 发布事务", ["persist + OS effects + generation", "receipt / verify / compensate", "rollback + host watchdog"])],
- [("FlowContext / 业务输入", ["capture + owner + DNS evidence", "local PID: Win / Mac / Linux", "mobile: host IPC, no MCP default"]),
-  ("Router + Session / 数据面", ["game / web policies coexist", "pin generation and endpoint", "works without AI or tracing"]),
-  ("Egress / 实际出口", ["DIRECT / standard proxy", "optional managed Mesh", "provider internals are unknown"])],
-]
-for row, y in zip(rows, (175, 455, 760, 1050)):
-    for (heading, lines), x in zip(row, (50, 565, 1080)):
-        s += box(x, y, 465, 185, heading, lines, True)
-s += text(50, 1300, "PROPOSED: prediction ≠ observation ≠ active network probe; path views show unknowns explicitly.", 22, INK, 650)
-s += text(50, 1350, "A9–A10 / C31 refinements · debug-and-mcp.md · atomic backlog RIL-051–RIL-082 · 2026-11-14", 19, MUTED)
-save("debug-mcp.svg", s)
-print(f"Generated 6 standalone SVGs in {OUT}")
+print(f"Generated 3 upstream architecture SVGs in {OUT}")

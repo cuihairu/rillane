@@ -1,6 +1,6 @@
 # Optional Mesh reference
 
-Mesh connects managed client/relay/exit nodes, separately from standard subscription proxies. [v1 architecture](design/architecture-v1.md) keeps it optional. A working proxy does not imply support for Rillane envelopes.
+Mesh connects managed client/relay/exit nodes, separately from standard subscription proxies. [proxy engine architecture](architecture/engine.md) keeps it optional. A working proxy does not imply support for Rillane envelopes.
 
 ## Existing operations
 
@@ -24,7 +24,7 @@ Padding, timing/shaping and WASM middleware are explicit features with no automa
 
 ## Observability
 
-Metrics and group/switch APIs expose recorded quality/state, not a full connection trace. Some current loss-labelled values are connection error ratios, not game packet loss. v1 separates kind, source, age and sample count; see [Debug/MCP](design/debug-and-mcp.md).
+Metrics and group/switch APIs expose recorded quality/state, not a full connection trace. Some current loss-labelled values are connection error ratios, not game packet loss. Quality evidence distinguishes kind, source, age, and sample count. See [traffic analysis](architecture/traffic.md).
 
 Health/config/fallback changes do not guarantee seamless migration of existing TCP/UDP sessions. Address/mapping changes may require app reconnects. Standard subscriptions, desktop process routing and six-platform basics do not wait for optional Mesh enhancements.
 

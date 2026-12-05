@@ -1,6 +1,6 @@
 # 平台宿主与安装参考
 
-v1 设计覆盖 Linux、OpenWrt、Windows、macOS、Android、iOS。目标和验收见 [v1 架构](../docs/zh/design/architecture-v1.md)，任务统一在 [todo.md](../todo.md)。脚本、编译产物与真机完整代理分别验收。
+v1 设计覆盖 Linux、OpenWrt、Windows、macOS、Android、iOS。目标和验收见 [v1 架构](../docs/zh/architecture.md)，任务统一在 [todo.md](../todo.md)。脚本、编译产物与真机完整代理分别验收。
 
 | 目录 | 当前用途 | 边界 |
 |---|---|---|

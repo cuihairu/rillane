@@ -871,8 +871,7 @@ impl FlowRouter for RoutingEngine {
         let config = self.snapshot();
         let geo = self.geo.read().expect("geo lock poisoned").clone();
 
-        // RIL-140 unified selection mode entry (design ui-prototype-v1.md
-        // §3): the mode decides how **taken-over** business flows pick an
+        // RIL-140 unified selection mode entry (policy-config.md): the mode decides how **taken-over** business flows pick an
         // egress — rule (default) = scenario -> rule -> default original
         // path; global/direct = short-circuit at the mode entry, the normal
         // scenario/rule planes pause (not evaluated). Global/direct target

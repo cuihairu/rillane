@@ -4,7 +4,7 @@
 
 `crates/rillane-ffi/tests/diagnostic_ipc_contract.rs`（2/2 绿）以**真实 Unix
 域套接字往返**对已启动的 FFI runtime 钉住 RIL-044 生命周期条款的最后一
-段：授权宿主诊断 IPC。边界依据 `docs/design/debug-and-mcp.md`——移动 VPN
+段：授权宿主诊断 IPC。边界依据 `docs/architecture/control.md`——移动 VPN
 扩展不默认跑 MCP、不新增手机入站管理端口；授权宿主 IPC 或脱敏导出是正路。
 本桥仅显式启动：
 

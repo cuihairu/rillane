@@ -1,6 +1,6 @@
 //! RIL-141 region bypass presets and sample preview (pure surface).
 //!
-//! Design basis (ui-prototype-v1.md §4): the normal rule mode recommends an
+//! Design basis (policy-config.md): the normal rule mode recommends an
 //! explicit ordering -- hard boundaries -> user's explicit high-priority
 //! application/domain rules -> selected region rules -> default action;
 //! **relative order is shown at import time and user priority must never be

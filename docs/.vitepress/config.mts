@@ -3,19 +3,16 @@ import { defineConfig, type DefaultTheme } from 'vitepress'
 function locale(zh: boolean): DefaultTheme.Config {
   const prefix = zh ? '/zh' : ''
   const page = (text: string, path: string) => ({ text, link: `${prefix}${path}` })
-  const design = [
-    page(zh ? 'v1 设计入口' : 'v1 design index', '/design/'),
-    page(zh ? 'v1 架构设计' : 'v1 architecture design', '/design/architecture-v1'),
-    page(zh ? '架构概念与抽象依据' : 'Concepts and rationale', '/design/architecture-concepts'),
-    page(zh ? '接入、出口与统计契约' : 'IO and accounting contracts', '/design/io-and-accounting'),
-    page(zh ? '协议接入计划' : 'Protocol integration plan', '/design/protocol-roadmap'),
-    page(zh ? 'Debug、路径与 MCP' : 'Debug, paths and MCP', '/design/debug-and-mcp'),
-    page(zh ? 'UI 原型与控制语义' : 'UI prototypes and controls', '/design/ui-prototype-v1'),
-    page(zh ? '原型图库（10 张）' : 'Prototype gallery (10)', '/design/ui/README'),
-    page(zh ? '竞品架构研究与 SVG' : 'Architecture study and SVGs', '/research/proxy-architectures-2026-11-14'),
+  const architecture = [
+    page(zh ? '总览' : 'Overview', '/architecture'),
+    page(zh ? '主机网络' : 'Host networking', '/architecture/host-network'),
+    page(zh ? '策略与配置' : 'Policy and configuration', '/architecture/policy-config'),
+    page(zh ? '代理引擎' : 'Proxy engine', '/architecture/engine'),
+    page(zh ? '流量分析' : 'Traffic analysis', '/architecture/traffic'),
+    page(zh ? '应用控制' : 'Application control', '/architecture/control'),
+    page(zh ? '交付与验收' : 'Delivery and acceptance', '/architecture/delivery'),
   ]
   const guides = [
-    page(zh ? '当前实现与边界' : 'Current implementation', '/architecture'),
     page(zh ? '平台支持与交付状态' : 'Platform support & delivery', '/platform-support'),
     page(zh ? '功能矩阵' : 'Feature matrix', '/feature-matrix'),
     page(zh ? '配置参考' : 'Configuration reference', '/config'),
@@ -31,12 +28,12 @@ function locale(zh: boolean): DefaultTheme.Config {
   return {
     nav: [
       page(zh ? '首页' : 'Home', '/'),
-      { text: zh ? 'v1 设计' : 'v1 design', items: design },
+      { text: zh ? '架构' : 'Architecture', items: architecture },
       { text: zh ? '使用参考' : 'Reference', items: guides },
       { text: 'GitHub', link: 'https://github.com/cuihairu/rillane' },
     ],
     sidebar: [
-      { text: zh ? 'v1 设计（提案）' : 'v1 design (proposal)', items: design },
+      { text: zh ? '分层架构' : 'Architecture', items: architecture },
       { text: zh ? '当前实现与使用参考' : 'Implementation and reference', items: guides },
     ],
     outline: { level: [2, 3], label: zh ? '本页目录' : 'On this page' },
@@ -52,7 +49,7 @@ function locale(zh: boolean): DefaultTheme.Config {
 export default defineConfig({
   lang: 'en-US',
   title: 'Rillane',
-  description: 'Rillane v1 design: one proxy core, six platforms, concurrent game/web policies and optional diagnostic MCP.',
+  description: 'Rillane architecture, platform support, proxy engine, and traffic diagnostics.',
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['link', { rel: 'icon', type: 'image/png', sizes: '32x32', href: '/brand/v1/final/web/favicon-32.png' }],

@@ -1,7 +1,7 @@
-//! DiagnosticView redaction boundary (RIL-057, debug-and-mcp.md §4/§6): the
+//! DiagnosticView redaction boundary (RIL-057, traffic.md): the
 //! field whitelist and redaction contract shared by CLI/UI/MCP output.
 //!
-//! Design decisions (debug-and-mcp.md §6):
+//! Design decisions (traffic.md):
 //! - **Structured field whitelist**: every column of a diagnostic view must be
 //!   produced through a named [`Redactor`] method — there is no "append
 //!   arbitrary string" back door, and the raw `diagnose` archive has no

@@ -2,7 +2,7 @@
 //! out in `network/mod.rs`)
 //!
 //! The Linux real implementation landed in `network/linux.rs` per
-//! [tun-dataplane.md](../../../docs/design/tun-dataplane.md) §1.4 (since T0); this file is not
+//! [the host networking layer](../../../../docs/architecture/host-network.md); this file is not
 //! part of the build and only preserves an early draft -- its `packet_stream` signature is
 //! obsolete following the trait slimming (§1.2); do not restore from it.
 

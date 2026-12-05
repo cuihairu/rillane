@@ -1,6 +1,6 @@
 # rillanectl CLI 参考
 
-本页只描述现有 CLI；旗标、默认值和可用命令以 `rillanectl <命令> --help` 为准。[订阅](subscription.md)、[Mesh](mesh.md)、[网络接管](networking.md)为现状参考，[安装/恢复、Debug 与 MCP 示例](usage-bridge.md)为配套操作页。Explain、Trace、Probe 已是当前命令；[v1 设计](design/debug-and-mcp.md)仍是目标基线，平台验收另行逐项跟踪。
+本页只描述现有 CLI；旗标、默认值和可用命令以 `rillanectl <命令> --help` 为准。[订阅](subscription.md)、[Mesh](mesh.md)、[网络接管](networking.md)为现状参考，[安装/恢复、Debug 与 MCP 示例](usage-bridge.md)为配套操作页。Explain、Trace、Probe 已是当前命令；[流量分析架构](architecture/traffic.md)说明现有能力和后续目标。
 
 ## 全局选项
 
@@ -232,7 +232,7 @@ rillanectl ai on --proxy auto --owner cli:ai --ttl-ms 60000
 rillanectl ai off                        # 摘除模板（ai- 前缀命名空间）
 ```
 
-AI/LLM 分流预设（RIL-153，设计见 `docs/zh/design/ai-routing.md`）：四条纯域名规则（`ai-openai` / `ai-anthropic` / `ai-gemini` / `ai-other`）插入用户规则之后、泛化区域规则之前，全部指向 `--proxy`（已声明组名或出口名；未知目标以 `ai.target.empty` / `ai.target.unknown` 点名拒绝）。语义：
+AI/LLM 分流预设（RIL-153，设计见 `docs/zh/architecture/policy-config.md`）：四条纯域名规则（`ai-openai` / `ai-anthropic` / `ai-gemini` / `ai-other`）插入用户规则之后、泛化区域规则之前，全部指向 `--proxy`（已声明组名或出口名；未知目标以 `ai.target.empty` / `ai.target.unknown` 点名拒绝）。语义：
 
 - **它是普通配置事务**：daemon 计算 `routing.rules` 补丁并登记普通提案——批准与版本/内容前置检查不被绕过。规则面零差异（模板已在场且目标相同，或无可摘除）为显式 no-op：不登记提案、不动代际。`ai on` 重试天然幂等。
 - **`ai-` 前缀命名空间归模板所有**：自建规则占用 `ai-` 前缀即随 `ai on` / `ai off` 被替换/摘除（文档明示所有权——自有规则勿用该前缀）。其余名字的用户规则零触碰。

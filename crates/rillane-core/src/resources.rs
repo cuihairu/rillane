@@ -1,4 +1,4 @@
-//! Capability declarations and pool resource types (RIL-100 / io-and-accounting.md §4).
+//! Capability declarations and pool resource types (RIL-100 / engine.md).
 //!
 //! Two frozen boundaries:
 //!
@@ -53,7 +53,7 @@ pub const CODE_LEASE_STATE: &str = "resource.lease.invalid_state";
 // ---------------------------------------------------------------------------
 
 /// Backend declaration: provided by the implementation and merged/validated
-/// by the Factory here (io-and-accounting.md §4 "capabilities are provided by
+/// by the Factory here (engine.md "capabilities are provided by
 /// the implementation and merged/validated by the Factory").
 #[derive(Debug, Clone)]
 pub struct BackendDeclaration {
@@ -110,7 +110,7 @@ impl AssembledBackend {
     }
 }
 
-/// Merge validation at assembly (io-and-accounting.md §4/§7):
+/// Merge validation at assembly (engine.md):
 ///
 /// - Every carrier in the stack must be in the capability table's
 ///   `transports` (the sole source of the support table — importers do not
@@ -204,7 +204,7 @@ pub fn assemble_backend(decl: &BackendDeclaration) -> Result<AssembledBackend, R
 // Pool resource kinds and lease keys
 // ---------------------------------------------------------------------------
 
-/// Three pool-resource states (io-and-accounting.md §4): different lifetimes,
+/// Three pool-resource states (engine.md): different lifetimes,
 /// never mixed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolResourceKind {

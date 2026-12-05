@@ -1,6 +1,6 @@
 //! P3-2 plugin dynamic loading: WASM `FlowMiddleware` loader (wasmtime).
 //!
-//! Design final draft: [docs/design/plugin-loader.md](../../../../docs/design/plugin-loader.md)
+//! Design final draft: [proxy engine architecture](../../../docs/architecture/engine.md)
 //! — vehicle ruling §1.1 (WASM-only, direct native-library loading deferred to V2), ABI
 //! §1.2/§1.3 (JSON over linear memory, host-injected `now_ms`), host side §2
 //! (loader / first-chunk replay / configuration surface), isolation §3 (fuel instruction

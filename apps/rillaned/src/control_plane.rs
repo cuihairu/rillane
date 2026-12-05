@@ -3387,7 +3387,7 @@ fn trace_error(status: StatusCode, code: &'static str, context: &str) -> Respons
 // surface + frozen snapshot JSON shape. All measurement fields come from the executor's report —
 // packet loss is computed from the sent/replies counts rather than invented separately; failure,
 // loss and RTT are three independent flags that are never conflated; no path/hop fields at all
-// (no inference about internal paths, debug-and-mcp.md §3).
+// (no inference about internal paths, traffic.md).
 // ---------------------------------------------------------------------------
 
 /// probe endpoint stable-code error (envelope shape same as trace_error)

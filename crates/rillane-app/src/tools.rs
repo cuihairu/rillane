@@ -1,4 +1,4 @@
-//! MCP tool contracts (RIL-066, debug-and-mcp.md §5): the tool catalog is
+//! MCP tool contracts (RIL-066, control.md): the tool catalog is
 //! frozen — tool names map one-to-one with
 //! [`crate::ops::AppOperation::name`] (closed operation set = closed tool
 //! set, RIL-065); every tool carries an input schema (object shape,

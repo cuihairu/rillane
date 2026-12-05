@@ -7,7 +7,7 @@
 //!
 //! - [`OpenContext`] carries session/attempt/generation identity, deadline,
 //!   and cancellation, but **holds no re-evaluable router**
-//!   (io-and-accounting.md §2) — egress makes exactly one open attempt, with
+//!   (engine.md) — egress makes exactly one open attempt, with
 //!   fallback orchestrated by the session executor via RoutePlan;
 //! - [`OpenedStream`] / [`OpenedAssociation`] hold the protocol-wrapped IO and
 //!   handshake result; encryption/framing state lives with the IO lifetime and
@@ -97,7 +97,7 @@ pub const CODE_OPEN_POOL_EXHAUSTED: &str = "outbound.open.pool_exhausted";
 
 /// Open failure (staged, diagnosable). Carries no node credentials or
 /// low-level secrets: `context` is filled in by the adapter after its own
-/// sanitization (io-and-accounting.md §2 "unified ConnectFailure never exposes
+/// sanitization (engine.md "unified ConnectFailure never exposes
 /// node credentials or low-level secrets to the client").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenError {
@@ -210,7 +210,7 @@ impl CancelToken {
 /// Open context: identity + time + cancellation + dial-policy reference.
 ///
 /// **Holds no Router**: egress must not re-evaluate routing; fallback is
-/// orchestrated by the session executor via RoutePlan (io-and-accounting.md
+/// orchestrated by the session executor via RoutePlan (engine.md
 /// §2). `dial_policy` is an opaque reference that egress only passes through.
 #[derive(Debug, Clone)]
 pub struct OpenContext {
@@ -451,7 +451,7 @@ impl OpenedAssociation {
     }
 }
 
-/// Datagram target binding shape (io-and-accounting.md §3): fixed target and
+/// Datagram target binding shape (engine.md): fixed target and
 /// multi-target mapping have different lifetimes; multi-target must not be
 /// squeezed into one TCP-style routing decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,7 +513,7 @@ pub trait DatagramIo: Send + Sync {
 ///
 /// Opening makes exactly one attempt: on failure return [`OpenError`], and it
 /// **must not retry internally or switch to another egress** — fallback
-/// belongs to the session executor (io-and-accounting.md §2).
+/// belongs to the session executor (engine.md).
 #[async_trait]
 pub trait StreamOutbound: Send + Sync {
     /// Implementation name (stable diagnostic identity)

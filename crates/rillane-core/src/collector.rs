@@ -1,4 +1,4 @@
-//! Bounded event collector (RIL-052, debug-and-mcp.md §3.2): a bounded
+//! Bounded event collector (RIL-052, traffic.md): a bounded
 //! collection surface on top of the RIL-051 trace schema — ring buffer, TTL,
 //! sampling, per-flow event cap, active-flow cap, and subscription backpressure.
 //!
@@ -14,7 +14,7 @@
 //! - **Dropped events are counted**: sampling rejection, active-cap rejection,
 //!   per-flow truncation, ring-overflow eviction, and TTL expiry each have a
 //!   separate counter ([`CollectorStats`]); truncation/drops are never silent
-//!   (debug-and-mcp.md §3.2 "dropped/truncated events must return explicit
+//!   (traffic.md "dropped/truncated events must return explicit
 //!   counts");
 //! - **Disabling tracing does not affect forwarding**: with `enabled=false`
 //!   the collector is a total no-op — admit returns [`Admission::Disabled`]

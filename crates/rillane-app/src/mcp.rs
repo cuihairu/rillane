@@ -1,4 +1,4 @@
-//! MCP protocol contract (RIL-066, debug-and-mcp.md §5): a fixed protocol
+//! MCP protocol contract (RIL-066, control.md): a fixed protocol
 //! version and JSON-RPC 2.0 envelope semantics. This module is a **pure
 //! contract** — it only defines wire shapes and validation rules, doing no
 //! IO and assembling no process (`apps/rillane-mcp` from RIL-067 consumes
@@ -13,7 +13,7 @@
 //! Reference anchors (official spec **modern era** revision 2026-07-28,
 //! checked online against modelcontextprotocol.io on 2026-11-16 — the
 //! stdio/tools/cancellation/versioning/schema pages; the three links cited
-//! in debug-and-mcp.md §5 are the same revision):
+//! in control.md are the same revision):
 //! - **no initialize handshake** (modern era: legacy initialize was removed
 //!   as of 2026-07-28 — `ping`/`notifications/initialized` removed too);
 //!   every request declares its protocol version in

@@ -2,7 +2,7 @@
 //! "auth/parse admission" from "routing/egress establishment". The existing
 //! [`crate::IngressEndpoint::run`] mixes listening, auth, routing, dialing,
 //! reply and forwarding into one call; this module freezes the two-phase
-//! path (io-and-accounting.md §2):
+//! path (engine.md):
 //!
 //! SOCKS5 CONNECT / HTTP CONNECT: auth/parse target -> [`PendingStream`] ->
 //! route/establish egress -> success reply -> [`AcceptedStream`] ->

@@ -1,7 +1,7 @@
 # platforms/launchd —— macOS launchd 交付
 
 macOS 原生产线（universal2 tar.gz）+ LaunchDaemon plist + 装卸脚本。
-设计定稿与验证分层见 [docs/design/architecture-v1.md](../../docs/design/architecture-v1.md) §4/§5。
+设计定稿与验证分层见 [平台架构与验收](../../docs/zh/architecture/host-network.md)。
 
 ## 模板清单
 

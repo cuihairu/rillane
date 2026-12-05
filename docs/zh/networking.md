@@ -1,6 +1,6 @@
 # 系统接管与路由（当前实现）
 
-[当前实现](architecture.md)与 [v1 平台设计](design/architecture-v1.md)分别描述代码和目标。本页保留现有 Linux 的使用入口，不继续维护旧版接管设计。
+本页记录 Linux 系统接管的用法。平台接口、独立库与网关切换见[主机网络](architecture/host-network.md)。
 
 ## 当前范围
 

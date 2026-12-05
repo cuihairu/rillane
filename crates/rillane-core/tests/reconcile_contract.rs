@@ -1,11 +1,11 @@
-//! IO and accounting reconciliation acceptance (RIL-103 / io-and-accounting.md §5-§6):
+//! IO and accounting reconciliation acceptance (RIL-103 / engine.md):
 //! full validation of the ingress/protocol/transport composition matrix at assembly (transport validity is ingress-independent);
 //! session authoritative totals reconciled with ingress/egress attribution (A fails, B carries, no double-counted business volume);
 //! business and underlay reported separately - the two ends are not summed as a total, and a successful send is not
 //! claimed as remote receipt; half-close/cancel/UDP multi-target/pool isolation fully covered; resource closure traced guard by guard
 //! (no InUse survivors). Cancellation/thread/buffer ownership of external-library backends, internal retries,
 //! session fallback consistency, and business-statistics equivalence will be verified under the same contract
-//! when that external library is integrated (io-and-accounting.md §7 library gate); unavailable diagnostic fields are carried
+//! when that external library is integrated (engine.md library gate); unavailable diagnostic fields are carried
 //! explicitly as unknown (RIL-097 evidence kind `unknown`), never fabricated.
 
 use std::sync::Mutex;

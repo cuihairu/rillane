@@ -2,8 +2,7 @@
 //! authoritative session-execution path (RIL-098) — takeover/identity/DNS/
 //! sniffing are advanced by caller observations ([`SessionTracer::observe`]
 //! supplies clocks explicitly), while rule/plan/dial attempts/actual egress/
-//! transfer/close are recorded truthfully by kernel paths (debug-and-mcp.md
-//! §3.2 stage ordering).
+//! transfer/close are recorded truthfully by kernel paths (traffic.mdstage ordering).
 //!
 //! Design rules:
 //! - **No fabricated data without measurement evidence**: this module has no

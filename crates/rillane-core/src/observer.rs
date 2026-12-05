@@ -1,5 +1,5 @@
 //! SessionObserver low-frequency stage events (RIL-102 /
-//! io-and-accounting.md §1, §5).
+//! engine.md).
 //!
 //! High-frequency business bytes go through the [`crate::meter::SessionMeter`]
 //! counters — this surface records only low-frequency stage events

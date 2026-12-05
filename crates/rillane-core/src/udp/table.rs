@@ -1,8 +1,6 @@
 //! UDP session table: one global table (DashMap) + per-session target mappings
 //! and a sticky decision cache.
-//! Implementation basis: `docs/design/udp-session-table-api.md` (§3 interface /
-//! §5 concurrency contract); design basis: `docs/design/udp-session-table.md`
-//! §3-§5.
+//! See `docs/architecture/engine.md` for the engine boundary.
 //!
 //! Lock order (strict): DashMap shard (brief) → mappings Mutex → decision
 //! RwLock → ledger; all IO (relay send/recv) runs outside locks.

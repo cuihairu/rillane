@@ -1,4 +1,4 @@
-//! P3-2 example plugin: token-bucket rate limiter (docs/design/plugin-loader.md §1.2 ABI).
+//! P3-2 example plugin: token-bucket rate limiter (docs/architecture/engine.md §1.2 ABI).
 //!
 //! Export surface: `memory` / `alloc` / `plugin_name` / `wants_payload`(=0) / `on_flow`.
 //! State surface: bucket state lives in the plugin instance's globals (the host-side Store Mutex

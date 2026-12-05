@@ -1,4 +1,4 @@
-//! Application service boundary (RIL-065, debug-and-mcp.md §5): the
+//! Application service boundary (RIL-065, control.md): the
 //! narrowed diagnostic and config call contract shared by CLI/UI/MCP. The
 //! operation set is a **closed enumeration** — every call has a name, a
 //! type, and bounds; the request line/path/params are built by the

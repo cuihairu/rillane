@@ -102,7 +102,7 @@
     "runtime_gate_tests": 3
   },
   "desktop_bridge": {
-    "design": ["docs/design/debug-and-mcp.md", "docs/zh/design/debug-and-mcp.md"],
+    "design": ["docs/architecture/control.md", "docs/zh/architecture/control.md"],
     "evidence": [
       "docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.md",
       "docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.zh.md"

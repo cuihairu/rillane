@@ -10,14 +10,14 @@ hero:
     alt: Rillane logo
   actions:
     - theme: brand
-      text: v1 架构设计
-      link: /zh/design/architecture-v1
-    - theme: alt
-      text: 概念与依据
-      link: /zh/design/architecture-concepts
-    - theme: alt
-      text: 当前实现
+      text: 分层架构
       link: /zh/architecture
+    - theme: alt
+      text: 流量分析
+      link: /zh/architecture/traffic
+    - theme: alt
+      text: 平台支持
+      link: /zh/platform-support
 
 features:
   - title: 单核心与平台端口
@@ -28,4 +28,4 @@ features:
     details: 纯 Explain、真实 Trace、主动 Probe 分离；MCP 默认关闭，先只读后受控配置。
 ---
 
-连接诊断按“真实连接列表 → 逐连接时间线 → 规则解释 → 主动探测”推进，详见 [v1 链路诊断规格](design/debug-and-mcp.md)。当前命令面见 [CLI 参考](cli.md) 与 [安装/恢复/Debug 示例](usage-bridge.md)；设计规格仍是目标基线。
+现有连接诊断包含规则推演、真实连接轨迹和主动探测。独立库与分析工具的范围见[流量分析](architecture/traffic.md)，现有命令见 [CLI 参考](cli.md)。

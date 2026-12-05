@@ -927,8 +927,7 @@ armv7-ohos 桩）在对应小节如实记录。
 - **许可**：仓库许可（自写）；规范与验收对端 Apache-2.0（端点二进制仅作外部黑盒对端，不进依赖树）
 - **平台**：全平台（纯 Rust，tokio TcpStream + rustls 基座，六平台面无平台门）
 - **公开 API**：`TrustTunnelConnector` / `TrustTunnelUdpConnector`（crates/rillane-protocols/src/outbound/trusttunnel.rs）——线
-  格式同文件。TCP 面：authority 形 CONNECT（`:authority` = host:port，IPv6 加方括号——注入字符具名拒绝，spec §11.3 向量钉定）+ 必发 `user-agent:
-  <platform> rillane` 与 `proxy-authorization: Basic`（§9.1 向量钉定）——200 即双向字节流（`h2::H2Stream` 承载 + copy_bidirectional）、407
+  格式同文件。TCP 面：authority 形 CONNECT（`:authority` = host:port，IPv6 加方括号——注入字符具名拒绝，spec §11.3 向量钉定）+ 必发 `user-agent: <platform> rillane` 与 `proxy-authorization: Basic`（§9.1 向量钉定）——200 即双向字节流（`h2::H2Stream` 承载 + copy_bidirectional）、407
   具名认证失败族、其余非 200 连接失败；分阶段拨号超时（连接 15s、TLS+h2+CONNECT 应答 15s）。UDP 面：每关联一条 `_udp2` CONNECT 流（spec §6），上行组帧 `[len u32
   BE][src 16B][sport][dst 16B][dport][appname-len u8][appname][payload]`（v4 零填充 16B——首 12B 全零且非 ::1 判 v4，§11.2 向量钉定；
   appname = "rillane"）、下行解帧无 appname 形（半包容忍 + 粘包逐帧消费，§6.4 向量钉定）；demux 任务按 dst == 进程伪源（127.0.0.1 + 逐关联递增端口）回拼（异元组残留帧丢弃族——
@@ -982,8 +981,7 @@ MASQUE / CONNECT-UDP（RFC 9298 / 9297）——HTTP/3 数据报能力代理客�
   Hysteria2 面实证。**结论：零新增依赖即可承载**（与 RIL-119 trusttunnel 的 h2 路线相比，此处新增的是 QUIC/H3 流控面）。
 - 验收对端定位（2026-11-19，本席取证，**对端可得**）：
   - 权威实现 = **`quic-go/masque-go`**（MIT，266 star，2026-11-15 推送即活跃，最新 tag v0.6.0）：「MASQUE: Proxying UDP in HTTP/3, RFC
-    9298」，同时提供客户端与代理实现，基于 quic-go。服务端入口 `cmd/proxy/main.go`——`flag` 参数 `-t <URI 模板>` `-b <bind ip:port>` `-k <key>` `-c
-    <cert>`，`http3.Server{ EnableDatagrams: true }`（数据报面已启用），模板路径经 `uritemplate` 展开后注册 `http.HandleFunc`，
+    9298」，同时提供客户端与代理实现，基于 quic-go。服务端入口 `cmd/proxy/main.go`——`flag` 参数 `-t <URI 模板>` `-b <bind ip:port>` `-k <key>` `-c <cert>`，`http3.Server{ EnableDatagrams: true }`（数据报面已启用），模板路径经 `uritemplate` 展开后注册 `http.HandleFunc`，
     `masque.Proxy{}.Proxy(w, req)` 拨目标并中继。
   - 本席取该对端的通路取证：GitHub REST API 经本席**代理**出口 IP（共享代理 13.230.254.187）未认证限额已耗尽（全 403），但**直连** `api.github.com` 可用（
     `/rate_limit` 200、59/60 余量、1.3s）；`raw.githubusercontent.com` 无论直连还是经代理都返回损坏的 404（对照组

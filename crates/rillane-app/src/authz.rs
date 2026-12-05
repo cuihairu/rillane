@@ -1,4 +1,4 @@
-//! MCP server-side scope authorization (RIL-068, debug-and-mcp.md §5): a
+//! MCP server-side scope authorization (RIL-068, control.md): a
 //! **pure engine** for scopes and rate limiting — the stdio assembly surface
 //! (rillane-mcp) builds the authorization state once at startup, and the
 //! request surface has no field that can change it (the model being unable

@@ -1,4 +1,4 @@
-//! Diagnostics and event schema (RIL-051, debug-and-mcp.md §3.2/§8): the
+//! Diagnostics and event schema (RIL-051, traffic.md): the
 //! typed contract for real connection traces — one [`FlowTrace`] per TCP
 //! session / UDP association, plus [`TraceEvent`] (sequence / monotonic time /
 //! wall clock / generation / reason code / evidence type).
@@ -70,7 +70,7 @@ impl FlowOrigin {
 }
 
 /// Event stage: takeover → identity → DNS/sniff → rule → plan → dial attempt →
-/// actual egress → transfer stats → close/failure (debug-and-mcp.md §3.2 order)
+/// actual egress → transfer stats → close/failure (traffic.md order)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceStage {
     /// Takeover (TUN/proxy ingress starts observing this flow)
@@ -153,7 +153,7 @@ impl fmt::Display for FlowId {
 pub struct AttemptId(pub u32);
 
 /// A single trace event: carries sequence, monotonic time, wall clock, reason
-/// code, and evidence type per event (debug-and-mcp.md §3.2). `detail` must
+/// code, and evidence type per event (traffic.md). `detail` must
 /// already be redacted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceEvent {

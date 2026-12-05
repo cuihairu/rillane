@@ -4,7 +4,7 @@
 # The three scenario examples (profile-proxy / profile-game / profile-web) differ only in their
 # policy blocks (routing / obfuscation / egress_pool / udp / profile lines);
 # ingress / egress / control / telemetry are identical in shape — swap the egress placeholder
-# for your own node and it runs. Multi-member group syntax: docs/design/scenario-profiles.md
+# for your own node and it runs. Multi-member group syntax: docs/config.md
 # §2-D5.
 #
 # What profile: proxy expands to (when routing.groups/rules are left empty):

@@ -1,4 +1,4 @@
-//! Per-connection query service (RIL-055, debug-and-mcp.md §3.2 Trace query
+//! Per-connection query service (RIL-055, traffic.md Trace query
 //! surface): a read-only surface above the collector (RIL-052) — paged listing
 //! of active/recent connections, filtering, single-flow detail, and event
 //! reads.

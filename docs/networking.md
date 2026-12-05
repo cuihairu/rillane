@@ -1,6 +1,6 @@
 # Capture and routing (current implementation)
 
-[Implementation](architecture.md) and [v1 platform design](design/architecture-v1.md) distinguish code from targets. This page documents existing Linux operations rather than maintaining an older capture design.
+This page covers Linux network capture and routing operations. See [host networking](architecture/host-network.md) for platform interfaces, the standalone library, and gateway switching.
 
 ## Scope
 

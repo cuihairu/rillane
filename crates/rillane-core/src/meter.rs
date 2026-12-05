@@ -1,5 +1,5 @@
 //! TrafficMeter authoritative business accounting (RIL-101 /
-//! io-and-accounting.md §5).
+//! engine.md).
 //!
 //! Business bytes have a single authoritative counter at the **boundary of
 //! the semantically equivalent business channel**: session totals are

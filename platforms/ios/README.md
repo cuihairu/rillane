@@ -49,4 +49,4 @@ Rust 核心（`crates/rillane-ffi` cdylib）+ `NEPacketTunnelProvider` extension
   `aarch64-apple-ios-sim` 面但 NE extension 不支持模拟器运行——真机为
   唯一验收环境。
 
-当前私有 KVC fd 方式仅是现有脚手架状态，v1 必须替换为公开 packetFlow 批次接口，见 [v1 架构](../../docs/zh/design/architecture-v1.md)。
+当前私有 KVC fd 方式仅是现有脚手架状态，v1 必须替换为公开 packetFlow 批次接口，见 [v1 架构](../../docs/zh/architecture.md)。

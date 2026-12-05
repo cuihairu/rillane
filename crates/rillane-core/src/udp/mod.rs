@@ -6,14 +6,10 @@
 //! [`crate::FlowSession`] via the [`ledger::SessionLedger`] single-writer
 //! entry.
 //!
-//! Implementation reference: `docs/design/udp-session-table-api.md`
-//! (interface draft); design basis: `docs/design/udp-session-table.md`;
-//! overall design: `docs/design/udp-dataplane.md` §1.
+//! See `docs/architecture/engine.md` for the engine boundary.
 //!
-//! Annotated differences from the draft (implementation rulings, see the api
-//! doc "implementation notes"):
-//! - `forward_up` is async (`UdpRelay::send_to` is async; draft §8 allows
-//!   relaxation);
+//! The runtime integration uses the following interfaces:
+//! - `forward_up` is async, matching `UdpRelay::send_to`;
 //! - mappings are uniformly `Arc<MappingShared>` (with a close watch),
 //!   replacing the `UdpBinding` enum's internal representation;
 //! - added `SessionRef::{bind_mapping, send_up, has_mapping, take_downlink_rx}`

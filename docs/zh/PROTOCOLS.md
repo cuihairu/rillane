@@ -1,6 +1,6 @@
 # 协议支持（当前实现）
 
-本页记录现有协议边界。未来协议与兼容工作以 [v1 设计](design/architecture-v1.md)和根目录 `todo.md` 为准；未列为可用的能力不能由配置模型或脚手架推断。
+本页记录现有协议边界。未来协议与兼容工作以 [代理引擎架构](architecture/engine.md)和根目录 `todo.md` 为准；未列为可用的能力不能由配置模型或脚手架推断。
 
 ## 入站
 
@@ -47,6 +47,6 @@
 
 Mesh 是自己管理的节点网，普通订阅节点不理解其封装。Mesh TCP 使用版本化 envelope 和逐跳 mTLS；没有完整安全承载的 UDP Mesh 路径仍拒绝运行。防重放序号不替代完整性或来源认证。参见 [Mesh 使用参考](mesh.md)。
 
-现有连接池、TLS 恢复、包长/timing/shaping 中间件、WASM 插件是独立配置能力。代理连接预热不等于缓存网站；TLS shape 预设不证明与某浏览器指纹完全一致；给游戏增加等待也不证明加速收益。配置见 [config](config.md)，测量与资源约束见 [v1 设计](design/architecture-v1.md)。
+现有连接池、TLS 恢复、包长/timing/shaping 中间件、WASM 插件是独立配置能力。代理连接预热不等于缓存网站；TLS shape 预设不证明与某浏览器指纹完全一致；给游戏增加等待也不证明加速收益。配置见 [config](config.md)，测量与资源约束见 [代理引擎架构](architecture/engine.md)。
 
-Clash/Mihomo 导入为部分兼容。节点、组、规则和传输字段分别验收；当前 fallback/relay/interval 与规则跳过问题见[研究证据](research/proxy-architectures-2026-11-14.md#verified-gaps)。不能把导入成功当成语义完整保留。
+Clash/Mihomo 导入为部分兼容。节点、组、规则和传输字段分别验收；fallback、relay、interval 和不支持的规则见[转换矩阵](subscription-support.md)。不能把导入成功当成语义完整保留。

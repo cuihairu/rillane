@@ -1,4 +1,4 @@
-//! Optional stdio MCP program (RIL-067, debug-and-mcp.md §5): an explicitly
+//! Optional stdio MCP program (RIL-067, control.md): an explicitly
 //! started local stdio adapter — **off by default, listens on no port** (no
 //! TcpListener; it is a client of the control plane, reaching the daemon
 //! outbound through the rillane-app boundary, RIL-065).

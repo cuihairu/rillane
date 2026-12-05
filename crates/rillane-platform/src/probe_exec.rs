@@ -16,7 +16,7 @@
 //!   replies=0 / rtt=None, no RTT is invented (RIL-059 semantics).
 //! - Measurements cover only local RTT and counts to the registered target —
 //!   no "provider internal path" inference of any kind
-//!   (debug-and-mcp.md §3: do not infer provider internals).
+//!   (traffic.md: do not infer provider internals).
 
 use std::net::IpAddr;
 use std::time::Instant;

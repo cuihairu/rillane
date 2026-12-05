@@ -654,7 +654,7 @@ fn stop_inner(h: Box<FfiHandle>) {
 
 /// Bounded diagnostic IPC start (RIL-044 stage 4): starts a read-only diagnostic bridge on a host-chosen UDS path.
 ///
-/// Design boundary (`docs/design/debug-and-mcp.md`): mobile does not run MCP / an inbound
+/// Design boundary (`docs/architecture/control.md`): mobile does not run MCP / an inbound
 /// management port on the phone by default; this surface is the **authorized host IPC** -
 /// listening starts only when the host explicitly passes a path, and the process has zero
 /// listening surface by default. Line-frame protocol (one request per line), a read-only verb

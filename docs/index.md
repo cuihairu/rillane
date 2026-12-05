@@ -10,14 +10,14 @@ hero:
     alt: Rillane logo
   actions:
     - theme: brand
-      text: v1 architecture
-      link: /design/architecture-v1
-    - theme: alt
-      text: Concepts and rationale
-      link: /design/architecture-concepts
-    - theme: alt
-      text: Current implementation
+      text: Architecture
       link: /architecture
+    - theme: alt
+      text: Traffic analysis
+      link: /architecture/traffic
+    - theme: alt
+      text: Platform support
+      link: /platform-support
 
 features:
   - title: Shared core and platform ports
@@ -28,4 +28,4 @@ features:
     details: Separate Explain, Trace and Probe; MCP disabled by default, reads before controlled writes.
 ---
 
-Connection diagnostics follow real lists → per-flow timelines → rule explanation → active probes. The [v1 diagnostic specification](design/debug-and-mcp.md) remains the target baseline; the current CLI faces and optional MCP adapter are documented in the [CLI reference](cli.md) and [install/recover/debug examples](usage-bridge.md).
+Current diagnostics cover rule explanation, observed connection traces, and active probes. See [traffic analysis](architecture/traffic.md) for the standalone library and tool, and the [CLI reference](cli.md) for existing commands.

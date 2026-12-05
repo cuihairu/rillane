@@ -1,7 +1,7 @@
 //! RIL-140 selection-mode override preview and effective receipt (pure
 //! surface, zero IO, zero clock).
 //!
-//! Design stance (ui-prototype-v1.md §3): ordinary subscription REJECT is
+//! Design stance (policy-config.md): ordinary subscription REJECT is
 //! not a hard security rejection. When global/direct mode bypasses ordinary
 //! routing rules, the preview must **state the impact explicitly** — vague
 //! promises of "all blocks stay in place" are not acceptable. This module

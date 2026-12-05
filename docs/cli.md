@@ -1,6 +1,6 @@
 # rillanectl CLI reference
 
-This page describes existing commands; use `rillanectl <command> --help` for current flags/defaults. See [subscriptions](subscription.md), [Mesh](mesh.md), [capture](networking.md), and [install/recovery, Debug and MCP examples](usage-bridge.md). Explain, Trace and Probe are current commands; the [v1 design](design/debug-and-mcp.md) remains the target baseline, and platform acceptance is still tracked separately.
+This page describes existing commands; use `rillanectl <command> --help` for current flags/defaults. See [subscriptions](subscription.md), [Mesh](mesh.md), [capture](networking.md), and [install/recovery, Debug and MCP examples](usage-bridge.md). Explain, Trace and Probe are current commands; the [traffic analysis architecture](architecture/traffic.md) describes current and planned capabilities.
 
 ## Global options
 
@@ -232,7 +232,7 @@ rillanectl ai on --proxy auto --owner cli:ai --ttl-ms 60000
 rillanectl ai off                        # remove the template (ai- prefix namespace)
 ```
 
-AI/LLM routing preset (RIL-153, design in `docs/design/ai-routing.md`): four domain-only rules (`ai-openai` / `ai-anthropic` / `ai-gemini` / `ai-other`) inserted after user rules and before the generalized region rules, all pointing at `--proxy` (a declared group or egress name; unknown targets are rejected with `ai.target.empty` / `ai.target.unknown`). Semantics:
+AI/LLM routing preset (RIL-153, design in `docs/architecture/policy-config.md`): four domain-only rules (`ai-openai` / `ai-anthropic` / `ai-gemini` / `ai-other`) inserted after user rules and before the generalized region rules, all pointing at `--proxy` (a declared group or egress name; unknown targets are rejected with `ai.target.empty` / `ai.target.unknown`). Semantics:
 
 - **It is an ordinary config transaction**: the daemon computes the `routing.rules` patch and registers a normal proposal — approval and the version/content prechecks are never bypassed. Zero rule diff (template already present with the same target, or nothing to remove) is an explicit no-op: no proposal, no generation bump. `ai on` retries are naturally idempotent.
 - **The `ai-` prefix namespace belongs to the template**: rules you name with the `ai-` prefix are swept by `ai on` / `ai off` (documented ownership — do not use the prefix for your own rules). User rules with other names are never touched.

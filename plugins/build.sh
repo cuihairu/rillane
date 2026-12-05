@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P3-2 example plugin build (docs/design/plugin-loader.md §4.2/§7 P-load):
+# P3-2 example plugin build (docs/architecture/engine.md):
 # artifacts land in plugins/output/*.wasm (not a workspace member; an independent wasm32 cross build).
 set -euo pipefail
 cd "$(dirname "$0")"

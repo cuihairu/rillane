@@ -1,6 +1,6 @@
 # 配置参考
 
-本页描述当前代码的配置 schema，不代表 v1 目标字段已经实现。定义以 `crates/rillane-config/src/lib.rs` 与各块校验为准，示例见仓库 `config/rillane.yaml`。[协议支持](PROTOCOLS.md)、[网络接管](networking.md)描述现有边界；[v1 设计](design/architecture-v1.md)描述下一阶段。必填表示没有 serde 缺省。
+本页描述当前代码的配置 schema，不代表 v1 目标字段已经实现。定义以 `crates/rillane-config/src/lib.rs` 与各块校验为准，示例见仓库 `config/rillane.yaml`。[协议支持](PROTOCOLS.md)、[网络接管](networking.md)描述现有边界；[v1 设计](architecture/host-network.md)描述下一阶段。必填表示没有 serde 缺省。
 
 ## 格式与加载
 

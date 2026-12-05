@@ -8,11 +8,8 @@ import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'docs/public/prototypes/v1'
-PROMPTS = ROOT / 'docs/design/ui/prompts.json'
-# i18n-keep: everything below is user-facing deliverable copy rendered into the
-# published gallery (docs/public/prototypes/v1/index.html) and the zh delivery
-# page (docs/design/ui/README.md); the zh strings are the deliverable itself,
-# not source comments.
+PROMPTS = ASSETS / 'prompts.json'
+# i18n-keep: gallery labels are rendered as user-facing content in index.html.
 LABELS = {
  'desktop-overview': ('D01', '桌面 · 总览', 'Desktop overview', '连接、模式、并行场景、业务流量与媒体检测摘要'),
  'desktop-nodes': ('D02', '桌面 · 节点与订阅', 'Nodes and subscriptions', '来源、分组选择、更新差异与能力状态'),
@@ -59,24 +56,7 @@ def main():
 <aside>这是静态视觉原型，所有连接、流量与检测结果均为示例。图片上的按钮不可操作，不能证明功能已经实现。规则/全局/直连、DNS应答模式、DNS查询出站属于不同控制层。生成图中的Logo和细节图标尚待组件设计统一。</aside>
 <nav>'''+nav+'</nav><main>'+''.join(cards)+'''</main><p>界面参考：Clash Verge 官方预览、Shadowrocket App Store 产品资料。iMac仅确认到进程，未获取实时窗口截图。后续以UI交互规格和内核能力回执为准。</p><p><a href="manifest.json">文件清单与SHA-256</a></p></html>'''
     (ASSETS/'index.html').write_text(html, encoding='utf-8')
-    for lang in ('', 'zh/'):
-        # i18n-keep: the zh/ branch strings are the zh delivery page content (docs/design/ui/README.md)
-        zh = bool(lang)
-        dst=ROOT/f'docs/{lang}design/ui/README.md'; dst.parent.mkdir(parents=True,exist_ok=True)
-        title='# v1 UI 原型交付' if zh else '# v1 UI prototype delivery'
-        intro=('已保存 **10 张独立原型图：桌面 6 张、iOS 2 张、Android 2 张**。当前为视觉与交互提案；全部数值为示例。' if zh else '**10 standalone prototypes saved: six desktop, two iOS and two Android.** Visual/interaction proposals only; all values are fictional.')
-        body=title+'\n\n'+intro+'\n\n'
-        body+=('[站点图库](/prototypes/v1/index.html) · [GitHub 图片目录](https://github.com/cuihairu/rillane/tree/main/docs/public/prototypes/v1) · [交互规格](../ui-prototype-v1.md) · [生成提示词与修改记录](https://github.com/cuihairu/rillane/blob/main/docs/design/ui/prompts.json)\n\n' if zh else '[Site gallery](/prototypes/v1/index.html) · [GitHub image directory](https://github.com/cuihairu/rillane/tree/main/docs/public/prototypes/v1) · [Interaction specification](../ui-prototype-v1.md) · [Prompts/revisions](https://github.com/cuihairu/rillane/blob/main/docs/design/ui/prompts.json)\n\n')
-        body+=('保存目录：`docs/public/prototypes/v1/`。`index.html` 可直接用浏览器打开；`manifest.json` 包含尺寸、SHA-256 和修订号。使用内置 image_gen 生成，随后复制到仓库；生成提示词与四张图的修改提示词已落盘。\n\n' if zh else 'Files live in `docs/public/prototypes/v1/`. Open index.html directly; manifest.json records dimensions, SHA-256 and revisions. Generated with built-in image_gen and copied into the repository, with prompts and four revision prompts preserved.\n\n')
-        body+=('图片表达布局与主题，Logo/图标不是已冻结品牌。产品实现以交互规格为准：状态来自内核/宿主确认，业务流量不重复累计，流媒体不承诺持续解锁，移动不承诺任意PID归因。iMac已确认Clash Verge进程，但未获实时窗口截图；参考官方预览与App Store资料。\n\n' if zh else 'Images define layout/theme; logos/icons are not a frozen brand system. Implementation follows the interaction specification, actual capability receipts, single-count business totals, measured streaming results and mobile identity limits. iMac processes were confirmed, but no live window screenshot was obtained; references use official previews/App Store information.\n\n')
-        for item in records:
-            label=item['title_zh'] if zh else item['title_en']
-            body+=f'## {item["id"]} · {label}\n\n'
-            if zh: body+=item['features']+'。\n\n'
-            asset_prefix = '../../../public' if zh else '../../public'
-            body+=f'![{label} 原型示例]({asset_prefix}/prototypes/v1/{item["file"]})\n\n'
-        dst.write_text(body.rstrip()+'\n',encoding='utf-8')
-    print('Rendered 10-image gallery, bilingual delivery pages and SHA-256 manifest')
+    print('Rendered 10-image gallery and SHA-256 manifest')
 
 if __name__ == '__main__':
     main()

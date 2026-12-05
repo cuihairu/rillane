@@ -49,7 +49,7 @@ fn derive_runtime_config(config: &RillaneConfig) -> Result<RuntimeConfig> {
 /// disabled, endpoint 503 — no authorization and no network side effects). The target registry
 /// comes only from the operator's local configuration: the source merge surface is object
 /// registration (SourceSnapshot.objects); a top-level `probe` block cannot structurally reach
-/// here — untrusted subscription text cannot expand the probe scope (debug-and-mcp.md §3).
+/// here — untrusted subscription text cannot expand the probe scope (traffic.md).
 /// Proxy handshake targets are not part of the configuration surface (this version of the
 /// executor performs no handshake measurement; see probe_exec.rs).
 fn build_probe_service(config: &RillaneConfig) -> Result<Option<Arc<ProbeService>>> {

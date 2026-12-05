@@ -1,6 +1,6 @@
 # Configuration reference
 
-This page describes current configuration, not completed v1 fields. Definitions and validation live in `crates/rillane-config/src/lib.rs`; examples are in `config/rillane.yaml`. See [protocols](PROTOCOLS.md), [capture](networking.md) and the separate [v1 design](design/architecture-v1.md). Required fields have no serde default.
+This page describes current configuration, not completed v1 fields. Definitions and validation live in `crates/rillane-config/src/lib.rs`; examples are in `config/rillane.yaml`. See [protocols](PROTOCOLS.md), [capture](networking.md) and the separate [v1 design](architecture/host-network.md). Required fields have no serde default.
 
 ## Format and loading
 

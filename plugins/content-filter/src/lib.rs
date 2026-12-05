@@ -1,4 +1,4 @@
-//! P3-2 example plugin: first-chunk keyword content filter (docs/design/plugin-loader.md §1.2/§2.2).
+//! P3-2 example plugin: first-chunk keyword content filter (docs/architecture/engine.md §1.2/§2.2).
 //!
 //! Export surface: `memory` / `alloc` / `plugin_name` / `wants_payload`(=1) / `on_flow`.
 //! Decision surface: deny when ctx.first_chunk (base64, injected by the host first-chunk probe,

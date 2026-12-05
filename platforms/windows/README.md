@@ -1,7 +1,7 @@
 # platforms/windows —— Windows 交付包 + 服务脚本模板
 
 cross windows-gnu 交叉编译 + zip 交付包 + sc.exe 服务脚本（模板级）。
-设计定稿与验证分层见 [docs/design/architecture-v1.md](../../docs/design/architecture-v1.md) §3/§5。
+设计定稿与验证分层见 [平台架构与验收](../../docs/zh/architecture/host-network.md)。
 
 ## 模板清单
 

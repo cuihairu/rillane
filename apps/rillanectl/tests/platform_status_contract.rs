@@ -2,8 +2,8 @@
 //! RIL-044 / RIL-082 evidence pages.
 //!
 //! Ninth-segment extension: the JNI role split (5 lifecycle/status + 7 query) is checked name by
-//! name against the Kotlin source and the evidence-page wording; both design indexes must list
-//! the platform-adapter decision page and the zh twin must be present; the RIL-084 evidence page's
+//! name against the Kotlin source and the evidence-page wording. Both architecture overviews link
+//! host networking with its platform adapter decisions. The RIL-084 evidence page's
 //! Android summary must not compress away the ledger run_note's verified checklist. The first six
 //! segments delivered the site, platform view, command help, README, operations examples, and
 //! feature matrix, but later RIL-043/044 segments pushed the JNI surface from 14 to 18 methods and
@@ -498,25 +498,27 @@ fn jni_evidence_pages_pin_role_split_from_kotlin_face() {
 }
 
 #[test]
-fn design_index_twin_pairs_platform_adapter_decision() {
-    let en = read_repo("docs/design/index.md");
-    let zh = read_repo("docs/zh/design/index.md");
-    let anchor = "platform-adapter-decision";
+fn architecture_indexes_link_platform_adapter_decisions() {
+    let en = read_repo("docs/architecture.md");
+    let zh = read_repo("docs/zh/architecture.md");
+    let anchor = "(architecture/host-network.md)";
     assert!(
         en.contains(anchor) && zh.contains(anchor),
-        "both design indexes must list the platform-adapter decision (EN={} ZH={})",
+        "both architecture indexes must link host networking (EN={} ZH={})",
         en.contains(anchor),
         zh.contains(anchor)
     );
     for path in [
-        "docs/design/platform-adapter-decision.md",
-        "docs/zh/design/platform-adapter-decision.md",
+        "docs/architecture/host-network.md",
+        "docs/zh/architecture/host-network.md",
     ] {
         let doc = read_repo(path);
-        assert!(
-            doc.contains("D-PA-6"),
-            "{path} missing the accepted D-PA-1..6 decision set (empty shell or dropped rows)"
-        );
+        for decision in 1..=6 {
+            assert!(
+                doc.contains(&format!("D-PA-{decision}")),
+                "{path} missing the accepted platform decision D-PA-{decision}"
+            );
+        }
         assert!(
             doc.contains("RIL-094"),
             "{path} missing iOS signing hard-gate boundary — a decision cannot impersonate unblocking"

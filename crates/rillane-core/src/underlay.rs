@@ -1,5 +1,5 @@
 //! Dialing and transport composition boundary (RIL-099 /
-//! io-and-accounting.md §1, §4, §7).
+//! engine.md).
 //!
 //! One legal path (e.g. VLESS over WS over TLS) is a **protocol-required
 //! fixed order**, not an arbitrary middleware permutation: the dialer opens

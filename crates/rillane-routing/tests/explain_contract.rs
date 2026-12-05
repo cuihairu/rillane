@@ -1,4 +1,4 @@
-//! RIL-054 pure Explain service contract tests (debug-and-mcp.md §3.1):
+//! RIL-054 pure Explain service contract tests (traffic.md):
 //! the production evaluator drives explanations from the same source as
 //! `route()`; missing evidence -> conditional result; input snapshots can be
 //! replayed offline; no DNS/dial/OS identity queries (the explanation core is

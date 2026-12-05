@@ -1,6 +1,6 @@
 # Rillane 示例插件
 
-WASM `FlowMiddleware` 示例。ABI 以[加载器源码](../crates/rillane-plugins/src/lib.rs)为准；可选依赖边界见 [v1 设计](../docs/design/architecture-v1.md)。
+WASM `FlowMiddleware` 示例。ABI 以[加载器源码](../crates/rillane-plugins/src/lib.rs)为准；可选依赖边界见 [v1 设计](../docs/architecture.md)。
 本目录**不随宿主 workspace 编译**（wasm 专属 crate，独立 `[workspace]`）。
 
 | 插件 | wants_payload | 语义 |

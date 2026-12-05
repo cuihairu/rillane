@@ -1,6 +1,6 @@
 # 可选 Mesh 使用参考
 
-Mesh 面向自己管理的 client/relay/exit 节点，与普通订阅代理是两条不同的装配路径。[v1 架构](design/architecture-v1.md)将 Mesh 保持为可选能力；节点能代理流量不代表它理解 Rillane Mesh。
+Mesh 面向自己管理的 client/relay/exit 节点，与普通订阅代理是两条不同的装配路径。[代理引擎架构](architecture/engine.md)将 Mesh 保持为可选能力；节点能代理流量不代表它理解 Rillane Mesh。
 
 ## 现有入口
 
@@ -24,7 +24,7 @@ UDP 有 envelope、会话映射与防重放状态，但缺少完整安全承载�
 
 ## 观测口径
 
-`/metrics` 和组/切换接口能说明已记录的质量与状态，不等于完整逐连接轨迹。当前部分名为 loss 的数据实际是连接错误率，不能视为游戏包丢失率。v1 将质量类型、来源、时效与样本数量分开，详见 [Debug 与 MCP](design/debug-and-mcp.md)。
+`/metrics` 和组/切换接口能说明已记录的质量与状态，不等于完整逐连接轨迹。当前部分名为 loss 的数据实际是连接错误率，不能视为游戏包丢失率。质量证据区分类型、来源、时效与样本数量，见[流量分析](architecture/traffic.md)。
 
 链路健康变化、配置更新和故障回退不能承诺现存 TCP/UDP 无损换出口；目标地址/源映射变化可能需要应用重连。普通订阅兼容、三桌面分流与基础六平台支持不等待可选 Mesh 增强。
 

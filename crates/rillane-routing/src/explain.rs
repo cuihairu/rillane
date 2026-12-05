@@ -1,8 +1,8 @@
-//! Pure Explain service (RIL-054, debug-and-mcp.md §3.1): rule simulation
+//! Pure Explain service (RIL-054, traffic.md): rule simulation
 //! using the production evaluator plus a frozen snapshot — no DNS, no
 //! dialing, no OS identity queries.
 //!
-//! Design points (debug-and-mcp.md §3.1):
+//! Design points (traffic.md):
 //! - **Production evaluator**: rule/scenario matching calls the same free
 //!   functions used by `route()` (`matches_rule`/`matches_condition`) —
 //!   conclusions share the production path, with no "second matcher" drift;

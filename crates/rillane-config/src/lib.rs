@@ -180,7 +180,7 @@ pub struct RillaneConfig {
     /// block disabled by default, no pool/factory injection, no behavior change §3.4)
     #[serde(default)]
     pub egress_pool: Option<EgressPoolBlock>,
-    /// Active probe authorization block (RIL-061, debug-and-mcp.md §3; None =
+    /// Active probe authorization block (RIL-061, control.md; None =
     /// probe surface fully off by default -- no authorization, no network side
     /// effects, endpoint 503). This block only exists in the operator's local
     /// config: the source merge surface is object registration
@@ -1804,7 +1804,7 @@ impl EgressPoolBlock {
     }
 }
 
-/// Active probe authorization block (RIL-061, debug-and-mcp.md §3 "Probe:
+/// Active probe authorization block (RIL-061, control.md "Probe:
 /// active verification"): block present = the operator explicitly authorizes
 /// the probe surface; targets is a closed registry (nothing registered = no
 /// probe targets). Untrusted text cannot authorize intranet scanning -- this
@@ -3423,7 +3423,7 @@ fn default_tls_true() -> bool {
     true
 }
 
-/// Unified selection mode (RIL-140, design ui-prototype-v1.md §3): decides how
+/// Unified selection mode (RIL-140, policy-config.md): decides how
 /// **already-intercepted** traffic picks its egress -- orthogonal to traffic
 /// interception (system proxy/TUN/platform VPN, which decides what traffic
 /// enters the kernel); proxy modes cannot intercept traffic that never entered.
