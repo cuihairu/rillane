@@ -39,6 +39,7 @@ use std::net::IpAddr;
 
 #[cfg(target_os = "linux")]
 use crate::transparent_ingress::{TransparentIngress, TransparentIngressConfig};
+use crate::transparent_udp::{TransparentUdpConfig, TransparentUdpParts};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::tun_ingress::{TunIngress, TunIngressConfig};
 use rillane_protocols::{TlsConnectorFactory, TransportPool};
@@ -522,6 +523,15 @@ impl RuntimeBuilder {
         let mut chain_failure_tx: Option<mpsc::Sender<ChainFailureEvent>> = None;
         // TUN UDP face outbound connector (cloned inside UDP block before service consumption)
         let mut tun_udp_connector: Option<Arc<dyn EgressUdpConnector>> = None;
+        // Transparent UDP face connector (RIL-041; cloned inside the UDP
+        // block like tun_udp_connector -- shared egress connector family)
+        let mut transparent_udp_connector: Option<Arc<dyn EgressUdpConnector>> = None;
+        let transparent_udp_enabled = transparent_enabled
+            && config_snapshot
+                .network
+                .as_ref()
+                .and_then(|n| n.transparent.as_ref())
+                .is_some_and(|t| t.udp);
         // P0-5 §4 observation seam (3): before build() wraps UdpChainRouter, extract from bridge (None = no
         // chain-UDP bridge -- udp/chain not both enabled or local client bridge not built)
         let mut udp_client_metrics: Option<Arc<UdpClientMetrics>> = None;
@@ -531,6 +541,7 @@ impl RuntimeBuilder {
         // when tun_enabled the UDP block must be built (clone connector for TunIngress).
         let udp_needed = config_snapshot.udp.enabled
             || tun_enabled
+            || transparent_udp_enabled
             || config_snapshot.ingress.iter().any(|d| {
                 matches!(
                     &d.spec,
@@ -633,6 +644,9 @@ impl RuntimeBuilder {
             // §2.2; TUN flows are not registered in UdpSessionTable -- table self-governs, §2.6)
             if tun_enabled {
                 tun_udp_connector = Some(Arc::clone(&connector));
+            }
+            if transparent_udp_enabled {
+                transparent_udp_connector = Some(Arc::clone(&connector));
             }
             Some(rillane_core::udp::UdpAssociateService::new(
                 table,
@@ -788,6 +802,21 @@ impl RuntimeBuilder {
                     );
                 }
             }
+            // RIL-041 UDP application face: clone the shared egress UDP
+            // connector (built above iff udp_needed covered this face) into
+            // the ingress; the pump spawns in run() under the same shutdown
+            // watch. Flow limits mirror the TUN UDP face defaults
+            // (max 4096 flows / 60s idle).
+            let transparent_udp = transparent_udp_connector.map(|connector| TransparentUdpParts {
+                config: TransparentUdpConfig {
+                    target: target.to_string(),
+                    route_by_rules: block.route_by_rules,
+                    max_flows: 4096,
+                    idle_secs: 60,
+                },
+                connector,
+                face: None,
+            });
             let t = TransparentIngress::new(
                 TransparentIngressConfig::from_block(block, configured_egress_mark)?,
                 // RIL-041 opt-in rule face: same sniff policy source as TUN
@@ -800,6 +829,8 @@ impl RuntimeBuilder {
                 // Fake-ip reverse lookup for the opt-in rule face (same table
                 // handle the socks5/TUN faces use; None = pool not enabled).
                 dns_service.as_ref().and_then(|d| d.fake_ip()),
+                // RIL-041 UDP application face bundle (None = udp face off)
+                transparent_udp,
             )?;
             self.ingress_endpoints
                 .insert("transparent".to_string(), t.clone());
