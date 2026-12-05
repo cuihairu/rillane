@@ -692,7 +692,8 @@ RIL-154 交付证据（2026-11-17，commit 62e554a）：`resolve_first` 改 `res
 - [ ] **RIL-156｜P1｜独立流量分析工具**；依赖：RIL-155。交付 `apps/traffic-analyzer` 的离线连接列表、详情、筛选聚合与导出。按模块补充 pcap/pcapng 和实时事件，现场采集单独提供平台权限，验证各种来源的字段缺口、丢失和截断均可辨认。
 - [x] **RIL-157｜P1｜独立主机网络库**；依赖：现有平台端口。交付 `rillane-net` 的 Linux 网关查询和操作系统实际路由查询。验收：工作区外项目读取 IPv4/IPv6 的出口与下一跳，同接口双网关可区分，依赖树不包含代理引擎。
   证据：`cargo package --offline -p rillane-net --allow-dirty` 验证发布包。工作区外程序从 `.crate` 解包编译，在隔离 Linux 网络命名空间以普通用户验证 IPv4/IPv6 各两条同接口默认路由、按目标查找的策略表切换和双栈环回路由。5 项单测及 1 项现场查询测试通过。依赖树无代理引擎。运行时需要支持 JSON 的 iproute2 `ip`，系统写入与恢复归 RIL-158。
-- [ ] **RIL-158｜P1｜独立网关切换工具**；依赖：RIL-157。交付 `apps/gateway-switcher`，提供候选、预览、授权应用、验证和恢复。验收：无需守护进程和代理配置，覆盖同接口切换、DHCP/VPN 冲突、写入后崩溃和按回执恢复。
+- [x] **RIL-158｜P1｜独立网关切换工具**；依赖：RIL-157。交付 `apps/gateway-switcher`，提供候选、预览、授权应用、验证和恢复。验收：无需守护进程和代理配置，覆盖同接口切换、DHCP/VPN 冲突、写入后崩溃和按回执恢复。
+  证据：docs/acceptance-evidence/ril-158-gateway-switcher{,.zh}.md + 索引行（2026-12-06）。netns 真内核契约（`sudo unshare -n` 四场景：A 同接口切换含 `--yes` 授权拒绝面、B DHCP/VPN 冲突两分支——切到 VPN 自身网关不带 `--interface` 由内核派生出口 + 切到无预存在行新网关、C 四个崩溃窗口全部按回执收敛、D IPv6 无 metric add 落 metric 1024/pref medium 钉死）；单测 15 绿（plan/restore 全分支 + 最优默认并列拒绝/旁表排除）；clippy stable+nightly `-D warnings` 净；nightly fmt 净；`cargo build --workspace` 绿；Cargo.lock 增量恰 +11 行（仅新包条目）。内核事实实测定钉：v4 无 metric 行不带 token、v6 默认路由不可共享 metric（add EEXIST / replace 静默顶行 → apply 在场复查删行）。具名缺口：活 DHCP/RA 守护进程交互未端到端观测、v6 同键改写丢 proto/pref 元数据已记档、工具仅 Linux。commit: 6c19c0a（feat）、d6e919c（docs），均已推 origin/main。
 =======
 - 后置批次清单：openwrt init.d/rillane + systemd/windows yaml.example（随 openwrt_ipk_contract.rs 翻译同批）、scripts/*.py(4)、tests .rs 语料、apps/rillane-mcp/sdk-acceptance(3)、.github workflows(2，改前必跑 artifact_matrix_contract)、Dockerfile/.gitignore/codecov.yml；豁免面=strings.xml、README、docs/zh、contracts 数据、订阅 testdata。（该行 2026-12-05 时点快照；后置批 A/B/C 与 5e31587 的收口状态见上方进度收口行。）
 
