@@ -7,6 +7,10 @@
 //! config version is rejected stably; runtime stop → rebuild → forwarding recovery, with the published journal
 //! (active generation) preserved across restarts.
 //! This candidate does not claim: a new provider, full fallback, or a new ScenarioPolicy as delivered.
+//! Linux-only face (iptables takeover chain, header above): compiled out on other targets --
+//! first native windows test run (RIL-044 imac acceptance) showed the loopback handshake
+//! resetting (os error 10054); investigating the windows ingress face is not this suite's scope.
+#![cfg(target_os = "linux")]
 
 use std::sync::Arc;
 use std::time::Duration;

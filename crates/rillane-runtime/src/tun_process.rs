@@ -56,6 +56,7 @@ pub struct ProcessInfo {
     pub started_at_unix_ms: Option<u64>,
 }
 
+#[cfg(target_os = "linux")]
 impl ProcessInfo {
     /// Linux-face construction (path/start time not provided by /proc)
     fn linux(pid: u32, comm: String) -> Self {
