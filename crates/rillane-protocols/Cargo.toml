@@ -88,9 +88,27 @@ h3-quinn.workspace = true
 anytls.workspace = true
 
 # ShadowQUIC (RIL-118): library-carried egress — protocol's own Rust implementation
-# (sole crates.io landing point); default features are the probed face; evaluation
-# and probe evidence at protocol-backends.md#shadowquic
-shadowquic.workspace = true
+# (sole crates.io landing point); features = shadowquic default minus the four that chain
+# to its `plugin` face (`plugin-vendored`, `router-db`, `router-dhcp-lease`, `sniffer` —
+# the embedded-Lua router subsystem). rillane drives only the client/server transport APIs
+# and does its own sniffing/routing/DNS, so those faces are dead weight — but they pull
+# mlua → LuaJIT, whose minilua host build needs 32-bit host headers on armv7 (absent from
+# the cross 0.2.5 image), blocking armv7 cross builds in every tier (RIL-041 sixth segment).
+# Everything else matches default byte-for-byte: crypto stays ring, transports/statistics/
+# tproxy/dns-server/tun/jemalloc/restful-api unchanged (verified no `plugin` element in any
+# of their definitions). Evaluation and probe evidence at protocol-backends.md#shadowquic
+shadowquic = { workspace = true, default-features = false, features = [
+    "shadowquic-quinn",
+    "sunnyquic-noq",
+    "ring",
+    "statistics",
+    "tproxy",
+    "mixed",
+    "dns-server",
+    "tun",
+    "jemalloc",
+    "restful-api",
+] }
 
 # REALITY auth and transport adaptation (RIL-107): see outbound/reality.rs
 x25519-dalek.workspace = true

@@ -14,3 +14,19 @@ dockerfile = { file = "platforms/android/cross/Dockerfile.android", build-args =
 # clang naming (armv7-linux-androideabi24-clang) match and would work, but the default build
 # matrix (arm64-v8a + x86_64) excludes armeabi-v7a - add the
 # [target.armv7-linux-androideabi] section when needed (same file + ANDROID_TRIPLE=armv7-linux-androideabi).
+
+# OpenWrt musl legs (platforms/openwrt) run on the :main image instead of the pinned 0.2.5 image:
+# the 0.2.5 image is Ubuntu 18.04 (glibc 2.27), and build-script binaries compiled by the current
+# host toolchain need gettid@GLIBC_2.30 to run inside the image. cargo re-runs a dependency's
+# build script whenever that crate's feature set changes, so a features edit (shadowquic's plugin
+# surface was dropped on 2026-12-05, RIL-041 sixth segment) invalidated the cached script and the
+# aarch64-unknown-linux-musl / x86_64-unknown-linux-musl legs died with
+# `symbol gettid version GLIBC_2.30 not defined` before compiling a single crate. The :main image
+# is Ubuntu 24.04 (glibc 2.39) and keeps the same linker name cross resolves on PATH
+# (aarch64-linux-musl-gcc / x86_64-linux-musl-gcc), so no toolchain change is needed. armv7
+# keeps 0.2.5: its image already carries a glibc new enough to run the scripts.
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl:main"
+
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl:main"

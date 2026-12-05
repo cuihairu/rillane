@@ -128,8 +128,14 @@ anytls = { version = "0.5", default-features = false, features = ["client"] }
 # ShadowQUIC (RIL-118): the protocol's own Rust implementation carries the library for outbound
 # (the sole crates.io landing point) — client surface direct path (ShadowQuicClient::new ->
 # get_conn -> squic::outbound::connect_tcp); evaluation and probe evidence are in protocol-backends.md
-# #shadowquic; the companion shadowquic-macros (wire-format derive) rides along
-shadowquic = "0.4.12"
+# #shadowquic; the companion shadowquic-macros (wire-format derive) rides along.
+# default-features = false here (workspace dep defaults cannot be overridden by members):
+# rillane-protocols re-lists every default feature except the four that chain to `plugin`
+# (`plugin-vendored`, `router-db`, `router-dhcp-lease`, `sniffer`) — shadowquic's embedded-Lua
+# router subsystem, whose mlua → LuaJIT minilua host build needs 32-bit host headers on armv7
+# and blocked armv7 cross builds in every tier (RIL-041 sixth segment). rillane drives only the
+# client/server transport APIs and does its own sniffing/routing, so those faces are dead weight
+shadowquic = { version = "0.4.12", default-features = false }
 # OpenVPN (RIL-122): the library carries outbound — corevpn-protocol 0.6.0 (MIT OR
 # Apache-2.0, 2026-03-05; protocol session/dual roles/TLS surface/KeyMethodV2/PUSH_REPLY),
 # depends on corevpn-crypto (PRF/KeyMaterial/HmacAuth/CipherSuite) and corevpn-core
