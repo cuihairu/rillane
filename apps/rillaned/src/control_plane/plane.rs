@@ -522,6 +522,9 @@ impl ControlPlane {
             (Method::GET, "/proxies") => self.handle_clash_proxies().await,
             (Method::GET, "/connections") => self.handle_clash_connections().await,
             (Method::GET, "/traffic") => self.handle_clash_traffic().await,
+            // Web panel hosting (RIL-045): /ui redirects to the default mode;
+            // /ui/{mode}/... serves the embedded dist (docs/panel.md)
+            (Method::GET, p) if p == "/ui" || p.starts_with("/ui/") => self.handle_ui(p).await,
             (Method::GET, "/runtime/config") => self.handle_runtime_config().await,
             (Method::GET, "/events") => self.handle_events().await,
             (Method::GET, "/logs") => self.handle_logs(req).await,
