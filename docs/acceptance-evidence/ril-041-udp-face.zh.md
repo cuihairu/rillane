@@ -237,8 +237,82 @@ rillane` 空、mangle 零 rillane 引用、firewall/network/dhcp sha 精确
 路由器 `/tmp` 工件清除；席位实验台拆除（netns、echo 进程、
 `192.168.5.200/32` 路由、mvlan0、脚本）。
 
+## 第十段（同日 2026-12-06）：长时流搅动——max_flows 驱逐实弹
+
+UDP 面最后一个具名缺口在真路由器上收口：持续客户端搅动打泵的流表容量
+（`max_flows: 4096`、`idle_secs: 60`，TUN parity，接线处硬编码）与空闲
+回收扫描。首轮抓到真缺陷（见下）；修复版随后跑满两个完整搅动周期到
+验证过的稳态。
+
+### 实验台
+
+- netns macvlan echo 目标挪到专用子网 `192.168.77.2/24`，br-lan 之后作
+  普通 L3 跳（路由器加 `192.168.77.0/24 dev br-lan`，席位侧经网关路由）。
+  两个原因：前几批用的 `192.168.5.200` 在 LAN 上已被人抢占（另一个本地
+  管理 MAC 抢答 ARP 且赢得席位解析）；同子网回程（seat→macvlan 单播）
+  死在 PVE 网桥「不同端口才转发」的规则上——L3 跳拓扑两个都避开，不再
+  依赖 hairpin。
+- 配置：`tproxy` + `udp: true`、钉死 target（`route_by_rules` 缺省）、
+  `intercept_ports: [18080]`；手动守护 `ulimit -n 32768`（4096 流持
+  ~8.2k fd；登录缺省 1024 会把搅动测成 EMFILE 研究）；telemetry
+  `debug` 供逐流行。搅动发生器：互异临时端口客户端 socket、每 socket
+  一报文、按波次打（见下）。
+
+### 容量语义（具名，非缺陷）
+
+- 泵建立速率 ≈1600 流/s；1.4s 内 5500 报文的突发跑赢它，超出部分在
+  tproxy 接管 socket 队列静默丢弃（首轮突发 5500 只建立 2029）。突发
+  节流是运维侧的杠杆；队列丢弃是 UDP 的诚实行为。
+- 1500 一波、波间等排空，能可靠堆起并发流。
+
+### 封顶执行——精确代数（修复版）
+
+6514 次建流（`flow routed` 行）：守护 fd **8207 = 15 + 2×4096**、守护
+UDP socket **8192 = 2×4096**——表钉死在 `max_flows`，2418 条早期流被
+驱逐（驱逐按设计静默：最早-expiry 移除 + 任务取消）。表满员且驱逐活跃
+时，新鲜 20/20 探针全应答。
+
+### 首轮抓到真缺陷：被回收的流泄漏 session 任务
+
+修复前同一搅动：表排空正确（建流 5505 = 驱逐 1409 + 清扫 4096，封顶
+从未被突破）**但**所有流清完之后仍有 5252 个 writeback socket 和 5252
+个 relay socket 开着——fd 停在 10663 而非 8207，RSS 133 MB。约 95% 被
+回收的流把它的每流任务对泄漏到了进程 lifetime。
+
+机理：writeback reader 与 session 任务等在**同一个** `Notify` 上，而
+`Notify::notify_one` 只携带**一枚** permit。清扫/驱逐路径只发一次；
+reader（先注册 `notified()`）抢走 permit、退出循环、退出时无任何动作。
+session 任务永远停在 `relay.recv_from` 上收不到 permit，攥着 writeback
+socket + relay 不放。（session→reader 方向能收尾只因 session 任务显式
+abort reader；反向缺失。）
+
+修法：reader 整个去掉 `cancel.notified()` 分支——session 任务成为唯一
+permit 消费者、退出时 abort reader——reader 任何自主退出（流被回收 /
+socket 错误）经循环后置的 `cancel.notify_one()` 回唤醒 session。既有
+`idle_sweep_removes_expired_flow` 测试只覆盖表移除、无活任务挂载——
+泄漏对它不可见。新回归
+`idle_reclaim_releases_the_relay_and_session_task` 经注入面走真实建流、
+回收、断言 relay Arc 计数落到测试 + connector 克隆（旧代码必红）。
+
+### 修复后稳态
+
+两个完整搅动周期（突发 + 波次，建流 7060、驱逐 2435、空闲回收 4625）：
+搅动期间 fd 与 socket 数精确贴着 2×min(alive, 4096)；每次空闲清扫后
+**fd = 15（精确基线）、守护 socket = 0、RSS 回 ~20 MB**；
+`establishment failed` 0、panic 0、全程同一守护 pid。具名观察：
+4096 任务拆除风暴后的头 ~1s 丢了 20 发新鲜探针中的 3 发；之后全绿——
+是拆除窗口，不是路由缺陷。
+
+### 恢复红线（第十段）
+
+全部精确：`/etc/rillane.yaml` sha `4bfe111d…`、服务重启后 `running`；
+`inet rillane` md5 `e61ccfa6…`、`ip`/`ip6 rillane` 空、`ip rule` md5
+`9d807060…`、mangle 零 rillane 引用、firewall/network/dhcp sha 精确、
+br-lan 两桥端口 hairpin 回 0/0；路由器与席位的临时 `192.168.77.0/24`
+路由均移除；路由器 `/tmp` 工件（配置、日志、ipk、抓包转储）清除；席位
+实验台拆除（netns、echo 进程按显式 pid 补杀、主机路由、脚本）。
+
 ## 具名未覆盖项（本批不含）
 
 - IPv6：整个透明面仅 IPv4，UDP 面继承该边界。
 - QUIC SNI 嗅探：设计范围外（载荷不透明解析）。
-- 长时流搅动（max_flows 驱逐压测）：仅单元测试覆盖。

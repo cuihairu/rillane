@@ -277,9 +277,99 @@ shas exact (`acbf8422…`/`2ce40773…`/`c4e7a53c…`), hairpin 0/0 on both
 br-lan bridge ports; router `/tmp` artifacts removed; seat lab torn down
 (netns, echo processes, `192.168.5.200/32` route, mvlan0, scripts).
 
+## Tenth segment (2026-12-06, same day): sustained flow churn — max_flows eviction live-fire
+
+The last named gap of the UDP face closed on the real router: sustained
+client churn against the pump's flow-table capacity (`max_flows: 4096`,
+`idle_secs: 60`, TUN parity, hardcoded at wiring) and the idle-reclaim
+sweep. First run found a real defect (below); the fixed build was then
+driven through two full churn cycles to a verified steady state.
+
+### Lab
+
+- The netns macvlan echo target moved to a dedicated subnet,
+  `192.168.77.2/24` behind br-lan as a plain L3 hop (router route
+  `192.168.77.0/24 dev br-lan`, seat route via the gateway). Two reasons:
+  the `192.168.5.200` address used by earlier batches had become
+  contended on the LAN (a second, locally-administered MAC answers ARP
+  for it and wins the seat's resolution), and the same-subnet return path
+  (seat → macvlan unicast) dies at the PVE bridge's no-same-port-forward
+  rule — the L3-hop topology avoids both, no hairpin needed.
+- Config: `tproxy` + `udp: true`, pinned target (`route_by_rules`
+  absent), `intercept_ports: [18080]`; manual daemon with `ulimit -n
+  32768` (4096 flows hold ~8.2k fds; the login default 1024 would turn
+  the churn into an EMFILE study); telemetry `debug` for the per-flow
+  lines. Churn generator: distinct ephemeral client sockets, one
+  datagram each, paced in waves (see below).
+
+### Capacity semantics (named, not defects)
+
+- Pump establishment runs at ≈1600 flows/s; a 5500-datagram burst in
+  1.4 s outruns it and the excess drops silently at the tproxy takeover
+  socket queue (2029/5500 established from the first burst). Burst
+  pacing is the operator's lever; the queue drop is the honest UDP
+  behavior.
+- Waves of 1500 with drain waits accumulate concurrent flows reliably.
+
+### Cap enforcement — exact algebra (fixed build)
+
+6514 establishments (`flow routed` lines): daemon fds **8207 = 15 +
+2×4096**, daemon UDP sockets **8192 = 2×4096** — the table pinned to
+`max_flows` while 2418 early flows were evicted (eviction is silent by
+design: earliest-expiry removal + task cancel). Fresh 20/20 echo rounds
+answered at full saturation with evictions active.
+
+### First run found a real defect: reclaimed flows leaked their session tasks
+
+The pre-fix binary under the same churn: table drained correctly
+(establishments 5505 = evicted 1409 + swept 4096, cap never exceeded)
+**but** 5252 writeback sockets and 5252 relay sockets stayed open after
+every flow was gone — fds plateaued at 10663 instead of 8207, RSS at
+133 MB. ~95% of reclaimed flows leaked their per-flow task pair for the
+process lifetime.
+
+Mechanism: the writeback reader and the session task both waited on the
+same flow's `Notify`, and `Notify::notify_one` carries exactly **one**
+permit. The sweep/eviction path fires it once; the reader — which
+registers its `notified()` first — consumed the permit, broke out of its
+loop, and had no exit action. The session task parked forever on
+`relay.recv_from` with no permit ever reaching it, holding its writeback
+socket + relay. (The session→reader direction worked only because the
+session task explicitly aborts the reader; the reciprocal was missing.)
+
+Fix: the reader lost its `cancel.notified()` branch entirely — the
+session task is the sole permit consumer and aborts the reader on exit —
+and any self-initiated reader exit (flow reclaimed / socket error) now
+wakes the session via a post-loop `cancel.notify_one()`. The existing
+`idle_sweep_removes_expired_flow` test covered table removal only, with
+no live tasks attached — the leak was invisible to it. New regression
+`idle_reclaim_releases_the_relay_and_session_task` drives a real
+establishment through the injected face, reclaims, and asserts the relay
+Arc count drops to the test + connector clones (fails on the old code).
+
+### Post-fix steady state
+
+Two full churn cycles (burst + waves, 7060 establishments, 2435
+evictions, 4625 idle reclaims): fd and socket counts track
+2×min(alive, 4096) exactly during churn; after each idle sweep **fds =
+15 (exact baseline), daemon sockets = 0, RSS back to ~20 MB**;
+`establishment failed` 0, panics 0, same daemon pid throughout. Named
+observation: the first ~1 s after a 4096-task teardown storm dropped 3
+of 20 fresh probes; afterwards all green — the teardown window, not a
+routing defect.
+
+### Restore red line (tenth segment)
+
+All exact: `/etc/rillane.yaml` sha `4bfe111d…`, service restarted and
+`running`; `inet rillane` md5 `e61ccfa6…`, `ip`/`ip6 rillane` empty,
+`ip rule` md5 `9d807060…`, mangle zero rillane refs, firewall/network/
+dhcp shas exact, hairpin back to 0/0 on both br-lan ports; the
+temporary `192.168.77.0/24` routes removed on router and seat; router
+`/tmp` artifacts (config, logs, ipk, sniff dumps) removed; seat lab torn
+down (netns, echo processes killed by explicit pid, host routes,
+scripts).
+
 ## Named gaps (not covered by this batch)
 
 - IPv6: the whole transparent face is IPv4-only; UDP inherits that.
 - QUIC SNI sniffing: out of scope by design (payloads pass opaque).
-- Long-run flow churn (max_flows eviction under load): covered by unit
-  tests only.
