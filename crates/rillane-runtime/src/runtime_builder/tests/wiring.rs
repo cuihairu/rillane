@@ -197,6 +197,7 @@ fn transparent_mode_builds_ingress_and_exempts_gate() {
             rule_table: 100,
             rule_backend: Default::default(),
             route_by_rules: false,
+            udp: false,
         }),
         ..Default::default()
     });
@@ -257,6 +258,7 @@ fn transparent_redirect_autowires_escape_mark() {
                 rule_table: 100,
                 rule_backend: Default::default(),
                 route_by_rules: false,
+                udp: false,
             }),
             egress_fwmark: fwmark,
             ..Default::default()
@@ -340,6 +342,7 @@ fn transparent_target_must_be_declared_egress() {
             rule_table: 100,
             rule_backend: Default::default(),
             route_by_rules: false,
+            udp: false,
         }),
         ..Default::default()
     });

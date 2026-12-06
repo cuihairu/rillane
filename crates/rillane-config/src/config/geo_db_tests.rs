@@ -503,6 +503,32 @@ fn transparent_block_validate_and_mutual_lock() {
     nb.validate()
         .expect("network block (transparent + block) validates");
 
+    // RIL-041: udp defaults to false (TCP-only RIL-139 contract unchanged);
+    // old configs without the key are zero-difference.
+    assert!(!tp.udp, "default udp = false (TCP face unchanged)");
+    // udp = true under tproxy parses and validates.
+    let tproxy_udp_yaml = "mode: transparent\ntransparent:\n  mode: tproxy\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  udp: true\n";
+    let nb_tproxy_udp: NetworkBlockConfig =
+        serde_yaml::from_str(tproxy_udp_yaml).expect("tproxy + udp parses");
+    let tp_tproxy_udp = nb_tproxy_udp.transparent.as_ref().expect("block");
+    assert!(tp_tproxy_udp.udp, "udp: true parses");
+    tp_tproxy_udp.validate().expect("tproxy + udp validates");
+    // udp = true under redirect is refused by name (SO_ORIGINAL_DST is
+    // TCP-only; TPROXY is the only UDP takeover mechanism).
+    let redirect_udp_yaml = "mode: transparent\ntransparent:\n  mode: redirect\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  udp: true\n";
+    let redirect_udp = serde_yaml::from_str::<NetworkBlockConfig>(redirect_udp_yaml)
+        .expect("yaml parses (shape is legal)")
+        .transparent
+        .expect("block");
+    let err = redirect_udp
+        .validate()
+        .expect_err("redirect + udp must be refused");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("udp = true requires mode = tproxy"),
+        "refusal must name the constraint: {msg}"
+    );
+
     // rule_backend: nft (RIL-041 OpenWrt fw4 generation) parses explicitly
     let nft_yaml = "mode: transparent\ntransparent:\n  mode: redirect\n  listen: \"0.0.0.0:12345\"\n  target: tunnel-egress\n  rule_backend: nft\n";
     let nb_nft: NetworkBlockConfig = serde_yaml::from_str(nft_yaml).expect("should parse");
@@ -547,6 +573,7 @@ fn transparent_block_validate_and_mutual_lock() {
             rule_table: 100,
             rule_backend: Default::default(),
             route_by_rules: false,
+            udp: false,
         }),
         ..Default::default()
     };
@@ -568,6 +595,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 100,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(bad_listen
         .validate()
@@ -582,6 +610,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 100,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(empty_target
         .validate()
@@ -596,6 +625,7 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 100,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(zero_port
         .validate()
@@ -610,12 +640,39 @@ fn transparent_block_validate_and_mutual_lock() {
         rule_table: 0,
         rule_backend: Default::default(),
         route_by_rules: false,
+        udp: false,
     };
     assert!(zero_table
         .validate()
         .unwrap_err()
         .to_string()
         .contains("rule_table must not be 0"));
+}
+
+/// RIL-041 eighth segment (live-fire follow-up): the refusal must fire on the
+/// daemon-visible load path, not only on the block surface. Live-fire evidence
+/// (iStoreOS 2026-12-06): a redirect+udp config loaded clean
+/// (from_str_with_diagnostics never validated the network block), applied 9
+/// redirect rules, then hit the assembly-point refusal which unwound the rules
+/// while the daemon kept running without any transparent ingress. Load-time
+/// validation refuses by name before the first system side effect.
+#[test]
+fn load_path_refuses_redirect_udp_before_side_effects() {
+    // Minimal full config (control/telemetry/routing fields have no serde
+    // defaults) + the RIL-041 illegal combination.
+    let redirect_udp = "control:\n  api_bind: \"127.0.0.1:19090\"\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress: []\nrouting:\n  default_node: direct-main\n  groups: []\n  rules: []\nnetwork:\n  mode: transparent\n  transparent:\n    mode: redirect\n    listen: \"0.0.0.0:12456\"\n    target: direct-main\n    udp: true\n";
+    let err = RillaneConfig::from_str_with_diagnostics(redirect_udp, None)
+        .expect_err("redirect + udp must be refused at load time");
+    let chain = format!("{:#}", err);
+    assert!(
+        chain.contains("udp = true requires mode = tproxy"),
+        "load-path refusal must name the constraint: {chain}"
+    );
+
+    // Control: the same block under tproxy loads clean (the face is legal
+    // there; zero-difference for existing tproxy deployments).
+    let tproxy_udp = redirect_udp.replace("mode: redirect", "mode: tproxy");
+    RillaneConfig::from_str_with_diagnostics(&tproxy_udp, None).expect("tproxy + udp loads clean");
 }
 
 /// RIL-145: streaming block serde round-trip + defaults + validation

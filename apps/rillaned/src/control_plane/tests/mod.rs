@@ -25,6 +25,7 @@ mod probe_face;
 mod stats_contract;
 mod trace_explain;
 mod tun_udp;
+mod ui_panel;
 
 /// Env-setting guard: restores original values at test end (parallel tests do not
 /// contaminate each other). Specific to the P2-7 M0 §4.3 cases (mTLS assembly reads only

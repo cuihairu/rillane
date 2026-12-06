@@ -50,6 +50,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::timeout as future_timeout;
 
 use rillane_config::{
@@ -64,6 +65,9 @@ use rillane_platform::network::takeover::{LinuxRouteTransaction, StepExecutor};
 use rillane_platform::network::transparent::{self as transparent_face, TransparentRule};
 
 use crate::sniff::{sniff_http_host, sniff_tls_sni};
+use crate::transparent_udp::{
+    udp_face_allowed, KernelUdpFace, TransparentUdpParts, TransparentUdpPump, UdpTakeoverRecv,
+};
 
 /// Transparent takeover ingress config (network.transparent block → this type).
 #[derive(Debug, Clone)]
@@ -92,6 +96,10 @@ pub struct TransparentIngressConfig {
     /// otherwise the default escape mark, which the builder auto-wires so the
     /// pairing holds by construction instead of self-looping on OUTPUT).
     pub egress_mark: u32,
+    /// UDP application face (RIL-041): tproxy-mechanism UDP/QUIC takeover.
+    /// The pump itself is wired by the builder (egress UDP connector); this
+    /// flag adds the `-p udp` rule family to the tproxy plan.
+    pub udp: bool,
 }
 
 impl TransparentIngressConfig {
@@ -119,6 +127,7 @@ impl TransparentIngressConfig {
             egress_mark: egress_fwmark
                 .filter(|m| *m != 0)
                 .unwrap_or(transparent_face::DEFAULT_ESCAPE_MARK),
+            udp: block.udp,
         })
     }
 
@@ -268,6 +277,10 @@ pub struct TransparentIngress {
     /// the same funnel the socks5/other inbound faces use. None = fake-ip not
     /// enabled (zero difference).
     fake_ip: Option<Arc<FakeIpTable>>,
+    /// UDP application face (RIL-041): tproxy-mechanism UDP/QUIC pump bundle
+    /// (builder wires the egress connector). None = face disabled — the
+    /// TCP-only RIL-139 contract stays byte-identical.
+    udp: Option<TransparentUdpParts>,
 }
 
 impl TransparentIngress {
@@ -278,6 +291,7 @@ impl TransparentIngress {
         config: TransparentIngressConfig,
         sniff: SniffPolicy,
         fake_ip: Option<Arc<FakeIpTable>>,
+        udp: Option<TransparentUdpParts>,
     ) -> Result<Arc<Self>> {
         let rules = plan_rules(&config);
         let (shutdown_tx, shutdown_rx) = watch::channel(());
@@ -290,6 +304,7 @@ impl TransparentIngress {
             face: None,
             sniff,
             fake_ip,
+            udp,
         }))
     }
 
@@ -338,6 +353,39 @@ impl TransparentIngress {
         }
     }
 
+    /// RIL-041: assemble + spawn the UDP application face. Tproxy mechanism
+    /// only (named refusal otherwise — config validation already refuses
+    /// redirect+udp, this defends the assembly point). Disabled face =
+    /// zero difference.
+    fn spawn_udp_pump(
+        &self,
+        router: Arc<dyn FlowRouter>,
+    ) -> Result<Option<JoinHandle<Result<()>>>> {
+        let Some(parts) = &self.udp else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            udp_face_allowed(self.config.mode),
+            "transparent udp face requires mode = tproxy (redirect has no UDP original-destination recovery surface)"
+        );
+        let face: Arc<dyn UdpTakeoverRecv> = match &parts.face {
+            Some(f) => f.clone(),
+            // Same listen addr:port as the TCP tproxy listener (TPROXY steers
+            // both protocols to the same mark); v4-only (named refusal
+            // otherwise, same boundary as the TCP listener).
+            None => Arc::new(KernelUdpFace::bind(self.config.listen)?),
+        };
+        let pump = TransparentUdpPump::new(
+            parts.config.clone(),
+            self.fake_ip.clone(),
+            parts.connector.clone(),
+            router,
+            face,
+            self.shutdown_rx.clone(),
+        );
+        Ok(Some(tokio::spawn(pump.run())))
+    }
+
     async fn run_loop(
         self: Arc<Self>,
         router: Arc<dyn FlowRouter>,
@@ -347,6 +395,10 @@ impl TransparentIngress {
             Some(f) => f.clone(),
             None => self.build_face().await?,
         };
+        // RIL-041 UDP application face: spawn the pump before the accept loop
+        // — both faces share the shutdown watch; on loop exit we signal + join
+        // it so rule undo happens after flows are revoked.
+        let udp_task = self.spawn_udp_pump(router.clone())?;
         // Local clone: changed(&mut self) needs a mutable borrow — clone one for
         // use inside the loop (shutdown() sends via the original tx; the clone
         // observes the same session).
@@ -399,6 +451,29 @@ impl TransparentIngress {
                             );
                         }
                     }
+                }
+            }
+        }
+        // Accept loop exited (shutdown or face failure): stop the UDP pump too
+        // (shutdown() is idempotent on a watch) and wait for flow revocation
+        // BEFORE rule undo (undo must not race live takeover sockets).
+        self.shutdown();
+        if let Some(task) = udp_task {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        target: "rillane::transparent",
+                        error = %e,
+                        "transparent udp pump exited with an error"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "rillane::transparent",
+                        error = %e,
+                        "transparent udp pump task panicked"
+                    );
                 }
             }
         }
@@ -555,7 +630,7 @@ impl TransparentIngress {
 
 /// `client.cidr` annotation format: `<ip>/<prefix>` (v4 /32, v6 /128) — a
 /// single address, matching the routing `Network` condition's string equality.
-fn client_cidr(ip: std::net::IpAddr) -> String {
+pub(crate) fn client_cidr(ip: std::net::IpAddr) -> String {
     let prefix = match ip {
         std::net::IpAddr::V4(_) => 32,
         std::net::IpAddr::V6(_) => 128,
@@ -706,6 +781,7 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
                 config.listen,
                 &config.intercept_ports,
                 config.rule_table,
+                config.udp,
             )
         }
         (TransparentMode::Tproxy, TransparentRuleBackend::Nft) => {
@@ -713,6 +789,7 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
                 config.listen,
                 &config.intercept_ports,
                 config.rule_table,
+                config.udp,
             )
         }
     }
@@ -883,6 +960,7 @@ mod tests {
             face: Some(face.clone()),
             sniff: SniffPolicy::default(),
             fake_ip: None,
+            udp: None,
         });
         (t, exec, face)
     }
@@ -907,6 +985,7 @@ mod tests {
             face: Some(face.clone()),
             sniff,
             fake_ip,
+            udp: None,
         });
         (t, exec, face)
     }
@@ -921,6 +1000,7 @@ mod tests {
             rule_backend: TransparentRuleBackend::Iptables,
             egress_mark: transparent_face::DEFAULT_ESCAPE_MARK,
             route_by_rules: false,
+            udp: false,
         }
     }
 
@@ -1312,6 +1392,7 @@ mod tests {
             face: Some(face_fake()),
             sniff: SniffPolicy::default(),
             fake_ip: None,
+            udp: None,
         });
         t2.apply_rules()
             .expect("EEXIST should succeed idempotently");
@@ -1341,6 +1422,7 @@ mod tests {
             face: Some(face_fake()),
             sniff: SniffPolicy::default(),
             fake_ip: None,
+            udp: None,
         });
         t.undo_rules()
             .expect("missing target should count as already undone");
@@ -1365,6 +1447,7 @@ mod tests {
             face: Some(face_fake()),
             sniff: SniffPolicy::default(),
             fake_ip: None,
+            udp: None,
         });
         let err = t
             .apply_rules()

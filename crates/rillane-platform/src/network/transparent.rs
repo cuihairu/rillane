@@ -173,6 +173,178 @@ pub fn set_transparent<S: AsRawFd>(sock: &S) -> io::Result<()> {
     Ok(())
 }
 
+/// One received UDP datagram with the TPROXY-recovered original destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpDatagramRecv {
+    /// Received payload length (bytes written into the caller's buffer)
+    pub len: usize,
+    /// Datagram sender (the LAN client / local process socket)
+    pub from: SocketAddr,
+    /// Original destination recovered from the `IP_RECVORIGDSTADDR` cmsg;
+    /// `None` = no cmsg (datagram not taken over by TPROXY -- the caller
+    /// refuses by name, mirroring the REDIRECT face's ENOENT discipline).
+    pub orig_dst: Option<SocketAddr>,
+}
+
+/// Builds the TPROXY UDP takeover socket (RIL-041 UDP application face):
+/// `IP_TRANSPARENT` + `SO_REUSEADDR` (the writeback sockets bind the same
+/// original-destination address; see `make_udp_writeback`) +
+/// `IP_RECVORIGDSTADDR` (recvmsg delivers the original destination cmsg) +
+/// bind + non-blocking. IPv4 face only (same boundary as the TCP listener:
+/// IPv6 needs IPV6_TRANSPARENT + a v6 rule face, named refusal).
+pub fn make_transparent_udp_socket(listen: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let IpAddr::V4(_) = listen.ip() else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "transparent UDP takeover delivers the IPv4 face only (RIL-041: IPv6 needs IPV6_TRANSPARENT and a v6 rule face, deferred to a later item)",
+        ));
+    };
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    socket.set_reuse_address(true)?;
+    set_transparent(&socket)?;
+    let one: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_IP,
+            libc::IP_RECVORIGDSTADDR,
+            &one as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("IP_RECVORIGDSTADDR set failed (needs CAP_NET_ADMIN): {e}"),
+        ));
+    }
+    socket.bind(&SockAddr::from(listen))?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// Receives one datagram with the TPROXY original-destination cmsg (blocking
+/// recvmsg on the raw fd; the caller wraps it in readiness polling -- the
+/// socket is non-blocking and `WouldBlock` surfaces unchanged). A missing
+/// cmsg (datagram not taken over) yields `orig_dst = None`; the caller
+/// refuses by name.
+pub fn recv_with_origdst(
+    sock: &std::net::UdpSocket,
+    buf: &mut [u8],
+    control: &mut [u8],
+) -> io::Result<UdpDatagramRecv> {
+    let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&mut name as *mut libc::sockaddr_storage).cast();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // The iovec must outlive the recvmsg call: a `&mut` temporary in the
+    // assignment dies at the semicolon and leaves msg.msg_iov dangling
+    // (real-machine evidence: payload landed in stale stack memory = NUL
+    // datagrams on the wire, or EFAULT "Bad address" on the next datagram).
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = control.len() as libc::socklen_t as _;
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let from = match name.ss_family as libc::c_int {
+        libc::AF_INET => {
+            // sockaddr_storage shares the leading family/port/addr layout of
+            // sockaddr_in: family u16 + port u16(be) + addr 4B (+ padding).
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    (&name as *const libc::sockaddr_storage).cast::<u8>(),
+                    16,
+                )
+            };
+            parse_sockaddr_in(raw).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "bad sockaddr_in in msg_name")
+            })?
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "transparent UDP face is IPv4-only (from-address family mismatch)",
+            ))
+        }
+    };
+    let orig_dst = parse_origdst_cmsg(&msg);
+    Ok(UdpDatagramRecv {
+        len: n as usize,
+        from,
+        orig_dst,
+    })
+}
+
+/// Walks the ancillary buffer and returns the first
+/// `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR` cmsg payload parsed as a
+/// sockaddr. Truncated/foreign cmsgs are skipped (kernel may append extra
+/// control data such as `IP_TOS`).
+fn parse_origdst_cmsg(msg: &libc::msghdr) -> Option<SocketAddr> {
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !cmsg.is_null() {
+        let (level, ty) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type) };
+        if (level == libc::SOL_IP && ty == libc::IP_RECVORIGDSTADDR)
+            || (level == libc::SOL_IPV6 && ty == libc::IPV6_RECVORIGDSTADDR)
+        {
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    libc::CMSG_DATA(cmsg).cast::<u8>(),
+                    ((*cmsg).cmsg_len as usize) - libc::CMSG_LEN(0) as usize,
+                )
+            };
+            if let Some(sa) = parse_sockaddr_in(data) {
+                return Some(sa);
+            }
+            if let Some(sa) = parse_sockaddr_in6(data) {
+                return Some(sa);
+            }
+        }
+        cmsg = unsafe { libc::CMSG_NXTHDR(msg, cmsg) };
+    }
+    None
+}
+
+/// Builds the UDP writeback socket (RIL-041; the TPROXY UDP reply face):
+/// binds the **original destination** (`SO_REUSEADDR` + `IP_TRANSPARENT` --
+/// replies must appear to come from the real server address, otherwise
+/// NAT'd clients drop them) and `connect`s the **client** so writes carry the
+/// spoofed source and reads only receive this flow's 4-tuple (reference:
+/// mihomo `dialUDP`). Datagrams the kernel steers onto this socket
+/// (client→server uplink matching the tuple) are therefore read by the
+/// runtime and re-injected as uplink -- never silently dropped.
+///
+/// Loopback original destinations (unit-test face) bind fine without
+/// `IP_TRANSPARENT`, so the transparent flag is only required for non-local
+/// addresses (real takeover face).
+pub fn make_udp_writeback(
+    orig_dst: SocketAddr,
+    client: SocketAddr,
+) -> io::Result<std::net::UdpSocket> {
+    let (IpAddr::V4(_), IpAddr::V4(_)) = (orig_dst.ip(), client.ip()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "transparent UDP writeback delivers the IPv4 face only (RIL-041)",
+        ));
+    };
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    socket.set_reuse_address(true)?;
+    if !orig_dst.ip().is_loopback() {
+        set_transparent(&socket)?;
+    }
+    socket.bind(&SockAddr::from(orig_dst))?;
+    socket.connect(&SockAddr::from(client))?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 /// Transparent takeover rules: apply/undo are both `iptables`/`ip` argv
 /// (first element is the program name), executed via the existing StepExecutor
 /// criterion (shell-out; isomorphic to the RIL-029 `ip` surface).
@@ -204,7 +376,7 @@ pub fn plan_redirect_rules(
     };
     let mut rules = Vec::new();
     for p in &port_specs {
-        let dport = dport_arg(*p);
+        let dport = dport_arg(*p, "tcp");
         // PREROUTING: inbound traffic via the router
         let label = format!(
             "redirect:prerouting:{}",
@@ -219,6 +391,7 @@ pub fn plan_redirect_rules(
                 &dport,
                 "REDIRECT",
                 &["--to-ports".into(), to_ports.clone()],
+                "tcp",
             ),
             undo: iptables_argv(
                 "nat",
@@ -227,6 +400,7 @@ pub fn plan_redirect_rules(
                 &dport,
                 "REDIRECT",
                 &["--to-ports".into(), to_ports.clone()],
+                "tcp",
             ),
         });
         // OUTPUT: locally generated traffic, escape mark excluded (this
@@ -245,8 +419,24 @@ pub fn plan_redirect_rules(
             escape_mark.to_string(),
         ];
         rules.push(TransparentRule {
-            apply: iptables_argv("nat", "-A", "OUTPUT", &dport, "REDIRECT", &target_args),
-            undo: iptables_argv("nat", "-D", "OUTPUT", &dport, "REDIRECT", &target_args),
+            apply: iptables_argv(
+                "nat",
+                "-A",
+                "OUTPUT",
+                &dport,
+                "REDIRECT",
+                &target_args,
+                "tcp",
+            ),
+            undo: iptables_argv(
+                "nat",
+                "-D",
+                "OUTPUT",
+                &dport,
+                "REDIRECT",
+                &target_args,
+                "tcp",
+            ),
             label,
         });
     }
@@ -255,11 +445,14 @@ pub fn plan_redirect_rules(
 
 /// TPROXY rule plan (IPv4): mangle PREROUTING TPROXY (on-port/on-ip) +
 /// marked traffic returning to the local listener via ip rule fwmark + local
-/// route. `ports` semantics match redirect.
+/// route. `ports` semantics match redirect. `udp = true` (RIL-041 UDP
+/// application face) adds the `-p udp` mirror of every mangle rule; the ip
+/// rule/route escape steps are protocol-independent and stay singletons.
 pub fn plan_tproxy_rules(
     listen: SocketAddr,
     ports: &[u16],
     rule_table: u32,
+    udp: bool,
 ) -> Vec<TransparentRule> {
     let on_port = listen.port().to_string();
     let on_ip = listen.ip().to_string();
@@ -271,23 +464,43 @@ pub fn plan_tproxy_rules(
         ports.iter().map(|p| Some(*p)).collect()
     };
     let mut rules = Vec::new();
-    for p in &port_specs {
-        let dport = dport_arg(*p);
-        let label = format!(
-            "tproxy:mangle:{}",
-            p.map_or("all".into(), |x| x.to_string())
-        );
-        let target_args = vec![
-            "--on-port".to_string(),
-            on_port.clone(),
-            "--on-ip".to_string(),
-            on_ip.clone(),
-        ];
-        rules.push(TransparentRule {
-            apply: iptables_argv("mangle", "-A", "PREROUTING", &dport, "TPROXY", &target_args),
-            undo: iptables_argv("mangle", "-D", "PREROUTING", &dport, "TPROXY", &target_args),
-            label,
-        });
+    let protos: &[&str] = if udp { &["tcp", "udp"] } else { &["tcp"] };
+    for &proto in protos {
+        for p in &port_specs {
+            let dport = dport_arg(*p, proto);
+            let label = format!(
+                "tproxy:mangle{}:{}",
+                if proto == "udp" { "-udp" } else { "" },
+                p.map_or("all".into(), |x| x.to_string())
+            );
+            let target_args = vec![
+                "--on-port".to_string(),
+                on_port.clone(),
+                "--on-ip".to_string(),
+                on_ip.clone(),
+            ];
+            rules.push(TransparentRule {
+                apply: iptables_argv(
+                    "mangle",
+                    "-A",
+                    "PREROUTING",
+                    &dport,
+                    "TPROXY",
+                    &target_args,
+                    proto,
+                ),
+                undo: iptables_argv(
+                    "mangle",
+                    "-D",
+                    "PREROUTING",
+                    &dport,
+                    "TPROXY",
+                    &target_args,
+                    proto,
+                ),
+                label,
+            });
+        }
     }
     // ip rule fwmark + local route (marked traffic returns to the local
     // listener; undo in reverse order). Pinned priority: re-apply after a
@@ -346,14 +559,14 @@ pub fn plan_tproxy_rules(
     rules
 }
 
-fn dport_arg(port: Option<u16>) -> Vec<String> {
+fn dport_arg(port: Option<u16>, proto: &str) -> Vec<String> {
     match port {
-        Some(p) => vec!["-m".into(), "tcp".into(), "--dport".into(), p.to_string()],
+        Some(p) => vec!["-m".into(), proto.into(), "--dport".into(), p.to_string()],
         None => Vec::new(),
     }
 }
 
-/// `iptables -t <table> -A|-D <chain> -p tcp [<dport>] -j <target> [<target_args>]`
+/// `iptables -t <table> -A|-D <chain> -p <proto> [<dport>] -j <target> [<target_args>]`
 fn iptables_argv(
     table: &str,
     action: &str,
@@ -361,6 +574,7 @@ fn iptables_argv(
     dport: &[String],
     target: &str,
     target_args: &[String],
+    proto: &str,
 ) -> Vec<String> {
     let mut v = vec![
         "iptables".to_string(),
@@ -369,7 +583,7 @@ fn iptables_argv(
         action.into(),
         chain.into(),
         "-p".into(),
-        "tcp".into(),
+        proto.into(),
     ];
     v.extend(dport.iter().cloned());
     v.extend(["-j".into(), target.to_string()]);
@@ -512,7 +726,7 @@ mod tests {
     #[test]
     fn tproxy_rule_plan_shape() {
         let listen: SocketAddr = "0.0.0.0:12345".parse().unwrap();
-        let rules = plan_tproxy_rules(listen, &[443], 100);
+        let rules = plan_tproxy_rules(listen, &[443], 100, false);
         assert_eq!(rules.len(), 3, "mangle + ip rule + ip route");
         assert_eq!(rules[0].label, "tproxy:mangle:443");
         assert!(rules[0].apply.iter().any(|i| i == "TPROXY"));
@@ -526,5 +740,127 @@ mod tests {
             .any(|i| i.as_str() == TPROXY_MARK.to_string()));
         assert!(rules[2].apply.iter().any(|i| i == "local"));
         assert!(rules[2].apply.iter().any(|i| i == "table"));
+    }
+
+    /// RIL-041 UDP application face: `udp = true` mirrors every mangle rule
+    /// with `-p udp` (label suffix `-udp`); the ip rule/route steps stay
+    /// singletons (protocol-independent escape face).
+    #[test]
+    fn tproxy_udp_plan_mirrors_mangle_rules() {
+        let listen: SocketAddr = "0.0.0.0:12345".parse().unwrap();
+        let rules = plan_tproxy_rules(listen, &[443, 53], 100, true);
+        // 2 ports x 2 protos mangle + rule + route
+        let mangle: Vec<_> = rules
+            .iter()
+            .filter(|r| r.label.starts_with("tproxy:mangle"))
+            .collect();
+        assert_eq!(mangle.len(), 4, "tcp+udp mirror per port");
+        // proto-major order: all tcp rules, then all udp mirrors
+        assert_eq!(mangle[0].label, "tproxy:mangle:443");
+        assert_eq!(mangle[1].label, "tproxy:mangle:53");
+        assert_eq!(mangle[2].label, "tproxy:mangle-udp:443");
+        assert_eq!(mangle[3].label, "tproxy:mangle-udp:53");
+        for m in &mangle {
+            assert!(m.apply.contains(&"-p".to_string()));
+        }
+        let udp_rule = mangle
+            .iter()
+            .find(|r| r.label.ends_with("-udp:443"))
+            .unwrap();
+        let ppos = udp_rule.apply.iter().position(|i| i == "-p").unwrap();
+        assert_eq!(udp_rule.apply[ppos + 1], "udp", "mirror rule is -p udp");
+        assert!(udp_rule.apply.contains(&"-m".to_string()));
+        assert!(udp_rule.apply.contains(&"udp".to_string()));
+        let tcp_rule = mangle
+            .iter()
+            .find(|r| r.label == "tproxy:mangle:443")
+            .unwrap();
+        let ppos = tcp_rule.apply.iter().position(|i| i == "-p").unwrap();
+        assert_eq!(tcp_rule.apply[ppos + 1], "tcp");
+        // escape steps singletons
+        assert_eq!(rules.iter().filter(|r| r.label == "tproxy:rule").count(), 1);
+        assert_eq!(
+            rules.iter().filter(|r| r.label == "tproxy:route").count(),
+            1
+        );
+        // all-ports face: udp mirror applies there too
+        let all = plan_tproxy_rules(listen, &[], 100, true);
+        assert!(all.iter().any(|r| r.label == "tproxy:mangle-udp:all"));
+        // undo mirrors apply
+        assert_eq!(
+            udp_rule
+                .undo
+                .iter()
+                .position(|i| i == "-p")
+                .map(|i| udp_rule.undo[i + 1].as_str()),
+            Some("udp")
+        );
+    }
+
+    /// UDP writeback socket (RIL-041): loopback original destination binds
+    /// without IP_TRANSPARENT (unit-test face); a datagram sent through the
+    /// connected socket appears **from the original destination** (source
+    /// spoofing face) and reads only receive the connected 4-tuple.
+    #[test]
+    fn udp_writeback_loopback_spoofs_source_and_reads_tuple() {
+        let orig_dst: SocketAddr = "127.0.0.1:39443".parse().unwrap();
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("client bind");
+        let client = client_sock.local_addr().unwrap();
+        let wb = make_udp_writeback(orig_dst, client).expect("loopback writeback binds");
+        // Downlink writeback: appears from the original destination.
+        wb.send(b"reply").expect("writeback send");
+        let mut buf = [0u8; 64];
+        let (n, src) = client_sock.recv_from(&mut buf).expect("client recv");
+        assert_eq!(&buf[..n], b"reply");
+        assert_eq!(
+            src, orig_dst,
+            "writeback must carry the original destination as source"
+        );
+        // Uplink steer: client -> original destination lands on the connected
+        // writeback socket (4-tuple priority), not lost.
+        client_sock
+            .send_to(b"probe", orig_dst)
+            .expect("client send");
+        wb.set_nonblocking(false).unwrap();
+        let (n, from) = wb
+            .recv_from(&mut buf)
+            .expect("writeback recv (steered uplink)");
+        assert_eq!(&buf[..n], b"probe");
+        assert_eq!(from, client);
+    }
+
+    /// recv_with_origdst on a plain (non-taken-over) socket: datagram is
+    /// received, no cmsg present -> `orig_dst = None` (caller refuses by
+    /// name).
+    #[test]
+    fn recv_with_origdst_plain_socket_yields_none_cmsg() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("peer bind");
+        let addr = rx.local_addr().unwrap();
+        peer.send_to(b"hello", addr).expect("send");
+        rx.set_nonblocking(false).unwrap();
+        let mut buf = [0u8; 64];
+        let mut control = [0u8; 256];
+        let d = recv_with_origdst(&rx, &mut buf, &mut control).expect("recvmsg");
+        assert_eq!(&buf[..d.len], b"hello");
+        assert_eq!(d.from, peer.local_addr().unwrap());
+        assert!(
+            d.orig_dst.is_none(),
+            "no IP_RECVORIGDSTADDR set -> no cmsg -> None"
+        );
+    }
+
+    /// Transparent UDP takeover socket: without CAP_NET_ADMIN the
+    /// IP_TRANSPARENT prerequisite is a named refusal (same discipline as
+    /// the TCP listener; root environments succeed and bind).
+    #[test]
+    fn transparent_udp_socket_requires_privilege_or_succeeds_as_root() {
+        let err = make_transparent_udp_socket("127.0.0.1:39444".parse().unwrap())
+            .expect_err("non-root: IP_TRANSPARENT refused by name");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("IP_TRANSPARENT") || err.kind() == io::ErrorKind::PermissionDenied,
+            "named refusal expected, got: {msg}"
+        );
     }
 }

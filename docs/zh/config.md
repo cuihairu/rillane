@@ -185,6 +185,9 @@ network:
                                  # 评估 —— 设备/IP/端口/域名级（client.cidr、net.src_port、原目的 IP-CIDR/Port、
                                  # dns.fakeip 反查、共享 network.sniff 策略的 sniff.domain）；引擎报错回落 target
                                  # （具名 warn，不静默）。两种取值下 DNS 应答均不变。
+    udp: false                   # 可选；UDP/QUIC 应用面（RIL-041，缺省关）。仅 tproxy 模式——redirect 下配
+                                 # udp: true 按名拒绝（conntrack NAT REDIRECT 无 UDP 原目标恢复面）。流的路由
+                                 # 与 TCP 面一致：缺省钉死 target，可选 route_by_rules；QUIC 不透明解析（无 SNI 嗅探）。
   routing:
     include: ["10.111.0.0/16"]   # 纳入 tun 的前缀（include 语义；负向即 bypass）
   dns:                           # 见下表；字段见本节
