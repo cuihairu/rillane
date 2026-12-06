@@ -16,8 +16,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 # Vehicle (plugin-loader.md §1.1): default-features=false keeps only the cranelift
 # runtime + wat (wat is for inlining text modules in tests; production loads
-# precompiled binaries); anyhow = the From bridge from wasmtime 49's own Error to
+# precompiled binaries); anyhow = the From bridge from wasmtime's own Error to
 # anyhow::Error (included in the default feature set, kept explicitly here)
-wasmtime = { version = "49", default-features = false, features = ["cranelift", "runtime", "wat", "anyhow"] }
+wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "wat", "anyhow"] }
 base64 = "0.22"
 uuid = { workspace = true }
