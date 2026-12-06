@@ -93,11 +93,86 @@ commit 700c767。
 - br-lan 两桥端口 `hairpin_mode` 回 0；netns、192.168.5.200/32 主机路由
   与工件 HTTP 服务已移除；路由器上的测试 ipk 与抓包文件已清理。
 
+## 第八段（同日 2026-12-06）：真机 route_by_rules + redirect+udp 实弹
+
+上一节遗留的两个具名缺口当日用重建的 ipk 收口（`e0f4ee3` 逐流路由调试行，
+后续 `2dcc7d0`，见下文缺陷）。
+
+### 真机 `route_by_rules = true`
+
+受测配置：`udp: true`、`route_by_rules: true`、单规则
+`port 18080 → policy-port`、缺省节点 `direct-main`、
+`intercept_ports: [18080, 18443]`（18080 udp+tcp 双面、18443 tcp 对照），
+18081/udp 作绕过对照（不在 `intercept_ports`——永不接管，echo 应答携带
+真实服务器地址而非伪装源）。守护进程日志捕获的逐流路由证据（UDP 面没有
+`/flows` 条目——泵的流表私有——该调试行是唯一的节点级记录；TCP 面保留
+`/flows` 可见性）：
+
+- 规则命中：`transparent udp flow routed original_dst=192.168.5.200:18080
+  decision=Direct { node: "policy-port" } reason=Some("port-18080")`
+- 规则未命中（被截获的 18443/tcp 流）：`decision=Direct {
+  node: "direct-main" } reason=Some("default")`
+
+双流包证据同构建重抓（`188.47933 → 5.11:44887 → 伪装写回`），四行形态
+与第七段一致。
+
+### `redirect` + `udp: true` 实弹——发现并修复两个缺陷
+
+首轮（`e0f4ee3` 构建）：坏配置**没有**拒绝。守护进程干净加载、应用 9 条
+redirect 规则、随后沉默——无 ingress 行、无错误行、进程存活。事后对活态
+取证（规则已消失、:12456 无监听、控制面仍在服务）：
+
+1. **network 块从未在加载路径上被校验。** `from_str_with_diagnostics`
+   只校验 probe/streaming；更广的 `validate_whole`
+   （routing/udp/network/performance/…）只跑在 preview 与 contract 面，
+   不在守护进程真实加载处。守护路径上唯一的闸门是 `spawn_udp_pump`
+   内的装配点拒绝——发生在规则应用之后，且其错误随后蒸发（见 2）。
+   redirect 规则有一瞬指向无监听的 :12456（客户端黑洞窗口）；错误路径
+   随即静默撤掉规则（undo 仅失败才打日志），守护进程带着透明契约静默
+   缺失继续运行。
+2. **任务监视让失败饿死在长命句柄后面。** rillaned 的 `rt_task` 与
+   `Runtime::run` 按句柄顺序串行 await；ingress 任务 ~40 ms 内带具名错误
+   完成，但监视器卡在长命的控制面句柄上（vec 中位置更靠前），永远轮不到
+   它——错误只在优雅停机后才浮现，即永远不会浮现。
+
+修复（commit `2dcc7d0`，重建 ipk，实弹复跑）：
+
+- `from_str_with_diagnostics` 现在校验 network 块（与 probe/streaming
+  同一构建期闸门）。
+- `watch_runtime_tasks`（rillaned）与 `Runtime::run` 按完成顺序监视句柄
+  （JoinSet）；首个错误中止其余句柄、守护进程按名退出。两处均有回归
+  测试钉住。
+
+修复后实弹，配置 `mode: redirect` + `udp: true`：
+
+```
+Error: network.transparent block validation failed
+
+Caused by:
+    network.transparent.udp = true requires mode = tproxy (REDIRECT has no
+    UDP original-destination recovery surface: SO_ORIGINAL_DST is TCP-only;
+    TPROXY is the only UDP takeover mechanism)
+```
+
+进程启动即退出、零副作用——四项内核探针全 0：无 `inet rillane`、无
+`ip rillane`、:12456 无监听、无 0x5e46 ip rule。同二进制对照臂：合法的
+`tproxy + udp` 配置干净加载、面完整起来（`rules applied rules=18`、
+`transparent udp application face started … route_by_rules=true`），
+并经重建守护进程跑通端到端 echo 回合（24 B → 25 B 伪装源应答，2 ms）。
+
+### 恢复红线（第八段）
+
+段末复验全部精确：`/etc/rillane.yaml` 还原 `4bfe111d…`（sha256）、
+`/etc/rillane.env` 从批前备份还原、服务重启且 `running`；`inet rillane`
+md5 `e61ccfa6…`、`ip rule` md5 `9d807060…`、`ip`/`ip6 rillane` 空、
+mangle 零 rillane 引用、firewall/network/dhcp sha 精确、br-lan 两桥端口
+hairpin 0/0；netns、192.168.5.200/32 主机路由、工件 HTTP 服务与路由器上
+全部 tmp 工件已清除（含 2026-11-29 TCP 批残留）。
+
 ## 具名未覆盖项（本批不含）
 
 - IPv6：整个透明面仅 IPv4，UDP 面继承该边界。
-- `redirect` + `udp: true` 实弹：拒绝由单元测试钉住；真机批次只跑 tproxy。
 - QUIC SNI 嗅探：设计范围外（载荷不透明解析）。
-- 真机 `route_by_rules = true`：引擎路径与具名回落由单元组覆盖；
-  实弹批次跑的是缺省钉死目标契约。
+- 真机引擎错回落（`route_by_rules` 下路由引擎出错）：仅单元测试覆盖；
+  实弹批跑的是命中与未命中两臂，未跑错误臂。
 - 长时流搅动（max_flows 驱逐压测）：仅单元测试覆盖。

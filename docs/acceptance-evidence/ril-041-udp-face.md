@@ -109,14 +109,100 @@ service restarted; the baseline state re-verified by hash:
   192.168.5.200/32 host route and the artifact HTTP server removed; test
   ipk and dumps removed from the router.
 
+## Eighth segment (2026-12-06, same day): real-router `route_by_rules` + `redirect`+`udp` live-fire
+
+The two gaps left by the segment above were closed the same day with the ipk
+rebuilt from `e0f4ee3` (per-flow routing debug line) and later `2dcc7d0`
+(see the defects below).
+
+### Real-router `route_by_rules = true`
+
+Test config: `udp: true`, `route_by_rules: true`, one rule
+`port 18080 → policy-port`, default node `direct-main`,
+`intercept_ports: [18080, 18443]` (18080 udp+tcp faces, 18443 tcp control),
+18081/udp as the bypass control (not in `intercept_ports` — never taken
+over; its echo replies carry the real server address, not a spoofed one).
+Captured per-flow routing evidence from the daemon log (the UDP face has no
+`/flows` entries — the pump's flow table is private — so this debug line is
+the only node-level record; the TCP face keeps its `/flows` visibility):
+
+- rule hit: `transparent udp flow routed original_dst=192.168.5.200:18080
+  decision=Direct { node: "policy-port" } reason=Some("port-18080")`
+- rule miss (intercepted 18443/tcp flow): `decision=Direct {
+  node: "direct-main" } reason=Some("default")`
+
+Dual-stream packet proof re-captured on the same build
+(`188.47933 → 5.11:44887 → spoofed writeback`), same four-line shape as the
+seventh segment.
+
+### `redirect` + `udp: true` live-fire — two defects found and fixed
+
+First run (binary at `e0f4ee3`): the bad config did **not** refuse. The
+daemon loaded clean, applied 9 redirect rules, then went silent — no
+ingress-started line, no error line, process alive. Post-mortem on the live
+state (rules already gone, nothing on :12456, control plane still serving):
+
+1. **The network block was never validated on the load path.**
+   `from_str_with_diagnostics` validated probe/streaming only; the broader
+   `validate_whole` (routing/udp/network/performance/…) runs in the preview
+   and contract surfaces, not where the daemon actually loads. The only gate
+   on the daemon path was the assembly-point refusal inside
+   `spawn_udp_pump` — after rule application, and its error then vanished
+   (see 2). For one moment the redirect rules pointed at a listener-less
+   :12456 (client blackhole window); they were silently undone by the error
+   path (undo only logs on failure) while the daemon kept running with the
+   transparent contract silently absent.
+2. **Task watching starved failures behind long-lived handles.** rillaned's
+   `rt_task` and `Runtime::run` awaited the handle vec sequentially; the
+   ingress task completed with its named error within ~40 ms, but the
+   watcher sat on the long-lived control-plane handle (earlier position in
+   the vec) and never reached it — the error surfaced only after graceful
+   shutdown, i.e. never.
+
+Fix (commit `2dcc7d0`, ipk rebuilt, live-fire re-run):
+
+- `from_str_with_diagnostics` now validates the network block (same
+  build-time gate as probe/streaming).
+- `watch_runtime_tasks` (rillaned) and `Runtime::run` watch handles in
+  completion order (JoinSet); the first error aborts the rest and the daemon
+  exits by name. Regression tests pin both.
+
+Live-fire after the fix, config `mode: redirect` + `udp: true`:
+
+```
+Error: network.transparent block validation failed
+
+Caused by:
+    network.transparent.udp = true requires mode = tproxy (REDIRECT has no
+    UDP original-destination recovery surface: SO_ORIGINAL_DST is TCP-only;
+    TPROXY is the only UDP takeover mechanism)
+```
+
+Process exits at startup with zero side effects — all four kernel probes 0:
+no `inet rillane`, no `ip rillane`, nothing listening on :12456, no 0x5e46
+ip rule. Control arm on the same binary: the legal `tproxy + udp` config
+loads clean and the face comes fully up (`rules applied rules=18`,
+`transparent udp application face started … route_by_rules=true`) plus an
+end-to-end echo round trip through the rebuilt daemon (24 B → 25 B reply
+from the spoofed source, 2 ms).
+
+### Restore red line (eighth segment)
+
+Re-verified after the segment, all exact: `/etc/rillane.yaml` restored to
+`4bfe111d…` (sha256), `/etc/rillane.env` restored from the pre-batch backup,
+service restarted and `running`; `inet rillane` md5 `e61ccfa6…`, `ip rule`
+md5 `9d807060…`, `ip`/`ip6 rillane` empty, mangle zero rillane refs,
+firewall/network/dhcp shas exact, hairpin 0/0 on both br-lan bridge ports;
+netns, the 192.168.5.200/32 host route, the artifact HTTP server and all
+router tmp artifacts removed (including residue left by the 2026-11-29 TCP
+batch).
+
 ## Named gaps (not covered by this batch)
 
 - IPv6: the whole transparent face is IPv4-only; UDP inherits that.
-- `redirect` + `udp: true` live-fire: the refusal is pinned by unit tests;
-  the router batch ran tproxy only.
 - QUIC SNI sniffing: out of scope by design (payloads pass opaque).
-- `route_by_rules = true` on the real router: the unit suite covers the
-  engine path with a named fallback; the live batch ran the default
-  pinned-target contract.
+- Engine-error fallback on the real router (`route_by_rules` with the
+  routing engine failing): unit suite only; the live batch exercised the
+  hit and miss arms, not the error arm.
 - Long-run flow churn (max_flows eviction under load): covered by unit
   tests only.
