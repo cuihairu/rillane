@@ -772,29 +772,44 @@ fn scenario_d_ipv6(bin: &PathBuf) {
 
 /// Same contract as the usage_bridge locator: try the classic top-level bin,
 /// explicit target dirs, then the cargo 1.100 build-layout out/ home.
+///
+/// `cargo test` does not export CARGO_TARGET_DIR to the test process, so under
+/// `cargo llvm-cov` the bin lands in `target/llvm-cov-target/debug/` while that
+/// var *and* the repo-root `target/debug/` are both empty on a clean runner.
+/// Without the llvm-cov candidate this locator missed every case the coverage
+/// job actually produces and panicked with exit 101. The untouched
+/// `contract-bins` dir is probed too, matching the pre-build the coverage job
+/// already does for `rillane-mcp`.
 fn switcher_bin() -> PathBuf {
     if let Ok(path) = std::env::var("RIL_GATEWAY_SWITCHER_BIN") {
         return PathBuf::from(path);
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest.join("../..");
     let base = match std::env::var("CARGO_TARGET_DIR") {
         Ok(dir) => PathBuf::from(dir),
-        Err(_) => manifest.join("../../target"),
+        Err(_) => repo_root.join("target"),
     };
-    for cand in [
-        base.join("debug").join("gateway-switcher"),
-        manifest.join("../../target/debug/gateway-switcher"),
-    ] {
-        if cand.is_file() {
-            return cand;
+    let debug_dirs = [
+        base.join("debug"),
+        repo_root.join("target/llvm-cov-target/debug"),
+        repo_root.join("target/contract-bins/debug"),
+        repo_root.join("target/debug"),
+    ];
+    for dir in debug_dirs {
+        let top = dir.join("gateway-switcher");
+        if top.is_file() {
+            return top;
         }
-    }
-    if let Ok(entries) = std::fs::read_dir(base.join("debug/build/gateway-switcher")) {
-        for entry in entries.flatten() {
-            for name in ["gateway-switcher", "gateway_switcher"] {
-                let cand = entry.path().join("out").join(name);
-                if cand.is_file() {
-                    return cand;
+        // cargo 1.100 relocates per-package outputs to
+        // `debug/build/<pkg>/<hash>/out/` with no top-level bin link.
+        if let Ok(entries) = std::fs::read_dir(dir.join("build/gateway-switcher")) {
+            for entry in entries.flatten() {
+                for name in ["gateway-switcher", "gateway_switcher"] {
+                    let cand = entry.path().join("out").join(name);
+                    if cand.is_file() {
+                        return cand;
+                    }
                 }
             }
         }
