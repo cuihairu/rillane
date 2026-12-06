@@ -113,7 +113,7 @@ pub fn plan_nft_redirect_rules(
             NFT_TABLE.into(),
             "prerouting".into(),
         ];
-        prerouting.extend(port_match(p, "tcp"));
+        prerouting.extend(port_match(p));
         prerouting.extend(["redirect".into(), "to".into(), to_ports.clone()]);
         rules.push(TransparentRule {
             label: format!("nft:redirect-prerouting-{}", port_label(p)),
@@ -134,7 +134,7 @@ pub fn plan_nft_redirect_rules(
             "!=".into(),
             escape_mark.to_string(),
         ];
-        output.extend(port_match(p, "tcp"));
+        output.extend(port_match(p));
         output.extend(["redirect".into(), "to".into(), to_ports.clone()]);
         rules.push(TransparentRule {
             label: format!("nft:redirect-output-{}", port_label(p)),
@@ -155,7 +155,6 @@ pub fn plan_nft_tproxy_rules(
     listen: SocketAddr,
     ports: &[u16],
     rule_table: u32,
-    udp: bool,
 ) -> Vec<TransparentRule> {
     let mut rules = Vec::new();
     // tproxy address form: --on-ip literal mirror (the iptables surface
@@ -203,7 +202,7 @@ pub fn plan_nft_tproxy_rules(
             ],
             undo: delete_table_argv(family),
         });
-        for (proto_tag, p) in proto_port_specs(ports, udp) {
+        for p in port_specs(ports) {
             let mut rule = vec![
                 "nft".into(),
                 "add".into(),
@@ -212,7 +211,7 @@ pub fn plan_nft_tproxy_rules(
                 NFT_TABLE.into(),
                 "prerouting".into(),
             ];
-            rule.extend(port_match(p, proto_tag));
+            rule.extend(port_match(p));
             rule.extend([
                 "meta".into(),
                 "mark".into(),
@@ -226,11 +225,7 @@ pub fn plan_nft_tproxy_rules(
                 to_ports.into(),
             ]);
             rules.push(TransparentRule {
-                label: format!(
-                    "nft:tproxy-{family}-{}{}",
-                    port_label(p),
-                    proto_suffix(proto_tag)
-                ),
+                label: format!("nft:tproxy-{family}-{}", port_label(p)),
                 apply: rule,
                 undo: delete_table_argv(family),
             });
@@ -315,36 +310,11 @@ fn port_label(port: Option<u16>) -> String {
     port.map_or("all".into(), |p| p.to_string())
 }
 
-/// RIL-041 UDP application face: `udp = true` mirrors every per-port rule
-/// with the udp protocol match (tcp stays the default face). Empty port
-/// lists need no mirror -- the unfiltered rule already covers both
-/// protocols.
-fn proto_port_specs(ports: &[u16], udp: bool) -> Vec<(&'static str, Option<u16>)> {
-    let mut v: Vec<(&'static str, Option<u16>)> =
-        port_specs(ports).into_iter().map(|p| ("tcp", p)).collect();
-    if udp {
-        for p in port_specs(ports) {
-            if p.is_some() {
-                v.push(("udp", p));
-            }
-        }
-    }
-    v
-}
-
-fn proto_suffix(proto_tag: &str) -> String {
-    if proto_tag == "udp" {
-        "-udp".into()
-    } else {
-        String::new()
-    }
-}
-
-/// Per-port = protocol match (tcp default; udp on the RIL-041 UDP face);
-/// all ports = no protocol filter (covers both protocols)
-fn port_match(port: Option<u16>, proto_tag: &str) -> Vec<String> {
+/// Per-port = tcp only (iptables `-p tcp` semantics); all ports = no
+/// protocol filter
+fn port_match(port: Option<u16>) -> Vec<String> {
     match port {
-        Some(p) => vec![proto_tag.into(), "dport".into(), p.to_string()],
+        Some(p) => vec!["tcp".into(), "dport".into(), p.to_string()],
         None => Vec::new(),
     }
 }
@@ -471,46 +441,9 @@ mod tests {
         assert_eq!(labels.len(), n, "labels must not repeat");
     }
 
-    /// RIL-041 UDP application face: `udp = true` mirrors every per-port
-    /// rule with the `udp dport` match (label suffix `-udp`); empty port
-    /// lists need no mirror (the unfiltered rule covers both protocols).
-    #[test]
-    fn tproxy_udp_plan_mirrors_per_port_rules() {
-        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, true);
-        let udp_rules: Vec<_> = rules.iter().filter(|r| r.label.ends_with("-udp")).collect();
-        assert_eq!(udp_rules.len(), 2, "one udp mirror per family (ip + ip6)");
-        for r in &udp_rules {
-            assert!(
-                r.apply.windows(2).any(|w| w == ["udp", "dport"]),
-                "udp mirror carries the udp dport match: {:?}",
-                r.apply
-            );
-            assert!(
-                r.apply.contains(&"443".to_string()),
-                "port preserved in the mirror: {:?}",
-                r.apply
-            );
-            assert!(
-                !r.apply.windows(2).any(|w| w == ["tcp", "dport"]),
-                "udp mirror must not carry the tcp match: {:?}",
-                r.apply
-            );
-        }
-        assert!(
-            rules.iter().any(|r| r.label == "nft:tproxy-ip-443"),
-            "tcp face unchanged"
-        );
-
-        let all = plan_nft_tproxy_rules(listen(), &[], 100, true);
-        assert!(
-            !all.iter().any(|r| r.label.ends_with("-udp")),
-            "empty port list: unfiltered rule covers udp, no mirror added"
-        );
-    }
-
     #[test]
     fn tproxy_plan_dual_table_dual_stack() {
-        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false);
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100);
         // v4 table -> v6 table -> rule/route x2 stacks
         let table_v4 = rules
             .iter()
@@ -569,7 +502,7 @@ mod tests {
 
     #[test]
     fn tproxy_policy_routing_covers_both_stacks() {
-        let rules = plan_nft_tproxy_rules(listen(), &[], 100, false);
+        let rules = plan_nft_tproxy_rules(listen(), &[], 100);
         // v4 + v6 each get a rule/route pair (the iptables surface only has
         // v4 - v6 is this surface's addition)
         for (rule_label, has_v6) in [("tproxy:rule-v4", false), ("tproxy:rule-v6", true)] {
@@ -623,7 +556,7 @@ mod tests {
     #[test]
     fn tproxy_listen_v6_mirrors_bracketed_form() {
         let listen: SocketAddr = "[::1]:3129".parse().expect("v6 listen");
-        let rules = plan_nft_tproxy_rules(listen, &[443], 100, false);
+        let rules = plan_nft_tproxy_rules(listen, &[443], 100);
         let r = rules
             .iter()
             .find(|r| r.label == "nft:tproxy-ip6-443")
@@ -638,7 +571,7 @@ mod tests {
         // `[0.0.0.0]:p` is a syntax error for nft and aborted the whole
         // tproxy apply. Bare `[::]:p` = kernel looks up the socket by the
         // original destination (same special case as v4 `0.0.0.0`).
-        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false);
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100);
         let r = rules
             .iter()
             .find(|r| r.label == "nft:tproxy-ip6-443")

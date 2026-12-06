@@ -24,9 +24,6 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-# Web panel hosting (RIL-045): embeds the vendored metacubexd/yacd dists under
-# ui-assets/ into the binary, served at GET /ui (docs/panel.md)
-include_dir = "0.7"
 rillane-config = { path = "../../crates/rillane-config" }
 rillane-core = { path = "../../crates/rillane-core" }
 # Probe executor trait impl (needed by the RIL-061 test stub implementing ProbeExecutor)

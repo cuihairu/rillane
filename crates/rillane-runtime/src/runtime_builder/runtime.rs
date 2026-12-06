@@ -118,30 +118,16 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Block until all child tasks finish. The first *failure* wins regardless
-    /// of handle position: a sequential `for handle in handles { handle.await }`
-    /// blocks behind long-lived earlier tasks (control plane, tickers), so an
-    /// already-failed later task's error (e.g. a transparent ingress refusal)
-    /// surfaces only after graceful shutdown — i.e. never. Completion-order
-    /// watching (JoinSet) surfaces it immediately; on the first error the
-    /// remaining handles are dropped (JoinSet aborts them — callers treat Err
-    /// as fatal and stop the runtime).
+    /// Block until all child tasks finish
     pub async fn run(self) -> Result<()> {
         let handles = self.start().await?;
-        let mut set = tokio::task::JoinSet::new();
         for handle in handles {
-            set.spawn(async move {
-                match handle.await {
-                    Ok(r) => r,
-                    Err(join_err) => Err(anyhow!("runtime task panicked: {}", join_err)),
-                }
-            });
-        }
-        while let Some(res) = set.join_next().await {
-            match res {
+            match handle.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
-                Err(join_err) => return Err(anyhow!("runtime watcher panicked: {}", join_err)),
+                Err(join_err) => {
+                    return Err(anyhow!("runtime task panicked: {}", join_err));
+                }
             }
         }
         Ok(())

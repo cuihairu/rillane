@@ -25,10 +25,6 @@ pub mod sniff;
 // gating the whole non-Linux build)
 #[cfg(target_os = "linux")]
 pub mod transparent_ingress;
-// Transparent UDP application face (RIL-041): TPROXY-mechanism UDP/QUIC
-// takeover pump (same platform boundary as the TCP takeover face)
-#[cfg(target_os = "linux")]
-pub mod transparent_udp;
 // TUN ingress + process attribution + TCP userspace stack (tun-dataplane.md
 // §2; RIL-044: Linux (/proc + /dev/net/tun) and Windows (iphlpapi + Wintun)
 // data planes; other compilation units gated entirely -- historical note: the

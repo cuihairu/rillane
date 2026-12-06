@@ -192,11 +192,7 @@ jobs:
       # - RUSTSEC-2026-0486 rustix xattr unsound：零长 buffer 误标初始化；随 rustix 1.x 升级跟进
       # - RUSTSEC-2023-0071 rsa 0.9 Marvin 时序侧信道：修复面 >=0.10 semver
       #   不兼容，上游 ssh-key-fork-arti 0.6.7（arti 0.48 key 面）钉 rsa 0.9；
-      #   本仓纯传递依赖（无直接调用），随 arti 上游跟进。2026-12-06 复核：
-      #   ssh-key-fork-arti 仍仅 0.6.7 一版（2026-03 后未更新、rsa="0.9" 钉死），
-      #   tor-key-forge 0.49.0 仍 ^0.6.7+rsa feature——升 arti 0.49 无解；树内
-      #   tor 出站为纯客户端（tor.rs 无 keystore/onion 面，全树无 RSA 私钥
-      #   操作），漏洞路径不可达；Dependabot #44 为同一告警镜像
+      #   本仓纯传递依赖（无直接调用），随 arti 上游跟进
       # - RUSTSEC-2026-0387 crypto-bigint 0.5.5 恒时操作时序可变性：修复面
       #   >=0.7.6 同被 rsa 0.9 → crypto-bigint 0.5 链钉死（同一上游约束），
       #   锁内另有的 0.7.11 不受此告警影响；随上游跟进

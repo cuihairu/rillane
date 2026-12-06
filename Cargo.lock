@@ -2984,17 +2984,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gateway-switcher"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "rillane-net",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3693,25 +3682,6 @@ checksum = "2f01d462f766df78ab820dd06f5eb700233c51f0f4c2e846520eaf4ba6aa5c5c"
 dependencies = [
  "hashbrown 0.15.5",
  "memchr",
-]
-
-[[package]]
-name = "include_dir"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923d117408f1e49d914f1a379a309cffe4f18c05cf4e3d12e613a15fc81bd0dd"
-dependencies = [
- "include_dir_macros",
-]
-
-[[package]]
-name = "include_dir_macros"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cab85a7ed0bd5f0e76d93846e0147172bed2e2d3f859bcc33a8d9699cad1a75"
-dependencies = [
- "proc-macro2",
- "quote",
 ]
 
 [[package]]
@@ -6704,7 +6674,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "include_dir",
  "rcgen 0.13.2",
  "rillane-config",
  "rillane-core",
@@ -9792,16 +9761,6 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
-]
-
-[[package]]
-name = "traffic-analyzer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "rillane-traffic",
- "serde_json",
 ]
 
 [[package]]

@@ -187,7 +187,6 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             rule_table: 100,
             rule_backend: Default::default(),
             route_by_rules: false,
-            udp: false,
         }),
     };
     cfg.validate().expect("transparent with a block must pass");
@@ -207,7 +206,6 @@ fn network_block_rejects_unimplemented_modes_and_locks_transparent() {
             rule_table: 100,
             rule_backend: Default::default(),
             route_by_rules: false,
-            udp: false,
         }),
     };
     let err = cfg

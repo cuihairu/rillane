@@ -35,7 +35,7 @@ rillanectl route clear
 已声明边界：
 
 - 仅 IPv4。规则规划为 IPv4，`IP_TRANSPARENT` 在 `SOL_IP` 上设置；IPv6 监听地址按名拒绝。IPv6 需 `IPV6_TRANSPARENT` 与 v6 规则面，归后续。
-- TCP 与 UDP 应用面均已声明。UDP 应用面（RIL-041）仅支持 `tproxy` 机制——conntrack NAT REDIRECT 没有 UDP 原目标恢复面（`SO_ORIGINAL_DST` 仅限 TCP），因此 `redirect` 模式只接管 TCP，UDP 面按名拒绝。UDP 泵为每条流持有一个透明回写 socket（绑定原目标、连接客户端）：下行报文以伪装的真实服务器源地址发出，内核把后续客户端→服务器的报文导流到该 socket 上完成再注入（首报文仍从接管面进入）。QUIC 载荷不透明解析——UDP 面不做 SNI 嗅探。守护进程自身 UDP 出口的 [旁路与恢复边界](#旁路与恢复边界) `SO_MARK` 结论仍成立。
+- 仅 TCP 应用面。UDP/QUIC 应用面不声明；[旁路与恢复边界](#旁路与恢复边界) 的 `SO_MARK` 结论仍成立。
 - 仅 Linux，接管面需 `CAP_NET_ADMIN`（iptables/nftables 规则、`IP_TRANSPARENT`）。无该能力时监听构造与规则应用以点名权限错误失败，不静默降级。真实应用规则、经它连接并撤销的验收门只在具备该能力的机器上运行。
 - 复用既有捕获管线：本入口只是共享流管线上的又一个入口端点，因此继承而非解决当前旁路/恢复限制。
 
