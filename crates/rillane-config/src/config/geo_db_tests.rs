@@ -649,6 +649,32 @@ fn transparent_block_validate_and_mutual_lock() {
         .contains("rule_table must not be 0"));
 }
 
+/// RIL-041 eighth segment (live-fire follow-up): the refusal must fire on the
+/// daemon-visible load path, not only on the block surface. Live-fire evidence
+/// (iStoreOS 2026-12-06): a redirect+udp config loaded clean
+/// (from_str_with_diagnostics never validated the network block), applied 9
+/// redirect rules, then hit the assembly-point refusal which unwound the rules
+/// while the daemon kept running without any transparent ingress. Load-time
+/// validation refuses by name before the first system side effect.
+#[test]
+fn load_path_refuses_redirect_udp_before_side_effects() {
+    // Minimal full config (control/telemetry/routing fields have no serde
+    // defaults) + the RIL-041 illegal combination.
+    let redirect_udp = "control:\n  api_bind: \"127.0.0.1:19090\"\ntelemetry:\n  log_level: info\n  enable_metrics: false\n  enable_tracing: false\ningress: []\negress: []\nrouting:\n  default_node: direct-main\n  groups: []\n  rules: []\nnetwork:\n  mode: transparent\n  transparent:\n    mode: redirect\n    listen: \"0.0.0.0:12456\"\n    target: direct-main\n    udp: true\n";
+    let err = RillaneConfig::from_str_with_diagnostics(redirect_udp, None)
+        .expect_err("redirect + udp must be refused at load time");
+    let chain = format!("{:#}", err);
+    assert!(
+        chain.contains("udp = true requires mode = tproxy"),
+        "load-path refusal must name the constraint: {chain}"
+    );
+
+    // Control: the same block under tproxy loads clean (the face is legal
+    // there; zero-difference for existing tproxy deployments).
+    let tproxy_udp = redirect_udp.replace("mode: redirect", "mode: tproxy");
+    RillaneConfig::from_str_with_diagnostics(&tproxy_udp, None).expect("tproxy + udp loads clean");
+}
+
 /// RIL-145: streaming block serde round-trip + defaults + validation
 /// rejection surface
 #[test]

@@ -660,6 +660,16 @@ impl RillaneConfig {
         if let Some(streaming) = &config.streaming {
             streaming.validate()?;
         }
+        // RIL-041: network block build-time validation (mode/transparent
+        // interlocks E1/E1-TP and the redirect+udp refusal). Live-fire
+        // evidence (iStoreOS 2026-12-06): a redirect+udp config loaded clean,
+        // applied 9 redirect rules, then hit the assembly-point refusal which
+        // unwound the rules while the daemon kept running without any
+        // transparent ingress -- validation must refuse by name here, before
+        // the first system side effect.
+        if let Some(network) = &config.network {
+            network.validate()?;
+        }
         config.apply_profile();
         // RIL-141: region preset expansion (effective whenever the block is
         // present; rules appended after user rules)

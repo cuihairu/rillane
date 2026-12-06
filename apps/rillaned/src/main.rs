@@ -119,6 +119,35 @@ async fn wait_sigterm() {
     std::future::pending::<()>().await;
 }
 
+/// Watch runtime task handles and surface the first failure in completion
+/// order, not handle order. A sequential `for h in handles { h.await }` blocks
+/// behind the first (long-lived) task, so an already-failed later task's error
+/// never reached the shutdown select: live-fire evidence (RIL-041, iStoreOS
+/// 2026-12-06) — the transparent ingress task returned its named refusal
+/// within 40 ms while the watcher sat on the control-plane handle, and the
+/// daemon kept running for hours with the face silently absent. On the first
+/// error the remaining handles are dropped (JoinSet aborts them): the caller
+/// treats Err as fatal and shuts the runtime down.
+async fn watch_runtime_tasks(handles: Vec<tokio::task::JoinHandle<Result<()>>>) -> Result<()> {
+    let mut set = tokio::task::JoinSet::new();
+    for h in handles {
+        set.spawn(async move {
+            match h.await {
+                Ok(r) => r,
+                Err(e) => Err(anyhow::anyhow!("runtime task panicked: {e}")),
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(anyhow::anyhow!("runtime watcher panicked: {e}")),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // --version/-V short-circuits before config load (the daemon should not read config/start
@@ -183,16 +212,7 @@ async fn main() -> Result<()> {
 
     // Start runtime background tasks.
     let handles = runtime.start().await?;
-    let rt_task = tokio::spawn(async move {
-        for h in handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(anyhow::anyhow!("runtime task panicked: {e}")),
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+    let rt_task = tokio::spawn(watch_runtime_tasks(handles));
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
@@ -244,6 +264,34 @@ mod tests {
         // Only the first argument is recognized: `rillaned start --version` does not short-circuit
         // (positional semantics are reserved for future CLI extension)
         assert!(version_flag_response(&args(&["rillaned", "start", "--version"])).is_none());
+    }
+
+    /// RIL-041 live-fire regression: the watcher must surface a failed task's
+    /// error in completion order — a long-lived first handle (control plane
+    /// stand-in) must not starve an already-failed later task (transparent
+    /// ingress refusal stand-in). The previous sequential await blocked behind
+    /// the long-lived handle, so the refusal never reached the shutdown select
+    /// and the daemon ran for hours without the face.
+    #[tokio::test]
+    async fn watch_runtime_tasks_surfaces_late_error_in_completion_order() {
+        let handles = vec![
+            // Control-plane stand-in: never completes on its own.
+            tokio::spawn(std::future::pending::<Result<()>>()),
+            // Transparent-ingress stand-in: fails immediately, by name.
+            tokio::spawn(async {
+                Err(anyhow::anyhow!(
+                    "transparent udp face requires mode = tproxy"
+                ))
+            }),
+        ];
+        let err = watch_runtime_tasks(handles)
+            .await
+            .expect_err("failed handle must surface despite the pending first handle");
+        assert!(
+            err.to_string()
+                .contains("transparent udp face requires mode = tproxy"),
+            "error must keep its name: {err}"
+        );
     }
 
     /// R1 derivation (tun-dataplane.md §2.6): `network` block present -> virtualization on +
