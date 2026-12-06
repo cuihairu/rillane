@@ -596,7 +596,14 @@ fn spawn_session_task(
 
 /// Steered-uplink reader: datagrams arriving on the writeback socket are
 /// uplink (client → server) — send them through the established relay and
-/// renew the flow (established-path semantics).
+/// renew the flow (established-path semantics). The reader deliberately
+/// has no `cancel.notified()` branch: the session task and this reader
+/// both waited on the same `Notify`, and `notify_one` carries exactly one
+/// permit — when the reader consumed it, the session task parked forever,
+/// leaking its writeback socket and relay for the process lifetime (live
+/// finding, 2026-12-06 real-router churn batch: ~95% of reclaimed flows).
+/// The session task is the sole permit consumer; it aborts this task on
+/// exit, and any other exit path here wakes it via the post-loop notify.
 #[allow(clippy::too_many_arguments)]
 fn spawn_writeback_reader(
     wb: Arc<tokio::net::UdpSocket>,
@@ -610,41 +617,42 @@ fn spawn_writeback_reader(
     tokio::spawn(async move {
         let mut buf = vec![0u8; RECV_BUF];
         loop {
-            tokio::select! {
-                biased;
-                _ = cancel.notified() => break,
-                r = wb.recv(&mut buf) => {
-                    let Ok(n) = r else {
-                        break; // socket closed/error
-                    };
-                    if !table.contains_key(&key) {
-                        break; // flow reclaimed
-                    }
-                    if let Err(e) = relay.send_to(&target, &buf[..n]).await {
-                        match classify_failure(&e) {
-                            FailureType::Route => {
-                                if let Some((_, entry)) = table.remove(&key) {
-                                    entry.cancel.notify_one();
-                                }
-                                break;
-                            }
-                            _ => {
-                                tracing::debug!(
-                                    target: "rillane::transparent",
-                                    error = %e,
-                                    "transparent udp steered uplink failure, flow kept for idle reclaim"
-                                );
-                            }
+            let r = wb.recv(&mut buf).await;
+            let Ok(n) = r else {
+                break; // socket closed/error
+            };
+            if !table.contains_key(&key) {
+                break; // flow reclaimed
+            }
+            if let Err(e) = relay.send_to(&target, &buf[..n]).await {
+                match classify_failure(&e) {
+                    FailureType::Route => {
+                        if let Some((_, entry)) = table.remove(&key) {
+                            entry.cancel.notify_one();
                         }
+                        break;
                     }
-                    let now = Instant::now();
-                    if let Some(mut e) = table.get_mut(&key) {
-                        e.last_active = now;
-                        e.expiry = now + Duration::from_secs(idle_secs);
+                    _ => {
+                        tracing::debug!(
+                            target: "rillane::transparent",
+                            error = %e,
+                            "transparent udp steered uplink failure, flow kept for idle reclaim"
+                        );
                     }
                 }
             }
+            let now = Instant::now();
+            if let Some(mut e) = table.get_mut(&key) {
+                e.last_active = now;
+                e.expiry = now + Duration::from_secs(idle_secs);
+            }
         }
+        // Any exit of this reader must wake the session task — it is the
+        // only `notified()` waiter on this flow's Notify, so a stored
+        // permit reaches it on its next loop iteration and the flow tears
+        // down (the abort-on-cancel path needs no permit; this covers the
+        // reclaim and socket-error exits).
+        cancel.notify_one();
     })
 }
 
@@ -1000,6 +1008,83 @@ mod tests {
         );
         pump.sweep_expired();
         assert_eq!(pump.table.len(), 0, "expired flow removed");
+    }
+
+    /// Regression (2026-12-06 real-router churn batch, RIL-041 tenth
+    /// segment): the writeback reader and the session task both waited on
+    /// the same Notify, so the single `notify_one` permit could reach the
+    /// reader and leave the session task parked forever — the flow's
+    /// writeback socket and relay leaked for the process lifetime (~95% of
+    /// reclaimed flows on the live batch). After the reclaim the relay must
+    /// be released: the entry, the session task and the reader all drop
+    /// their Arc.
+    #[tokio::test]
+    async fn idle_reclaim_releases_the_relay_and_session_task() {
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = client_sock.local_addr().unwrap();
+        let orig_dst: SocketAddr = "127.0.0.1:39447".parse().unwrap();
+        let (face, face_tx) = FakeFace::new();
+        let connector = RecordingConnector::new();
+        let pump = TransparentUdpPump::new(
+            TransparentUdpConfig {
+                target: "tunnel-egress".to_string(),
+                route_by_rules: false,
+                max_flows: 64,
+                idle_secs: 60,
+            },
+            None,
+            connector.clone(),
+            Arc::new(NoopRouter),
+            face.clone(),
+            watch::channel(()).1,
+        );
+        // Establish through the real path (session task + reader alive).
+        client_sock.send_to(b"ping", orig_dst).await.unwrap();
+        face_tx
+            .send((
+                UdpDatagramRecv {
+                    len: 4,
+                    from: client,
+                    orig_dst: Some(orig_dst),
+                },
+                b"ping".to_vec(),
+            ))
+            .unwrap();
+        let mut buf = vec![0u8; RECV_BUF];
+        let d = face.recv(&mut buf).await.unwrap();
+        let len = d.len;
+        pump.handle_datagram(d, Bytes::copy_from_slice(&buf[..len]))
+            .await;
+        let key = TransparentUdpKey {
+            client,
+            dst: orig_dst,
+        };
+        assert_eq!(pump.table.len(), 1, "flow established");
+        let relay = pump.table.get(&key).unwrap().relay.clone();
+        // Reclaim: backdate the expiry, run the sweep (same trigger as
+        // idle_sweep_removes_expired_flow, but with the live tasks attached).
+        let past = Instant::now() - Duration::from_secs(120);
+        pump.table.get_mut(&key).unwrap().expiry = past;
+        pump.sweep_expired();
+        assert_eq!(pump.table.len(), 0, "expired flow removed");
+        // THE regression: the session task must exit and abort the reader,
+        // releasing their relay Arcs. Exactly two Arcs remain afterwards:
+        // this test's clone and the RecordingConnector's deliberately kept
+        // concrete relay (its `relays` Vec backs the send-count assertions).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&relay) > 2 {
+            assert!(
+                Instant::now() < deadline,
+                "relay leaked: session task never exited after idle reclaim (strong_count {})",
+                Arc::strong_count(&relay)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&relay),
+            2,
+            "session task and reader released their Arcs; only the test and connector clones remain"
+        );
     }
 
     /// Config guard: the UDP face is tproxy-only.
