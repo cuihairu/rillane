@@ -197,12 +197,89 @@ netns, the 192.168.5.200/32 host route, the artifact HTTP server and all
 router tmp artifacts removed (including residue left by the 2026-11-29 TCP
 batch).
 
+## Ninth segment (2026-12-06, same day): engine-error fallback live-fire
+
+The remaining `route_by_rules` gap — the routing engine failing on a live
+daemon — closed with a real defect found and fixed in the same batch.
+
+### Error-arm design
+
+A `url_test` policy group whose only member references a nonexistent egress
+(`ghost-node`) with a TEST-NET-1 probe target (`192.0.2.1:80`): the probe
+fails by construction, the member goes unhealthy, and the group must report
+`no healthy members` — the exact engine error the pinned-fallback contract
+speaks to. Two startup gates exercised on the way (both refused by name,
+zero side effects): `mode: global` without `routing.global_node`
+("selection mode global requires an explicit routing.global_node"), and a
+group member written as a bare map (`- name: ghost-node`) which matches no
+`GroupMemberRepr` variant — the untagged enum wants the string shorthand
+(`- ghost-node`) or a `type:`-tagged map.
+
+### First live-fire found a second defect: health-verdict resurrection
+
+Probes sent ~3 minutes after daemon start did **not** take the fallback:
+the engine answered `ThroughGroup { group: "dead-group", selected_node:
+"ghost-node" }` (health defaulted to healthy), the egress association for
+the ghost failed, and the datagram was dropped with a named warn — the
+client saw timeouts, the pinned fallback never ran.
+
+Local reproduction with an instrumented build pinned the mechanism:
+
+- the health task ticks every 10s and **re-bakes the group descriptors on
+  every tick** (the rebuild at the end of `perform_health_checks` runs
+  even when the per-group interval gate skips probing);
+- url-test rounds land every `interval_secs` (60s here);
+- `get_node_health` applied a fixed 30s freshness window and fell through
+  to **default-healthy** on stale entries.
+
+So every probe cycle had a ~30s tail in which descriptor re-bakes
+resurrected the dead member (`DOWN → DOWN → UP → UP` observed across
+consecutive re-bakes; a flow landing there routed into a member with no
+egress). The two first-run probes sat exactly inside such a window.
+
+### Fix (this batch)
+
+`get_node_health` now keeps the last probe verdict authoritative until the
+next probe overwrites it; a node never probed stays default-healthy. Manual
+drains via `set_node_health` persist on the same terms — until restored,
+not until a timer forgets them (doc comment updated). Regression test
+`stale_down_verdict_stays_down_across_rebakes` (in-module, timestamp
+backdated past the old window) pins the semantics.
+
+### Live-fire after the fix
+
+Seven sends across ~125s (2.5 full probe cycles, covering both windows
+where the old code resurrected the member): **all seven answered through
+the pinned fallback** — client replies from the spoofed source
+192.168.5.200:18080, zero drops. Daemon log: seven named warns
+(`rule-face routing failed; falling back to the pinned target (named, not
+silent)` with `error=group dead-group has no healthy members`), seven
+decisions `Direct { node: "direct-main" }` on the fallback path, zero
+`transparent udp flow establishment failed` lines.
+
+Named behavior recorded, unchanged by design: if the engine *answers* with
+a member that has no egress (a config mistake in a group without
+`url_test` — no probe ever marks it down), the association failure drops
+the datagram with the named warn. The pinned fallback is scoped to engine
+errors by contract; member misconfiguration stays visible in the logs
+instead of being masked by silent direct egress.
+
+Gates: rillane-routing full suite green including the new regression,
+clippy stable+nightly `-D warnings` clean, fmt clean; ipk rebuilt and
+redeployed for the live-fire.
+
+### Restore red line (ninth segment)
+
+All exact: `/etc/rillane.yaml` sha `4bfe111d…`, service restarted and
+`running`; `inet rillane` md5 `e61ccfa6…`, `ip rule` md5 `9d807060…`,
+`ip`/`ip6 rillane` empty, mangle zero rillane refs, firewall/network/dhcp
+shas exact (`acbf8422…`/`2ce40773…`/`c4e7a53c…`), hairpin 0/0 on both
+br-lan bridge ports; router `/tmp` artifacts removed; seat lab torn down
+(netns, echo processes, `192.168.5.200/32` route, mvlan0, scripts).
+
 ## Named gaps (not covered by this batch)
 
 - IPv6: the whole transparent face is IPv4-only; UDP inherits that.
 - QUIC SNI sniffing: out of scope by design (payloads pass opaque).
-- Engine-error fallback on the real router (`route_by_rules` with the
-  routing engine failing): unit suite only; the live batch exercised the
-  hit and miss arms, not the error arm.
 - Long-run flow churn (max_flows eviction under load): covered by unit
   tests only.

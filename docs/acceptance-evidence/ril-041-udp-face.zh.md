@@ -169,10 +169,76 @@ mangle 零 rillane 引用、firewall/network/dhcp sha 精确、br-lan 两桥端�
 hairpin 0/0；netns、192.168.5.200/32 主机路由、工件 HTTP 服务与路由器上
 全部 tmp 工件已清除（含 2026-11-29 TCP 批残留）。
 
+## 第九段（同日 2026-12-06）：引擎错回落实弹
+
+余下的 `route_by_rules` 缺口——活守护进程上路由引擎出错——当日收口，
+并抓到且修复一个真实缺陷。
+
+### 错误臂设计
+
+`url_test` 策略组的唯一成员引用不存在的 egress（`ghost-node`），探测目标
+TEST-NET-1（`192.0.2.1:80`）：探测构造性失败、成员转不健康、组必须报
+`no healthy members`——正是钉死回落契约所指的引擎错误。途中顺带演练两个
+启动闸门（均按名拒绝、零副作用）：`mode: global` 缺
+`routing.global_node`（"selection mode global requires an explicit
+routing.global_node"）；组成员写成裸映射（`- name: ghost-node`）不匹配
+任何 `GroupMemberRepr` 变体——untagged enum 要字符串简式
+（`- ghost-node`）或带 `type:` 的映射。
+
+### 首轮实弹抓到第二个缺陷：健康裁决复活
+
+守护进程启动约 3 分钟后发的探测**没有**走回落：引擎答
+`ThroughGroup { group: "dead-group", selected_node: "ghost-node" }`
+（健康缺省=健康），ghost 的 egress 关联失败，报文按具名 warn 丢弃——
+客户端只见超时，钉死回落从未执行。
+
+本地带插桩构建复现钉死机理：
+
+- 健康任务每 10s 一跳，且**每跳都重烤组描述符**
+  （`perform_health_checks` 末尾的重建在组级 interval 门跳过时也执行）；
+- url-test 轮次按 `interval_secs` 落地（本配置 60s）；
+- `get_node_health` 套固定 30s 新鲜窗，陈旧条目**落回缺省健康**。
+
+于是每个探测周期都有约 30s 的尾巴，期间描述符重烤把死成员复活
+（连续重烤实测 `DOWN → DOWN → UP → UP`；落进该窗的流被路由进无 egress
+的成员）。首轮两发探测恰好落在这样一个窗里。
+
+### 修复（本批）
+
+`get_node_health` 改为最后一次探测裁决保持权威、直到下一次探测改写；
+从未探测过的节点保持缺省健康。`set_node_health` 手动 drain 同义——
+保持到显式恢复，而非被定时器遗忘（doc 注释同步改写）。回归测试
+`stale_down_verdict_stays_down_across_rebakes`（模块内、时间戳回拨越过
+旧窗）钉住语义。
+
+### 修复后实弹
+
+约 125s 内七发（2.5 个完整探测周期，覆盖旧代码复活成员的两个窗口）：
+**七发全部经钉死回落应答**——客户端应答来自伪装源 192.168.5.200:18080，
+零丢弃。守护进程日志：七条具名 warn（`rule-face routing failed; falling
+back to the pinned target (named, not silent)`，`error=group dead-group
+has no healthy members`）、七条回落路径裁决 `Direct { node: "direct-main" }`、
+零 `transparent udp flow establishment failed` 行。
+
+记档不改的具名行为：若引擎**应答**的成员本无 egress（无 `url_test`
+的组配错成员名——没有探测会标它 down），关联失败按具名 warn 丢报文。
+钉死回落按契约只限引擎错误；成员配错留在日志里可见，不被静默直连
+掩盖。
+
+门禁：rillane-routing 全套绿（含新回归），clippy stable+nightly
+`-D warnings` 净，fmt 净；ipk 重编并重部署后实弹。
+
+### 恢复红线（第九段）
+
+全部精确：`/etc/rillane.yaml` sha `4bfe111d…`、服务重启后 `running`；
+`inet rillane` md5 `e61ccfa6…`、`ip rule` md5 `9d807060…`、`ip`/`ip6
+rillane` 空、mangle 零 rillane 引用、firewall/network/dhcp sha 精确
+（`acbf8422…`/`2ce40773…`/`c4e7a53c…`）、br-lan 两桥端口 hairpin 0/0；
+路由器 `/tmp` 工件清除；席位实验台拆除（netns、echo 进程、
+`192.168.5.200/32` 路由、mvlan0、脚本）。
+
 ## 具名未覆盖项（本批不含）
 
 - IPv6：整个透明面仅 IPv4，UDP 面继承该边界。
 - QUIC SNI 嗅探：设计范围外（载荷不透明解析）。
-- 真机引擎错回落（`route_by_rules` 下路由引擎出错）：仅单元测试覆盖；
-  实弹批跑的是命中与未命中两臂，未跑错误臂。
 - 长时流搅动（max_flows 驱逐压测）：仅单元测试覆盖。

@@ -54,6 +54,12 @@ Vendored dists are not hand-editable: they are refreshed with the pinned fetch
 commands in `apps/rillaned/ui-assets/README.md`, and tests pin the served bytes to
 the embedded constants.
 
+Size re-check (2026-12-06, RIL-045): x86_64 ipk with both panels embedded —
+small profile (no WASM/JIT) 35.0 MiB vs full 38.8 MiB; the ≈3.8 MiB delta is
+the wasmtime face, not the panels. Against the pre-panel 2026-12-05 full build
+(~32 MB) the vendored dists plus tree growth add ≈6.8 MB compressed — the
+panels are embedded in both profiles unconditionally.
+
 ## Versions and licenses
 
 - metacubexd — `gh-pages` @ `6bdc7e7` — MIT.

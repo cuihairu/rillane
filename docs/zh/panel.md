@@ -46,6 +46,11 @@ Clash 类守护进程托管面板有两种形态，rillane 选择内嵌：
 vendored dist 不可手改：用 `apps/rillaned/ui-assets/README.md` 里的钉定 fetch
 命令整树刷新；测试把服务字节钉死在内嵌常量上。
 
+体积复核（2026-12-06，RIL-045）：双面板内嵌的 x86_64 ipk——small 档（无
+WASM/JIT）35.0 MiB 对 full 档 38.8 MiB；≈3.8 MiB 差值是 wasmtime 面，不是
+面板。对照无面板的 2026-12-05 full 构建（约 32 MB），vendored dist 加树面
+增长合计 ≈6.8 MB（压缩后）——面板对双档无条件内嵌。
+
 ## 版本与许可
 
 - metacubexd —— `gh-pages` @ `6bdc7e7` —— MIT。
