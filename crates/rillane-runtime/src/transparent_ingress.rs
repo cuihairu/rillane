@@ -66,7 +66,7 @@ use rillane_platform::network::transparent::{self as transparent_face, Transpare
 
 use crate::sniff::{sniff_http_host, sniff_tls_sni};
 use crate::transparent_udp::{
-    udp_face_allowed, KernelUdpFace, TransparentUdpParts, TransparentUdpPump, UdpTakeoverRecv,
+    udp_face_allowed, DualFamilyUdpFace, TransparentUdpParts, TransparentUdpPump, UdpTakeoverRecv,
 };
 
 /// Transparent takeover ingress config (network.transparent block → this type).
@@ -371,9 +371,19 @@ impl TransparentIngress {
         let face: Arc<dyn UdpTakeoverRecv> = match &parts.face {
             Some(f) => f.clone(),
             // Same listen addr:port as the TCP tproxy listener (TPROXY steers
-            // both protocols to the same mark); v4-only (named refusal
-            // otherwise, same boundary as the TCP listener).
-            None => Arc::new(KernelUdpFace::bind(self.config.listen)?),
+            // both protocols to the same mark). The v6 twin (`[::]:port`,
+            // where the nft plan steers v6 packets) is best-effort: a host
+            // without IPv6 or without the v6 transparent privilege keeps the
+            // v4-only face — named in the log, never silent.
+            None => {
+                let dual = DualFamilyUdpFace::bind(self.config.listen)?;
+                tracing::info!(
+                    target: "rillane::transparent",
+                    v6 = dual.v6_live(),
+                    "transparent udp application face takeover sockets bound (v4 always, v6 best-effort)"
+                );
+                Arc::new(dual)
+            }
         };
         let pump = TransparentUdpPump::new(
             parts.config.clone(),
@@ -785,10 +795,20 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
             )
         }
         (TransparentMode::Tproxy, TransparentRuleBackend::Nft) => {
+            // v6 gating per served family (eleventh segment): the UDP face
+            // binds a v6 twin (`[::]:port`, DualFamilyUdpFace) so ip6 udp
+            // rules are served; the v6 TCP listener is still deferred, so
+            // ip6 tcp rules stay unapplied — steering v6 tcp into a
+            // listener-less port would blackhole traffic that would
+            // otherwise route direct. A host where the v6 twin fails to
+            // bind (no IPv6) keeps the rules: without v6 routing they are
+            // inert, and the bind failure is named in the pump's boot line.
             rillane_platform::network::nft::plan_nft_tproxy_rules(
                 config.listen,
                 &config.intercept_ports,
                 config.rule_table,
+                config.udp,
+                false,
                 config.udp,
             )
         }
@@ -1046,7 +1066,58 @@ mod tests {
         assert!(tproxy.iter().filter(|r| r.apply[0] == "nft").count() >= 2);
         // ip rule/route steps remain (marked traffic returns to the local listener)
         assert!(tproxy.iter().any(|r| r.label == "tproxy:rule-v4"));
-        assert!(tproxy.iter().any(|r| r.label == "tproxy:rule-v6"));
+        // v6 steering is gated on a served v6 rule face: this config has no
+        // UDP face and the v6 TCP listener is deferred, so nothing steers v6
+        // (eleventh segment — rules without a listener blackholed v6 traffic
+        // that would otherwise route direct).
+        assert!(
+            !tproxy.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "no v6 steering without a served v6 face"
+        );
+
+        // With the UDP face on (per-port fixture: intercept_ports [443]),
+        // the v6 UDP face is served → the ip6 half applies for udp only;
+        // the v6 TCP listener is still deferred → no ip6 tcp rule.
+        let tproxy_udp = plan_rules(&TransparentIngressConfig {
+            udp: true,
+            ..cfg_with_backend(
+                "0.0.0.0:3129",
+                TransparentMode::Tproxy,
+                TransparentRuleBackend::Nft,
+            )
+        });
+        assert!(tproxy_udp.iter().any(|r| r.label == "tproxy:rule-v6"));
+        assert!(
+            tproxy_udp
+                .iter()
+                .any(|r| r.label == "nft:tproxy-ip6-443-udp"),
+            "ip6 udp mirror mirrors the served v6 face"
+        );
+        assert!(
+            !tproxy_udp.iter().any(|r| r.label == "nft:tproxy-ip6-443"),
+            "v6 tcp listener still deferred -> no ip6 tcp rule"
+        );
+
+        // Named limitation: with an EMPTY port list the only expressible ip6
+        // rule is unfiltered — it would intercept the unserved v6 tcp too —
+        // so the whole ip6 half stays off until the v6 TCP listener ships.
+        let tproxy_all_ports = plan_rules(&TransparentIngressConfig {
+            udp: true,
+            intercept_ports: vec![],
+            ..cfg_with_backend(
+                "0.0.0.0:3129",
+                TransparentMode::Tproxy,
+                TransparentRuleBackend::Nft,
+            )
+        });
+        assert!(
+            !tproxy_all_ports.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "all-ports config cannot express a udp-only v6 face -> no v6 steering"
+        );
+        assert!(
+            !tproxy_all_ports.iter().any(|r| r.label == "nft:table-ip6"),
+            "no ip6 table without an expressible udp-only rule face"
+        );
 
         // Default iptables tier does not regress: argv[0] = iptables/ip
         let legacy = plan_rules(&cfg("0.0.0.0:3128", TransparentMode::Redirect));

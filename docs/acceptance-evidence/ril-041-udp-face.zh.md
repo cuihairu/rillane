@@ -312,7 +312,40 @@ br-lan 两桥端口 hairpin 回 0/0；路由器与席位的临时 `192.168.77.0/
 路由均移除；路由器 `/tmp` 工件（配置、日志、ipk、抓包转储）清除；席位
 实验台拆除（netns、echo 进程按显式 pid 补杀、主机路由、脚本）。
 
+## 第十一段（2026-12-06，代码级）：v6 UDP 面与按族规则门控
+
+代码变更，本地验证（非真机批次）。此前证据把 v6 记为「规则按存在 + `nft
+-c` 解析验过，未做 v6 数据面 e2e」；重扫该缺口时暴露真缺陷：nft 计划无
+条件出 ip6 tproxy 规则（把 v6 导向 `[::]:port`），而守护半边拒绝一切 v6
+bind——双栈宿主上 v6 报文被导向**没有监听者的族而被丢弃**，本可 direct 的
+v6 流量被黑洞化。
+
+修法（一条契约：规则族绝不应用在守护半边服务不了的族上）：
+
+- `set_transparent_opt` 按族选 `IP_TRANSPARENT`（SOL_IP）vs
+  `IPV6_TRANSPARENT`（SOL_IPV6）——内核 sock 上两个独立字段
+  （`inet->transparent` vs `np->transparent`），v6 tproxy socket 查找查的是
+  v6 那个。
+- `make_transparent_udp_socket` / `make_udp_writeback` / `recv_with_origdst`
+  增 v6 臂（`IPV6_RECVORIGDSTADDR`、AF_INET6 源地址解析）；混合族回写对
+  按名拒绝。
+- `DualFamilyUdpFace`：v4 监听恒起、v6 `[::]:port` 尽力起；两面
+  readiness-select 进同一流表（`max_flows` 仍是单帽）。
+- `plan_nft_tproxy_rules(listen, ports, table, udp, v6_tcp, v6_udp)` 按被服务
+  族门控 ip6 半边；两 v6 面都不服务时整个 ip6 半边（表/链/flush/策略规则/
+  本地路由）全关。`v6_udp_served` 额外要求 `intercept_ports` 非空（无过滤的
+  ip6 规则会把未服务的 v6 TCP 也截走）。
+- v6 TCP 接管监听（`IPV6_TRANSPARENT` + 双 accept）仍延期；调用点
+  `v6_tcp = false` 使 ip6 tcp 规则在它落地前保持不应用。
+
+本地门禁：`rillane-platform` lib 222/0、`rillane-runtime` lib 220/0（含 v6
+回环往返：下行伪装源 `[::1]:39447`、上行导流再注入、全量撤销；另加 v6 源
+地址解析、v6 回写伪装源、混合族拒绝、v6 bind 拒绝臂），clippy
+stable+nightly `-D warnings` 净、`cargo fmt --check` 净。
+
 ## 具名未覆盖项（本批不含）
 
-- IPv6：整个透明面仅 IPv4，UDP 面继承该边界。
+- IPv6：UDP 应用面现已服务 v6（尽力 `[::]` 监听 + 按族透明旗标 + ip6 规则
+  只给被服务面，见上第十一段）。仍开放：v6 TCP 接管监听（ip6 tcp 规则故意
+  不应用）与路由器级 v6 数据面 e2e（本实验台 LAN 无 v6 上游）。
 - QUIC SNI 嗅探：设计范围外（载荷不透明解析）。

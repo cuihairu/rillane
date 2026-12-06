@@ -369,7 +369,48 @@ temporary `192.168.77.0/24` routes removed on router and seat; router
 down (netns, echo processes killed by explicit pid, host routes,
 scripts).
 
+## Eleventh segment (2026-12-06, code-level): v6 UDP face and per-family rule gating
+
+Code change, verified locally (not a real-machine batch). The prior evidence
+recorded v6 as "rules verified by presence + `nft -c` parsing, not by a v6
+data-path e2e"; while re-scoping that gap a real defect surfaced: the nft
+plan emitted ip6 tproxy rules unconditionally (steering v6 to `[::]:port`),
+but the daemon half refused every v6 bind — so on a dual-stack host v6
+packets were steered to a family with **no listener and dropped**, blackholing
+v6 traffic that would otherwise have routed direct.
+
+Fix (one rule: a rule family is never applied for a family the daemon half
+cannot serve):
+
+- `set_transparent_opt` selects `IP_TRANSPARENT` (SOL_IP) vs
+  `IPV6_TRANSPARENT` (SOL_IPV6) per family — they are separate kernel sock
+  fields (`inet->transparent` vs `np->transparent`), and the v6 tproxy socket
+  lookup checks the v6 one.
+- `make_transparent_udp_socket` / `make_udp_writeback` / `recv_with_origdst`
+  gained v6 arms (`IPV6_RECVORIGDSTADDR`, AF_INET6 from-address parse); a
+  mixed-family writeback pair is refused by name.
+- `DualFamilyUdpFace`: v4 listener always, v6 `[::]:port` best-effort; both
+  readiness-selected into one flow table (`max_flows` stays a single cap).
+- `plan_nft_tproxy_rules(listen, ports, table, udp, v6_tcp, v6_udp)` gates the
+  ip6 half per served family; when neither v6 face is served the whole ip6
+  half (table/chain/flush/policy rule/local route) stays off. `v6_udp_served`
+  additionally requires non-empty `intercept_ports` (with an unfiltered ip6
+  rule the unserved v6 TCP would otherwise be intercepted too).
+- The v6 TCP takeover listener (`IPV6_TRANSPARENT` + dual accept) is still
+  deferred; `v6_tcp = false` at the call site keeps ip6 tcp rules unapplied
+  until it ships.
+
+Local gates: `rillane-platform` lib 222/0, `rillane-runtime` lib 220/0 (adds
+v6 loopback round-trip: spoofed downlink source `[::1]:39447`, steered uplink
+re-inject, revoke-all; plus v6 from-address parse, v6 writeback source spoof,
+mixed-family refusal, v6 bind refusal arm), clippy stable+nightly `-D
+warnings` clean, `cargo fmt --check` clean.
+
 ## Named gaps (not covered by this batch)
 
-- IPv6: the whole transparent face is IPv4-only; UDP inherits that.
+- IPv6: the UDP application face now serves v6 (best-effort `[::]` listener +
+  family-aware transparent flag + ip6 rules only for served faces, see the
+  eleventh segment above). Still open: the v6 TCP takeover listener (ip6 tcp
+  rules intentionally unapplied) and a router-level v6 data-path e2e (the lab
+  LAN here has no v6 upstream).
 - QUIC SNI sniffing: out of scope by design (payloads pass opaque).

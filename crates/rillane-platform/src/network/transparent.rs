@@ -130,14 +130,18 @@ fn getsockopt_sockaddr(
 }
 
 /// Builds a TPROXY listening socket: `IP_TRANSPARENT` (SOL_IP, before bind) +
-/// bind + listen + non-blocking. IPv4 face delivered (rule planning is IPv4;
-/// IPv6 needs IPV6_TRANSPARENT and a v6 rule face, deferred to a later item -
-/// named refusal, no silent degradation).
+/// bind + listen + non-blocking. IPv4 face delivered; the v6 TCP listener
+/// (IPV6_TRANSPARENT + dual accept) is deferred, and the nft plan correspondingly
+/// applies no ip6 tcp rules (`v6_tcp = false` at the call site) — a rule face
+/// is never applied for a family the daemon half cannot serve (live finding,
+/// 2026-12-06 eleventh segment: ip6 tcp rules without a v6 listener blackholed
+/// v6 traffic that would otherwise have routed direct). Named refusal, no
+/// silent degradation.
 pub fn make_transparent_listener(listen: SocketAddr) -> io::Result<std::net::TcpListener> {
     let IpAddr::V4(_) = listen.ip() else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "transparent takeover delivers the IPv4 face only (RIL-139: rule planning is IPv4; IPv6 needs IPV6_TRANSPARENT and a v6 rule face, deferred to a later item)",
+            "transparent takeover delivers the IPv4 face only (RIL-139: v6 TCP listener needs IPV6_TRANSPARENT + a dual-accept face, deferred; ip6 tcp rules stay unapplied until it ships)",
         ));
     };
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -152,13 +156,32 @@ pub fn make_transparent_listener(listen: SocketAddr) -> io::Result<std::net::Tcp
 /// CAP_NET_ADMIN - without the privilege it errors out naming the cause, no
 /// silent degradation). The socket must be unbound (set before bind).
 pub fn set_transparent<S: AsRawFd>(sock: &S) -> io::Result<()> {
+    set_transparent_opt(sock, libc::SOL_IP, IP_TRANSPARENT)
+}
+
+/// Family-aware twin: `IPV6_TRANSPARENT` (SOL_IPV6) for v6 sockets. The
+/// kernel keeps the two as separate sock fields (`inet->transparent` vs
+/// `np->transparent`), and the v6 tproxy socket lookup checks the v6 one —
+/// a v6 listener with only `IP_TRANSPARENT` set would never be matched
+/// (the datagram/connection is steered by the rule but no transparent v6
+/// socket answers the lookup, i.e. the silent blackhole this segment fixes).
+pub fn set_transparent6<S: AsRawFd>(sock: &S) -> io::Result<()> {
+    set_transparent_opt(sock, libc::SOL_IPV6, libc::IPV6_TRANSPARENT)
+}
+
+/// Shared setsockopt body for the transparent flags.
+fn set_transparent_opt<S: AsRawFd>(
+    sock: &S,
+    level: libc::c_int,
+    opt: libc::c_int,
+) -> io::Result<()> {
     let fd = sock.as_raw_fd();
     let one: libc::c_int = 1;
     let rc = unsafe {
         libc::setsockopt(
             fd,
-            libc::SOL_IP,
-            IP_TRANSPARENT,
+            level,
+            opt,
             &one as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -167,7 +190,9 @@ pub fn set_transparent<S: AsRawFd>(sock: &S) -> io::Result<()> {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(
             e.kind(),
-            format!("IP_TRANSPARENT set failed (needs CAP_NET_ADMIN; without the privilege the TPROXY face is unavailable): {e}"),
+            format!(
+                "transparent socket flag set failed (level {level} opt {opt}; needs CAP_NET_ADMIN; without the privilege the TPROXY face is unavailable): {e}"
+            ),
         ));
     }
     Ok(())
@@ -187,27 +212,39 @@ pub struct UdpDatagramRecv {
 }
 
 /// Builds the TPROXY UDP takeover socket (RIL-041 UDP application face):
-/// `IP_TRANSPARENT` + `SO_REUSEADDR` (the writeback sockets bind the same
-/// original-destination address; see `make_udp_writeback`) +
-/// `IP_RECVORIGDSTADDR` (recvmsg delivers the original destination cmsg) +
-/// bind + non-blocking. IPv4 face only (same boundary as the TCP listener:
-/// IPv6 needs IPV6_TRANSPARENT + a v6 rule face, named refusal).
+/// `IP_TRANSPARENT`/`IPV6_TRANSPARENT` + `SO_REUSEADDR` (the writeback
+/// sockets bind the same original-destination address; see
+/// `make_udp_writeback`) + `IP_RECVORIGDSTADDR`/`IPV6_RECVORIGDSTADDR`
+/// (recvmsg delivers the original destination cmsg) + bind + non-blocking.
+/// Both address families are served: the nft plan steers v6 packets to
+/// `[::]:port`, so a v6-capable host gets a real v6 listener instead of a
+/// silent blackhole (live finding, 2026-12-06 eleventh segment: the ip6
+/// rule family was applied while the daemon half refused to bind — v6
+/// datagrams were tproxy-steered to a family with no listener and dropped).
 pub fn make_transparent_udp_socket(listen: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    let IpAddr::V4(_) = listen.ip() else {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "transparent UDP takeover delivers the IPv4 face only (RIL-041: IPv6 needs IPV6_TRANSPARENT and a v6 rule face, deferred to a later item)",
-        ));
+    let (domain, level, transparent_opt, recv_origdst_opt) = match listen.ip() {
+        IpAddr::V4(_) => (
+            Domain::IPV4,
+            libc::SOL_IP,
+            libc::IP_TRANSPARENT,
+            libc::IP_RECVORIGDSTADDR,
+        ),
+        IpAddr::V6(_) => (
+            Domain::IPV6,
+            libc::SOL_IPV6,
+            libc::IPV6_TRANSPARENT,
+            libc::IPV6_RECVORIGDSTADDR,
+        ),
     };
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    let socket = Socket::new(domain, Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
-    set_transparent(&socket)?;
+    set_transparent_opt(&socket, level, transparent_opt)?;
     let one: libc::c_int = 1;
     let rc = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::SOL_IP,
-            libc::IP_RECVORIGDSTADDR,
+            level,
+            recv_origdst_opt,
             &one as *const libc::c_int as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
@@ -216,7 +253,7 @@ pub fn make_transparent_udp_socket(listen: SocketAddr) -> io::Result<std::net::U
         let e = io::Error::last_os_error();
         return Err(io::Error::new(
             e.kind(),
-            format!("IP_RECVORIGDSTADDR set failed (needs CAP_NET_ADMIN): {e}"),
+            format!("original-destination cmsg set failed (needs CAP_NET_ADMIN): {e}"),
         ));
     }
     socket.bind(&SockAddr::from(listen))?;
@@ -268,10 +305,21 @@ pub fn recv_with_origdst(
                 io::Error::new(io::ErrorKind::InvalidData, "bad sockaddr_in in msg_name")
             })?
         }
+        libc::AF_INET6 => {
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    (&name as *const libc::sockaddr_storage).cast::<u8>(),
+                    28,
+                )
+            };
+            parse_sockaddr_in6(raw).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "bad sockaddr_in6 in msg_name")
+            })?
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "transparent UDP face is IPv4-only (from-address family mismatch)",
+                "transparent UDP face received a from-address of an unsupported family (neither AF_INET nor AF_INET6)",
             ))
         }
     };
@@ -328,16 +376,25 @@ pub fn make_udp_writeback(
     orig_dst: SocketAddr,
     client: SocketAddr,
 ) -> io::Result<std::net::UdpSocket> {
-    let (IpAddr::V4(_), IpAddr::V4(_)) = (orig_dst.ip(), client.ip()) else {
+    let (domain, same_family) = match (orig_dst.ip(), client.ip()) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => (Domain::IPV4, true),
+        (IpAddr::V6(_), IpAddr::V6(_)) => (Domain::IPV6, true),
+        _ => (Domain::IPV4, false),
+    };
+    if !same_family {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "transparent UDP writeback delivers the IPv4 face only (RIL-041)",
+            "transparent UDP writeback needs a same-family (client, orig_dst) pair (tproxy steers per family)",
         ));
-    };
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    }
+    let socket = Socket::new(domain, Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
     if !orig_dst.ip().is_loopback() {
-        set_transparent(&socket)?;
+        if domain == Domain::IPV6 {
+            set_transparent6(&socket)?;
+        } else {
+            set_transparent(&socket)?;
+        }
     }
     socket.bind(&SockAddr::from(orig_dst))?;
     socket.connect(&SockAddr::from(client))?;
@@ -761,7 +818,7 @@ mod tests {
         assert_eq!(mangle[2].label, "tproxy:mangle-udp:443");
         assert_eq!(mangle[3].label, "tproxy:mangle-udp:53");
         for m in &mangle {
-            assert!(m.apply.contains(&"-p".to_string()));
+            assert!(m.apply.iter().any(|a| a == "-p"));
         }
         let udp_rule = mangle
             .iter()
@@ -769,8 +826,8 @@ mod tests {
             .unwrap();
         let ppos = udp_rule.apply.iter().position(|i| i == "-p").unwrap();
         assert_eq!(udp_rule.apply[ppos + 1], "udp", "mirror rule is -p udp");
-        assert!(udp_rule.apply.contains(&"-m".to_string()));
-        assert!(udp_rule.apply.contains(&"udp".to_string()));
+        assert!(udp_rule.apply.iter().any(|a| a == "-m"));
+        assert!(udp_rule.apply.iter().any(|a| a == "udp"));
         let tcp_rule = mangle
             .iter()
             .find(|r| r.label == "tproxy:mangle:443")
@@ -861,6 +918,69 @@ mod tests {
         assert!(
             msg.contains("IP_TRANSPARENT") || err.kind() == io::ErrorKind::PermissionDenied,
             "named refusal expected, got: {msg}"
+        );
+        // The v6 twin shares the transparent prerequisite (IPV6_TRANSPARENT):
+        // the refusal shape is family-independent (same privilege gate).
+        let err6 = make_transparent_udp_socket("[::1]:39444".parse().unwrap())
+            .expect_err("non-root: IPV6_TRANSPARENT refused by name");
+        assert!(
+            err6.to_string().contains("transparent")
+                || err6.kind() == io::ErrorKind::PermissionDenied,
+            "v6 named refusal expected, got: {err6}"
+        );
+    }
+
+    /// recv_with_origdst parses an AF_INET6 from-address (the v6 twin of the
+    /// plain-socket arm; a v6-capable takeover face receives v6 client
+    /// datagrams whose msg_name is a sockaddr_in6). No cmsg on a plain
+    /// socket -> orig_dst None, same as v4.
+    #[test]
+    fn recv_with_origdst_parses_v6_from_address() {
+        let rx = std::net::UdpSocket::bind("[::1]:0").expect("v6 bind");
+        let peer = std::net::UdpSocket::bind("[::1]:0").expect("v6 peer bind");
+        let addr = rx.local_addr().unwrap();
+        peer.send_to(b"hello6", addr).expect("send");
+        rx.set_nonblocking(false).unwrap();
+        let mut buf = [0u8; 64];
+        let mut control = [0u8; 256];
+        let d = recv_with_origdst(&rx, &mut buf, &mut control).expect("recvmsg");
+        assert_eq!(&buf[..d.len], b"hello6");
+        assert_eq!(d.from, peer.local_addr().unwrap(), "v6 from-address parsed");
+        assert!(d.orig_dst.is_none(), "no cmsg -> orig_dst None (v6 arm)");
+    }
+
+    /// The v6 writeback twin on loopback: binds the v6 original destination,
+    /// connects the v6 client, downlink datagrams carry the spoofed v6
+    /// source (loopback needs no IPV6_TRANSPARENT, same as v4).
+    #[test]
+    fn udp_writeback_v6_loopback_spoofs_source() {
+        let client = std::net::UdpSocket::bind("[::1]:0").expect("client bind");
+        let client_addr = client.local_addr().unwrap();
+        let orig_dst: std::net::SocketAddr = "[::1]:39446".parse().unwrap();
+        let wb = make_udp_writeback(orig_dst, client_addr).expect("v6 writeback bind");
+        client.connect(orig_dst).expect("client connect");
+        wb.send(b"pong6").expect("writeback send");
+        let mut buf = [0u8; 64];
+        let (n, src) = client.recv_from(&mut buf).expect("client recv");
+        assert_eq!(&buf[..n], b"pong6");
+        assert_eq!(
+            src, orig_dst,
+            "spoofed v6 source = the original destination"
+        );
+    }
+
+    /// Mixed-family (client, orig_dst) pairs are refused by name — tproxy
+    /// steers per family, so a flow is always same-family end to end.
+    #[test]
+    fn udp_writeback_refuses_mixed_family_pair() {
+        let err = make_udp_writeback(
+            "[::1]:39446".parse().unwrap(),
+            "127.0.0.1:39000".parse().unwrap(),
+        )
+        .expect_err("mixed family refused");
+        assert!(
+            err.to_string().contains("same-family"),
+            "named refusal expected, got: {err}"
         );
     }
 }

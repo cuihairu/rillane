@@ -148,7 +148,14 @@ pub fn plan_nft_redirect_rules(
 /// TPROXY plan (ip/ip6 dual tables + ip rule/route dual stack): mechanism
 /// chain = filter mangle (`tproxy` target + `mark set` - marked traffic
 /// returns to the local listener via ip rule fwmark). The v6 face is an
-/// addition the iptables surface lacks (closing the ip6tables gap).
+/// addition the iptables surface lacks (closing the ip6tables gap), gated
+/// per protocol: `v6_tcp`/`v6_udp` say which families the daemon half can
+/// actually serve — a rule face is never applied for a family with no
+/// listener (2026-12-06 eleventh segment: ip6 rules were applied while both
+/// takeover listeners refused v6, silently blackholing v6 traffic that
+/// would otherwise have routed direct; un-applied = honest un-intercepted).
+/// With neither v6 face served the whole ip6 half (table, chains, policy
+/// rule, local route) stays off — the pre-nft-v6 shape.
 /// `rule_table` semantics match the iptables surface (default 100, the
 /// RIL-029 escape table number).
 pub fn plan_nft_tproxy_rules(
@@ -156,6 +163,8 @@ pub fn plan_nft_tproxy_rules(
     ports: &[u16],
     rule_table: u32,
     udp: bool,
+    v6_tcp: bool,
+    v6_udp: bool,
 ) -> Vec<TransparentRule> {
     let mut rules = Vec::new();
     // tproxy address form: --on-ip literal mirror (the iptables surface
@@ -172,9 +181,20 @@ pub fn plan_nft_tproxy_rules(
     } else {
         format!("[{}]:{}", listen.ip(), listen.port())
     };
-    for (family, tproxy_keyword, to_ports) in
-        [("ip", "ip", to_v4.as_str()), ("ip6", "ip6", to_v6.as_str())]
-    {
+    let v6_any = v6_tcp || v6_udp_served(ports, udp, v6_udp);
+    for (family, tproxy_keyword, to_ports, tcp, udp_face) in [
+        ("ip", "ip", to_v4.as_str(), true, udp),
+        (
+            "ip6",
+            "ip6",
+            to_v6.as_str(),
+            v6_tcp,
+            v6_udp_served(ports, udp, v6_udp),
+        ),
+    ] {
+        if !tcp && !udp_face {
+            continue;
+        }
         rules.push(TransparentRule {
             label: format!("nft:table-{family}"),
             apply: vec![
@@ -203,7 +223,7 @@ pub fn plan_nft_tproxy_rules(
             ],
             undo: delete_table_argv(family),
         });
-        for (proto_tag, p) in proto_port_specs(ports, udp) {
+        for (proto_tag, p) in proto_port_specs_gated(ports, tcp, udp_face) {
             let mut rule = vec![
                 "nft".into(),
                 "add".into(),
@@ -243,7 +263,10 @@ pub fn plan_nft_tproxy_rules(
     // priority, the kernel answers EEXIST for the identical rule (consumed as
     // already-applied) — no auto-priority duplicate stacking; the pinned del
     // also never removes another program's same-fwmark rule.
-    for v6 in [false, true] {
+    // Steering entries for v6 only when a v6 rule face is served — inert
+    // fwmark/local-route entries for an un-served family would just confuse
+    // diagnostics (nothing ever sets the mark on v6 without nft rules).
+    for v6 in [false, v6_any] {
         let prefix: &[&str] = if v6 { &["-6"] } else { &[] };
         let dest = if v6 { "::/0" } else { "0.0.0.0/0" };
         let mut add_rule = vec!["ip".to_string()];
@@ -310,6 +333,16 @@ fn port_specs(ports: &[u16]) -> Vec<Option<u16>> {
     }
 }
 
+/// Whether a udp-only v6 face can actually be served. With an empty port
+/// list the only expressible rule is unfiltered — it would intercept v6
+/// tcp too, steering it at a port where no TCP listener exists (the
+/// blackhole the gate exists to prevent), so an all-ports config leaves v6
+/// un-intercepted (routes direct; named limitation until the v6 TCP
+/// listener ships). Per-port configs express udp-only mirrors cleanly.
+fn v6_udp_served(ports: &[u16], udp: bool, v6_udp: bool) -> bool {
+    udp && v6_udp && !ports.is_empty()
+}
+
 /// Label suffix (None = "all")
 fn port_label(port: Option<u16>) -> String {
     port.map_or("all".into(), |p| p.to_string())
@@ -318,10 +351,13 @@ fn port_label(port: Option<u16>) -> String {
 /// RIL-041 UDP application face: `udp = true` mirrors every per-port rule
 /// with the udp protocol match (tcp stays the default face). Empty port
 /// lists need no mirror -- the unfiltered rule already covers both
-/// protocols.
-fn proto_port_specs(ports: &[u16], udp: bool) -> Vec<(&'static str, Option<u16>)> {
-    let mut v: Vec<(&'static str, Option<u16>)> =
-        port_specs(ports).into_iter().map(|p| ("tcp", p)).collect();
+/// protocols. Family-gated callers pass `tcp`/`udp` independently (the v6
+/// face may serve udp while the tcp listener lags).
+fn proto_port_specs_gated(ports: &[u16], tcp: bool, udp: bool) -> Vec<(&'static str, Option<u16>)> {
+    let mut v: Vec<(&'static str, Option<u16>)> = Vec::new();
+    if tcp {
+        v.extend(port_specs(ports).into_iter().map(|p| ("tcp", p)));
+    }
     if udp {
         for p in port_specs(ports) {
             if p.is_some() {
@@ -476,7 +512,7 @@ mod tests {
     /// lists need no mirror (the unfiltered rule covers both protocols).
     #[test]
     fn tproxy_udp_plan_mirrors_per_port_rules() {
-        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, true);
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, true, true, true);
         let udp_rules: Vec<_> = rules.iter().filter(|r| r.label.ends_with("-udp")).collect();
         assert_eq!(udp_rules.len(), 2, "one udp mirror per family (ip + ip6)");
         for r in &udp_rules {
@@ -486,7 +522,7 @@ mod tests {
                 r.apply
             );
             assert!(
-                r.apply.contains(&"443".to_string()),
+                r.apply.iter().any(|a| a == "443"),
                 "port preserved in the mirror: {:?}",
                 r.apply
             );
@@ -501,7 +537,7 @@ mod tests {
             "tcp face unchanged"
         );
 
-        let all = plan_nft_tproxy_rules(listen(), &[], 100, true);
+        let all = plan_nft_tproxy_rules(listen(), &[], 100, true, true, true);
         assert!(
             !all.iter().any(|r| r.label.ends_with("-udp")),
             "empty port list: unfiltered rule covers udp, no mirror added"
@@ -510,7 +546,7 @@ mod tests {
 
     #[test]
     fn tproxy_plan_dual_table_dual_stack() {
-        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false);
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false, true, false);
         // v4 table -> v6 table -> rule/route x2 stacks
         let table_v4 = rules
             .iter()
@@ -569,7 +605,7 @@ mod tests {
 
     #[test]
     fn tproxy_policy_routing_covers_both_stacks() {
-        let rules = plan_nft_tproxy_rules(listen(), &[], 100, false);
+        let rules = plan_nft_tproxy_rules(listen(), &[], 100, false, true, false);
         // v4 + v6 each get a rule/route pair (the iptables surface only has
         // v4 - v6 is this surface's addition)
         for (rule_label, has_v6) in [("tproxy:rule-v4", false), ("tproxy:rule-v6", true)] {
@@ -623,7 +659,7 @@ mod tests {
     #[test]
     fn tproxy_listen_v6_mirrors_bracketed_form() {
         let listen: SocketAddr = "[::1]:3129".parse().expect("v6 listen");
-        let rules = plan_nft_tproxy_rules(listen, &[443], 100, false);
+        let rules = plan_nft_tproxy_rules(listen, &[443], 100, false, true, false);
         let r = rules
             .iter()
             .find(|r| r.label == "nft:tproxy-ip6-443")
@@ -638,11 +674,78 @@ mod tests {
         // `[0.0.0.0]:p` is a syntax error for nft and aborted the whole
         // tproxy apply. Bare `[::]:p` = kernel looks up the socket by the
         // original destination (same special case as v4 `0.0.0.0`).
-        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false);
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false, true, false);
         let r = rules
             .iter()
             .find(|r| r.label == "nft:tproxy-ip6-443")
             .expect("v6 rule");
         assert_eq!(r.apply.last().expect("tproxy form"), "[::]:3128");
+    }
+
+    /// v6 gating, eleventh segment: a rule face is never applied for a
+    /// family the daemon half cannot serve. With the v6 TCP listener
+    /// deferred and the v6 UDP face live (`v6_tcp=false, v6_udp=true`),
+    /// the ip6 table serves udp rules only — no ip6 tcp rule that would
+    /// steer v6 tcp traffic into a listener-less port (the blackhole this
+    /// gate closes).
+    #[test]
+    fn tproxy_v6_rules_gated_per_served_family() {
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, true, false, true);
+        assert!(
+            rules.iter().any(|r| r.label == "nft:table-ip6"),
+            "v6 udp face live -> ip6 table present"
+        );
+        let ip6_udp = rules
+            .iter()
+            .find(|r| r.label == "nft:tproxy-ip6-443-udp")
+            .expect("ip6 udp mirror present");
+        assert!(ip6_udp.apply.iter().any(|a| a.contains("3128")));
+        assert!(
+            !rules.iter().any(|r| r.label == "nft:tproxy-ip6-443"),
+            "v6 tcp listener deferred -> no ip6 tcp rule"
+        );
+        assert!(
+            rules.iter().any(|r| r.label == "nft:tproxy-ip-443"),
+            "v4 tcp face unchanged"
+        );
+        assert!(
+            rules.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "a v6 rule face is served -> v6 steering stays"
+        );
+    }
+
+    /// With neither v6 face served the whole ip6 half stays off (table,
+    /// chains, rules, fwmark policy rule, local route) — the pre-nft-v6
+    /// shape; nothing steers v6 traffic, which routes direct.
+    #[test]
+    fn tproxy_v6_half_absent_when_no_v6_face_served() {
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false, false, false);
+        for ip6_label in ["nft:table-ip6", "nft:chain-ip6", "nft:tproxy-ip6-443"] {
+            assert!(
+                !rules.iter().any(|r| r.label == ip6_label),
+                "{ip6_label} must be absent without a served v6 face"
+            );
+        }
+        assert!(
+            !rules.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "no v6 fwmark steering without v6 rules"
+        );
+        assert!(
+            !rules.iter().any(|r| r.label == "tproxy:route-v6"),
+            "no v6 local route without v6 rules"
+        );
+        // The v4 half is complete: table, chain, rule, rule/route steering.
+        for label in [
+            "nft:table-ip",
+            "nft:chain-ip",
+            "nft:tproxy-ip-443",
+            "tproxy:rule-v4",
+            "tproxy:route-v4",
+        ] {
+            assert!(
+                rules.iter().any(|r| r.label == label),
+                "v4 half intact: {label}"
+            );
+        }
     }
 }

@@ -154,6 +154,68 @@ impl UdpTakeoverRecv for KernelUdpFace {
     }
 }
 
+/// Production face: the v4 takeover socket plus, where the host can serve
+/// it, the v6 twin (`[::]:port` — the nft plan steers v6 packets there).
+/// One flow table sits behind it, so `max_flows` stays a single cap across
+/// both families. Readiness is awaited on both sockets and the payload
+/// read happens in exactly one arm (the recv buffer is borrowed once), so
+/// neither family can starve the other under one-sided load.
+pub struct DualFamilyUdpFace {
+    v4: KernelUdpFace,
+    v6: Option<KernelUdpFace>,
+}
+
+impl DualFamilyUdpFace {
+    /// Binds the production faces: `listen` (configured, v4) always; the v6
+    /// twin on the same port is best-effort — a host without IPv6 (bind
+    /// fails on `[::]`) or without the v6 transparent privilege keeps the
+    /// v4-only face; the caller logs the outcome via [`Self::v6_live`].
+    pub fn bind(listen: SocketAddr) -> io::Result<Self> {
+        let v4 = KernelUdpFace::bind(listen)?;
+        let v6_listen = SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), listen.port());
+        let v6 = KernelUdpFace::bind(v6_listen).ok();
+        Ok(Self { v4, v6 })
+    }
+
+    /// Whether the v6 twin came up (diagnostics / rule-face expectations).
+    pub fn v6_live(&self) -> bool {
+        self.v6.is_some()
+    }
+}
+
+#[async_trait]
+impl UdpTakeoverRecv for DualFamilyUdpFace {
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<UdpDatagramRecv> {
+        let Some(v6) = &self.v6 else {
+            return self.v4.recv(buf).await;
+        };
+        loop {
+            tokio::select! {
+                g4 = self.v4.fd.readable() => {
+                    let mut guard = g4?;
+                    match guard.try_io(|inner| {
+                        let mut control = [0u8; CONTROL_BUF];
+                        recv_with_origdst(inner.get_ref(), buf, &mut control)
+                    }) {
+                        Ok(result) => return result,
+                        Err(_would_block) => continue,
+                    }
+                }
+                g6 = v6.fd.readable() => {
+                    let mut guard = g6?;
+                    match guard.try_io(|inner| {
+                        let mut control = [0u8; CONTROL_BUF];
+                        recv_with_origdst(inner.get_ref(), buf, &mut control)
+                    }) {
+                        Ok(result) => return result,
+                        Err(_would_block) => continue,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Transparent UDP pump: receives taken-over datagrams, maintains the flow
 /// table, spawns per-flow downlink tasks; exits on the ingress shutdown
 /// signal and revokes every flow (downlink tasks follow).
@@ -851,6 +913,91 @@ mod tests {
         );
 
         // Shutdown revokes everything.
+        assert_eq!(pump.revoke_all(), 1);
+        assert_eq!(pump.table.len(), 0);
+    }
+
+    /// The v6 twin of the loopback round trip (eleventh segment): a v6
+    /// client → v6 original-destination flow establishes through the
+    /// injected face, the writeback socket binds the v6 origdst and the
+    /// downlink arrives FROM the v6 original destination; the steered
+    /// uplink re-injects through the relay. Proves the SocketAddr-keyed
+    /// flow table and the family-generic pump need no per-family branches
+    /// — only the platform sockets differentiate.
+    #[tokio::test]
+    async fn v6_loopback_roundtrip_downlink_spoofs_source_and_uplink_reinjects() {
+        let client_sock = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let client = client_sock.local_addr().unwrap();
+        let orig_dst: SocketAddr = "[::1]:39447".parse().unwrap();
+
+        let (face, face_tx) = FakeFace::new();
+        let connector = RecordingConnector::new();
+        let router: Arc<dyn FlowRouter> = Arc::new(NoopRouter);
+        let config = TransparentUdpConfig {
+            target: "tunnel-egress".to_string(),
+            route_by_rules: false,
+            max_flows: 64,
+            idle_secs: 60,
+        };
+        let pump = TransparentUdpPump::new(
+            config,
+            None,
+            connector.clone(),
+            router,
+            face.clone(),
+            watch::channel(()).1,
+        );
+
+        client_sock.send_to(b"ping6", orig_dst).await.unwrap();
+        face_tx
+            .send((
+                UdpDatagramRecv {
+                    len: 5,
+                    from: client,
+                    orig_dst: Some(orig_dst),
+                },
+                b"ping6".to_vec(),
+            ))
+            .unwrap();
+
+        let mut buf = vec![0u8; RECV_BUF];
+        let d = face.recv(&mut buf).await.unwrap();
+        assert_eq!(d.orig_dst, Some(orig_dst));
+        let len = d.len;
+        pump.handle_datagram(d, Bytes::copy_from_slice(&buf[..len]))
+            .await;
+
+        let seen = connector.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0.host, "::1", "v6 target host preserved");
+        assert_eq!(seen[0].0.proto, TargetProto::Udp);
+        assert_eq!(pump.table.len(), 1);
+        assert_eq!(connector.relay(0).send_count(), 1);
+
+        let feed = connector.feeds.lock().unwrap()[0].clone();
+        feed.send(b"pong6".to_vec()).await.unwrap();
+        let mut rbuf = [0u8; 64];
+        let (n, src) =
+            tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut rbuf))
+                .await
+                .expect("v6 downlink arrives")
+                .unwrap();
+        assert_eq!(&rbuf[..n], b"pong6");
+        assert_eq!(
+            src, orig_dst,
+            "v6 writeback must appear from the original destination"
+        );
+
+        client_sock.send_to(b"again6", orig_dst).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while connector.relay(0).send_count() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            connector.relay(0).send_count(),
+            2,
+            "v6 steered uplink must be re-injected through the relay"
+        );
         assert_eq!(pump.revoke_all(), 1);
         assert_eq!(pump.table.len(), 0);
     }
