@@ -343,9 +343,51 @@ v6 流量被黑洞化。
 地址解析、v6 回写伪装源、混合族拒绝、v6 bind 拒绝臂），clippy
 stable+nightly `-D warnings` 净、`cargo fmt --check` 净。
 
+## 第十二段（2026-12-07，代码级）：v6 TCP 接管监听 + 双族共存修复
+
+代码变更，本地验证（非真机批次）。第十一段落地了 v6 UDP 面、延期了 v6 TCP
+监听。本段落地 v6 TCP 面——RIL-041 最后一个代码级具名缺口——并在过程中修复
+了第十一段引入的一个**潜在共存缺陷**。
+
+缺陷：双族面在同一端口绑 v4 `0.0.0.0:port` 监听与 v6 `[::]:port` 孪生。
+双栈宿主（`net.ipv6.bindv6only=0`，Linux 缺省）上，v6 通配 bind 本会对
+抗已占用 v4-mapped v6 空间的 v4 socket 而 `EADDRINUSE` 失败；v6 孪生的
+`.ok()` 把该失败吞成 `None`，v6 面静默永不起来——而规则面按配置门控（非按
+bind 成功与否门控），ip6 规则照样应用，v6 流量遂被**黑洞化**。这正是第十
+一段想关闭的缺陷，在下一层重新引入。本席实证（`bindv6only=0`）：先绑
+`0.0.0.0:port` 再绑 `[::]:port` 报 `EADDRINUSE`；钉 `IPV6_V6ONLY` 后成功。
+
+修法：
+
+- `set_v6only`（`IPV6_V6ONLY`，SOL_IPV6，bind 前置）把 v6 socket 钉为
+  v6-only，使 `[::]:port` 孪生与同端口 v4 通配监听共存；`make_transparent_udp_socket`
+  （v6 臂，第十一段）与 `make_transparent_listener` 均设置。
+- `make_transparent_listener` 现按族感知：v6 地址构造
+  `AF_INET6`/`IPV6_TRANSPARENT` 监听，不再按名拒绝。
+- `DualFamilyTcpFace` 镜像 `DualFamilyUdpFace`：v4 监听恒起、v6 `[::]:port`
+  孪生尽力起；`accept()` 对两族 `select!`（被取消的 accept 把连接留在内核
+   backlog，任一族都不丢连接）。原始目的 = 被接受 socket `local_addr()`
+  （TPROXY，无 cmsg），族无关。
+- nft 计划调用点把 `v6_tcp` 翻为 `true`：ip6 tcp 规则现与 v4 族完全同构
+  （第十一段保持关闭的无过滤规则现应用，因 v6 TCP 监听已服务、v6 UDP
+  孪生与之并列绑定）。
+- v6 孪生绑不上的宿主（无 IPv6 / 无 v6 透明权限）保留规则：无 v6 路由时它们
+  惰性，bind 失败在启动日志具名（`v6 = false`）。与 UDP 面同纪律。
+
+本地门禁：`rillane-platform` lib 225/0、`rillane-runtime` lib 222/0（加
+`dual_family_tcp_face_accepts_both_families` 与
+`dual_family_tcp_face_v4_only_serves_v4`——两族均经 `local_addr()` 恢复原始
+目的；平台加 `transparent_listener_v6_*`、
+`dual_family_listeners_share_port_via_v6only`、UDP socket 的 root 分支）。
+特权 root 分支（v6 透明 bind、同端口共存）在本席 sudo 下实跑绿。clippy
+stable+nightly `-D warnings` 净、`cargo fmt --check` 净、`cargo build
+--workspace` 退出 0。
+
 ## 具名未覆盖项（本批不含）
 
-- IPv6：UDP 应用面现已服务 v6（尽力 `[::]` 监听 + 按族透明旗标 + ip6 规则
-  只给被服务面，见上第十一段）。仍开放：v6 TCP 接管监听（ip6 tcp 规则故意
-  不应用）与路由器级 v6 数据面 e2e（本实验台 LAN 无 v6 上游）。
+- IPv6：两个接管面现已均服务 v6（尽力 `[::]` 监听 + 按族透明旗标 +
+  `IPV6_V6ONLY` 钉住使孪生与 v4 通配 bind 共存 + ip6 规则只给被服务面——
+  第十一、十二段见上）。仍开放：路由器级 v6 数据面 e2e（本实验台 LAN 无
+  v6 上游），故 v6 规则与监听路径由本地回环与单测门禁验证，未在真路由器上
+  验。
 - QUIC SNI 嗅探：设计范围外（载荷不透明解析）。

@@ -406,11 +406,64 @@ re-inject, revoke-all; plus v6 from-address parse, v6 writeback source spoof,
 mixed-family refusal, v6 bind refusal arm), clippy stable+nightly `-D
 warnings` clean, `cargo fmt --check` clean.
 
+## Twelfth segment (2026-12-07, code-level): v6 TCP takeover listener + dual-family coexistence fix
+
+Code change, verified locally (not a real-machine batch). The eleventh
+segment deferred the v6 TCP listener while shipping the v6 UDP face. This
+segment lands the v6 TCP face — the last named code-level RIL-041 gap — and,
+in doing so, fixes a **latent coexistence defect the eleventh segment
+introduced**.
+
+The defect: the dual-family faces bind a v4 `0.0.0.0:port` listener and a v6
+`[::]:port` twin on the same port. On a dual-stack host
+(`net.ipv6.bindv6only=0`, the Linux default) the v6 wildcard bind otherwise
+fails `EADDRINUSE` against the v4 socket, which already claims the v4-mapped
+v6 space. The v6 twin's `.ok()` swallows that failure to `None`, so the v6
+face silently never comes up — yet the rule face is gated on config, not on
+bind success, so the ip6 rules are applied anyway and v6 traffic is
+**blackholed**. That is exactly the defect the eleventh segment set out to
+close, reintroduced one layer down. Verified on this seat
+(`bindv6only=0`): binding `[::]:port` after `0.0.0.0:port` fails `EADDRINUSE`;
+with `IPV6_V6ONLY` pinned it succeeds.
+
+Fix:
+
+- `set_v6only` (`IPV6_V6ONLY`, SOL_IPV6, set before bind) pins a v6 socket
+  v6-only so the `[::]:port` twin coexists with the v4 wildcard listener on
+  the same port; `make_transparent_udp_socket` (v6 arm, the eleventh segment)
+  and `make_transparent_listener` both set it.
+- `make_transparent_listener` is now family-aware: a v6 address builds an
+  `AF_INET6`/`IPV6_TRANSPARENT` listener instead of being refused by name.
+- `DualFamilyTcpFace` mirrors `DualFamilyUdpFace`: the v4 listener always, the
+  v6 `[::]:port` twin best-effort; `accept()` `select!`s over both families
+  (a cancelled accept leaves its connection in the kernel backlog, so neither
+  family can drop a connection). Original destination = accepted socket
+  `local_addr()` (TPROXY, no cmsg), family-generic.
+- The nft plan call site flips `v6_tcp` to `true`: the ip6 tcp rules now
+  mirror the v4 family exactly (the empty-ports unfiltered rule, which the
+  eleventh segment kept off, now applies because the v6 TCP listener is
+  served and the v6 UDP twin binds alongside it).
+- A host where a v6 twin fails to bind (no IPv6 / no v6 transparent
+  privilege) keeps the rules: without v6 routing they are inert, and the bind
+  failure is named in the boot log (`v6 = false`). Same discipline as the UDP
+  face.
+
+Local gates: `rillane-platform` lib 225/0, `rillane-runtime` lib 222/0 (adds
+`dual_family_tcp_face_accepts_both_families` and
+`dual_family_tcp_face_v4_only_serves_v4` — both families recover their
+original destination via `local_addr()`; plus the platform
+`transparent_listener_v6_*`, `dual_family_listeners_share_port_via_v6only`,
+and the env-branched UDP-socket root branch). The privileged root branches
+(v6 transparent bind, same-port coexistence) run green on this seat under
+sudo. clippy stable+nightly `-D warnings` clean, `cargo fmt --check` clean,
+`cargo build --workspace` exit 0.
+
 ## Named gaps (not covered by this batch)
 
-- IPv6: the UDP application face now serves v6 (best-effort `[::]` listener +
-  family-aware transparent flag + ip6 rules only for served faces, see the
-  eleventh segment above). Still open: the v6 TCP takeover listener (ip6 tcp
-  rules intentionally unapplied) and a router-level v6 data-path e2e (the lab
-  LAN here has no v6 upstream).
+- IPv6: both takeover faces now serve v6 (best-effort `[::]` listeners,
+  family-aware transparent flags, `IPV6_V6ONLY` pinned so the twins coexist
+  with the v4 wildcard bind, and ip6 rules only for served faces — eleventh
+  and twelfth segments above). Still open: a router-level v6 data-path e2e
+  (the lab LAN here has no v6 upstream), so the v6 rule + listener paths are
+  verified by local loopback and unit gates, not on a real router.
 - QUIC SNI sniffing: out of scope by design (payloads pass opaque).

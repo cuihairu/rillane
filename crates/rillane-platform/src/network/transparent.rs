@@ -42,6 +42,16 @@ use crate::network::takeover::TAKEOVER_FWMARK;
 pub const SO_ORIGINAL_DST: libc::c_int = 80;
 /// `IP_TRANSPARENT` (linux/in.h)
 const IP_TRANSPARENT: libc::c_int = 19;
+/// `IPV6_V6ONLY` (linux/in6.h): restricts an AF_INET6 socket to v6-only
+/// addressing. The dual-family takeover binds a v4 `0.0.0.0:port` listener
+/// and a v6 `[::]:port` twin on the same port; on a dual-stack host
+/// (`net.ipv6.bindv6only=0`, the Linux default) the v6 wildcard bind would
+/// otherwise fail EADDRINUSE against the v4 socket (which claims the v4-mapped
+/// v6 space too). Pinning v6-only keeps the two twins side by side — without
+/// it the v6 twin silently never comes up, the ip6 tproxy rules are applied
+/// anyway (the rule face is gated on config, not on bind success), and v6
+/// traffic is blackholed. Set before bind, alongside the transparent flag.
+const IPV6_V6ONLY: libc::c_int = 26;
 /// Routing mark for TPROXY-marked traffic (adjacent to and semantically
 /// independent of the TAKEOVER_FWMARK escape mark: the escape mark rides the
 /// physical NIC, the TPROXY mark rides the local table back to the local
@@ -130,22 +140,26 @@ fn getsockopt_sockaddr(
 }
 
 /// Builds a TPROXY listening socket: `IP_TRANSPARENT` (SOL_IP, before bind) +
-/// bind + listen + non-blocking. IPv4 face delivered; the v6 TCP listener
-/// (IPV6_TRANSPARENT + dual accept) is deferred, and the nft plan correspondingly
-/// applies no ip6 tcp rules (`v6_tcp = false` at the call site) — a rule face
-/// is never applied for a family the daemon half cannot serve (live finding,
-/// 2026-12-06 eleventh segment: ip6 tcp rules without a v6 listener blackholed
-/// v6 traffic that would otherwise have routed direct). Named refusal, no
-/// silent degradation.
+/// bind + listen + non-blocking. Both address families are served: a v4
+/// listener on the configured address and, where the host can serve it, a v6
+/// `[::]:port` twin — the nft plan steers v6 packets to `[::]:port`, so a
+/// dual-stack host gets a real v6 listener instead of a silent blackhole.
+/// `IPV6_V6ONLY` pins the v6 twin v6-only so it coexists with the v4 wildcard
+/// bind on the same port (see [`IPV6_V6ONLY`]). The transparent flag is
+/// family-selected: `IP_TRANSPARENT` (SOL_IP) for v4, `IPV6_TRANSPARENT`
+/// (SOL_IPV6) for v6 — the kernel keeps them as separate sock fields and the
+/// tproxy lookup checks the matching one. Named refusal without the privilege,
+/// no silent degradation.
 pub fn make_transparent_listener(listen: SocketAddr) -> io::Result<std::net::TcpListener> {
-    let IpAddr::V4(_) = listen.ip() else {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "transparent takeover delivers the IPv4 face only (RIL-139: v6 TCP listener needs IPV6_TRANSPARENT + a dual-accept face, deferred; ip6 tcp rules stay unapplied until it ships)",
-        ));
+    let (domain, level, transparent_opt) = match listen.ip() {
+        IpAddr::V4(_) => (Domain::IPV4, libc::SOL_IP, IP_TRANSPARENT),
+        IpAddr::V6(_) => (Domain::IPV6, libc::SOL_IPV6, libc::IPV6_TRANSPARENT),
     };
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-    set_transparent(&socket)?;
+    let socket = Socket::new(domain, Type::STREAM, None)?;
+    if listen.ip().is_ipv6() {
+        set_v6only(&socket)?;
+    }
+    set_transparent_opt(&socket, level, transparent_opt)?;
     socket.bind(&SockAddr::from(listen))?;
     socket.listen(128)?;
     socket.set_nonblocking(true)?;
@@ -167,6 +181,14 @@ pub fn set_transparent<S: AsRawFd>(sock: &S) -> io::Result<()> {
 /// socket answers the lookup, i.e. the silent blackhole this segment fixes).
 pub fn set_transparent6<S: AsRawFd>(sock: &S) -> io::Result<()> {
     set_transparent_opt(sock, libc::SOL_IPV6, libc::IPV6_TRANSPARENT)
+}
+
+/// Sets `IPV6_V6ONLY` on a v6 socket: restricts it to v6-only addressing so a
+/// `[::]:port` twin can share the port with a v4 `0.0.0.0:port` listener on a
+/// dual-stack host (`net.ipv6.bindv6only=0`, the default — without this the v6
+/// wildcard bind fails EADDRINUSE against the v4 socket). Set before bind.
+pub fn set_v6only<S: AsRawFd>(sock: &S) -> io::Result<()> {
+    set_transparent_opt(sock, libc::SOL_IPV6, IPV6_V6ONLY)
 }
 
 /// Shared setsockopt body for the transparent flags.
@@ -238,6 +260,13 @@ pub fn make_transparent_udp_socket(listen: SocketAddr) -> io::Result<std::net::U
     };
     let socket = Socket::new(domain, Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
+    // A v6 takeover socket must be v6-only so its `[::]:port` wildcard bind
+    // coexists with the v4 `0.0.0.0:port` socket on the same port (see
+    // [`IPV6_V6ONLY`]) — without it the v6 twin silently fails to bind on a
+    // dual-stack host and the ip6 udp rules blackhole v6 traffic.
+    if listen.ip().is_ipv6() {
+        set_v6only(&socket)?;
+    }
     set_transparent_opt(&socket, level, transparent_opt)?;
     let one: libc::c_int = 1;
     let rc = unsafe {
@@ -747,6 +776,54 @@ mod tests {
         }
     }
 
+    /// TPROXY v6 listener construction (twelfth segment): the v6 face is now
+    /// served — `make_transparent_listener` accepts a v6 address, sets
+    /// `IPV6_V6ONLY` + `IPV6_TRANSPARENT` and binds. Environment-branched on
+    /// the privilege like the v4 arm; as root the v6 listener binds `[::1]:0`
+    /// and reads back a v6 local address.
+    #[test]
+    fn transparent_listener_v6_requires_privilege_or_succeeds_as_root() {
+        let listen: SocketAddr = "[::1]:0".parse().unwrap();
+        let result = make_transparent_listener(listen);
+        if unsafe { libc::geteuid() } == 0 {
+            let l = result.expect("TPROXY v6 listener should be created as root");
+            let addr = l.local_addr().expect("reads back local_addr");
+            assert!(addr.is_ipv6(), "listener bound a v6 address: {addr}");
+        } else {
+            let err = result.expect_err("missing privilege should error explicitly");
+            assert!(
+                err.to_string().contains("CAP_NET_ADMIN"),
+                "error must name the privilege: {err}"
+            );
+        }
+    }
+
+    /// Dual-family coexistence: a v4 `0.0.0.0:port` wildcard listener and a v6
+    /// `[::]:port` twin must bind the same port without EADDRINUSE — the
+    /// `IPV6_V6ONLY` pin makes this work on a dual-stack host
+    /// (`net.ipv6.bindv6only=0`). Environment-branched: as root both listeners
+    /// come up on the same explicit port; without privilege both refuse.
+    #[test]
+    fn dual_family_listeners_share_port_via_v6only() {
+        let port: u16 = if unsafe { libc::geteuid() } == 0 {
+            // Pick a fixed high port; bind v4 first, then v6 must coexist.
+            39491
+        } else {
+            0
+        };
+        let v4: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+        let v6: SocketAddr = format!("[::]:{port}").parse().unwrap();
+        let r4 = make_transparent_listener(v4);
+        let r6 = make_transparent_listener(v6);
+        if unsafe { libc::geteuid() } == 0 {
+            let _l4 = r4.expect("v4 listener should bind as root");
+            let l6 = r6.expect("v6 twin must coexist on the same port (IPV6_V6ONLY)");
+            assert!(l6.local_addr().unwrap().is_ipv6());
+        } else {
+            assert!(r4.is_err() && r6.is_err(), "both refuse without privilege");
+        }
+    }
+
     /// REDIRECT rule plan: PREROUTING + OUTPUT (escape mark excluded),
     /// per-port; single all-ports rule; undo is isomorphic to apply
     /// (-A <-> -D).
@@ -909,25 +986,35 @@ mod tests {
 
     /// Transparent UDP takeover socket: without CAP_NET_ADMIN the
     /// IP_TRANSPARENT prerequisite is a named refusal (same discipline as
-    /// the TCP listener; root environments succeed and bind).
+    /// the TCP listener); as root the socket binds (environment-branched —
+    /// the old body only asserted the refusal and went red under root).
     #[test]
     fn transparent_udp_socket_requires_privilege_or_succeeds_as_root() {
-        let err = make_transparent_udp_socket("127.0.0.1:39444".parse().unwrap())
-            .expect_err("non-root: IP_TRANSPARENT refused by name");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("IP_TRANSPARENT") || err.kind() == io::ErrorKind::PermissionDenied,
-            "named refusal expected, got: {msg}"
-        );
-        // The v6 twin shares the transparent prerequisite (IPV6_TRANSPARENT):
-        // the refusal shape is family-independent (same privilege gate).
-        let err6 = make_transparent_udp_socket("[::1]:39444".parse().unwrap())
-            .expect_err("non-root: IPV6_TRANSPARENT refused by name");
-        assert!(
-            err6.to_string().contains("transparent")
-                || err6.kind() == io::ErrorKind::PermissionDenied,
-            "v6 named refusal expected, got: {err6}"
-        );
+        let v4: SocketAddr = "127.0.0.1:39444".parse().unwrap();
+        let v6: SocketAddr = "[::1]:39444".parse().unwrap();
+        let r4 = make_transparent_udp_socket(v4);
+        let r6 = make_transparent_udp_socket(v6);
+        if unsafe { libc::geteuid() } == 0 {
+            let s4 = r4.expect("v4 UDP transparent socket should bind as root");
+            assert!(s4.local_addr().is_ok());
+            let s6 = r6.expect("v6 UDP transparent socket should bind as root");
+            assert!(s6.local_addr().unwrap().is_ipv6());
+        } else {
+            let err = r4.expect_err("non-root: IP_TRANSPARENT refused by name");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("IP_TRANSPARENT") || err.kind() == io::ErrorKind::PermissionDenied,
+                "named refusal expected, got: {msg}"
+            );
+            // The v6 twin shares the transparent prerequisite (IPV6_TRANSPARENT):
+            // the refusal shape is family-independent (same privilege gate).
+            let err6 = r6.expect_err("non-root: IPV6_TRANSPARENT refused by name");
+            assert!(
+                err6.to_string().contains("transparent")
+                    || err6.kind() == io::ErrorKind::PermissionDenied,
+                "v6 named refusal expected, got: {err6}"
+            );
+        }
     }
 
     /// recv_with_origdst parses an AF_INET6 from-address (the v6 twin of the

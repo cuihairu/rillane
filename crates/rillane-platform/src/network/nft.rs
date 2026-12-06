@@ -714,6 +714,32 @@ mod tests {
         );
     }
 
+    /// v6 TCP listener live (twelfth segment): with `v6_tcp=true` the ip6 half
+    /// carries the tcp tproxy mirror alongside the udp one — the dual-family
+    /// TCP face (`[::]:port`) now serves it, so the rule is applied instead of
+    /// deferred. The v4 half is unchanged.
+    #[test]
+    fn tproxy_v6_tcp_rule_served_when_listener_live() {
+        let rules = plan_nft_tproxy_rules(listen(), &[443], 100, false, true, false);
+        assert!(
+            rules.iter().any(|r| r.label == "nft:table-ip6"),
+            "v6 tcp face live -> ip6 table present"
+        );
+        let ip6_tcp = rules
+            .iter()
+            .find(|r| r.label == "nft:tproxy-ip6-443")
+            .expect("ip6 tcp mirror present when the v6 TCP listener is served");
+        assert!(ip6_tcp.apply.iter().any(|a| a.contains("3128")));
+        assert!(
+            rules.iter().any(|r| r.label == "nft:tproxy-ip-443"),
+            "v4 tcp face unchanged"
+        );
+        assert!(
+            rules.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "a v6 rule face is served -> v6 steering stays"
+        );
+    }
+
     /// With neither v6 face served the whole ip6 half stays off (table,
     /// chains, rules, fwmark policy rule, local route) — the pre-nft-v6
     /// shape; nothing steers v6 traffic, which routes direct.

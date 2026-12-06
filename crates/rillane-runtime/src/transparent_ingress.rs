@@ -244,6 +244,59 @@ impl TakeoverAccept for TproxyAccept {
     }
 }
 
+/// Production TPROXY face: the v4 listener plus, where the host can serve it,
+/// the v6 `[::]:port` twin — the nft plan steers v6 packets to `[::]:port`, so
+/// a dual-stack host gets a real v6 TCP listener instead of a silent blackhole
+/// (twelfth segment: closes the last RIL-041 v6 gap — the v6 TCP listener was
+/// deferred while the ip6 tcp rules stayed unapplied; both now ship together,
+/// so a rule face is never applied for a family the daemon half cannot serve).
+/// `IPV6_V6ONLY` pins the v6 twin v6-only so it coexists with the v4 wildcard
+/// bind on the same port (without it the v6 twin silently fails to bind on a
+/// dual-stack host and the ip6 rules blackhole v6 traffic — the same latent
+/// defect the UDP face carried, fixed in the same segment). Accept awaits
+/// whichever listener is ready; a cancelled accept future leaves its connection
+/// in the kernel backlog (returned on the next accept), so neither family can
+/// drop a connection.
+pub struct DualFamilyTcpFace {
+    v4: TproxyAccept,
+    v6: Option<TproxyAccept>,
+}
+
+impl DualFamilyTcpFace {
+    /// Binds the production faces: `listen` (configured, v4) always; the v6
+    /// twin on the same port is best-effort — a host without IPv6 (bind fails
+    /// on `[::]`) or without the v6 transparent privilege keeps the v4-only
+    /// face; the caller logs the outcome via [`Self::v6_live`].
+    pub fn bind(listen: SocketAddr) -> Result<Self> {
+        let v4 = TproxyAccept::bind(listen)?;
+        let v6_listen = SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), listen.port());
+        let v6 = TproxyAccept::bind(v6_listen).ok();
+        Ok(Self { v4, v6 })
+    }
+
+    /// Whether the v6 twin came up (diagnostics / rule-face expectations).
+    pub fn v6_live(&self) -> bool {
+        self.v6.is_some()
+    }
+}
+
+#[async_trait]
+impl TakeoverAccept for DualFamilyTcpFace {
+    fn name(&self) -> &'static str {
+        "tproxy"
+    }
+
+    async fn accept(&self) -> Result<TakeoverConn> {
+        let Some(v6) = &self.v6 else {
+            return self.v4.accept().await;
+        };
+        tokio::select! {
+            r = self.v4.accept() => r,
+            r = v6.accept() => r,
+        }
+    }
+}
+
 /// Transparent takeover ingress: REDIRECT/TPROXY redirects target traffic to a
 /// local listener (rule-face backend forks by config: iptables = RIL-139
 /// desktop face; nft = RIL-041 OpenWrt fw4 coexistence face); the ingress
@@ -495,7 +548,7 @@ impl TransparentIngress {
             TransparentMode::Redirect => {
                 Ok(Arc::new(RedirectAccept::bind(self.config.listen).await?))
             }
-            TransparentMode::Tproxy => Ok(Arc::new(TproxyAccept::bind(self.config.listen)?)),
+            TransparentMode::Tproxy => Ok(Arc::new(DualFamilyTcpFace::bind(self.config.listen)?)),
         }
     }
 
@@ -795,20 +848,22 @@ fn plan_rules(config: &TransparentIngressConfig) -> Vec<TransparentRule> {
             )
         }
         (TransparentMode::Tproxy, TransparentRuleBackend::Nft) => {
-            // v6 gating per served family (eleventh segment): the UDP face
-            // binds a v6 twin (`[::]:port`, DualFamilyUdpFace) so ip6 udp
-            // rules are served; the v6 TCP listener is still deferred, so
-            // ip6 tcp rules stay unapplied — steering v6 tcp into a
-            // listener-less port would blackhole traffic that would
-            // otherwise route direct. A host where the v6 twin fails to
-            // bind (no IPv6) keeps the rules: without v6 routing they are
-            // inert, and the bind failure is named in the pump's boot line.
+            // v6 gating per served family (eleventh + twelfth segments): the
+            // TCP face binds a v6 twin (`[::]:port`, DualFamilyTcpFace) and
+            // the UDP face binds its own v6 twin (DualFamilyUdpFace), so both
+            // ip6 tcp and ip6 udp rules are served. A host where a v6 twin
+            // fails to bind (no IPv6 / no v6 transparent privilege) keeps the
+            // rules: without v6 routing they are inert, and the bind failure
+            // is named in the boot log (`v6 = false`). IPV6_V6ONLY pins the
+            // twins v6-only so they coexist with the v4 wildcard bind on the
+            // same port — without it the v6 twin silently fails to bind on a
+            // dual-stack host and the ip6 rules would blackhole v6 traffic.
             rillane_platform::network::nft::plan_nft_tproxy_rules(
                 config.listen,
                 &config.intercept_ports,
                 config.rule_table,
                 config.udp,
-                false,
+                true,
                 config.udp,
             )
         }
@@ -1066,18 +1121,21 @@ mod tests {
         assert!(tproxy.iter().filter(|r| r.apply[0] == "nft").count() >= 2);
         // ip rule/route steps remain (marked traffic returns to the local listener)
         assert!(tproxy.iter().any(|r| r.label == "tproxy:rule-v4"));
-        // v6 steering is gated on a served v6 rule face: this config has no
-        // UDP face and the v6 TCP listener is deferred, so nothing steers v6
-        // (eleventh segment — rules without a listener blackholed v6 traffic
-        // that would otherwise route direct).
+        // v6 steering is gated on a served v6 rule face: the v6 TCP listener
+        // (DualFamilyTcpFace) is now served (twelfth segment), so the ip6 half
+        // applies with the tcp rule — the same shape as the v4 family.
         assert!(
-            !tproxy.iter().any(|r| r.label == "tproxy:rule-v6"),
-            "no v6 steering without a served v6 face"
+            tproxy.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "v6 tcp listener served -> v6 steering applies"
+        );
+        assert!(
+            tproxy.iter().any(|r| r.label == "nft:tproxy-ip6-443"),
+            "ip6 tcp mirror mirrors the served v6 TCP face"
         );
 
         // With the UDP face on (per-port fixture: intercept_ports [443]),
-        // the v6 UDP face is served → the ip6 half applies for udp only;
-        // the v6 TCP listener is still deferred → no ip6 tcp rule.
+        // both the v6 TCP and v6 UDP faces are served → the ip6 half applies
+        // for both protocols.
         let tproxy_udp = plan_rules(&TransparentIngressConfig {
             udp: true,
             ..cfg_with_backend(
@@ -1094,13 +1152,15 @@ mod tests {
             "ip6 udp mirror mirrors the served v6 face"
         );
         assert!(
-            !tproxy_udp.iter().any(|r| r.label == "nft:tproxy-ip6-443"),
-            "v6 tcp listener still deferred -> no ip6 tcp rule"
+            tproxy_udp.iter().any(|r| r.label == "nft:tproxy-ip6-443"),
+            "v6 tcp listener served -> ip6 tcp rule applies"
         );
 
-        // Named limitation: with an EMPTY port list the only expressible ip6
-        // rule is unfiltered — it would intercept the unserved v6 tcp too —
-        // so the whole ip6 half stays off until the v6 TCP listener ships.
+        // With an EMPTY port list the only expressible ip6 rule is unfiltered
+        // (no proto/port match — covers both protocols). The v6 TCP listener
+        // is served, and the v6 UDP face binds its twin when udp=true, so the
+        // unfiltered rule intercepts only served faces — the ip6 half applies,
+        // mirroring the v4 family's unfiltered rule exactly.
         let tproxy_all_ports = plan_rules(&TransparentIngressConfig {
             udp: true,
             intercept_ports: vec![],
@@ -1111,12 +1171,12 @@ mod tests {
             )
         });
         assert!(
-            !tproxy_all_ports.iter().any(|r| r.label == "tproxy:rule-v6"),
-            "all-ports config cannot express a udp-only v6 face -> no v6 steering"
+            tproxy_all_ports.iter().any(|r| r.label == "tproxy:rule-v6"),
+            "all-ports config serves the v6 tcp face -> v6 steering applies"
         );
         assert!(
-            !tproxy_all_ports.iter().any(|r| r.label == "nft:table-ip6"),
-            "no ip6 table without an expressible udp-only rule face"
+            tproxy_all_ports.iter().any(|r| r.label == "nft:table-ip6"),
+            "ip6 table present with a served v6 face"
         );
 
         // Default iptables tier does not regress: argv[0] = iptables/ip
@@ -1862,5 +1922,77 @@ rule_table: 100
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("No such"),
             "the inet rillane table should not exist after undo"
         );
+    }
+
+    /// Dual-family TCP face (twelfth segment): the v6 twin `[::]:port` and the
+    /// v4 listener `0.0.0.0:port` both feed one `accept()` — a v6 client
+    /// connects to the v6 listener and a v4 client to the v4 listener, and
+    /// each accepted connection recovers its original destination as the
+    /// accepted socket `local_addr()` (TPROXY, no cmsg). Plain tokio listeners
+    /// stand in for the transparent ones (the transparent bind needs
+    /// CAP_NET_ADMIN, covered by the platform env-branched tests + the
+    /// privileged gate); this exercises the genuinely new routing logic —
+    /// `select!` over both families, neither starving the other.
+    #[tokio::test]
+    async fn dual_family_tcp_face_accepts_both_families() {
+        let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v6 = TcpListener::bind("[::1]:0").await.unwrap();
+        let v6_addr = v6.local_addr().unwrap();
+        let face = DualFamilyTcpFace {
+            v4: TproxyAccept { listener: v4 },
+            v6: Some(TproxyAccept { listener: v6 }),
+        };
+        assert!(face.v6_live(), "v6 twin present");
+
+        // v6 client → v6 listener; accept must return the v6 orig dst.
+        let c6 = tokio::net::TcpStream::connect(v6_addr).await.unwrap();
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(2), face.accept())
+            .await
+            .expect("v6 accept within timeout")
+            .expect("v6 accept ok");
+        assert_eq!(
+            conn.original_dst, v6_addr,
+            "v6 accepted connection recovers the v6 local_addr as original dst"
+        );
+        assert!(conn.original_dst.is_ipv6());
+        // client_addr = the client's own local (ephemeral) address, as the
+        // server's accept sees it (peer_addr on the client returns the server).
+        assert_eq!(conn.client_addr, Some(c6.local_addr().unwrap()));
+        drop(conn);
+        drop(c6);
+
+        // v4 client → v4 listener; the same face accepts it on the v4 arm.
+        let v4_addr = face.v4.listener.local_addr().unwrap();
+        let c4 = tokio::net::TcpStream::connect(v4_addr).await.unwrap();
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(2), face.accept())
+            .await
+            .expect("v4 accept within timeout")
+            .expect("v4 accept ok");
+        assert_eq!(
+            conn.original_dst, v4_addr,
+            "v4 accepted connection recovers the v4 local_addr as original dst"
+        );
+        assert!(conn.original_dst.is_ipv4());
+        assert_eq!(conn.client_addr, Some(c4.local_addr().unwrap()));
+    }
+
+    /// A v4-only face (no v6 twin — host without IPv6) still serves the v4
+    /// family through the same `accept()` (the `v6 = None` fast path).
+    #[tokio::test]
+    async fn dual_family_tcp_face_v4_only_serves_v4() {
+        let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4_addr = v4.local_addr().unwrap();
+        let face = DualFamilyTcpFace {
+            v4: TproxyAccept { listener: v4 },
+            v6: None,
+        };
+        assert!(!face.v6_live(), "no v6 twin");
+        let c = tokio::net::TcpStream::connect(v4_addr).await.unwrap();
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(2), face.accept())
+            .await
+            .expect("v4 accept within timeout")
+            .expect("v4 accept ok");
+        assert_eq!(conn.original_dst, v4_addr);
+        assert_eq!(conn.client_addr, Some(c.local_addr().unwrap()));
     }
 }
