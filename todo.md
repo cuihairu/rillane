@@ -726,3 +726,8 @@ RIL-154 交付证据（2026-11-17，commit 62e554a）：`resolve_first` 改 `res
   证据：`cargo package --offline -p rillane-net --allow-dirty` 验证发布包。从 `.crate` 解包后独立编译消费程序，在隔离 Linux 网络命名空间以普通用户验证 IPv4/IPv6 各两条同接口默认路由、按目标查找的策略表切换以及双栈环回路由。依赖树仅有序列化和错误类型相关依赖。运行时需要支持 JSON 的 iproute2 `ip`，平台写入与恢复仍归 RIL-158。
 - [ ] **RIL-158｜P1｜独立网关切换工具**；依赖：RIL-157。交付 `apps/gateway-switcher`，提供候选、预览、授权应用、验证和恢复。验收：无需守护进程和代理配置，覆盖同接口切换、DHCP/VPN 冲突、写入后崩溃和按回执恢复。
 - [x] **RIL-160｜P1｜Surge 对标调研落盘**：全景表+差距矩阵+应抄清单+分期路线（用户令 2026-12-07；验收：docs/research/2026-12-07-surge-benchmark.md 合入 main，含决策项）。（4abb3fc；373 行/10 产品/26 行矩阵/17 缺口/D-1~D-4 决策项；origin/main 已核）
+
+- [ ] **RIL-161｜P1｜手机版总体规划（Android/iOS 双轨路线图）**；依赖：RIL-160 决策项 D-1/D-3 已推荐、本条落盘后执行。产出 `docs/design/mobile-roadmap.md`（双语或中文+待英文化）：定位（rillane 移动端=分析+代理统一客户端）、阶段切分（M1 Android 接管与完整转发→M2 移动 UI 与订阅→M3 iOS 按 RIL-094 解阻节奏）、与既有 RIL-040~048/094 的映射（不重编号、只挂指针）、每阶段验收口径与阻塞条件（iOS=签名设备+开发者账号）。验收：roadmap 合入 main，引用的 RIL 编号在 todo.md 全部真实存在，README 任务计数同步（本批 +N 行由契约测试钉住）。
+- [ ] **RIL-162｜P1｜Android 工程骨架（Gradle + Kotlin 壳 + rillane-ffi 接线）**；依赖：RIL-161、RIL-043 已有三段 FFI 契约。交付 `mobile/android/` 可构建工程：JNI 加载 RillaneFfi、启动/停止/stats 三动词先通、`./gradlew assembleDebug` 出 APK。验收：CI 增加 Android 构建腿（编译+单测，不要求真机），JNI 符号恰等门维持 3/3 绿。
+- [ ] **RIL-163｜P1｜Android TUN 数据通路（真机批次）**；依赖：RIL-162、真机。交付 ParcelFileDescriptor.detachFd 平台移交 + 真隧道 ICMP/HTTPS 轮转 + VpnService 前台服务与通知。验收：真机截图+日志证据（隧道建立、分流命中、吞吐数字），fd 注入契约 5/5 在真机复跑绿。
+- [ ] **RIL-164｜P1｜移动端订阅与节点管理 UI**；依赖：RIL-162。交付订阅导入（Clash/裸 URI/Base64，对齐 RIL-160 缺口 #15 结论）、节点列表与延迟测试、分流开关页。验收：桌面端 rillanectl 导出的订阅在移动端可导入并显示节点列表；UI 走查截图对照 ui-next 原型风格。
