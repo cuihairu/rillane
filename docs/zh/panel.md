@@ -1,12 +1,12 @@
 # Web 面板
 
 守护进程二进制内嵌两个 Clash 兼容 Web 面板：**metacubexd**（默认）与 **yacd**。
-[控制面](zh/architecture/control.md)开启后，两者都挂在同一端口的 `GET /ui` 下——
+[控制面](architecture/control.md)开启后，两者都挂在同一端口的 `GET /ui` 下——
 无需单独下载、无 `external-ui` 目录、不依赖 CDN。
 
 ## 快速开始
 
-1. 开启控制面启动守护进程（见[配置参考](zh/config.md)——`control.listen`，
+1. 开启控制面启动守护进程（见[配置参考](config.md)——`control.listen`，
    默认 `127.0.0.1:9090`）。
 2. 浏览器打开 `http://127.0.0.1:9090/ui`，落在 metacubexd。
 3. 在面板的后端/API 设置里把地址指到控制面（从守护进程自身托管时即同源：
