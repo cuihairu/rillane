@@ -33,6 +33,9 @@ class NodesFragment : Fragment() {
         empty = root.findViewById(R.id.nodes_empty)
         list?.layoutManager = LinearLayoutManager(context)
         list?.adapter = adapter
+        root.findViewById<View>(R.id.nodes_import_btn).setOnClickListener {
+            SubscriptionImportSheet().show(parentFragmentManager, "sub_import")
+        }
         return root
     }
 

@@ -43,6 +43,13 @@
     <string name="nodes_loss">丢包</string>
     <string name="nodes_selected">已选</string>
 
+    <!-- 订阅导入（RIL-164 第二段） -->
+    <string name="sub_import_title">导入订阅</string>
+    <string name="sub_import_hint">粘贴订阅内容（Clash YAML / 节点 URI 列表 / Base64）</string>
+    <string name="sub_import_parse">解析预览</string>
+    <string name="sub_import_paste_empty">先粘贴订阅内容</string>
+    <string name="sub_import_native_failed">解析不可用（native 库未加载）</string>
+
     <!-- 连接 -->
     <string name="connections_title">连接</string>
     <string name="connections_empty">无连接记录</string>
