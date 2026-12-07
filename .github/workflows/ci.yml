@@ -188,8 +188,11 @@ jobs:
     - name: Run security audit
       # RUSTSEC-2026-0258（h2）已随 hyper 0.14 → 1.x 迁移清零。
       # 定向 ignore（逐条核实非误报，新告警出现时按条目处理）：
-      # - RUSTSEC-2024-0370 postgres：tokio-postgres 生态无 1.x 迁移、已停维护；仅订阅同步面使用，待换 sqlx
-      # - RUSTSEC-2026-0486 rustix xattr unsound：零长 buffer 误标初始化；随 rustix 1.x 升级跟进
+      # - 已摘除（2026-12-07 复核，ignore 摘除后本地 audit 仍退出 0）：
+      #   RUSTSEC-2024-0370（proc-macro-error 停维护）已不在依赖树——
+      #   `cargo tree -i proc-macro-error` 无匹配，旧注释误记为 postgres 面；
+      #   RUSTSEC-2026-0486（rustix xattr unsound）锁内 rustix 1.1.6 已过
+      #   patched >=1.1.6 门槛——`cargo tree -i rustix` 仅 1.1.6，本就不报
       # - RUSTSEC-2023-0071 rsa 0.9 Marvin 时序侧信道：修复面 >=0.10 semver
       #   不兼容，上游 ssh-key-fork-arti 0.6.7（arti 0.48 key 面）钉 rsa 0.9；
       #   本仓纯传递依赖（无直接调用），随 arti 上游跟进。2026-12-06 复核：
@@ -213,7 +216,7 @@ jobs:
       #   （本地 cargo audit 无 wasmtime ignore 即退出 0 实证，16 allowed warnings 全是
       #   其余既有家族）。2026-0644/0645 同批发布但声明 unaffected
       #   "< 50.0.0" / "< 51.0.0"，50.0.4 在其内，cargo audit 本就不报，无需 ignore
-      run: cargo audit --ignore RUSTSEC-2024-0370 --ignore RUSTSEC-2026-0486 --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0620
+      run: cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0620
 
   msrv:
     name: Check MSRV
