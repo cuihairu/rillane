@@ -24,6 +24,10 @@ rillane-config = { path = "../rillane-config" }
 # the control plane /trace/* and the FFI share the same query contract
 rillane-core = { path = "../rillane-core" }
 rillane-runtime = { path = "../rillane-runtime", default-features = false }
+# RIL-164: subscription parse face (Clash / bare URI / Base64 -> node preview).
+# default-features = false keeps the network fetch path (reqwest + TLS stack) out
+# of the mobile native library; the parse/converter faces are pure.
+rillane-subscription = { path = "../rillane-subscription", default-features = false }
 anyhow.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

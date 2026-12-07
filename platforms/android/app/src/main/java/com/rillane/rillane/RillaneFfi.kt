@@ -89,4 +89,14 @@ object RillaneFfi {
 
     /** Stop the TUN thread (idempotent). 0 on success / -1 on failure */
     external fun tunStop(handle: Long): Int
+
+    /**
+     * Subscription parse preview (RIL-164, static — no handle): parses a payload
+     * (Clash YAML / bare URI list / Base64-wrapped list) into the egress-node
+     * preview envelope `{schema_version, detected, node_count, egress:[{name,type}],
+     * error, message}`. Parse failures are expected user input, so they land inside
+     * the envelope (`error:"subscription.parse.failed"`), never NULL; NULL is
+     * reserved for ABI-level faults (see lastError).
+     */
+    external fun subscriptionNodesJson(content: String): String?
 }

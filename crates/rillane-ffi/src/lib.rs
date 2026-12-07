@@ -843,6 +843,112 @@ pub unsafe extern "C" fn rillane_ffi_dns_resolvers_json(handle: *const FfiHandle
     json_to_raw(dns_resolvers_value(&h.rillane))
 }
 
+/// Subscription parse preview (RIL-164 face one): static (no handle) — parses a
+/// subscription payload (Clash YAML / bare URI list / Base64-wrapped list) into the
+/// egress-node preview the import UI renders. The egress item shape is the same
+/// `{name, type}` pair the runtime `nodes_json` emits, so the host renders both with
+/// one face.
+///
+/// Errors are expected user input (garbage paste / strict-mode loss list, RIL-093),
+/// so they land **inside the envelope** as `"error"` + `"message"` — never NULL.
+/// NULL + last_error is reserved for ABI-level failures (bad pointer/UTF-8).
+///
+/// # Safety
+/// `content` must point to `len` readable bytes or be NULL (NULL/invalid UTF-8 ->
+/// NULL + last_error).
+#[no_mangle]
+pub unsafe extern "C" fn rillane_ffi_subscription_nodes_json(
+    content: *const c_char,
+    len: usize,
+) -> *mut c_char {
+    if content.is_null() {
+        set_last_error("rillane_ffi_subscription_nodes_json: null content".into());
+        return ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(content.cast::<u8>(), len) };
+    let payload = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!(
+                "rillane_ffi_subscription_nodes_json: invalid utf-8: {e}"
+            ));
+            return ptr::null_mut();
+        }
+    };
+    json_to_raw(subscription_nodes_value(payload))
+}
+
+/// Parse a subscription payload into the preview envelope. Parse failures are
+/// expected outcomes of user input, so they are reported in-band
+/// (`"error":"subscription.parse.failed"`), keeping NULL for ABI-level faults only.
+fn subscription_nodes_value(payload: &str) -> serde_json::Value {
+    use rillane_subscription::converter::{ConversionOptions, ImportMode, SubscriptionConverter};
+    use rillane_subscription::Subscription;
+
+    // RIL-093 strict + RIL-016 NodesOnly: the preview shows what the user would
+    // actually import (egress nodes only); any semantic loss rejects the whole
+    // import with the complete loss list instead of half a config.
+    let options = ConversionOptions {
+        import_mode: ImportMode::NodesOnly,
+        strict_import: true,
+        ..ConversionOptions::default()
+    };
+    let converter = SubscriptionConverter::with_options(options);
+    let source = Subscription::new("preview".to_string(), String::new());
+
+    // auto_convert is async only for interface symmetry (parse paths do no I/O);
+    // a throwaway current-thread runtime keeps the C ABI sync.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let converted = match rt {
+        Ok(rt) => rt.block_on(converter.auto_convert(&source, payload)),
+        Err(e) => {
+            return serde_json::json!({
+                "schema_version": 1u32,
+                "detected": serde_json::Value::Null,
+                "node_count": 0usize,
+                "egress": [],
+                "error": "subscription.parse.failed",
+                "message": format!("preview runtime unavailable: {e}"),
+            });
+        }
+    };
+
+    match converted {
+        Ok(result) => {
+            let egress: Vec<serde_json::Value> = result
+                .config
+                .egress
+                .iter()
+                .map(|e| {
+                    let spec = serde_json::to_value(&e.spec).unwrap_or(serde_json::Value::Null);
+                    serde_json::json!({
+                        "name": e.name,
+                        "type": spec.get("type").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "schema_version": 1u32,
+                "detected": result.stats.input.subscription_type,
+                "node_count": egress.len(),
+                "egress": egress,
+                "error": serde_json::Value::Null,
+                "message": serde_json::Value::Null,
+            })
+        }
+        Err(e) => serde_json::json!({
+            "schema_version": 1u32,
+            "detected": serde_json::Value::Null,
+            "node_count": 0usize,
+            "egress": [],
+            "error": "subscription.parse.failed",
+            "message": e.to_string(),
+        }),
+    }
+}
+
 /// Active/recent connections paginated JSON (same envelope and item fields as `/trace/flows` - the
 /// connections tab). `limit=0` is explicitly refused -> `"error":"query.page.invalid"` inside the
 /// envelope (not NULL).
@@ -1332,6 +1438,98 @@ routing:
             assert!(rillane_ffi_flow_json(h, ptr::null()).is_null());
             rillane_ffi_free_string(rillane_ffi_last_error());
             assert_eq!(rillane_ffi_stop(h), 0);
+        }
+    }
+
+    #[test]
+    fn subscription_preview_parses_bare_uri_list() {
+        let payload = "socks5://user:pass@10.0.0.1:1080#edge-a\n\
+                       socks5://10.0.0.2:1081#edge-b\n";
+        let raw = unsafe {
+            rillane_ffi_subscription_nodes_json(payload.as_ptr().cast::<c_char>(), payload.len())
+        };
+        assert!(
+            !raw.is_null(),
+            "parse outcome is always in-band, never NULL"
+        );
+        let v = unsafe { read_json(raw) };
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["error"], serde_json::Value::Null);
+        assert_eq!(v["node_count"], 2);
+        let egress = v["egress"].as_array().expect("egress array");
+        let names: Vec<&str> = egress.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert_eq!(names, ["edge-a", "edge-b"]);
+        assert_eq!(egress[0]["type"], "socks5");
+        assert!(
+            v["detected"].is_string(),
+            "detected subscription type should be reported, got {v}"
+        );
+    }
+
+    #[test]
+    fn subscription_preview_parses_clash_yaml() {
+        // detect_type requires both markers to classify as Clash; ClashConfig
+        // requires the rules key (same deserializer the real import uses).
+        // Raw string, not `\`-newline continuation: that form strips the
+        // indentation the YAML block mapping needs.
+        let payload = r#"proxies:
+  - name: jp-01
+    type: ss
+    server: 192.0.2.10
+    port: 8388
+    cipher: aes-128-gcm
+    password: p@ss
+proxy-groups:
+  - name: pick
+    type: select
+    proxies:
+      - jp-01
+rules: []
+"#;
+        let raw = unsafe {
+            rillane_ffi_subscription_nodes_json(payload.as_ptr().cast::<c_char>(), payload.len())
+        };
+        let v = unsafe { read_json(raw) };
+        assert_eq!(
+            v["error"],
+            serde_json::Value::Null,
+            "clash yaml parses: {v}"
+        );
+        assert_eq!(v["node_count"], 1);
+        assert_eq!(v["egress"][0]["name"], "jp-01");
+        // The preview reports the normalized Rillane egress type (what the
+        // import produces / the runtime nodes face renders), not the Clash
+        // spelling
+        assert_eq!(v["egress"][0]["type"], "shadowsocks");
+    }
+
+    #[test]
+    fn subscription_preview_garbage_is_in_band_error() {
+        let payload = "this is not a subscription at all\n";
+        let raw = unsafe {
+            rillane_ffi_subscription_nodes_json(payload.as_ptr().cast::<c_char>(), payload.len())
+        };
+        assert!(
+            !raw.is_null(),
+            "garbage paste is user input, still an envelope"
+        );
+        let v = unsafe { read_json(raw) };
+        assert_eq!(v["error"], "subscription.parse.failed");
+        assert!(
+            v["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "the failure should carry the converter's reason: {v}"
+        );
+        assert_eq!(v["node_count"], 0);
+        assert_eq!(v["egress"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn subscription_preview_null_pointer_is_abi_fault() {
+        unsafe {
+            assert!(rillane_ffi_subscription_nodes_json(ptr::null(), 0).is_null());
+            let err = rillane_ffi_last_error();
+            assert!(!err.is_null(), "null content -> NULL + last_error");
+            rillane_ffi_free_string(err);
         }
     }
 }

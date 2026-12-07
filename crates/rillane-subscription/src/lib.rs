@@ -21,6 +21,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "fetch")]
 use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, info};
 
@@ -28,7 +29,9 @@ pub mod cache;
 pub mod clash;
 pub mod clash_export;
 pub mod converter;
+#[cfg(feature = "fetch")]
 pub mod fetcher;
+#[cfg(feature = "fetch")]
 pub mod provider_fetch;
 pub mod rillane_dsl;
 pub mod rule_source;
@@ -40,7 +43,9 @@ pub use cache::*;
 pub use clash::*;
 pub use clash_export::*;
 pub use converter::*;
+#[cfg(feature = "fetch")]
 pub use fetcher::*;
+#[cfg(feature = "fetch")]
 pub use provider_fetch::*;
 pub use rillane_dsl::*;
 pub use rule_source::*;
@@ -396,6 +401,7 @@ impl SubscriptionManager {
     }
 
     /// Refresh a single subscription
+    #[cfg(feature = "fetch")]
     pub async fn refresh_subscription(&self, name: &str) -> Result<String> {
         let (mut subscription, snapshot_epoch) = {
             let subs = self
@@ -486,6 +492,7 @@ impl SubscriptionManager {
     }
 
     /// Refresh all subscriptions
+    #[cfg(feature = "fetch")]
     pub async fn refresh_all_subscriptions(&self) -> Vec<(String, Result<String>)> {
         let subscriptions: Vec<String> = {
             self.subscriptions
@@ -558,6 +565,7 @@ impl SubscriptionManager {
     }
 
     /// Start the automatic refresh task
+    #[cfg(feature = "fetch")]
     pub fn start_auto_refresh(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = interval(self.global_refresh_interval);
@@ -754,6 +762,7 @@ rulesets:
     /// Regression: when a subscription is deleted by a hot reload during a long fetch,
     /// refresh_subscription must not revive it by writing back the old snapshot
     /// (read-modify-write revival bug).
+    #[cfg(feature = "fetch")]
     #[tokio::test]
     async fn refresh_does_not_revive_subscription_removed_during_fetch() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
