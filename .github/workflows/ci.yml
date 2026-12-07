@@ -136,17 +136,24 @@ jobs:
         key: ${{ runner.os }}-gradle-${{ hashFiles('platforms/android/**/gradle-wrapper.properties', 'platforms/android/**/build.gradle.kts') }}
 
     - name: Set up Android SDK
-      # Installs cmdline-tools, exports ANDROID_HOME/ANDROID_SDK_ROOT, adds
-      # sdkmanager to PATH, and accepts licenses. Without this sdkmanager is
-      # not on PATH (exit 127) and AGP cannot locate the SDK.
-      uses: android-actions/setup-android@v3
-
-    - name: Ensure Android SDK components
-      # hosted images ship the SDK with licenses accepted; the install is
-      # idempotent and fills any gap on stale images or self-hosted runners
+      # Uses the cmdline-tools preinstalled on hosted ubuntu images at
+      # /usr/local/lib/android/sdk (Pkg.Revision 20.0) and only adds its bin to
+      # PATH, accepting licenses and installing the exact components AGP needs.
+      #
+      # android-actions/setup-android is deliberately NOT used: its v3 pins an old
+      # cmdline-tools build, discards the image's newer one, then probes the legacy
+      # `tools` package (removed from Google's repo) and hard-fails on exit 1,
+      # silently skipping the build/test steps. Using the image SDK directly needs
+      # no download and no third-party action.
       run: |
+        set -euo pipefail
+        echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+        echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+        echo "/usr/local/lib/android/sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+        export PATH="/usr/local/lib/android/sdk/cmdline-tools/latest/bin:$PATH"
+        sdkmanager --version
         yes | sdkmanager --licenses >/dev/null 2>&1 || true
-        sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+        sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
     - name: Assemble debug APK
       run: ./gradlew --no-daemon assembleDebug
