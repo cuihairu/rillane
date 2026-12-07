@@ -135,6 +135,12 @@ jobs:
           ~/.gradle/wrapper
         key: ${{ runner.os }}-gradle-${{ hashFiles('platforms/android/**/gradle-wrapper.properties', 'platforms/android/**/build.gradle.kts') }}
 
+    - name: Set up Android SDK
+      # Installs cmdline-tools, exports ANDROID_HOME/ANDROID_SDK_ROOT, adds
+      # sdkmanager to PATH, and accepts licenses. Without this sdkmanager is
+      # not on PATH (exit 127) and AGP cannot locate the SDK.
+      uses: android-actions/setup-android@v3
+
     - name: Ensure Android SDK components
       # hosted images ship the SDK with licenses accepted; the install is
       # idempotent and fills any gap on stale images or self-hosted runners
