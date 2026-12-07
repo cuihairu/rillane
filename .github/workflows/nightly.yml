@@ -31,13 +31,16 @@ jobs:
         # fail the gate, just like the old gh fallback "none" did.
         #
         # Extract the *first* conclusion as-is, including the bare `null`
-        # token. A quote-only regex (`"[a-z_]*"`) never matches `"conclusion":
-        # null` on a queued/in-progress run, so R comes back empty and the
-        # gate prints "none" — indistinguishable from a fetch that returned
-        # nothing at all (rate limit / empty payload). `[^,}]*` keeps the
-        # null literal, so in-progress prints "null" and "none" is reserved
-        # for a real fetch failure. Both fail closed; this makes the failure
-        # legible. Always takes the first entry, never a later one.
+        # token. A quote-only regex (`"[a-z_]*"`) never matches
+        # `"conclusion": null` on a queued/in-progress latest run, so grep
+        # moves on to the *next* entry and the gate reports an older run's
+        # verdict: 2026-12-06 nightly 47694655035 printed "cancelled" from
+        # run #618 while the latest run #619 was still queued (its
+        # run_started_at 19:59:45Z is after the gate's 19:58:48Z).
+        # `[^,}]*` keeps the null literal, so an in-progress latest run
+        # prints "null" and "none" is reserved for a fetch that returned
+        # nothing at all (rate limit / empty payload). Never let the
+        # extractor step past the first entry.
         url="https://api.github.com/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&per_page=1"
         if command -v curl >/dev/null 2>&1; then
           payload=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$url")
