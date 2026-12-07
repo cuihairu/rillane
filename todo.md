@@ -725,4 +725,4 @@ RIL-154 交付证据（2026-11-17，commit 62e554a）：`resolve_first` 改 `res
 - [x] **RIL-157｜P1｜独立主机网络库**；依赖：现有平台端口。交付 `rillane-net` 的 Linux 网关查询和操作系统实际路由查询。验收：工作区外项目读取 IPv4/IPv6 的出口与下一跳，同接口双网关可区分，依赖树不包含代理引擎。
   证据：`cargo package --offline -p rillane-net --allow-dirty` 验证发布包。从 `.crate` 解包后独立编译消费程序，在隔离 Linux 网络命名空间以普通用户验证 IPv4/IPv6 各两条同接口默认路由、按目标查找的策略表切换以及双栈环回路由。依赖树仅有序列化和错误类型相关依赖。运行时需要支持 JSON 的 iproute2 `ip`，平台写入与恢复仍归 RIL-158。
 - [ ] **RIL-158｜P1｜独立网关切换工具**；依赖：RIL-157。交付 `apps/gateway-switcher`，提供候选、预览、授权应用、验证和恢复。验收：无需守护进程和代理配置，覆盖同接口切换、DHCP/VPN 冲突、写入后崩溃和按回执恢复。
-- [ ] **RIL-160｜P1｜Surge 对标调研落盘**：全景表+差距矩阵+应抄清单+分期路线（用户令 2026-12-07；验收：docs/research/2026-12-07-surge-benchmark.md 合入 main，含决策项）。
+- [x] **RIL-160｜P1｜Surge 对标调研落盘**：全景表+差距矩阵+应抄清单+分期路线（用户令 2026-12-07；验收：docs/research/2026-12-07-surge-benchmark.md 合入 main，含决策项）。（4abb3fc；373 行/10 产品/26 行矩阵/17 缺口/D-1~D-4 决策项；origin/main 已核）
