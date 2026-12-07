@@ -27,15 +27,22 @@ jobs:
         # died with 'gh: command not found', exit 127). Query the REST API
         # via curl/wget and extract the conclusion with grep/sed — no gh,
         # no jq dependency. First entry of the ci.yml run list on main is
-        # the latest CI run; null conclusion (run in progress) fails the
-        # gate just like the old gh fallback "none" did.
+        # the latest CI run; a null conclusion (run queued/in progress) must
+        # fail the gate, just like the old gh fallback "none" did.
+        #
+        # Extract the *first* conclusion as-is, including the bare `null`
+        # token: a quote-only regex silently skips a queued/in-progress run
+        # and reports an older run's verdict instead (2026-12-06 nightly
+        # 47694655035 read "cancelled" from an older run while the actual
+        # latest run was still queued). Never let the extractor step past
+        # the first entry.
         url="https://api.github.com/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=main&per_page=1"
         if command -v curl >/dev/null 2>&1; then
           payload=$(curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$url")
         else
           payload=$(wget -qO- --header="Authorization: Bearer $GH_TOKEN" --header="Accept: application/vnd.github+json" "$url")
         fi
-        R=$(printf '%s' "$payload" | grep -o '"conclusion": *"[a-z_]*"' | head -1 | sed 's/.*: *"//;s/"$//')
+        R=$(printf '%s' "$payload" | grep -o '"conclusion": *[^,}]*' | head -1 | sed 's/.*: *//; s/^"//; s/"$//')
         echo "latest CI conclusion: ${R:-none}"
         if [ "$R" = "success" ]; then
           echo "ok=true" >> "$GITHUB_OUTPUT"
