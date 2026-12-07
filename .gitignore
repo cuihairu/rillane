@@ -10,6 +10,8 @@ docs/.vitepress/dist/
 # Android demo build artifacts (build.sh produces jniLibs/.so and gradle build/, not committed)
 platforms/android/app/src/main/jniLibs/
 platforms/android/.gradle/
+# Kotlin 2.0 build-session dir (created by any gradle/Kotlin invocation, not source)
+platforms/android/.kotlin/
 platforms/android/app/build/
 platforms/android/build/
 platforms/android/local.properties

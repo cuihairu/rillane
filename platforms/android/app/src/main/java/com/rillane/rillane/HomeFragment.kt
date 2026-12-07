@@ -186,35 +186,9 @@ class HomeFragment : Fragment() {
         }
     }
 
-    // i18n-keep: the labels assembled below are user-visible usage copy
-    private fun formatStats(raw: String): String = try {
-        val o = JSONObject(raw)
-        buildString {
-            append("运行 ").append(o.optLong("uptime_seconds", -1).let {
-                if (it < 0) "未知" else "%d:%02d:%02d".format(it / 3600, (it % 3600) / 60, it % 60)
-            })
-            append("\n活动连接 ").append(o.optLong("active_connections", -1).let {
-                if (it < 0) "未知" else it.toString()
-            })
-            append(" / 总计 ").append(o.optLong("total_connections", -1).let {
-                if (it < 0) "未知" else it.toString()
-            })
-            append("\n上行 ").append(formatBytes(o.optLong("bytes_uploaded", -1)))
-            append("　下行 ").append(formatBytes(o.optLong("bytes_downloaded", -1)))
-            append("\n错误 ").append(o.optLong("error_count", -1).let {
-                if (it < 0) "未知" else it.toString()
-            })
-        }
-    } catch (t: Throwable) {
-        getString(R.string.home_no_data)
-    }
-
-    private fun formatBytes(v: Long): String = if (v < 0) "未知" else when {
-        v >= 1 shl 30 -> "%.1f GiB".format(v.toDouble() / (1 shl 30))
-        v >= 1 shl 20 -> "%.1f MiB".format(v.toDouble() / (1 shl 20))
-        v >= 1 shl 10 -> "%.1f KiB".format(v.toDouble() / (1 shl 10))
-        else -> "$v B"
-    }
+    /** Usage panel text; pure formatting lives in StatsViews (unit-pinned by StatsViewsTest) */
+    private fun formatStats(raw: String): String =
+        StatsViews.formatStats(raw) ?: getString(R.string.home_no_data)
 
     private fun stateLabel(state: VpnState): String = when (state) {
         VpnState.DISCONNECTED -> getString(R.string.state_disconnected)

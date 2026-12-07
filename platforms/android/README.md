@@ -28,6 +28,20 @@ ANDROID_HOME=/path/to/android-sdk platforms/android/build.sh
 adb install -r platforms/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
+## CI 构建腿与 `./gradlew`（RIL-162）
+
+CI 增加 `Android build (compile + unit tests)` 腿（ci.yml `android` job）：hosted runner 上
+`./gradlew assembleDebug` + JVM 单测（`app/src/test/`：StatsViews 用法面板纯格式化面——
+「缺省字段显示未知、绝不回退 0」契约钉死——加 VpnState 语义），不交叉 .so、不要求真机。
+wrapper 钉 gradle 8.10.2（与 build.sh 引导版本一致）；本地快速门禁可走：
+
+```sh
+ANDROID_HOME=/path/to/android-sdk (cd platforms/android && ./gradlew assembleDebug testDebugUnitTest)
+```
+
+该路线 APK 不含 `librillane_ffi.so`（jniLibs 由 build.sh 交叉后预置）；JNI 装载属
+真机/模拟器面，与本节 build.sh 产物路线互补。
+
 ## 一轮流量验收路径
 
 1. 安装启动 →「启动 VPN」→ 系统 consent 弹窗放行一次

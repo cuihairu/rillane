@@ -113,6 +113,44 @@ jobs:
           exit 1
         fi
 
+  android:
+    name: Android build (compile + unit tests)
+    # RIL-162: gradle-only face (assembleDebug + JVM unit tests, no device).
+    # The .so cross build and jniLibs staging stay with platforms/android/build.sh;
+    # this leg pins the gradle wrapper/Kotlin surface so a source break cannot
+    # land silently. Needs a runner whose PATH has sdkmanager (hosted images ship it).
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    defaults:
+      run:
+        working-directory: platforms/android
+    steps:
+    - name: Checkout source code
+      uses: actions/checkout@v7.0.1
+
+    - name: Cache gradle dependencies
+      uses: actions/cache@v6.1.0
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: ${{ runner.os }}-gradle-${{ hashFiles('platforms/android/**/gradle-wrapper.properties', 'platforms/android/**/build.gradle.kts') }}
+
+    - name: Ensure Android SDK components
+      # hosted images ship the SDK with licenses accepted; the install is
+      # idempotent and fills any gap on stale images or self-hosted runners
+      run: |
+        yes | sdkmanager --licenses >/dev/null 2>&1 || true
+        sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+
+    - name: Assemble debug APK
+      run: ./gradlew --no-daemon assembleDebug
+
+    - name: JVM unit tests
+      run: ./gradlew --no-daemon testDebugUnitTest
+
+    - name: APK artifact exists
+      run: test -f app/build/outputs/apk/debug/app-debug.apk
+
   coverage:
     name: Code coverage
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
