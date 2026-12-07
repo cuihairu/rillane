@@ -128,6 +128,15 @@ int32_t rillane_ffi_tun_start(rillane_ffi_handle_t *handle, int32_t fd);
 /* Stop the TUN thread (the fd is closed as the thread winds down); returns 0 even when nothing is attached (idempotent) */
 int32_t rillane_ffi_tun_stop(rillane_ffi_handle_t *handle);
 
+/*
+ * Subscription parse preview (RIL-164, static — no handle): parses a payload
+ * (Clash YAML / bare URI list / Base64-wrapped list) into the egress-node
+ * preview envelope. Errors are expected user input (garbage paste / strict
+ * loss list) and land inside the envelope as "error" + "message"; NULL +
+ * last_error is reserved for ABI-level failures (NULL / invalid UTF-8).
+ */
+char *rillane_ffi_subscription_nodes_json(const char *content, size_t len);
+
 /* Free a string returned by this header; NULL tolerated */
 void rillane_ffi_free_string(char *s);
 
