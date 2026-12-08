@@ -77,6 +77,9 @@ class HomeFragment : Fragment() {
         root.findViewById<MaterialButton>(R.id.go_connections_btn)?.setOnClickListener {
             (activity as? MainActivity)?.showTab(R.id.nav_connections)
         }
+        root.findViewById<MaterialButton>(R.id.go_split_btn)?.setOnClickListener {
+            SplitSheet().show(parentFragmentManager, "split")
+        }
         root.findViewById<MaterialButton>(R.id.dev_tools_btn)?.setOnClickListener {
             Snackbar.make(root, R.string.home_dev_unavailable, Snackbar.LENGTH_SHORT).show()
         }

@@ -27,6 +27,8 @@
     <string name="home_quick_tools">快捷工具</string>
     <string name="home_go_nodes">节点列表</string>
     <string name="home_go_connections">连接列表</string>
+    <string name="home_go_split">分流详情</string>
+    <string name="split_title">分流开关</string>
     <string name="home_dev_tools">开发者规则</string>
     <string name="home_dev_unavailable">桌面功能，移动端暂不可用</string>
     <string name="network_label">网络</string>
