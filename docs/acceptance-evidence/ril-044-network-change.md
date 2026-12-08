@@ -24,7 +24,7 @@ commit) tells the core that the host's underlying network changed:
 - **NULL handle named**: NULL → -1 with a stable `last_error`, never
   conflated with success 0.
 - **Bridge faces in lockstep**: `networkChanged` was added on both Kotlin and
-  Rust sides (the parity gate now pins 20 methods after later RIL-044
+  Rust sides (the parity gate now pins 21 methods after later RIL-044
   segments), the C header ↔ Rust export parity gate passes, and the RIL-082
   diagnostic ledger registers the new export
   (`contracts/mobile_diagnostic_bridge_v1.json` transaction).

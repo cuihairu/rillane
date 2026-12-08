@@ -137,6 +137,23 @@ pub struct MemberQuality {
     pub gate_pass: Option<bool>,
 }
 
+/// Per-node outcome of an on-demand probe round (RIL-164): the RTT measured
+/// through that node's own egress, or a named reason it could not be measured.
+/// Never fabricated — no injected probe handle = every node reports
+/// `ok:false` with `probe.unavailable`, so the UI can render "未测量" instead of
+/// a fake number.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeOutcome {
+    /// Node (egress) name the probe was issued for.
+    pub name: String,
+    /// True when a response byte arrived before the timeout.
+    pub ok: bool,
+    /// Round-trip time in ms when `ok`; null otherwise.
+    pub rtt_ms: Option<u64>,
+    /// Stable failure reason when `!ok`; null when `ok`.
+    pub error: Option<String>,
+}
+
 /// Per-group live quality report (O-slo1)
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupQuality {
@@ -223,7 +240,10 @@ pub type NodeProbeFn = Arc<
 /// literals are not supported here and are rejected by validate). Returns
 /// None on parse failure — the probe loop skips the whole group instead of
 /// polluting the health table with bad data.
-pub(crate) fn split_probe_target(probe: &str) -> Option<(String, u16)> {
+///
+/// Public so an on-demand probe round (RIL-164) validates a caller-supplied
+/// target with exactly the same semantics the scheduled url-test round uses.
+pub fn split_probe_target(probe: &str) -> Option<(String, u16)> {
     let (host, port_str) = probe.rsplit_once(':')?;
     let host = host.trim_matches(|c| c == '[' || c == ']');
     if host.is_empty() {
@@ -585,6 +605,86 @@ impl RoutingEngine {
         // route (otherwise descriptors bake in the previous round's health
         // and url-test/fallback probing is pointless)
         self.build_group_cache();
+    }
+
+    /// Run one on-demand probe round over an explicit node list (RIL-164):
+    /// the same measurement the scheduled url-test round performs (an HTTP HEAD
+    /// through each node's own egress, first byte = RTT), but not gated on a
+    /// `url_test` block or `interval_secs` — the caller decides when to measure
+    /// and which nodes, so a client can offer "测速" without config surgery.
+    ///
+    /// `target` is a `host:port` pair validated with the same
+    /// [`split_probe_target`] face the scheduled round uses; an unparseable
+    /// target yields `probe.target.invalid` for every node rather than a
+    /// partially measured round.
+    ///
+    /// Outcomes land in the same health/latency tables the scheduled round
+    /// writes, so a manual round is exactly as visible to routing as a
+    /// scheduled one; a failed probe marks the node unhealthy and keeps the old
+    /// RTT (G1-9 semantics — `get_node_latency` documents the non-clearing).
+    ///
+    /// Nodes are probed serially: concurrent probes compete for bandwidth and
+    /// skew RTT (same rationale as the scheduled round). Without an injected
+    /// probe handle every outcome reports `probe.unavailable` — no fake numbers.
+    pub async fn probe_nodes(
+        &self,
+        nodes: &[String],
+        target: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Vec<ProbeOutcome> {
+        let unavailable = |name: &str, reason: String| ProbeOutcome {
+            name: name.to_string(),
+            ok: false,
+            rtt_ms: None,
+            error: Some(reason),
+        };
+        let Some((host, port)) = split_probe_target(target) else {
+            return nodes
+                .iter()
+                .map(|name| unavailable(name, format!("probe.target.invalid: {target:?}")))
+                .collect();
+        };
+        let probe = self.probe.read().expect("probe lock poisoned").clone();
+        let Some(probe) = probe else {
+            return nodes
+                .iter()
+                .map(|name| unavailable(name, "probe.unavailable".to_string()))
+                .collect();
+        };
+
+        let now = std::time::Instant::now();
+        let mut outcomes = Vec::with_capacity(nodes.len());
+        for name in nodes {
+            let outcome = match probe(name, &host, port, path, timeout).await {
+                Ok(rtt) => {
+                    self.health_status.insert(name.clone(), (true, now));
+                    self.latency_stats
+                        .insert(name.clone(), (rtt.min(u32::MAX as u64)) as u32);
+                    ProbeOutcome {
+                        name: name.clone(),
+                        ok: true,
+                        rtt_ms: Some(rtt),
+                        error: None,
+                    }
+                }
+                Err(e) => {
+                    self.health_status.insert(name.clone(), (false, now));
+                    ProbeOutcome {
+                        name: name.clone(),
+                        ok: false,
+                        rtt_ms: None,
+                        error: Some(e),
+                    }
+                }
+            };
+            outcomes.push(outcome);
+        }
+        // RIL-012: rebuild the group descriptor cache after the round so the
+        // very next route sees these verdicts (a manual round must be as
+        // effective as a scheduled one)
+        self.build_group_cache();
+        outcomes
     }
 
     /// Select a member by bandwidth

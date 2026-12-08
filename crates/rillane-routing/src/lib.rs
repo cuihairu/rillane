@@ -17,7 +17,9 @@ mod rules;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{GroupQuality, MemberQuality, NodeProbeFn, RoutingEngine};
+pub use engine::{
+    split_probe_target, GroupQuality, MemberQuality, NodeProbeFn, ProbeOutcome, RoutingEngine,
+};
 
 pub(crate) use engine::strategy_name;
 pub(crate) use rules::{matches_condition, matches_rule};

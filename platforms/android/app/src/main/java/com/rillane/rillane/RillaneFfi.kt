@@ -110,4 +110,20 @@ object RillaneFfi {
      * outcome (parse failures are reported by the preview verb's envelope).
      */
     external fun subscriptionConfigYaml(content: String): String?
+
+    /**
+     * On-demand node latency probe (RIL-164): runs one serial probe round over
+     * the current egress node list against `target` (`host:port`, parsed with
+     * the same rules as the scheduled url-test health round) on the url-test
+     * probe path (`/generate_204`). Returns the envelope
+     * `{schema_version, target, path, timeout_ms, node_count, ok_count,
+     * results:[{name, ok, rtt_ms, error}]}`; each outcome also updates the
+     * health/latency tables the nodes face already renders. `timeoutMs == 0`
+     * falls back to the url-test default (5000ms). An unparseable target
+     * reports `probe.target.invalid` per node inside the envelope and dials
+     * nothing; without an injected probe handler every node reports
+     * `probe.unavailable` — never a fabricated 0ms. NULL is reserved for
+     * ABI-level faults (see lastError).
+     */
+    external fun probeNodesJson(handle: Long, target: String, timeoutMs: Int): String?
 }

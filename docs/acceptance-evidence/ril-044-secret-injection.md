@@ -32,7 +32,7 @@ references in the config YAML from a JSON secret map before assembly:
   every query face (stats/routing/nodes/dns_stats/dns_resolvers/flows)
   contains neither the secret value nor the `${secret:` marker.
 - **Bridge faces in lockstep**: the JNI face gained `startWithSecrets` on
-  both the Kotlin and Rust sides (the parity gate now pins 20 methods after
+  both the Kotlin and Rust sides (the parity gate now pins 21 methods after
   later RIL-044 segments), and the C header ↔ Rust export parity gate passes
   with the new declaration.
 

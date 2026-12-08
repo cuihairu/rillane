@@ -72,7 +72,7 @@ pub use runtime_builder::{
 
 // O-slo1 observation surface: routing group real-time quality (control plane
 // /routing/stats fetches via Runtime getters)
-pub use rillane_routing::{GroupQuality, MemberQuality};
+pub use rillane_routing::{GroupQuality, MemberQuality, ProbeOutcome};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use tun_ingress::{Proto as TunProto, TunIngress, TunIngressConfig};
 #[cfg(any(target_os = "linux", target_os = "windows"))]

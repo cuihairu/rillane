@@ -149,6 +149,23 @@ char *rillane_ffi_subscription_nodes_json(const char *content, size_t len);
  */
 char *rillane_ffi_subscription_config_yaml(const char *content, size_t len);
 
+/*
+ * On-demand node latency probe (RIL-164): measures one HTTP HEAD round trip
+ * through each configured egress to `target` ("host:port"), the same
+ * measurement the scheduled url-test round performs but not gated on a
+ * `url_test` block. `timeout_ms` 0 = the url-test default (5000ms); the probe
+ * path is /generate_204. An unparseable target is reported inside the envelope
+ * as "probe.target.invalid" per node, never NULL; an unavailable probe handle
+ * reports "probe.unavailable" rather than a fabricated 0ms. NULL + last_error
+ * is reserved for ABI-level failures (NULL handle/target, invalid UTF-8).
+ * The result must be returned via rillane_ffi_free_string.
+ */
+char *rillane_ffi_probe_nodes_json(
+    rillane_ffi_handle_t *handle,
+    const char *target,
+    size_t target_len,
+    uint32_t timeout_ms);
+
 /* Free a string returned by this header; NULL tolerated */
 void rillane_ffi_free_string(char *s);
 

@@ -39,7 +39,7 @@ only:
   `crates/rillane-ffi/include/rillane_ffi.h`, registered in the RIL-082 ledger
   (`contracts/mobile_diagnostic_bridge_v1.json` transaction), and mirrored by
   `diagnosticIpcStart` / `diagnosticIpcStop` in the JNI bridge and Kotlin
-  `RillaneFfi` (parity gate now pins 20 methods). The two C query faces are
+  `RillaneFfi` (parity gate now pins 21 methods). The two C query faces are
   refactored onto the same DTO builders as the IPC dispatch, making "same
   shape" a shared-code fact rather than a copy.
 

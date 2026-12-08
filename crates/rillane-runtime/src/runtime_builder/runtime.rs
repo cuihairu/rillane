@@ -738,6 +738,23 @@ impl Runtime {
         self.router.group_quality_report()
     }
 
+    /// Run one on-demand node latency probe round (RIL-164): the router's
+    /// injected probe handle walks each named egress with an HTTP HEAD probe,
+    /// the same measurement the scheduled url-test round performs but without
+    /// the `url_test` gate, so a client can measure latency on demand.
+    ///
+    /// Outcomes land in the same health/latency tables the scheduled round
+    /// writes — a manual round is as visible to routing as a scheduled one.
+    pub async fn probe_nodes(
+        &self,
+        nodes: &[String],
+        target: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Vec<rillane_routing::ProbeOutcome> {
+        self.router.probe_nodes(nodes, target, path, timeout).await
+    }
+
     /// Pure routing dry-run (RIL-065 control plane `/explain` read): production evaluator + group snapshot
     /// frozen at call time (RIL-054) -- no DNS/dial/OS queries, no side effects;
     /// input validation errors (invalid proto etc.) propagate unchanged from the routing face, control plane

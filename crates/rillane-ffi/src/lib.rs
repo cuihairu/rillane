@@ -813,6 +813,109 @@ pub unsafe extern "C" fn rillane_ffi_nodes_json(handle: *const FfiHandle) -> *mu
     json_to_raw(nodes_value(&h.rillane))
 }
 
+/// On-demand node latency probe (RIL-164): measures one HTTP HEAD round trip
+/// through each configured egress to `target` (`host:port`) — the same
+/// measurement the scheduled url-test round performs, but on demand and not
+/// gated on a `url_test` block, so a client can offer "测速" without config
+/// surgery. Results land in the same health/latency tables the scheduled round
+/// writes, so a manual round is as visible to routing as a scheduled one.
+///
+/// `timeout_ms == 0` means "use the url-test default" (5000ms), not "fail
+/// instantly"; the probe path defaults to `/generate_204` (same default as
+/// `UrlTestConfig`). `target` is trimmed before splitting at the last `:`.
+///
+/// Expected user input (an unparseable target) is reported **inside the
+/// envelope** as `error:"probe.target.invalid"` for every node — never NULL.
+/// NULL + last_error is reserved for ABI-level failures (null handle/target,
+/// invalid UTF-8). The result must be returned via `rillane_ffi_free_string`.
+///
+/// # Safety
+/// `handle` must be a valid handle or NULL; `target` must point to `len`
+/// readable bytes or be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rillane_ffi_probe_nodes_json(
+    handle: *const FfiHandle,
+    target: *const c_char,
+    target_len: usize,
+    timeout_ms: u32,
+) -> *mut c_char {
+    if handle.is_null() {
+        set_last_error("rillane_ffi_probe_nodes_json: null handle".into());
+        return ptr::null_mut();
+    }
+    if target.is_null() {
+        set_last_error("rillane_ffi_probe_nodes_json: null target".into());
+        return ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(target.cast::<u8>(), target_len) };
+    let target_str = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!("rillane_ffi_probe_nodes_json: invalid utf-8: {e}"));
+            return ptr::null_mut();
+        }
+    };
+    let target = target_str.trim();
+    let h = unsafe { &*handle };
+    let timeout = if timeout_ms == 0 {
+        Duration::from_millis(5_000)
+    } else {
+        Duration::from_millis(timeout_ms as u64)
+    };
+    let path = "/generate_204";
+    let nodes: Vec<String> = h
+        .rillane
+        .get_config()
+        .egress
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    // The tokio runtime is multi-thread and already running its tasks on
+    // workers; block_on here drives the probe future on the calling thread
+    // (the same shape `rillane_ffi_start` uses for `rillane.start()`).
+    let outcomes = h
+        .tokio_rt
+        .block_on(h.rillane.probe_nodes(&nodes, target, path, timeout));
+    json_to_raw(probe_nodes_value(
+        target,
+        path,
+        timeout.as_millis() as u64,
+        &outcomes,
+    ))
+}
+
+/// Probe-envelope JSON. Every field comes from the engine's per-node outcome —
+/// no inference about the node's internals, and an unavailable probe is a named
+/// reason rather than a fabricated zero (RIL-093 honesty on the write side of
+/// a measurement: "not measured" must never render as "0ms").
+fn probe_nodes_value(
+    target: &str,
+    path: &str,
+    timeout_ms: u64,
+    outcomes: &[rillane_runtime::ProbeOutcome],
+) -> serde_json::Value {
+    let ok_count = outcomes.iter().filter(|o| o.ok).count();
+    serde_json::json!({
+        "schema_version": 1u32,
+        "target": target,
+        "path": path,
+        "timeout_ms": timeout_ms,
+        "node_count": outcomes.len(),
+        "ok_count": ok_count,
+        "results": outcomes
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "name": o.name,
+                    "ok": o.ok,
+                    "rtt_ms": o.rtt_ms,
+                    "error": o.error,
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// DNS stats JSON (same fields as the `/dns/stats` DTO - the settings DNS card; a missing
 /// `network.dns` block = enabled:false with honest zero values)
 ///
@@ -1432,6 +1535,117 @@ routing:
         assert_eq!(egress[0]["name"], "direct-main");
         assert_eq!(egress[0]["type"], "direct", "EgressConfig tag=type");
         assert_eq!(v["subscriptions"], serde_json::json!([]));
+        unsafe { assert_eq!(rillane_ffi_stop(h), 0) };
+    }
+
+    #[test]
+    fn probe_nodes_json_rejects_unparseable_target_in_band() {
+        let yaml = query_config();
+        let h = unsafe { start_from(&yaml) };
+        assert!(!h.is_null());
+        // Expected user input: an unparseable target is reported inside the
+        // envelope for every node, never NULL (the Kotlin side can always parse
+        // JSON) -- and no probe traffic is issued
+        let target = "not-a-target";
+        let v = unsafe {
+            read_json(rillane_ffi_probe_nodes_json(
+                h,
+                target.as_ptr().cast::<c_char>(),
+                target.len(),
+                1000,
+            ))
+        };
+        assert_eq!(v["schema_version"], 1u32);
+        assert_eq!(v["target"], "not-a-target");
+        assert_eq!(v["timeout_ms"], 1000u64);
+        assert_eq!(v["ok_count"], 0u64);
+        let results = v["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1, "the test config has exactly one egress");
+        assert_eq!(results[0]["name"], "direct-main");
+        assert_eq!(results[0]["ok"], false);
+        assert_eq!(results[0]["rtt_ms"], serde_json::Value::Null);
+        assert!(
+            results[0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("probe.target.invalid"),
+            "a named invalid target, not a silent failure"
+        );
+        unsafe { assert_eq!(rillane_ffi_stop(h), 0) };
+    }
+
+    #[test]
+    fn probe_nodes_json_rejects_zero_timeout_ms_with_the_url_test_default() {
+        let yaml = query_config();
+        let h = unsafe { start_from(&yaml) };
+        assert!(!h.is_null());
+        let target = "1.1.1.1:443";
+        let v = unsafe {
+            read_json(rillane_ffi_probe_nodes_json(
+                h,
+                target.as_ptr().cast::<c_char>(),
+                target.len(),
+                0,
+            ))
+        };
+        // 0 means "url-test default", not "fail instantly" -- the envelope must
+        // report the default the caller will actually wait for
+        assert_eq!(v["timeout_ms"], 5000u64);
+        unsafe { assert_eq!(rillane_ffi_stop(h), 0) };
+    }
+
+    #[test]
+    fn probe_nodes_json_trims_surrounding_whitespace_in_the_target() {
+        let yaml = query_config();
+        let h = unsafe { start_from(&yaml) };
+        assert!(!h.is_null());
+        // A target pasted with stray whitespace must still parse rather than
+        // silently report probe.target.invalid. 127.0.0.1:1 is a local
+        // connection-refused (no real network path), so the probe round is fast
+        // and deterministic either way; the assertion is on the trimmed target.
+        let target = "  127.0.0.1:1  ";
+        let v = unsafe {
+            read_json(rillane_ffi_probe_nodes_json(
+                h,
+                target.as_ptr().cast::<c_char>(),
+                target.len(),
+                250,
+            ))
+        };
+        assert_eq!(v["target"], "127.0.0.1:1");
+        let results = v["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 1);
+        unsafe { assert_eq!(rillane_ffi_stop(h), 0) };
+    }
+
+    #[test]
+    fn probe_nodes_json_null_handle_is_an_abi_fault() {
+        // NULL handle = ABI-level fault: NULL + last_error (not an envelope)
+        let target = "1.1.1.1:443";
+        let raw = unsafe {
+            rillane_ffi_probe_nodes_json(
+                ptr::null_mut(),
+                target.as_ptr().cast::<c_char>(),
+                target.len(),
+                1000,
+            )
+        };
+        assert!(raw.is_null());
+        let err = unsafe { rillane_ffi_last_error() };
+        assert!(!err.is_null());
+        unsafe { rillane_ffi_free_string(err) };
+    }
+
+    #[test]
+    fn probe_nodes_json_null_target_is_an_abi_fault() {
+        let yaml = query_config();
+        let h = unsafe { start_from(&yaml) };
+        assert!(!h.is_null());
+        let raw = unsafe { rillane_ffi_probe_nodes_json(h, ptr::null(), 0, 1000) };
+        assert!(raw.is_null());
+        let err = unsafe { rillane_ffi_last_error() };
+        assert!(!err.is_null());
+        unsafe { rillane_ffi_free_string(err) };
         unsafe { assert_eq!(rillane_ffi_stop(h), 0) };
     }
 

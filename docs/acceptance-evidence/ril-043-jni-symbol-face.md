@@ -13,9 +13,9 @@ method set. This is the host-bridge link contract:
 - Kotlin declares a method Rust does not export → `UnsatisfiedLinkError` at
   library load time (a runtime failure, not compile time).
 
-The gate also pins the known 20-method face (5 lifecycle/status + 7 query +
+The gate also pins the known 21-method face (5 lifecycle/status + 7 query +
 2 TUN fd methods + secret injection, network change, two bounded IPC methods
-and the two static subscription faces) so shrinking the bridge is an explicit action, and carries
+and the two static subscription faces and the on-demand node latency probe) so shrinking the bridge is an explicit action, and carries
 two `#[should_panic]` self-tests that inject a phantom Kotlin declaration and
 a phantom Rust export to prove the comparator names the drifting side.
 

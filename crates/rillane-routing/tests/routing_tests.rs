@@ -8,7 +8,7 @@ use rillane_config::{
     GroupMember, MatchCondition, PolicyGroup, RouteRule, RoutingConfig, SelectionMode, Strategy,
 };
 use rillane_core::{FlowContext, FlowId, FlowMetadata, FlowRouter, FlowTarget, TargetProto};
-use rillane_routing::RoutingEngine;
+use rillane_routing::{NodeProbeFn, RoutingEngine};
 use tokio::time::Duration;
 
 fn create_test_config() -> RoutingConfig {
@@ -1264,4 +1264,118 @@ async fn direct_mode_uses_explicit_direct_node_and_pauses_rules() -> Result<()> 
     assert_eq!(decision.reason.as_deref(), Some("mode:direct"));
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// On-demand probe round (RIL-164): the same measurement as the scheduled
+// url-test round, but not gated on a `url_test` block.
+// ---------------------------------------------------------------------------
+
+fn counting_probe_handle(calls: Arc<std::sync::atomic::AtomicUsize>) -> NodeProbeFn {
+    Arc::new(
+        move |node: &str, _host: &str, _port: u16, _path: &str, _timeout: Duration| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Move into an owned value before the async block: decouple the
+            // future's lifetime from the input references
+            let node = node.to_string();
+            Box::pin(async move {
+                if node == "fast-node" {
+                    Ok(42u64)
+                } else {
+                    Err(format!("{node} probe timed out"))
+                }
+            }) as Pin<Box<dyn Future<Output = Result<u64, String>> + Send>>
+        },
+    )
+}
+
+#[tokio::test]
+async fn test_probe_nodes_reports_measured_rtt_and_updates_tables() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine = RoutingEngine::new(create_test_config());
+    engine.set_probe_handler(counting_probe_handle(Arc::clone(&calls)));
+    let nodes = vec!["fast-node".to_string(), "slow-node".to_string()];
+
+    let outcomes = engine
+        .probe_nodes(
+            &nodes,
+            "1.1.1.1:443",
+            "/generate_204",
+            Duration::from_millis(1000),
+        )
+        .await;
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].name, "fast-node");
+    assert!(outcomes[0].ok);
+    assert_eq!(outcomes[0].rtt_ms, Some(42));
+    assert_eq!(outcomes[0].error, None);
+    assert_eq!(outcomes[1].name, "slow-node");
+    assert!(!outcomes[1].ok);
+    assert_eq!(outcomes[1].rtt_ms, None);
+    assert!(outcomes[1].error.is_some());
+
+    // A manual round lands in the same tables as a scheduled one: the verdict
+    // is visible to routing and the measured RTT is readable via the existing
+    // read-only face
+    assert_eq!(engine.get_node_latency("fast-node"), Some(42));
+    assert_eq!(
+        engine.get_health_stats(),
+        (1, 2),
+        "fast-node healthy, slow-node unhealthy"
+    );
+}
+
+#[tokio::test]
+async fn test_probe_nodes_without_probe_handle_reports_unavailable() {
+    let engine = RoutingEngine::new(create_test_config());
+    let nodes = vec!["node1".to_string(), "node2".to_string()];
+    let outcomes = engine
+        .probe_nodes(
+            &nodes,
+            "1.1.1.1:443",
+            "/generate_204",
+            Duration::from_millis(1000),
+        )
+        .await;
+    assert_eq!(outcomes.len(), 2);
+    for o in &outcomes {
+        assert!(!o.ok);
+        assert_eq!(o.rtt_ms, None, "no fake zero-latency outcome");
+        assert_eq!(o.error.as_deref(), Some("probe.unavailable"));
+    }
+    assert_eq!(
+        engine.get_health_stats(),
+        (0, 0),
+        "an unavailable probe writes nothing into the health table"
+    );
+}
+
+#[tokio::test]
+async fn test_probe_nodes_rejects_unparseable_target_without_calling_the_probe() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let engine = RoutingEngine::new(create_test_config());
+    engine.set_probe_handler(counting_probe_handle(Arc::clone(&calls)));
+    let nodes = vec!["node1".to_string()];
+    let outcomes = engine
+        .probe_nodes(
+            &nodes,
+            "not-a-target",
+            "/generate_204",
+            Duration::from_millis(1000),
+        )
+        .await;
+    assert_eq!(outcomes.len(), 1);
+    assert!(!outcomes[0].ok);
+    assert!(
+        outcomes[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("probe.target.invalid"),
+        "a named invalid target, not a silent failure"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(engine.get_health_stats(), (0, 0));
 }
