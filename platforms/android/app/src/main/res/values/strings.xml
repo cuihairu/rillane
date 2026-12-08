@@ -42,6 +42,13 @@
     <string name="nodes_p95">p95</string>
     <string name="nodes_loss">丢包</string>
     <string name="nodes_selected">已选</string>
+    <string name="latency_title">节点延迟测试</string>
+    <string name="latency_target_hint">测速目标 host:port（例 1.1.1.1:443）</string>
+    <string name="latency_run">测速</string>
+    <string name="latency_running">正在测速 %1$s …</string>
+    <string name="latency_target_empty">先填写测速目标</string>
+    <string name="latency_no_runtime">隧道未运行，测速需要运行时</string>
+    <string name="latency_native_failed">测速不可用（native 库未加载）</string>
 
     <!-- 订阅导入（RIL-164 第二段） -->
     <string name="sub_import_title">导入订阅</string>

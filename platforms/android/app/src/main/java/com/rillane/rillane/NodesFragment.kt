@@ -36,6 +36,9 @@ class NodesFragment : Fragment() {
         root.findViewById<View>(R.id.nodes_import_btn).setOnClickListener {
             SubscriptionImportSheet().show(parentFragmentManager, "sub_import")
         }
+        root.findViewById<View>(R.id.nodes_probe_btn).setOnClickListener {
+            LatencyTestSheet().show(parentFragmentManager, "latency_test")
+        }
         return root
     }
 
