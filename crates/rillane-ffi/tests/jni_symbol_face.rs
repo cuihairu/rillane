@@ -97,13 +97,14 @@ fn kotlin_face_matches_jni_exports() {
         kotlin_only.is_empty(),
         "Kotlin face has extra declarations {kotlin_only:?} (UnsatisfiedLinkError at load time — add Rust exports or drop the declarations)"
     );
-    // Known bridge face shape: 19 methods (5 lifecycle/state + 7 queries + 2
+    // Known bridge face shape: 20 methods (5 lifecycle/state + 7 queries + 2
     // TUN fd faces + 1 secret-reference start + 1 network-change notification
     // + 2 bounded diagnostic IPC faces + 1 static subscription parse preview
-    // (RIL-164, no handle) — each addition passes the gate explicitly).
+    // + 1 static subscription config YAML write face (RIL-164 segments one/three,
+    // no handle) — each addition passes the gate explicitly).
     assert_eq!(
         externals.len(),
-        19,
+        20,
         "bridge face method count changed and must pass this gate explicitly"
     );
     for must in [
@@ -126,6 +127,7 @@ fn kotlin_face_matches_jni_exports() {
         "tunStart",
         "tunStop",
         "subscriptionNodesJson",
+        "subscriptionConfigYaml",
     ] {
         assert!(
             externals.contains(must),

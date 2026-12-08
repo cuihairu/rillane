@@ -30,7 +30,7 @@
 - **桥接面同步**：两个 C 导出声明于 `crates/rillane-ffi/include/rillane_ffi.h`、
   登记进 RIL-082 账本（`contracts/mobile_diagnostic_bridge_v1.json` 事务），
   并在 JNI 桥与 Kotlin `RillaneFfi` 镜像为 `diagnosticIpcStart` /
-  `diagnosticIpcStop`（恰等门现钉 18 方法）。两个 C 查询面重构到 IPC 分派
+  `diagnosticIpcStop`（恰等门现钉 20 方法）。两个 C 查询面重构到 IPC 分派
   共用的 DTO 构造器，「同形状」是共享代码事实，不是拷贝。
 
 ## 如实边界

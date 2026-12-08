@@ -55,6 +55,16 @@
             android:clipToPadding="false" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/sub_import_apply_btn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="end"
+            android:layout_marginTop="8dp"
+            android:minHeight="48dp"
+            android:text="@string/sub_import_apply"
+            android:visibility="gone" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/sub_import_close_btn"
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"

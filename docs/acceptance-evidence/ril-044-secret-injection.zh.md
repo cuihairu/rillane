@@ -25,7 +25,7 @@
   dns_stats/dns_resolvers/flows）原始输出既不含秘密值也不含 `${secret:`
   标记。
 - **桥接面同步**：Kotlin 与 Rust 两侧同步加 `startWithSecrets`（后续 RIL-044
-  段落后 JNI 恰等门现钉 18 方法），C 头 ↔ Rust 导出恰等门随新声明通过。
+  段落后 JNI 恰等门现钉 20 方法），C 头 ↔ Rust 导出恰等门随新声明通过。
 
 ## 如实边界
 

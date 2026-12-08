@@ -878,16 +878,90 @@ pub unsafe extern "C" fn rillane_ffi_subscription_nodes_json(
     json_to_raw(subscription_nodes_value(payload))
 }
 
-/// Parse a subscription payload into the preview envelope. Parse failures are
-/// expected outcomes of user input, so they are reported in-band
-/// (`"error":"subscription.parse.failed"`), keeping NULL for ABI-level faults only.
-fn subscription_nodes_value(payload: &str) -> serde_json::Value {
+/// Convert a subscription payload into a persistable runtime config document
+/// (YAML) — RIL-164 import persistence.
+///
+/// Unlike the preview verb this is a **write face**: every rejection (garbage
+/// paste, strict loss list, unavailable runtime, or a document that fails to
+/// load back) is NULL + last_error, so the caller never persists bytes the
+/// runtime cannot start from. The returned YAML is round-trip-validated against
+/// the same `RillaneConfig::from_str` face `rillane_ffi_start` uses; that is the
+/// invariant behind the Kotlin resolver's "non-blank means usable" check.
+///
+/// # Safety
+/// `content` must point to `len` readable bytes or be NULL (NULL/invalid UTF-8 ->
+/// NULL + last_error).
+#[no_mangle]
+pub unsafe extern "C" fn rillane_ffi_subscription_config_yaml(
+    content: *const c_char,
+    len: usize,
+) -> *mut c_char {
+    if content.is_null() {
+        set_last_error("rillane_ffi_subscription_config_yaml: null content".into());
+        return ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(content.cast::<u8>(), len) };
+    let payload = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!(
+                "rillane_ffi_subscription_config_yaml: invalid utf-8: {e}"
+            ));
+            return ptr::null_mut();
+        }
+    };
+    let config = match subscription_convert(payload) {
+        Ok(result) => result.config,
+        Err(SubscriptionConvertError::Runtime(e)) => {
+            set_last_error(format!("subscription config runtime unavailable: {e}"));
+            return ptr::null_mut();
+        }
+        Err(SubscriptionConvertError::Convert(e)) => {
+            set_last_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let yaml = match serde_yaml::to_string(&config) {
+        Ok(y) => y,
+        Err(e) => {
+            set_last_error(format!("subscription config serialize failed: {e}"));
+            return ptr::null_mut();
+        }
+    };
+    // A write face must only ever hand out a document the runtime can load.
+    if let Err(e) = RillaneConfig::from_str(&yaml, None) {
+        set_last_error(format!("subscription config did not round-trip: {e:#}"));
+        return ptr::null_mut();
+    }
+    match CString::new(yaml) {
+        Ok(c) => c.into_raw(),
+        Err(e) => {
+            set_last_error(format!("subscription config contained NUL: {e}"));
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Why a subscription payload could not be converted into a runtime config.
+enum SubscriptionConvertError {
+    /// The throwaway conversion runtime could not be built.
+    Runtime(String),
+    /// The payload was rejected (parse failure / unsupported node / strict loss).
+    Convert(String),
+}
+
+/// Convert a subscription payload into the runtime config it would import.
+///
+/// RIL-093 strict + RIL-016 NodesOnly: the preview and the persisted document
+/// come from this one face, so the nodes the user sees are exactly the nodes
+/// written; groups/rules/rule sets are local-policy owned and dropped, and any
+/// semantic loss rejects the whole import instead of producing half a config.
+fn subscription_convert(
+    payload: &str,
+) -> Result<rillane_subscription::converter::ConversionResult, SubscriptionConvertError> {
     use rillane_subscription::converter::{ConversionOptions, ImportMode, SubscriptionConverter};
     use rillane_subscription::Subscription;
 
-    // RIL-093 strict + RIL-016 NodesOnly: the preview shows what the user would
-    // actually import (egress nodes only); any semantic loss rejects the whole
-    // import with the complete loss list instead of half a config.
     let options = ConversionOptions {
         import_mode: ImportMode::NodesOnly,
         strict_import: true,
@@ -900,22 +974,17 @@ fn subscription_nodes_value(payload: &str) -> serde_json::Value {
     // a throwaway current-thread runtime keeps the C ABI sync.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build();
-    let converted = match rt {
-        Ok(rt) => rt.block_on(converter.auto_convert(&source, payload)),
-        Err(e) => {
-            return serde_json::json!({
-                "schema_version": 1u32,
-                "detected": serde_json::Value::Null,
-                "node_count": 0usize,
-                "egress": [],
-                "error": "subscription.parse.failed",
-                "message": format!("preview runtime unavailable: {e}"),
-            });
-        }
-    };
+        .build()
+        .map_err(|e| SubscriptionConvertError::Runtime(e.to_string()))?;
+    rt.block_on(converter.auto_convert(&source, payload))
+        .map_err(|e| SubscriptionConvertError::Convert(e.to_string()))
+}
 
-    match converted {
+/// Parse a subscription payload into the preview envelope. Parse failures are
+/// expected outcomes of user input, so they are reported in-band
+/// (`"error":"subscription.parse.failed"`), keeping NULL for ABI-level faults only.
+fn subscription_nodes_value(payload: &str) -> serde_json::Value {
+    match subscription_convert(payload) {
         Ok(result) => {
             let egress: Vec<serde_json::Value> = result
                 .config
@@ -938,13 +1007,21 @@ fn subscription_nodes_value(payload: &str) -> serde_json::Value {
                 "message": serde_json::Value::Null,
             })
         }
-        Err(e) => serde_json::json!({
+        Err(SubscriptionConvertError::Runtime(e)) => serde_json::json!({
             "schema_version": 1u32,
             "detected": serde_json::Value::Null,
             "node_count": 0usize,
             "egress": [],
             "error": "subscription.parse.failed",
-            "message": e.to_string(),
+            "message": format!("preview runtime unavailable: {e}"),
+        }),
+        Err(SubscriptionConvertError::Convert(e)) => serde_json::json!({
+            "schema_version": 1u32,
+            "detected": serde_json::Value::Null,
+            "node_count": 0usize,
+            "egress": [],
+            "error": "subscription.parse.failed",
+            "message": e,
         }),
     }
 }
@@ -1527,6 +1604,96 @@ rules: []
     fn subscription_preview_null_pointer_is_abi_fault() {
         unsafe {
             assert!(rillane_ffi_subscription_nodes_json(ptr::null(), 0).is_null());
+            let err = rillane_ffi_last_error();
+            assert!(!err.is_null(), "null content -> NULL + last_error");
+            rillane_ffi_free_string(err);
+        }
+    }
+
+    // ---- RIL-164 segment three: import persistence (config YAML) ----
+
+    fn config_yaml_from_uri_list() -> Vec<u8> {
+        b"socks5://u:p@example.com:1080#edge-a\nsocks5://edge-b.example.com:1081#edge-b\n".to_vec()
+    }
+
+    fn config_yaml_from_clash() -> Vec<u8> {
+        // `type: ss` is the Clash spelling; the converter reports the normalized
+        // Rillane egress type (`shadowsocks`) in the preview envelope.
+        br#"
+proxies:
+  - name: jp-tokyo-01
+    type: ss
+    server: 198.51.100.7
+    port: 8381
+    cipher: aes-256-gcm
+    password: secret-pass
+    udp: true
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - jp-tokyo-01
+
+rules: []
+"#
+        .to_vec()
+    }
+
+    #[test]
+    fn config_yaml_persists_uri_list_and_reloads() {
+        let payload = config_yaml_from_uri_list();
+        unsafe {
+            let raw = rillane_ffi_subscription_config_yaml(payload.as_ptr().cast(), payload.len());
+            assert!(!raw.is_null(), "valid payload -> config YAML, not NULL");
+            let yaml = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+            rillane_ffi_free_string(raw);
+            // the nodes the user previewed are exactly the nodes written
+            assert!(yaml.contains("edge-a") && yaml.contains("edge-b"));
+            // round-trip through the same face rillane_ffi_start uses
+            let back = RillaneConfig::from_str(&yaml, None).expect("config loads back");
+            let names: Vec<String> = back.egress.iter().map(|e| e.name.clone()).collect();
+            assert_eq!(names, vec!["edge-a".to_string(), "edge-b".to_string()]);
+            assert_eq!(back.routing.default_node, "edge-a");
+        }
+    }
+
+    #[test]
+    fn config_yaml_persists_clash_document() {
+        let payload = config_yaml_from_clash();
+        unsafe {
+            let raw = rillane_ffi_subscription_config_yaml(payload.as_ptr().cast(), payload.len());
+            assert!(!raw.is_null());
+            let yaml = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+            rillane_ffi_free_string(raw);
+            let back = RillaneConfig::from_str(&yaml, None).expect("clash export loads back");
+            assert_eq!(back.egress.len(), 1);
+            assert_eq!(back.egress[0].name, "jp-tokyo-01");
+            // RIL-016 NodesOnly: the subscription's groups/rules are policy and
+            // must not ride along into the local config
+            assert!(back.routing.groups.is_empty());
+            assert!(back.routing.rules.is_empty());
+        }
+    }
+
+    #[test]
+    fn config_yaml_rejects_garbage_with_last_error() {
+        let payload = b"definitely not a subscription".to_vec();
+        unsafe {
+            let raw = rillane_ffi_subscription_config_yaml(payload.as_ptr().cast(), payload.len());
+            assert!(raw.is_null(), "garbage -> NULL, never a half document");
+            let err = rillane_ffi_last_error();
+            assert!(!err.is_null(), "rejection is named in last_error");
+            let msg = std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned();
+            rillane_ffi_free_string(err);
+            assert!(!msg.is_empty());
+        }
+    }
+
+    #[test]
+    fn config_yaml_null_pointer_is_abi_fault() {
+        unsafe {
+            assert!(rillane_ffi_subscription_config_yaml(ptr::null(), 0).is_null());
             let err = rillane_ffi_last_error();
             assert!(!err.is_null(), "null content -> NULL + last_error");
             rillane_ffi_free_string(err);

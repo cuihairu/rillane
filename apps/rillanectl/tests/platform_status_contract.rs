@@ -67,27 +67,27 @@ const NEW_METHODS: [&str; 4] = [
 
 /// Page -> current JNI method-count phrase (checked against the number extracted from Kotlin source)
 const JNI_COUNT_PHRASES: [(&str, &str); 7] = [
-    ("docs/platform-support.md", "18-symbol JNI face"),
-    ("docs/zh/platform-support.md", "18 符号 JNI 面"), // i18n-keep: zh platform-support count phrase
+    ("docs/platform-support.md", "20-symbol JNI face"),
+    ("docs/zh/platform-support.md", "20 符号 JNI 面"), // i18n-keep: zh platform-support count phrase
     (
         "docs/acceptance-evidence/ril-043-jni-symbol-face.md",
-        "18-method face",
+        "20-method face",
     ),
     (
         "docs/acceptance-evidence/ril-043-jni-symbol-face.zh.md",
-        "18 方法面", // i18n-keep: zh evidence-page count phrase
+        "20 方法面", // i18n-keep: zh evidence-page count phrase
     ),
     (
         "docs/acceptance-evidence/ril-044-secret-injection.md",
-        "18 methods",
+        "20 methods",
     ),
     (
         "docs/acceptance-evidence/ril-044-secret-injection.zh.md",
-        "18 方法", // i18n-keep: zh evidence-page count phrase
+        "20 方法", // i18n-keep: zh evidence-page count phrase
     ),
     (
         "docs/acceptance-evidence/ril-044-network-change.md",
-        "18 methods",
+        "20 methods",
     ),
 ];
 
@@ -95,22 +95,28 @@ const JNI_COUNT_PHRASES: [(&str, &str); 7] = [
 const EXTRA_JNI_COUNT_PHRASES: [(&str, &str); 2] = [
     (
         "docs/acceptance-evidence/ril-044-network-change.zh.md",
-        "18 方法", // i18n-keep: zh evidence-page count phrase
+        "20 方法", // i18n-keep: zh evidence-page count phrase
     ),
     (
         "docs/acceptance-evidence/ril-044-diagnostic-ipc.zh.md",
-        "18 方法", // i18n-keep: zh evidence-page count phrase
+        "20 方法", // i18n-keep: zh evidence-page count phrase
     ),
 ];
 
 /// Historical wording banned on delivered surfaces
-const STALE_JNI_COUNTS: [&str; 6] = [
+const STALE_JNI_COUNTS: [&str; 12] = [
     "14-method face",
     "14 方法面", // i18n-keep: zh stale-count needle from docs/zh
     "15 methods",
     "15 方法", // i18n-keep: zh stale-count needle from docs/zh
     "16 methods",
     "16 方法", // i18n-keep: zh stale-count needle from docs/zh
+    "18-method face",
+    "18 方法面", // i18n-keep: zh stale-count needle from docs/zh
+    "18 methods",
+    "18 方法", // i18n-keep: zh stale-count needle from docs/zh
+    "18-symbol JNI face",
+    "18 符号 JNI 面", // i18n-keep: zh stale-count needle from docs/zh
 ];
 const STALE_DELIVERY_PHRASES: [&str; 6] = [
     "IPC still open",
@@ -124,7 +130,7 @@ const STALE_DELIVERY_PHRASES_ZH: [&str; 2] = ["有界诊断 IPC 在下一段交�
 
 /// JNI role grouping (RIL-091 part 9 pins the split: evidence pages once said 4
 /// lifecycle/status + 8 query, while the actual Kotlin surface is 5 + 7 — the total is
-/// still 18, so the count gate cannot catch a classification error)
+/// still 20, so the count gate cannot catch a classification error)
 const ROLE_LIFECYCLE_STATUS: [&str; 5] = ["version", "lastError", "start", "stop", "isRunning"];
 const ROLE_QUERY: [&str; 7] = [
     "statsJson",
@@ -139,6 +145,8 @@ const ROLE_TUN_FD: [&str; 2] = ["tunStart", "tunStop"];
 const ROLE_SECRET_INJECTION: [&str; 1] = ["startWithSecrets"];
 const ROLE_NETWORK_CHANGE: [&str; 1] = ["networkChanged"];
 const ROLE_DIAGNOSTIC_IPC: [&str; 2] = ["diagnosticIpcStart", "diagnosticIpcStop"];
+/// RIL-164: static no-handle subscription faces (parse preview + config write)
+const ROLE_SUBSCRIPTION: [&str; 2] = ["subscriptionNodesJson", "subscriptionConfigYaml"];
 
 const STALE_ROLE_SPLIT: [&str; 2] = ["4 lifecycle/status + 8 query", "4 生命周期/状态 + 8 查询"]; // i18n-keep: zh stale-role-split needle
 
@@ -153,6 +161,7 @@ fn check_jni_role_split(path: &str, doc: &str, methods: &BTreeSet<String>) {
         ("secret injection", &ROLE_SECRET_INJECTION[..]),
         ("network change", &ROLE_NETWORK_CHANGE[..]),
         ("diagnostic IPC", &ROLE_DIAGNOSTIC_IPC[..]),
+        ("subscription parse/import", &ROLE_SUBSCRIPTION[..]),
     ];
     for (role, expected) in groups {
         for name in expected {
@@ -234,7 +243,7 @@ fn check_jni_count(path: &str, doc: &str, actual_count: usize) {
         .find(|(p, _)| *p == path)
         .unwrap_or_else(|| panic!("{path} is not in the JNI count pinning list"));
     assert_eq!(
-        actual_count, 18,
+        actual_count, 20,
         "Kotlin FFI surface method count changed: now {actual_count}; must sync both platform pages and evidence pages and pass this gate"
     );
     assert!(
@@ -353,7 +362,7 @@ fn platform_and_evidence_pages_pin_current_jni_face() {
     let methods = kotlin_externals(&kotlin);
     assert_eq!(
         methods.len(),
-        18,
+        20,
         "Kotlin FFI surface method count changed: must sync jni_symbol_face, platform pages, and evidence pages and pass this gate"
     );
     for name in NEW_METHODS {
@@ -640,11 +649,11 @@ fn platform_pages_pin_current_desktop_e2e_verified_faces() {
 #[should_panic(expected = "JNI method count has drifted")]
 fn comparator_bites_on_stale_method_count() {
     let doc = read_repo("docs/platform-support.md").replacen(
-        "18-symbol JNI face",
+        "20-symbol JNI face",
         "14-symbol JNI face",
         1,
     );
-    check_jni_count("docs/platform-support.md", &doc, 18);
+    check_jni_count("docs/platform-support.md", &doc, 20);
 }
 
 #[test]
@@ -672,15 +681,17 @@ fn comparator_bites_on_stale_open_claim() {
 #[test]
 #[should_panic(expected = "stale export count")]
 fn comparator_bites_on_stale_export_count() {
-    let doc = read_repo("docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.md").replacen(
-        "19 C ABI symbols",
-        "15 C ABI symbols",
-        1,
+    // Append rather than replace: the page's live phrase must stay present, so the
+    // guard that fires is the stale-phrase one regardless of where the stale count
+    // lands (replacing the only live phrase never reaches that guard).
+    let doc = format!(
+        "{}\n\nlegacy wording: 15 C ABI symbols\n",
+        read_repo("docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.md")
     );
     check_bridge_export_count(
         "docs/acceptance-evidence/ril-082-mobile-diagnostic-bridge.md",
         &doc,
-        19,
+        21,
     );
 }
 

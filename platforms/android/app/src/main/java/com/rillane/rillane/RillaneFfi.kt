@@ -99,4 +99,15 @@ object RillaneFfi {
      * reserved for ABI-level faults (see lastError).
      */
     external fun subscriptionNodesJson(content: String): String?
+
+    /**
+     * Converts a subscription payload (same input shape as
+     * [subscriptionNodesJson]) into the runtime config document (YAML) that the
+     * import would install. Every rejection — garbage paste, strict loss list,
+     * unavailable runtime, or a document that fails to load back — returns null
+     * with [lastError] set, so callers never persist bytes the runtime cannot
+     * start from. Nullable is an ABI-level contract, not an expected user-input
+     * outcome (parse failures are reported by the preview verb's envelope).
+     */
+    external fun subscriptionConfigYaml(content: String): String?
 }

@@ -100,7 +100,16 @@ class RillaneVpnService : VpnService() {
                 RillaneFfi.stop(ffiHandle)
                 ffiHandle = 0
             }
-            val config = assets.open("rillane.yaml").bufferedReader().use { it.readText() }
+            // RIL-164 segment three: a confirmed import wins; the bundled asset
+            // remains the fallback whenever there is no usable import (blank or
+            // missing file never bricks startup — see ImportedConfigSource).
+            val bundled = assets.open("rillane.yaml").bufferedReader().use { it.readText() }
+            val imported = ImportedConfigStore.read(this)
+            val config = ImportedConfigSource.resolve(imported, bundled)
+            Log.i(
+                TAG,
+                "runtime config source: ${ImportedConfigSource.sourceName(imported, bundled)}"
+            )
             ffiHandle = RillaneFfi.start(config)
             if (ffiHandle == 0L) {
                 Log.e(TAG, "rillane runtime start failed: ${RillaneFfi.lastError() ?: "unknown error"}")

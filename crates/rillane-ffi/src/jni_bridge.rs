@@ -18,7 +18,8 @@ use crate::{
     rillane_ffi_flows_json, rillane_ffi_free_string, rillane_ffi_is_running,
     rillane_ffi_last_error, rillane_ffi_network_changed, rillane_ffi_nodes_json,
     rillane_ffi_routing_json, rillane_ffi_stats_json, rillane_ffi_stop,
-    rillane_ffi_subscription_nodes_json, rillane_ffi_tun_start, rillane_ffi_tun_stop,
+    rillane_ffi_subscription_config_yaml, rillane_ffi_subscription_nodes_json,
+    rillane_ffi_tun_start, rillane_ffi_tun_stop,
 };
 
 fn handle_from(j: jlong) -> *mut FfiHandle {
@@ -324,4 +325,26 @@ pub extern "system" fn Java_com_rillane_rillane_RillaneFfi_subscriptionNodesJson
         .into_owned();
     unsafe { rillane_ffi_free_string(raw) };
     jstring_from(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rillane_rillane_RillaneFfi_subscriptionConfigYaml(
+    mut env: JNIEnv,
+    _class: JClass,
+    content: JString,
+) -> jstring {
+    let payload = match config_bytes(&mut env, &content) {
+        Ok(s) => s,
+        Err(null) => return null,
+    };
+    let raw =
+        unsafe { rillane_ffi_subscription_config_yaml(payload.as_ptr().cast(), payload.len()) };
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let yaml = unsafe { std::ffi::CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { rillane_ffi_free_string(raw) };
+    jstring_from(&mut env, &yaml)
 }

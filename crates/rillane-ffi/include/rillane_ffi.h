@@ -137,6 +137,18 @@ int32_t rillane_ffi_tun_stop(rillane_ffi_handle_t *handle);
  */
 char *rillane_ffi_subscription_nodes_json(const char *content, size_t len);
 
+/*
+ * Subscription import persistence (RIL-164, static — no handle): converts a
+ * payload into the runtime config document (YAML) the import would install.
+ * Same input shape as the preview verb, but this is a write face: every
+ * rejection (garbage paste / strict loss list / unavailable runtime / a
+ * document that fails to load back) returns NULL + last_error, and the returned
+ * YAML is round-trip-validated against the same parse face rillane_ffi_start
+ * uses. NULL + last_error is reserved for ABI-level failures too (NULL /
+ * invalid UTF-8); the result must be returned via rillane_ffi_free_string.
+ */
+char *rillane_ffi_subscription_config_yaml(const char *content, size_t len);
+
 /* Free a string returned by this header; NULL tolerated */
 void rillane_ffi_free_string(char *s);
 

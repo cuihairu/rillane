@@ -49,6 +49,10 @@
     <string name="sub_import_parse">解析预览</string>
     <string name="sub_import_paste_empty">先粘贴订阅内容</string>
     <string name="sub_import_native_failed">解析不可用（native 库未加载）</string>
+    <string name="sub_import_apply">确认导入</string>
+    <string name="sub_import_applied">已导入 %1$d 个节点，下次启动隧道时生效</string>
+    <string name="sub_import_apply_no_nodes">没有可导入的节点（先解析出节点）</string>
+    <string name="sub_import_apply_failed">导入失败：%1$s</string>
 
     <!-- 连接 -->
     <string name="connections_title">连接</string>

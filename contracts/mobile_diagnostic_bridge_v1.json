@@ -19,6 +19,7 @@
       "rillane_ffi_routing_json",
       "rillane_ffi_nodes_json",
       "rillane_ffi_subscription_nodes_json",
+      "rillane_ffi_subscription_config_yaml",
       "rillane_ffi_dns_stats_json",
       "rillane_ffi_dns_resolvers_json",
       "rillane_ffi_flows_json",

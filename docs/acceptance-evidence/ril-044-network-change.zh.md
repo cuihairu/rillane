@@ -18,7 +18,7 @@
   即成功），`dns_stats` 面如实读出 `enabled:false`。
 - **NULL 句柄具名**：NULL → -1 + 稳定 `last_error`，绝不与成功 0 混同。
 - **桥接面同步**：两侧同加 `networkChanged`（后续 RIL-044 段落后 JNI 恰等门
-  现钉 18 方法），C 头 ↔ Rust 导出恰等门过，RIL-082 诊断账本登记新导出
+  现钉 20 方法），C 头 ↔ Rust 导出恰等门过，RIL-082 诊断账本登记新导出
   （`contracts/mobile_diagnostic_bridge_v1.json` 账本事务）。
 
 ## 如实边界
