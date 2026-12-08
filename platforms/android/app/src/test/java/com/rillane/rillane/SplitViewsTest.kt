@@ -57,13 +57,33 @@ class SplitViewsTest {
     }
 
     @Test
-    fun titleNamesTheModeAndUnavailablePayload() {
+    fun titleNamesTheModeAndIsNeutralWhenUnreadable() {
         assertEquals("分流模式：规则", SplitUi.title(SplitViews.parse(envelope)))
         assertEquals("分流模式：未知", SplitUi.title(SplitViews.parse("""{"mode":"bogus"}""")))
+        // The title carries no verdict; the status line says why it is unreadable
+        assertEquals("分流开关", SplitUi.title(null))
+    }
+
+    @Test
+    fun bodyTextKeepsTheThreeFailureStatesDistinct() {
+        // no running runtime -> nothing to read yet (a different diagnosis than a bad payload)
+        assertEquals(
+            "隧道未运行，分流配置需要运行时",
+            SplitUi.bodyText(true, false, null),
+        )
+        // live runtime, native library missing/failed to load
+        assertEquals(
+            "分流配置不可用（native 库未加载）",
+            SplitUi.bodyText(false, true, null),
+        )
+        // live runtime, native library fine, unparseable payload
         assertEquals(
             "分流配置不可用（返回的不是合法结果）",
-            SplitUi.title(null),
+            SplitUi.bodyText(false, false, SplitViews.parse("not json")),
         )
+        // a readable report renders the topology, not a failure line
+        val report = SplitViews.parse(envelope)!!
+        assertEquals(SplitUi.body(report), SplitUi.bodyText(false, false, report))
     }
 
     @Test

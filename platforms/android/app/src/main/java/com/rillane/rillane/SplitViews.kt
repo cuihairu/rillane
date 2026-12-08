@@ -82,8 +82,25 @@ object SplitViews {
 
 object SplitUi {
     fun title(report: SplitReport?): String =
-        if (report == null) "分流配置不可用（返回的不是合法结果）"
-        else "分流模式：${modeLabel(report.mode)}"
+        if (report == null) "分流开关" else "分流模式：${modeLabel(report.mode)}"
+
+    /**
+     * The page body. The three ways it can fail to obtain a routing_json are
+     * kept **distinct** — different diagnoses must not collapse into one
+     * "malformed payload" line (the same honesty the latency-test page applies
+     * to its runtime/native/parse states):
+     *  - `handleMissing`: no running runtime, so there is nothing to read yet
+     *    (the page is openable before the tunnel is up);
+     *  - `nativeFailed`: the runtime answered but the native library is
+     *    missing/failed to load;
+     *  - otherwise a real malformed payload (parse returned null).
+     */
+    fun bodyText(handleMissing: Boolean, nativeFailed: Boolean, report: SplitReport?): String = when {
+        handleMissing -> "隧道未运行，分流配置需要运行时"
+        nativeFailed -> "分流配置不可用（native 库未加载）"
+        report == null -> "分流配置不可用（返回的不是合法结果）"
+        else -> body(report)
+    }
 
     // i18n-keep: labels assembled below are user-visible traffic-split copy
     fun modeLabel(mode: String): String = when (mode) {

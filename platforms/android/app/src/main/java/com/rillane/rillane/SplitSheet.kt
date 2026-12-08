@@ -50,12 +50,14 @@ class SplitSheet : BottomSheetDialogFragment() {
             }
         } else null
         val report = raw?.let { SplitViews.parse(it) }
+        val handleMissing = handle == 0L
+        // A null read on a live handle is the native-library failure, not a bad payload
+        val nativeFailed = !handleMissing && raw == null
 
         title.text = SplitUi.title(report)
-        body.text = when {
-            report == null -> "分流配置不可用（返回的不是合法结果）"
-            else -> SplitUi.body(report)
-        }
+        // The three failure states stay distinct: no runtime / native library /
+        // malformed payload are different diagnoses, so bodyText takes them apart
+        body.text = SplitUi.bodyText(handleMissing, nativeFailed, report)
         group.isVisible = report != null
         if (report != null) {
             // Select the current mode FIRST, then disable: the group refuses
