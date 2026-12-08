@@ -24,7 +24,7 @@
 use std::ffi::CStr;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONTROL_PORT: u16 = 27998;
 const SOCKS_PORT: u16 = 27595;
@@ -86,33 +86,47 @@ unsafe fn start_with_secrets(yaml: &str, secrets: &str) -> *mut rillane_ffi::Ffi
     )
 }
 
-/// RFC1928 method negotiation + RFC1929 username/password authentication;
-/// returns (stream, auth status byte)
-fn socks5_auth(port: u16, user: &str, password: &str) -> (TcpStream, u8) {
-    // There's a race between start returning and the inbound listener being
-    // ready (the start face is slower under full workspaces in parallel) —
-    // the bounded retry only waits for the listener; a timeout still fails with
-    // a named reason.
-    let mut sock = None;
-    for _ in 0..500 {
-        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-            sock = Some(s);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let mut sock = sock.expect("connect to socks inbound (listener ready within 10s)");
-    sock.set_read_timeout(Some(Duration::from_secs(3)))
-        .expect("read timeout");
-    sock.write_all(&[0x05, 0x01, 0x02])
-        .expect("method negotiation");
+/// One handshake attempt: connect + RFC1928 greeting + the 2-byte method reply.
+/// Returns `None` when the listener is bound but not serving yet (connection
+/// refused, or the reply still outstanding at the budget) — the caller retries.
+fn greeting(port: u16, budget: Duration) -> Option<TcpStream> {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    sock.set_read_timeout(Some(budget)).expect("read timeout");
+    sock.write_all(&[0x05, 0x01, 0x02]).ok()?;
     let mut method = [0u8; 2];
-    sock.read_exact(&mut method).expect("method reply");
+    sock.read_exact(&mut method).ok()?;
     assert_eq!(
         method,
         [0x05, 0x02],
         "inbound should select the user/pass method (auth is configured)"
     );
+    Some(sock)
+}
+
+/// RFC1928 method negotiation + RFC1929 username/password authentication;
+/// returns (stream, auth status byte)
+fn socks5_auth(port: u16, user: &str, password: &str) -> (TcpStream, u8) {
+    // There's a race between start returning and the inbound task being bound
+    // *and* serving: `Runtime::start` only spawns the accept loop, so the kernel
+    // can complete a connect before the handler task first polls — under a loaded
+    // CI runner the method reply then lands well past a single read timeout
+    // (observed on run 47985529594: 3s would-block on the greeting). The bounded
+    // retry therefore covers the whole greeting exchange under one wall-clock
+    // deadline; a timeout still fails with a named reason.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut sock = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("socks inbound served no method reply within the retry deadline");
+        }
+        match greeting(port, remaining.min(Duration::from_secs(3))) {
+            Some(s) => break s,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    // Handshake replies past this point must be prompt; the startup lag is gone.
+    sock.set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
     let mut auth_req = vec![0x01, user.len() as u8];
     auth_req.extend_from_slice(user.as_bytes());
     auth_req.push(password.len() as u8);
