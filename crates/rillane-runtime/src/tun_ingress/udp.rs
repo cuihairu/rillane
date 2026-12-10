@@ -227,7 +227,7 @@ impl TunIngress {
 
     /// Uplink send + classify_failure handling (P0-3 §3.6): Route-family errors remove the mapping for re-routing,
     /// Timeout/Connection-family errors keep the mapping for idle reclaim
-    pub(crate) async fn send_uplink(
+    async fn send_uplink(
         &self,
         relay: &Arc<dyn UdpRelay>,
         key: &TunFlowKey,
