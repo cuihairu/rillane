@@ -32,6 +32,8 @@ use cli::*;
 
 mod cmds;
 
+use cmds::*;
+
 fn main() -> Result<()> {
     // Frozen syntax (RIL-060/061 help self-description): 1=usage or connection error / 2=explicit absence.
     // clap gives argument usage errors exit code 2 by default, which would override the absence code 2

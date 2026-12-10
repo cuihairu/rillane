@@ -4,7 +4,7 @@
 //! Split out of `main.rs` (large-file split batch 2026-12-10); arm bodies
 //! moved verbatim into `cmd_*` functions, no behavior change.
 
-use super::*;
+use crate::*;
 
 pub(crate) fn cmd_dev_env(
     shell: String,
@@ -113,6 +113,7 @@ pub(crate) fn cmd_dev_env(
     if !write_ssh && !apply_git && !ssh_diff {
         println!("(preview mode: no system changes. Use --write-ssh / --apply-git to write)");
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_import_clash(source: String, output: String) -> Result<()> {
@@ -166,10 +167,11 @@ pub(crate) fn cmd_import_clash(source: String, output: String) -> Result<()> {
     let rendered = serde_yaml::to_string(&converted)?;
     fs::write(&output, rendered)?;
     println!("converted to Rillane config and saved to {output}");
+    Ok(())
 }
 
 pub(crate) fn cmd_ai(config: &str, endpoint: Option<String>, command: AiCommand) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let client = Client::new();
     let token = config.control.admin_token.clone();
@@ -181,6 +183,7 @@ pub(crate) fn cmd_ai(config: &str, endpoint: Option<String>, command: AiCommand)
         }
     };
     run_ai_command(&client, &with_auth, &base, &command)?;
+    Ok(())
 }
 
 pub(crate) fn cmd_mtls(config: &str, command: MtlsCommand) -> Result<()> {
@@ -405,7 +408,7 @@ pub(crate) fn cmd_mtls(config: &str, command: MtlsCommand) -> Result<()> {
                 println!("revocation list updated: {}", path.display());
             }
             RevokeCommand::Status { endpoint } => {
-                let config = RillaneConfig::load_from_path(&config)?;
+                let config = RillaneConfig::load_from_path(config)?;
                 let base =
                     endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
                 let url = format!("{base}/mtls/revoked");
@@ -426,4 +429,5 @@ pub(crate) fn cmd_mtls(config: &str, command: MtlsCommand) -> Result<()> {
             }
         },
     }
+    Ok(())
 }

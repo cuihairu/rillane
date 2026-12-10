@@ -4,7 +4,7 @@
 //! Split out of `main.rs` (large-file split batch 2026-12-10); arm bodies
 //! moved verbatim into `cmd_*` functions, no behavior change.
 
-use super::*;
+use crate::*;
 
 pub(crate) fn cmd_trace(
     config: &str,
@@ -14,7 +14,7 @@ pub(crate) fn cmd_trace(
     // RIL-060 Trace CLI: frozen syntax (text/versioned JSON dual form),
     // exit code 0=success / 1=usage or connection error / 2=explicit absence.
     // Since RIL-065, data access goes through the shared app service boundary (rillane-app operation set).
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let token = config.control.admin_token.clone();
     let app = BlockingApp::new(&base, token.as_deref()).map_err(app_error_to_anyhow)?;
@@ -137,6 +137,7 @@ pub(crate) fn cmd_trace(
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_probe(
@@ -147,7 +148,7 @@ pub(crate) fn cmd_probe(
     // RIL-061 Probe CLI: frozen syntax (text/versioned JSON dual form),
     // exit code 0=success / 1=usage or connection error / 2=explicit absence.
     // Since RIL-065, data access goes through the shared app service boundary (rillane-app operation set).
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let token = config.control.admin_token.clone();
     let app = BlockingApp::new(&base, token.as_deref()).map_err(app_error_to_anyhow)?;
@@ -282,8 +283,10 @@ pub(crate) fn cmd_probe(
             }
         }
     }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_explain(
     config: &str,
     endpoint: Option<String>,
@@ -300,7 +303,7 @@ pub(crate) fn cmd_explain(
 ) -> Result<()> {
     // RIL-065 Explain CLI: production evaluator + frozen snapshot (no DNS/dial,
     // zero side effects). Exit code 0=success / 1=usage or connection error
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let token = config.control.admin_token.clone();
     let app = BlockingApp::new(&base, token.as_deref()).map_err(app_error_to_anyhow)?;
@@ -319,6 +322,7 @@ pub(crate) fn cmd_explain(
     } else {
         print!("{}", render_explanation(&v));
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_diagnose(
@@ -338,7 +342,8 @@ pub(crate) fn cmd_diagnose(
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("failed to create output directory: {}", out_dir.display()))?;
 
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config_path = config;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
 
     let token = config.control.admin_token.clone();
@@ -348,12 +353,12 @@ pub(crate) fn cmd_diagnose(
 
     // Config: raw scope is written verbatim (manifest marks it do-not-upload); other scopes are redacted.
     let raw_config =
-        fs::read_to_string(&config).with_context(|| format!("failed to read {}", config))?;
+        fs::read_to_string(config_path).with_context(|| format!("failed to read {config_path}"))?;
     let config_file = if scope == DiagnoseScope::Raw {
         fs::write(out_dir.join("config.raw"), &raw_config).context("failed to write config.raw")?;
         "config.raw"
     } else {
-        let rendered_config = redact_config_by_extension(&raw_config, &config);
+        let rendered_config = redact_config_by_extension(&raw_config, config_path);
         fs::write(out_dir.join("config.redacted"), rendered_config)
             .context("failed to write config.redacted")?;
         "config.redacted"
@@ -553,6 +558,7 @@ pub(crate) fn cmd_diagnose(
         out_dir.display()
     );
     println!("upload policy: {ai_policy} -- rillanectl never uploads automatically; check meta.json before sharing");
+    Ok(())
 }
 
 pub(crate) fn cmd_udp_probe(
@@ -595,4 +601,5 @@ pub(crate) fn cmd_udp_probe(
             std::process::exit(e.exit_code());
         }
     }
+    Ok(())
 }

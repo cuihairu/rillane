@@ -4,10 +4,10 @@
 //! Split out of `main.rs` (large-file split batch 2026-12-10); arm bodies
 //! moved verbatim into `cmd_*` functions, no behavior change.
 
-use super::*;
+use crate::*;
 
 pub(crate) fn cmd_stats(config: &str, endpoint: Option<String>) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let target = endpoint.unwrap_or_else(|| format!("http://{}/flows", config.control.api_bind));
     // P0-5 §3.2: the UDP section derives from the same base as /flows (--endpoint override affects only the /flows side)
     let base = url_base(&target);
@@ -42,10 +42,11 @@ pub(crate) fn cmd_stats(config: &str, endpoint: Option<String>) -> Result<()> {
         Some(udp) => print!("{}", render_udp_section(&udp)),
         None => println!("UDP:\n  (no UDP section from the control plane)"),
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_group(config: &str, endpoint: Option<String>) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let target =
         endpoint.unwrap_or_else(|| format!("http://{}/routing/stats", config.control.api_bind));
     let client = Client::new();
@@ -63,10 +64,11 @@ pub(crate) fn cmd_group(config: &str, endpoint: Option<String>) -> Result<()> {
         .json()
         .context("failed to parse control-plane response")?;
     print!("{}", render_routing_stats(&stats.groups));
+    Ok(())
 }
 
 pub(crate) fn cmd_switches(config: &str, endpoint: Option<String>) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let target =
         endpoint.unwrap_or_else(|| format!("http://{}/mesh/switches", config.control.api_bind));
     let client = Client::new();
@@ -84,10 +86,11 @@ pub(crate) fn cmd_switches(config: &str, endpoint: Option<String>) -> Result<()>
         .json()
         .context("failed to parse control-plane response")?;
     print!("{}", render_switches(&stats.events));
+    Ok(())
 }
 
 pub(crate) fn cmd_pool(config: &str, endpoint: Option<String>, command: PoolCommand) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let target =
         endpoint.unwrap_or_else(|| format!("http://{}/egress/pool/stats", config.control.api_bind));
     let client = Client::new();
@@ -107,10 +110,11 @@ pub(crate) fn cmd_pool(config: &str, endpoint: Option<String>, command: PoolComm
     match command {
         PoolCommand::Status => print!("{}", render_pool_status(&stats)),
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_nodes(config: &str, endpoint: Option<String>) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let target = endpoint.unwrap_or_else(|| format!("http://{}/nodes", config.control.api_bind));
     let client = Client::new();
     let mut req = client.get(&target);
@@ -145,6 +149,7 @@ pub(crate) fn cmd_nodes(config: &str, endpoint: Option<String>) -> Result<()> {
             );
         }
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_route(
@@ -152,7 +157,7 @@ pub(crate) fn cmd_route(
     endpoint: Option<String>,
     command: RouteCommand,
 ) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let client = Client::new();
 
@@ -231,6 +236,7 @@ pub(crate) fn cmd_route(
             print!("{}", render_route_status(&v));
         }
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_chain(
@@ -238,7 +244,7 @@ pub(crate) fn cmd_chain(
     endpoint: Option<String>,
     command: ChainCommand,
 ) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let client = Client::new();
 
@@ -329,6 +335,7 @@ pub(crate) fn cmd_chain(
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_subscription(
@@ -336,7 +343,7 @@ pub(crate) fn cmd_subscription(
     endpoint: Option<String>,
     command: SubscriptionCommand,
 ) -> Result<()> {
-    let config = RillaneConfig::load_from_path(&config)?;
+    let config = RillaneConfig::load_from_path(config)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
     let client = Client::new();
 
@@ -431,8 +438,10 @@ pub(crate) fn cmd_subscription(
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn cmd_tls_fingerprint() -> Result<()> {
     print!("{}", render_tls_fingerprints());
+    Ok(())
 }
