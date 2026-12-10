@@ -535,7 +535,7 @@ pub(crate) fn cmd_diagnose(
             };
     let meta = serde_json::json!({
         "generated_at_epoch": epoch,
-        "config_path": config,
+        "config_path": config_path,
         "control_base": base,
         "scope": scope_name,
         "redacted": scope != DiagnoseScope::Raw,
