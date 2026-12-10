@@ -2,6 +2,8 @@
 
 <p align="center"><img src="docs/public/logo.svg" width="64" alt="Rillane logo" /></p>
 
+<p align="center"><a href="https://github.com/cuihairu/rillane/releases"><img src="https://img.shields.io/badge/status-in%20development-orange" alt="Status: in development"></a></p>
+
 # Rillane
 
 Rillane is a Rust networking project. Its proxy engine supports Clash/Mihomo subscriptions and per-connection diagnostics, with separate acceptance across six platforms. The architecture also defines independently distributable libraries, a gateway switcher, and a traffic analyzer.
@@ -12,7 +14,7 @@ Rillane is a Rust networking project. Its proxy engine supports Clash/Mihomo sub
 - [Host networking and gateway switching](docs/architecture/host-network.md)
 - [Traffic analysis library and tool](docs/architecture/traffic.md)
 - [Platform support and acceptance](docs/platform-support.md)
-- [164 atomic tasks and evidence](todo.md)
+- [158 atomic tasks and evidence](todo.md)
 
 ## Implementation and usage
 
@@ -27,7 +29,7 @@ cargo run -p rillanectl -- stats
 cargo run -p rillanectl -- route status
 ```
 
-`rillaned` reads `RILLANE_CONFIG`, defaulting to `config/rillane.yaml`, without a `--config` flag. Configure outbounds/routes before running. Consult `--help`; inspect potentially sensitive diagnose bundles before sharing.
+`rillaned` reads `RILLANE_CONFIG`, defaulting to `config/rillane.yaml`, without a `--config` flag. Configure outbounds/routes before running. `rillaned --help` and `rillanectl <command> --help` print the current options; inspect potentially sensitive diagnose bundles before sharing.
 
 ## Layout
 

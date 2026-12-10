@@ -2,6 +2,8 @@
 
 <p align="center"><img src="docs/public/logo.svg" width="64" alt="Rillane logo" /></p>
 
+<p align="center"><a href="https://github.com/cuihairu/rillane/releases"><img src="https://img.shields.io/badge/status-%E5%BC%80%E5%8F%91%E4%B8%AD-orange" alt="状态：开发中"></a></p>
+
 # Rillane
 
 Rillane 是 Rust 网络工具项目。完整代理引擎支持 Clash/Mihomo 订阅和逐连接诊断，六个平台分别验收。架构同时规划可独立分发的基础库、网关切换和流量分析工具。
@@ -12,7 +14,7 @@ Rillane 是 Rust 网络工具项目。完整代理引擎支持 Clash/Mihomo 订�
 - [主机网络和网关切换](docs/zh/architecture/host-network.md)
 - [流量分析库和独立工具](docs/zh/architecture/traffic.md)
 - [平台支持和验收状态](docs/zh/platform-support.md)
-- [164 项原子实施任务与验收索引](todo.md)
+- [158 项原子实施任务与验收索引](todo.md)
 
 ## 当前实现与使用
 
@@ -27,7 +29,7 @@ cargo run -p rillanectl -- stats
 cargo run -p rillanectl -- route status
 ```
 
-`rillaned` 从 `RILLANE_CONFIG` 读取配置，缺省 `config/rillane.yaml`，没有 `--config` 旗标。启动前配置合适的出站/路由。命令详情以 `--help` 为准；`diagnose` 包含敏感运行信息，分享前检查。
+`rillaned` 从 `RILLANE_CONFIG` 读取配置，缺省 `config/rillane.yaml`，没有 `--config` 旗标。启动前配置合适的出站/路由。当前可用选项以 `rillaned --help` / `rillanectl <命令> --help` 为准；`diagnose` 包含敏感运行信息，分享前检查。
 
 ## 目录
 
