@@ -6,10 +6,12 @@
 //! comes first (invalid arguments never hit the wire), and authorization
 //! lives in the server assembly layer (injected per RIL-068).
 
+use crate::api_types::{JsonRpcEnvelope, JsonRpcParams, JsonRpcResult};
 use crate::mcp::JsonRpcError;
 use crate::ops::{AppOperation, FlowEventsParams, FlowListFilter, OriginFilter, StateFilter};
 use crate::reply::AppReply;
 use crate::tools::{self, ToolContract};
+use rillane_config::JsonMergePatch;
 use serde_json::{json, Value};
 
 /// tools/call arguments → closed operation. Returns the tool contract (the
@@ -21,14 +23,16 @@ use serde_json::{json, Value};
 /// `mcp.input.invalid`. All -32602.
 pub fn build_operation(
     name: &str,
-    arguments: Option<&Value>,
+    arguments: Option<&JsonRpcParams>,
 ) -> Result<(AppOperation, &'static ToolContract), JsonRpcError> {
     let tool = tools::tool(name).ok_or_else(|| {
         JsonRpcError::invalid_params(format!("unknown tool: {name}"))
             .with_code_data("mcp.tool.unknown", json!({"tool": name}))
     })?;
     tools::validate_arguments(tool, arguments)?;
-    let args = arguments.cloned().unwrap_or_else(|| json!({}));
+    let args = arguments
+        .map(|p| p.as_value().clone())
+        .unwrap_or_else(|| json!({}));
     let op = build_validated(tool.name, &args)?;
     Ok((op, tool))
 }
@@ -156,11 +160,12 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
             id: get_u64("id").ok_or_else(|| invalid("id"))?,
         }),
         "validate_config" => Ok(AppOperation::ConfigPreview {
-            patch: args.get("patch").ok_or_else(|| invalid("patch"))?.clone(),
+            patch: JsonMergePatch::new(args.get("patch").ok_or_else(|| invalid("patch"))?.clone()),
             scope: get_scope(args),
         }),
         "preview_config_change" => {
-            let patch = args.get("patch").ok_or_else(|| invalid("patch"))?.clone();
+            let patch =
+                JsonMergePatch::new(args.get("patch").ok_or_else(|| invalid("patch"))?.clone());
             let scope = get_scope(args).unwrap_or_else(|| derive_scope_from_patch(&patch));
             Ok(AppOperation::ConfigPropose {
                 patch,
@@ -228,8 +233,9 @@ fn get_scope(args: &Value) -> Option<Vec<String>> {
 /// reviewing it). Empty patch → empty scope → rejected by the proposal store
 /// (proposal.scope.empty stable code — an empty patch has nothing to
 /// register anyway).
-fn derive_scope_from_patch(patch: &Value) -> Vec<String> {
+fn derive_scope_from_patch(patch: &JsonMergePatch) -> Vec<String> {
     let mut keys: Vec<String> = patch
+        .as_value()
         .as_object()
         .map(|obj| obj.keys().cloned().collect())
         .unwrap_or_default();
@@ -252,15 +258,19 @@ fn invalid_params_from_app_error(e: &crate::reply::AppError) -> JsonRpcError {
 /// content; execution failures go through isError:true with an in-band
 /// stable code. Exits uniformly pass the [`crate::tools::cap_result`] byte
 /// gate (RIL-069 response cap).
-pub fn call_result(reply: &AppReply) -> Value {
+pub fn call_result(reply: &AppReply) -> JsonRpcResult {
     let result = if let Some(text) = &reply.text {
         crate::tools::result_from_text(text)
     } else {
         match reply.json() {
-            Some(envelope) => crate::tools::result_from_envelope(envelope),
+            Some(envelope) => {
+                crate::tools::result_from_envelope(&JsonRpcEnvelope::new(envelope.clone()))
+            }
             // 2xx that is neither JSON nor text cannot occur — the defensive
             // arm treats it as an empty envelope
-            None => crate::tools::result_from_envelope(&json!({"schema_version": 1})),
+            None => crate::tools::result_from_envelope(&JsonRpcEnvelope::new(
+                json!({"schema_version": 1}),
+            )),
         }
     };
     crate::tools::cap_result(result)
@@ -464,7 +474,7 @@ mod tests {
         assert_eq!(tool.name, "validate_config");
         match op {
             AppOperation::ConfigPreview { patch, scope } => {
-                assert_eq!(patch["telemetry"]["log_level"], "debug");
+                assert_eq!(patch.as_value()["telemetry"]["log_level"], "debug");
                 assert_eq!(scope, Some(vec!["telemetry".to_string()]));
             }
             other => panic!("expected config preview, got {other:?}"),

@@ -7,6 +7,7 @@
 // surfaced as a partial record with the specific defects named, never
 // silently repaired.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use rillane_traffic::trace::CODE_TRACE_SCHEMA_UNSUPPORTED;
@@ -49,6 +50,36 @@ const EVENTS_PAGE_FIELDS: [&str; 4] = ["schema_version", "flow", "from_seq", "ev
 /// The fields the frozen absence shape carries.
 const ABSENCE_FIELDS: [&str; 4] = ["schema_version", "found", "trace", "absence"];
 
+/// One response record read off disk or off the wire (REST body, FFI reply, or
+/// a line of a JSONL capture).
+///
+/// Deliberately *not* [`rillane_traffic::trace_json::TraceEnvelope`]: a capture
+/// may hold a list page, an events page, a summary, or a malformed object, and
+/// classifying which one it is, is exactly this module's job. The type still
+/// earns its keep by naming the role -- an arbitrary `Value` from anywhere else
+/// in the analyzer cannot be passed here by accident.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TraceJsonRecord(pub Value);
+
+impl TraceJsonRecord {
+    /// Wrap a JSON value that came from a trace capture.
+    pub fn new(value: Value) -> Self {
+        TraceJsonRecord(value)
+    }
+
+    /// Borrow the underlying JSON value.
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl From<Value> for TraceJsonRecord {
+    fn from(value: Value) -> Self {
+        TraceJsonRecord::new(value)
+    }
+}
+
 /// Result of classifying one JSON record. List pages yield one row per item;
 /// every other shape yields at most one.
 #[derive(Debug, Default)]
@@ -65,8 +96,9 @@ impl RecordAnalysis {
 
 /// Classify one response record and extract its row plus diagnostics.
 /// `location` prefixes every diagnostic (e.g. `flows.jsonl:3`).
-pub fn analyze_json_record(value: &Value, location: &str) -> RecordAnalysis {
+pub fn analyze_json_record(value: &TraceJsonRecord, location: &str) -> RecordAnalysis {
     let mut out = RecordAnalysis::new();
+    let value = value.as_value();
     if !value.is_object() {
         out.diagnostics.push(Diagnostic::new(
             DiagKind::Unsupported,
@@ -537,7 +569,7 @@ mod tests {
     use serde_json::json;
 
     fn analyze(v: &Value) -> RecordAnalysis {
-        analyze_json_record(v, "rec")
+        analyze_json_record(&TraceJsonRecord::new(v.clone()), "rec")
     }
 
     #[test]

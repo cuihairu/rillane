@@ -1193,7 +1193,7 @@ pub unsafe extern "C" fn rillane_ffi_flow_json(
         rillane_core::query::FlowRecord::Found(trace) => serde_json::json!({
             "schema_version": 1u32,
             "found": true,
-            "trace": trace_json(&trace),
+            "trace": trace_json(&trace).into_inner(),
             "absence": null,
         }),
         rillane_core::query::FlowRecord::Absent(absent) => serde_json::json!({
@@ -1203,7 +1203,7 @@ pub unsafe extern "C" fn rillane_ffi_flow_json(
             "absence": {
                 "code": absent.code,
                 "note": absent.note,
-                "collector": collector_stats_json(&absent.collector),
+                "collector": collector_stats_json(&absent.collector).into_inner(),
             },
         }),
     };

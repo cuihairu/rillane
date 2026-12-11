@@ -24,6 +24,7 @@
 //!   → `isError: true` + structuredContent carrying a stable-code error
 //!   envelope.
 
+use crate::api_types::{JsonRpcEnvelope, JsonRpcResult, JsonSchema};
 use crate::mcp::{JsonRpcError, MAX_ARGUMENTS_BYTES};
 use crate::reply::AppError;
 use serde_json::{json, Value};
@@ -68,10 +69,10 @@ pub struct ToolContract {
     pub annotations: ToolAnnotations,
     /// JSON Schema (subset: object/properties/required/additionalProperties:
     /// false/type/enum/minimum/maximum/maxLength/oneOf/items)
-    pub input_schema: Value,
+    pub input_schema: JsonSchema,
     /// JSON reply shape (absent for text tools like flow_svg — the reply is
     /// a body, not an envelope)
-    pub output_schema: Option<Value>,
+    pub output_schema: Option<JsonSchema>,
 }
 
 /// Annotation constructor (idiomatic shape for read tools: read-only /
@@ -87,20 +88,20 @@ const fn read_hints() -> ToolAnnotations {
 
 /// Envelope reply shape (schema_version constant 1 — the minimal
 /// structuredContent contract)
-fn envelope_output_schema() -> Value {
-    json!({
+fn envelope_output_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "properties": {"schema_version": {"const": 1}},
         "required": ["schema_version"],
-    })
+    }))
 }
 
-fn flow_id_schema() -> Value {
-    json!({"type": "string", "maxLength": 256})
+fn flow_id_schema() -> JsonSchema {
+    JsonSchema::new(json!({"type": "string", "maxLength": 256}))
 }
 
-fn explain_input_schema() -> Value {
-    json!({
+fn explain_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["host", "port", "proto"],
@@ -119,13 +120,13 @@ fn explain_input_schema() -> Value {
                 "additionalProperties": {"type": "string", "maxLength": 256},
             },
         },
-    })
+    }))
 }
 
-fn probe_submit_input_schema() -> Value {
+fn probe_submit_input_schema() -> JsonSchema {
     // each of the three kind branches is closed (additionalProperties:false —
     // dns must not carry addr; connect/udp_echo must not carry host)
-    json!({
+    JsonSchema::new(json!({
         "oneOf": [
             {
                 "type": "object",
@@ -156,16 +157,16 @@ fn probe_submit_input_schema() -> Value {
                 },
             },
         ],
-    })
+    }))
 }
 
-fn probe_id_input_schema() -> Value {
-    json!({
+fn probe_id_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["id"],
         "properties": {"id": {"type": "integer", "minimum": 0}},
-    })
+    }))
 }
 
 /// Config patch surface (RIL-080): patch must be an object (shape adjudication
@@ -173,8 +174,8 @@ fn probe_id_input_schema() -> Value {
 /// blocks types); scope labels ≤16 chars (proposal store contract). **No
 /// owner field** — owner is fixed by the adapter and cannot be impersonated
 /// by the model.
-fn config_patch_input_schema() -> Value {
-    json!({
+fn config_patch_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["patch"],
@@ -182,14 +183,14 @@ fn config_patch_input_schema() -> Value {
             "patch": {"type": "object"},
             "scope": {"type": "array", "items": {"type": "string", "maxLength": 16}},
         },
-    })
+    }))
 }
 
 /// Proposal registration surface (RIL-080): same as
 /// [`config_patch_input_schema`] plus ttl_ms (milliseconds, cap 24h —
 /// proposal store TTL contract); owner likewise structurally absent.
-fn config_propose_input_schema() -> Value {
-    json!({
+fn config_propose_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["patch"],
@@ -198,7 +199,7 @@ fn config_propose_input_schema() -> Value {
             "scope": {"type": "array", "items": {"type": "string", "maxLength": 16}},
             "ttl_ms": {"type": "integer", "minimum": 1, "maximum": 86_400_000},
         },
-    })
+    }))
 }
 
 /// Apply surface (RIL-081): proposal ID + **operator-issued approval
@@ -207,8 +208,8 @@ fn config_propose_input_schema() -> Value {
 /// idempotency key is optional: by default it is derived deterministically
 /// from (proposal_id, approval_id) (retrying with the same arguments gets
 /// the same receipt).
-fn config_apply_input_schema() -> Value {
-    json!({
+fn config_apply_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["proposal_id", "approval_id"],
@@ -217,7 +218,7 @@ fn config_apply_input_schema() -> Value {
             "approval_id": {"type": "string", "maxLength": 128},
             "idempotency_key": {"type": "string", "maxLength": 64},
         },
-    })
+    }))
 }
 
 /// Rollback surface (RIL-081, two-phase): target_key (the target receipt's
@@ -227,8 +228,8 @@ fn config_apply_input_schema() -> Value {
 /// the rollback proposal). Only one of the two is rejected (half credentials
 /// are not an authorization surface). drain_deadline_ms cap 1h (drain window
 /// contract).
-fn config_rollback_input_schema() -> Value {
-    json!({
+fn config_rollback_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["target_key"],
@@ -238,7 +239,7 @@ fn config_rollback_input_schema() -> Value {
             "approval_id": {"type": "string", "maxLength": 128},
             "drain_deadline_ms": {"type": "integer", "minimum": 1, "maximum": 3_600_000},
         },
-    })
+    }))
 }
 
 /// Tool catalog (frozen — the order is the tools/list output order; adding
@@ -258,7 +259,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Runtime overview (count snapshots of collectors/exit pools/trace switches etc., redacted read)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -267,7 +268,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Per-group live quality (member data sources/p95/SLO gates/currently selected endpoint, redacted read)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
             output_schema: Some(envelope_output_schema()),
         },
         // ---- read: per-connection (detailed identity scope) ----
@@ -277,7 +278,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Paginated list of active/recent connections (honest match totals, recent first; summaries redacted)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: json!({
+            input_schema: JsonSchema::new(json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
@@ -287,7 +288,7 @@ fn build_catalog() -> Vec<ToolContract> {
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 },
-            }),
+            })),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -296,12 +297,12 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Full trace of one flow or explicit absence (found:false + stable code — absence is a normal reply, not an error)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
-            input_schema: json!({
+            input_schema: JsonSchema::new(json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id"],
                 "properties": {"id": flow_id_schema()},
-            }),
+            })),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -310,7 +311,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Incremental flow event reads (pages from from_seq onward; event sequence numbers are contiguous, evidence types preserved)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
-            input_schema: json!({
+            input_schema: JsonSchema::new(json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id"],
@@ -319,7 +320,7 @@ fn build_catalog() -> Vec<ToolContract> {
                     "from_seq": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
                 },
-            }),
+            })),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -328,12 +329,12 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Flow path diagram SVG (same query snapshot as the JSON reply; the body is image/svg+xml text)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
-            input_schema: json!({
+            input_schema: JsonSchema::new(json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id"],
                 "properties": {"id": flow_id_schema()},
-            }),
+            })),
             output_schema: None,
         },
         // ---- read: pure explanation ----
@@ -353,7 +354,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Probe job list (quotas + job snapshots; pure read)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -454,7 +455,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Config transaction receipt chain and reconcile summaries (seq descending; reconcile between the receipt surface and the active generation — read-only audit)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
+            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
             output_schema: Some(envelope_output_schema()),
         },
     ]
@@ -469,7 +470,7 @@ pub fn tool(name: &str) -> Option<&'static ToolContract> {
 /// inputSchema/annotations — scope is a server-internal authorization
 /// source of truth and **never** appears in the model-facing catalog;
 /// outputSchema is carried only by JSON-reply tools)
-pub fn tool_entry(t: &ToolContract) -> Value {
+pub fn tool_entry(t: &ToolContract) -> JsonRpcResult {
     let mut entry = json!({
         "name": t.name,
         "title": t.title,
@@ -483,20 +484,23 @@ pub fn tool_entry(t: &ToolContract) -> Value {
         },
     });
     if let Some(out) = &t.output_schema {
-        entry["outputSchema"] = out.clone();
+        entry["outputSchema"] = out.as_value().clone();
     }
-    entry
+    JsonRpcResult::new(entry)
 }
 
 /// tools/list reply (this version's tool set fits in one page — 16 tools,
 /// no cursor pagination; resultType is always complete, and the catalog is
 /// frozen with the binary so it is cacheable)
-pub fn tools_list_result() -> Value {
-    json!({
+pub fn tools_list_result() -> JsonRpcResult {
+    JsonRpcResult::new(json!({
         "resultType": "complete",
-        "tools": catalog().iter().map(tool_entry).collect::<Vec<_>>(),
+        "tools": catalog()
+            .iter()
+            .map(|t| tool_entry(t).into_value())
+            .collect::<Vec<_>>(),
         "cacheScope": "public",
-    })
+    }))
 }
 
 /// Pre-dispatch argument validation (tools/call arguments): serialized
@@ -505,9 +509,12 @@ pub fn tools_list_result() -> Value {
 /// type error; schema walk (unknown fields / type errors / out-of-enum /
 /// over-length / out-of-range → stable code into `data.code`). All answered
 /// with -32602 — the request never enters any tool execution.
-pub fn validate_arguments(t: &ToolContract, arguments: Option<&Value>) -> Result<(), JsonRpcError> {
-    let empty = json!({});
-    let args = arguments.unwrap_or(&empty);
+pub fn validate_arguments(
+    t: &ToolContract,
+    arguments: Option<&JsonRpcParams>,
+) -> Result<(), JsonRpcError> {
+    let empty = JsonRpcParams::empty();
+    let args = arguments.unwrap_or(&empty).as_value();
     let serialized = serde_json::to_string(args).unwrap_or_default();
     if serialized.len() > MAX_ARGUMENTS_BYTES {
         return Err(
@@ -521,7 +528,7 @@ pub fn validate_arguments(t: &ToolContract, arguments: Option<&Value>) -> Result
         return Err(JsonRpcError::invalid_params("arguments must be an object")
             .with_code_data("mcp.input.type", json!({"field": "(root)"})));
     }
-    validate_value(&t.input_schema, args, "").map_err(|(field, code, message)| {
+    validate_value(t.input_schema.as_value(), args, "").map_err(|(field, code, message)| {
         JsonRpcError::invalid_params(message).with_code_data(code, json!({"field": field}))
     })
 }
@@ -703,30 +710,31 @@ fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), Schem
 /// truncation is performed by the assembly surface, this constructor does
 /// not truncate so it stays a pure function). resultType is always complete
 /// (official CallToolResult contract: resultType is required).
-pub fn result_from_envelope(envelope: &Value) -> Value {
-    json!({
+pub fn result_from_envelope(envelope: &JsonRpcEnvelope) -> JsonRpcResult {
+    let envelope = envelope.as_value();
+    JsonRpcResult::new(json!({
         "resultType": "complete",
         "content": [{"type": "text", "text": envelope.to_string()}],
         "structuredContent": envelope,
         "isError": false,
-    })
+    }))
 }
 
 /// Plain-text reply shape (flow_svg: the body is SVG text, no outputSchema —
 /// structuredContent must be absent to honor "no schema, no structured
 /// payload")
-pub fn result_from_text(text: &str) -> Value {
-    json!({
+pub fn result_from_text(text: &str) -> JsonRpcResult {
+    JsonRpcResult::new(json!({
         "resultType": "complete",
         "content": [{"type": "text", "text": text}],
         "isError": false,
-    })
+    }))
 }
 
 /// Execution failure reply shape (control plane unreachable / non-2xx error
 /// envelope → isError:true + stable-code envelope in structuredContent;
 /// protocol-surface -32602 is not here — it was rejected before dispatch)
-pub fn result_from_error(err: &AppError) -> Value {
+pub fn result_from_error(err: &AppError) -> JsonRpcResult {
     let status_note = match err.status {
         Some(status) => format!("HTTP {status}"),
         None => "control plane unreachable".to_string(),
@@ -735,12 +743,12 @@ pub fn result_from_error(err: &AppError) -> Value {
         "schema_version": 1,
         "error": {"code": err.code, "context": err.context},
     });
-    json!({
+    JsonRpcResult::new(json!({
         "resultType": "complete",
         "content": [{"type": "text", "text": format!("{} ({}): {}", err.code, status_note, err.context)}],
         "structuredContent": structured,
         "isError": true,
-    })
+    }))
 }
 
 /// Result byte cap enforcement (RIL-069 "response size limit"): any tool
@@ -752,12 +760,12 @@ pub fn result_from_error(err: &AppError) -> Value {
 /// gate prevents "boundary aggregation doubling" (the same envelope
 /// projected once in the content text and once in structuredContent) and
 /// future tools' out-of-surface bloat.
-pub fn cap_result(result: Value) -> Value {
+pub fn cap_result(result: JsonRpcResult) -> JsonRpcResult {
     let serialized = serde_json::to_string(&result).unwrap_or_default();
     if serialized.len() <= crate::mcp::MAX_RESULT_BYTES {
         return result;
     }
-    json!({
+    JsonRpcResult::new(json!({
         "resultType": "complete",
         "content": [{"type": "text",
             "text": "tool result exceeded the response size cap"}],
@@ -773,7 +781,7 @@ pub fn cap_result(result: Value) -> Value {
             },
         },
         "isError": true,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1011,7 +1019,7 @@ mod tests {
             "found": false,
             "absence": {"code": "query.flow.unknown", "note": "n"},
         });
-        let out = result_from_envelope(&absent);
+        let out = result_from_envelope(&JsonRpcEnvelope::new(absent));
         assert_eq!(out["resultType"], "complete");
         assert_eq!(out["isError"], false);
         assert_eq!(
@@ -1046,7 +1054,7 @@ mod tests {
         // truncation into malformed JSON
         let big = "x".repeat(MAX_RESULT_BYTES + 1024);
         let envelope = json!({"schema_version": 1, "blob": big});
-        let out = cap_result(result_from_envelope(&envelope));
+        let out = cap_result(result_from_envelope(&JsonRpcEnvelope::new(envelope)));
         assert_eq!(out["resultType"], "complete");
         assert_eq!(out["isError"], true);
         assert_eq!(
@@ -1063,10 +1071,10 @@ mod tests {
 
         // within-limit replies pass through unchanged (no re-wrapping, no
         // reshaping)
-        let ok = result_from_envelope(&json!({
+        let ok = result_from_envelope(&JsonRpcEnvelope::new(json!({
             "schema_version": 1,
             "collector": {"traces": 3},
-        }));
+        })));
         assert_eq!(cap_result(ok.clone()), ok);
     }
 

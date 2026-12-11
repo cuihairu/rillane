@@ -27,6 +27,8 @@
 
 use serde_json::Value;
 
+use crate::api_types::ControlPlaneBody;
+
 use crate::dev_snippets::{
     git_config_lines, plan_ssh_write, ssh_config_block, terminal_env_lines, DevShell,
     ProxyEndpoints, SshWritePlan,
@@ -397,13 +399,13 @@ pub enum TakeoverState {
 
 /// Derive the takeover state from a `/config/receipts` response body (pure
 /// function; `None` = audit unreachable).
-pub fn takeover_state(audit: Option<&Value>) -> TakeoverState {
+pub fn takeover_state(audit: Option<&ControlPlaneBody>) -> TakeoverState {
     let Some(v) = audit else {
         return TakeoverState::Unknown {
             reason: "receipt audit unreachable".into(),
         };
     };
-    let Some(receipts) = v.get("receipts").and_then(Value::as_array) else {
+    let Some(receipts) = v.as_value().get("receipts").and_then(Value::as_array) else {
         return TakeoverState::Unknown {
             reason: "receipt audit lacks the receipts chain".into(),
         };
@@ -544,7 +546,7 @@ fn f64_field(v: &Value, key: &str) -> Option<f64> {
 
 /// Derive a stats view from a `/runtime/stats` response body (pure
 /// function).
-pub fn runtime_stats_view(body: Option<&Value>) -> RuntimeStatsView {
+pub fn runtime_stats_view(body: Option<&ControlPlaneBody>) -> RuntimeStatsView {
     let Some(v) = body else {
         return RuntimeStatsView {
             uptime_seconds: StatValue::Unknown,
@@ -559,6 +561,7 @@ pub fn runtime_stats_view(body: Option<&Value>) -> RuntimeStatsView {
             stale: true,
         };
     };
+    let v = v.as_value();
     let last = f64_field(v, "last_updated_ago_seconds");
     let stale = !matches!(last, Some(t) if t <= STALE_STATS_SECONDS);
     RuntimeStatsView {
@@ -585,8 +588,10 @@ pub enum SubscriptionState {
 
 /// Derive subscription node state from `/runtime/stats`
 /// (`subscription_nodes`).
-pub fn subscription_state(stats: Option<&Value>) -> SubscriptionState {
-    match u64_field(stats.unwrap_or(&Value::Null), "subscription_nodes") {
+pub fn subscription_state(stats: Option<&ControlPlaneBody>) -> SubscriptionState {
+    let null = Value::Null;
+    let body = stats.map(|s| s.as_value()).unwrap_or(&null);
+    match u64_field(body, "subscription_nodes") {
         StatValue::Known(0) => SubscriptionState::Empty,
         StatValue::Known(n) => SubscriptionState::Nodes(n as usize),
         StatValue::Unknown => SubscriptionState::Unknown,
@@ -610,8 +615,8 @@ pub struct OverviewView {
 /// Overview view (pure function; stats/audit being `None` each honestly
 /// presents unreachability).
 pub fn overview_view(
-    stats: Option<&Value>,
-    audit: Option<&Value>,
+    stats: Option<&ControlPlaneBody>,
+    audit: Option<&ControlPlaneBody>,
     os: HostOs,
     privilege: Privilege,
 ) -> OverviewView {
@@ -787,7 +792,7 @@ fn row_of(item: &Value) -> Option<ConnectionRow> {
 
 /// Derive a connections view from a `/trace/flows` response body (pure
 /// function).
-pub fn connections_view(body: Option<&Value>) -> ConnectionsView {
+pub fn connections_view(body: Option<&ControlPlaneBody>) -> ConnectionsView {
     let Some(v) = body else {
         return ConnectionsView {
             total_matching: StatValue::Unknown,
@@ -797,6 +802,7 @@ pub fn connections_view(body: Option<&Value>) -> ConnectionsView {
         };
     };
     let rows = v
+        .as_value()
         .get("items")
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(row_of).collect())
@@ -1007,8 +1013,8 @@ mod tests {
         assert!(!win_denied.available(CapabilityKind::TunCapture));
     }
 
-    fn audit(json: &str) -> Value {
-        serde_json::from_str(json).expect("audit sample should parse")
+    fn audit(json: &str) -> ControlPlaneBody {
+        ControlPlaneBody::new(serde_json::from_str(json).expect("audit sample should parse"))
     }
 
     #[test]
@@ -1020,7 +1026,7 @@ mod tests {
             TakeoverState::Unknown { .. }
         ));
         assert!(matches!(
-            takeover_state(Some(&Value::String("x".into()))),
+            takeover_state(Some(&ControlPlaneBody::new(Value::String("x".into())))),
             TakeoverState::Unknown { .. }
         ));
 
@@ -1113,12 +1119,12 @@ mod tests {
         assert!(none.stale);
 
         // absent field = Unknown; normal number = Known
-        let v: Value = serde_json::json!({
+        let v = ControlPlaneBody::new(serde_json::json!({
             "uptime_seconds": 120u64,
             "total_connections": 42u64,
             "subscription_nodes": 0u64,
             "last_updated_ago_seconds": 1.5f64,
-        });
+        }));
         let view = runtime_stats_view(Some(&v));
         assert_eq!(view.uptime_seconds, StatValue::Known(120));
         assert_eq!(view.total_connections, StatValue::Known(42));
@@ -1129,20 +1135,20 @@ mod tests {
         assert!(!view.stale, "sample 1.5s old is not stale");
 
         // sample older than the threshold = stale
-        let old: Value = serde_json::json!({ "last_updated_ago_seconds": 91.0f64 });
+        let old = ControlPlaneBody::new(serde_json::json!({ "last_updated_ago_seconds": 91.0f64 }));
         assert!(runtime_stats_view(Some(&old)).stale);
         // timestamp absent = freshness unprovable = stale
-        let no_ts: Value = serde_json::json!({ "total_connections": 1u64 });
+        let no_ts = ControlPlaneBody::new(serde_json::json!({ "total_connections": 1u64 }));
         assert!(runtime_stats_view(Some(&no_ts)).stale);
     }
 
     #[test]
     fn subscription_state_shapes() {
-        let empty: Value = serde_json::json!({ "subscription_nodes": 0u64 });
+        let empty = ControlPlaneBody::new(serde_json::json!({ "subscription_nodes": 0u64 }));
         assert_eq!(subscription_state(Some(&empty)), SubscriptionState::Empty);
-        let some: Value = serde_json::json!({ "subscription_nodes": 5u64 });
+        let some = ControlPlaneBody::new(serde_json::json!({ "subscription_nodes": 5u64 }));
         assert_eq!(subscription_state(Some(&some)), SubscriptionState::Nodes(5));
-        let missing: Value = serde_json::json!({});
+        let missing = ControlPlaneBody::new(serde_json::json!({}));
         assert_eq!(
             subscription_state(Some(&missing)),
             SubscriptionState::Unknown
@@ -1188,7 +1194,7 @@ mod tests {
 
     #[test]
     fn connections_view_decode_and_honest_empty() {
-        let body: Value = serde_json::json!({
+        let body = ControlPlaneBody::new(serde_json::json!({
             "schema_version": 1u32,
             "total_matching": 2u64,
             "offset": 0u64,
@@ -1200,7 +1206,7 @@ mod tests {
                  "events": null, "first_wall_ms": null, "last_code": 502u64},
                 {"origin": "no-flow-id"}
             ]
-        });
+        }));
         let view = connections_view(Some(&body));
         assert_eq!(view.total_matching, StatValue::Known(2));
         assert_eq!(
@@ -1218,10 +1224,10 @@ mod tests {
         assert_eq!(view.rows[1].last_code.as_deref(), Some("502"));
         assert!(!view.known_empty());
 
-        let empty: Value = serde_json::json!({
+        let empty = ControlPlaneBody::new(serde_json::json!({
             "schema_version": 1u32, "total_matching": 0u64,
             "offset": 0u64, "limit": 50u64, "items": []
-        });
+        }));
         assert!(connections_view(Some(&empty)).known_empty());
         // unreachable = Unknown (never impersonating a known empty)
         let none = connections_view(None);
@@ -1275,10 +1281,10 @@ mod tests {
 
     #[test]
     fn overview_composes_all_surfaces() {
-        let stats: Value = serde_json::json!({
+        let stats = ControlPlaneBody::new(serde_json::json!({
             "total_connections": 9u64, "subscription_nodes": 0u64,
             "last_updated_ago_seconds": 2.0f64,
-        });
+        }));
         let audit_v = audit(
             r#"{"live_generation":"g3","reconcile":{"agrees":true},"receipts":[
                 {"seq":2,"status":"apply.applied","generation":"g3","os_applied":true}]}"#,

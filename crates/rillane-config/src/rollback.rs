@@ -370,6 +370,7 @@ mod rollback_tests {
     use super::*;
     use crate::apply::{ApplyRequest, ApplyResult, APPLY_LABEL_MAX_CHARS};
     use crate::approval::ProposalApproval;
+    use crate::patch::JsonMergePatch;
     use crate::proposal::{new_proposal_id, ProposalInput};
 
     const OWNER: &str = "cli:local";
@@ -384,7 +385,7 @@ mod rollback_tests {
             base_hash: hash.to_string(),
             owner: OWNER.to_string(),
             scope: vec!["routing".to_string()],
-            patch: serde_json::json!({"routing": {"default_node": "proxy"}}),
+            patch: JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "proxy"}})),
             ttl_ms: 600_000,
         }
     }

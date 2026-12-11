@@ -699,6 +699,7 @@ mod watchdog_tests {
     use crate::apply::{ApplyRequest, ApplyResult, ExecutionOutcome, APPLY_LABEL_MAX_CHARS};
     use crate::approval::ApprovalAuthority;
     use crate::approval::ProposalApproval;
+    use crate::patch::JsonMergePatch;
     use crate::proposal::ProposalStore;
     use crate::proposal::{new_proposal_id, ProposalInput};
 
@@ -714,7 +715,9 @@ mod watchdog_tests {
             base_hash: hash.to_string(),
             owner: OWNER.to_string(),
             scope: vec!["management".to_string()],
-            patch: serde_json::json!({"management": {"listen": "127.0.0.1:9100"}}),
+            patch: JsonMergePatch::new(
+                serde_json::json!({"management": {"listen": "127.0.0.1:9100"}}),
+            ),
             ttl_ms: 600_000,
         }
     }

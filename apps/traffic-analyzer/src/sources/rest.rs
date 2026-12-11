@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::gaps::{analyze_json_record, RecordAnalysis};
+use crate::gaps::{analyze_json_record, RecordAnalysis, TraceJsonRecord};
 use crate::model::{DiagKind, Diagnostic, SourceFormat, SourceReport};
 
 /// Ingest one file of REST/FFI response records.
@@ -22,7 +22,7 @@ pub fn ingest(name: &str, text: &str) -> SourceReport {
     match serde_json::from_str::<Value>(text) {
         Ok(value) => {
             let mut report = SourceReport::new(name, SourceFormat::RestJson);
-            let analysis = analyze_json_record(&value, name);
+            let analysis = analyze_json_record(&TraceJsonRecord::new(value), name);
             report.rows.extend(analysis.rows);
             report.diagnostics.extend(analysis.diagnostics);
             report
@@ -54,7 +54,7 @@ fn ingest_jsonl(name: &str, text: &str) -> SourceReport {
         let location = format!("{name}:{}", idx + 1);
         match serde_json::from_str::<Value>(line) {
             Ok(value) => {
-                let analysis = analyze_json_record(&value, &location);
+                let analysis = analyze_json_record(&TraceJsonRecord::new(value), &location);
                 report.rows.extend(analysis.rows);
                 report.diagnostics.extend(analysis.diagnostics);
                 any_parsed = true;
@@ -85,7 +85,7 @@ fn ingest_array(name: &str, text: &str) -> SourceReport {
         Ok(Value::Array(items)) => {
             for (idx, item) in items.iter().enumerate() {
                 let location = format!("{name}[{idx}]");
-                let analysis = analyze_json_record(item, &location);
+                let analysis = analyze_json_record(&TraceJsonRecord::new(item.clone()), &location);
                 report.rows.extend(analysis.rows);
                 report.diagnostics.extend(analysis.diagnostics);
             }
@@ -136,7 +136,7 @@ fn serde_position(err: &serde_json::Error) -> String {
 /// line at a time.
 pub fn analyze_stream_line(line: &str, location: &str) -> RecordAnalysis {
     match serde_json::from_str::<Value>(line.trim()) {
-        Ok(value) => analyze_json_record(&value, location),
+        Ok(value) => analyze_json_record(&TraceJsonRecord::new(value), location),
         Err(err) => {
             let mut out = RecordAnalysis::default();
             out.diagnostics.push(line_error(location, &err, false));

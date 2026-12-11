@@ -312,7 +312,7 @@ impl SubscriptionConverter {
                     serde_yaml::Value::String(s.clone()),
                 );
             }
-            Some(serde_yaml::Value::Mapping(m))
+            Some(ClashRealityOpts::new(serde_yaml::Value::Mapping(m)))
         } else {
             None
         };

@@ -10,6 +10,10 @@
 //! RIL-073+ proposal surface instead).
 //!
 //! Layers:
+//! - [`api_types`]: the JSON-RPC 2.0 / MCP **wire types** — envelope,
+//!   request id, error object, and the payload wrappers that name the role
+//!   of the genuinely open-ended parts (`params` / `result`); pure types, no
+//!   IO and no dispatch;
 //! - [`ops`]: closed operation set → [`ops::OpRequest`]
 //!   (method/path/query/body); pure functions, zero IO, and exhaustive
 //!   contract tests pin the request shape of every operation;
@@ -40,6 +44,7 @@
 //! SDK — the boundary is one-way: surfaces consume kernel contracts, and the
 //! kernel is unaware of the surfaces.
 
+pub mod api_types;
 pub mod authz;
 pub mod dev_snippets;
 pub mod dispatch;

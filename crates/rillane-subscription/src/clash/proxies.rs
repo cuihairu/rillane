@@ -2,27 +2,165 @@
 //! verbatim, no behavior or API change (mod.rs glob re-exports keep paths).
 
 use super::*;
+
+// The three `*-opts` blocks below are the Clash import surface's only open-ended
+// sub-objects, and they are open-ended for a *reason*: a Clash config is parsed
+// as one document, so a field typed as a fixed struct would turn one malformed
+// node into a whole-config parse failure. Today a bad block is accepted here and
+// named-rejected by the converter with a per-node message. These newtypes keep
+// that tolerance (they are `#[serde(transparent)]` over `Value`) while giving the
+// role a name, so a caller can no longer pass an arbitrary `Value` where a
+// `reality-opts` block is expected.
+
+/// Clash `reality-opts` sub-block (VLESS REALITY transport).
+///
+/// Shape is fixed (`public-key` + optional `short-id`), so this type offers
+/// typed accessors instead of making every consumer re-derive the key spellings.
+/// Unknown members are ignored, matching the pre-existing conversion behavior.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClashRealityOpts(pub Value);
+
+impl ClashRealityOpts {
+    /// Wrap a YAML value as a REALITY options block.
+    pub fn new(value: Value) -> Self {
+        ClashRealityOpts(value)
+    }
+
+    /// Borrow the underlying YAML value.
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    /// Consume and return the underlying YAML value.
+    pub fn into_inner(self) -> Value {
+        self.0
+    }
+
+    /// The block as a mapping, or `None` when the producer wrote something else
+    /// (the converter names that case per node rather than failing the document).
+    fn mapping(&self) -> Option<&serde_yaml::Mapping> {
+        self.0.as_mapping()
+    }
+
+    /// Read a string member under any of the given key spellings.
+    fn string(&self, keys: &[&str]) -> Option<String> {
+        let m = self.mapping()?;
+        keys.iter().find_map(|k| {
+            m.get(Value::String((*k).to_string()))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+    }
+
+    /// REALITY server public key (`public-key` / `public_key`).
+    pub fn public_key(&self) -> Option<String> {
+        self.string(&["public-key", "public_key"])
+    }
+
+    /// REALITY short id (`short-id` / `short_id`); absent is legal.
+    pub fn short_id(&self) -> Option<String> {
+        self.string(&["short-id", "short_id"])
+    }
+}
+
+/// Clash Snell `obfs-opts` sub-block.
+///
+/// This repo ships `obfs=none` only, and the converter rejects any node that
+/// sets either `obfs` or `obfs-opts` by name. The block is therefore only ever
+/// inspected for *presence* -- but it is kept as a named type so that "is there
+/// an obfuscation layer configured?" reads as a question about obfs options, not
+/// about a bare `Value`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClashObfsOpts(pub Value);
+
+impl ClashObfsOpts {
+    /// Wrap a YAML value as a Snell obfs options block.
+    pub fn new(value: Value) -> Self {
+        ClashObfsOpts(value)
+    }
+
+    /// Borrow the underlying YAML value.
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    /// Consume and return the underlying YAML value.
+    pub fn into_inner(self) -> Value {
+        self.0
+    }
+}
+
+/// Clash Shadowsocks `plugin-opts` sub-block.
+///
+/// **This block's shape depends on the sibling `plugin` field**, so it cannot be
+/// validated in isolation and deliberately stays a named wrapper over the raw
+/// value:
+///
+/// * `obfs` / `obfs-local` / `simple-obfs` -- `mode` (required) + optional `host`
+/// * `v2ray-plugin` -- arbitrary keys; each becomes a SIP003 flag or `key=value`
+/// * `shadow-tls` -- `host` + `password` (required) + optional `version`,
+///   `skip-cert-verify`
+/// * anything else -- no conversion table; refused on import by name
+///
+/// Consumers must go through [`ClashPluginOpts::mapping`] and then interpret the
+/// keys according to the plugin they already matched on. A single struct here
+/// would have to be the union of four unrelated shapes, which is strictly worse
+/// than the honest "a map whose meaning is decided by its sibling".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClashPluginOpts(pub Value);
+
+impl ClashPluginOpts {
+    /// Wrap a YAML value as a Shadowsocks plugin options block.
+    pub fn new(value: Value) -> Self {
+        ClashPluginOpts(value)
+    }
+
+    /// Borrow the underlying YAML value.
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    /// Consume and return the underlying YAML value.
+    pub fn into_inner(self) -> Value {
+        self.0
+    }
+
+    /// The block as a mapping. `None` means the producer wrote a non-mapping
+    /// where the plugin expects options -- the caller names that per node.
+    pub fn mapping(&self) -> Option<&serde_yaml::Mapping> {
+        self.0.as_mapping()
+    }
+
+    /// Read a string member (used by the `obfs` and `shadow-tls` shapes, whose
+    /// keys are fixed).
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.mapping()?
+            .get(Value::String(key.to_string()))
+            .and_then(Value::as_str)
+    }
+}
+
 pub(crate) fn reality_from_yaml(
-    value: &Option<Value>,
+    value: &Option<ClashRealityOpts>,
     node: &str,
 ) -> Result<Option<RealityConfig>> {
     let Some(v) = value else {
         return Ok(None);
     };
-    let m = v
-        .as_mapping()
-        .ok_or_else(|| anyhow!("reality-opts of VLESS node {node} must be a mapping"))?;
-    let get = |k: &str| -> Option<String> {
-        m.get(Value::String(k.to_string()))
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
-    };
-    let public_key = get("public-key")
-        .or_else(|| get("public_key"))
+    if v.as_value().as_mapping().is_none() {
+        return Err(anyhow!(
+            "reality-opts of VLESS node {node} must be a mapping"
+        ));
+    }
+    let public_key = v
+        .public_key()
         .ok_or_else(|| anyhow!("reality-opts of VLESS node {node} is missing public-key"))?;
     Ok(Some(RealityConfig {
         public_key,
-        short_id: get("short-id").or_else(|| get("short_id")),
+        short_id: v.short_id(),
     }))
 }
 
@@ -159,7 +297,7 @@ pub struct ClashProxy {
         alias = "obfs-opts",
         alias = "obfs_opts"
     )]
-    pub obfs_opts: Option<Value>,
+    pub obfs_opts: Option<ClashObfsOpts>,
     /// SSH: private key passphrase (canonical Clash key `private-key-passphrase`,
     /// mihomo ssh schema — decoding surface for encrypted private keys
     /// (OpenSSH KDF); plaintext keys ignore this field)
@@ -224,7 +362,7 @@ pub struct ClashProxy {
         alias = "plugin-opts",
         alias = "plugin_opts"
     )]
-    pub plugin_opts: Option<Value>,
+    pub plugin_opts: Option<ClashPluginOpts>,
     /// UUID (for VMess/VLESS/TUIC)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
@@ -486,7 +624,7 @@ pub struct ClashProxy {
         alias = "reality-opts",
         alias = "reality_opts"
     )]
-    pub reality_opts: Option<Value>,
+    pub reality_opts: Option<ClashRealityOpts>,
 }
 
 /// Clash `ws-opts` sub-block (ws transport for vmess/vless)

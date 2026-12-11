@@ -83,8 +83,8 @@ pub struct ConfigProposal {
     pub owner: String,
     /// Authorization scope (names of config sections the proposal may touch; empty is invalid)
     pub scope: Vec<String>,
-    /// Patch to apply (JSON object; shape validation belongs to RIL-074)
-    pub patch: serde_json::Value,
+    /// Patch to apply (RFC 7396 JSON Merge Patch object; shape validation happens at creation)
+    pub patch: crate::patch::JsonMergePatch,
     /// Creation time (caller's clock, milliseconds)
     pub created_ms: u64,
     /// Expiry time (creation + TTL; invalid once reached)
@@ -99,7 +99,7 @@ pub struct ProposalInput {
     pub base_hash: String,
     pub owner: String,
     pub scope: Vec<String>,
-    pub patch: serde_json::Value,
+    pub patch: crate::patch::JsonMergePatch,
     /// Time to live in milliseconds (1..=[`PROPOSAL_MAX_TTL_MS`])
     pub ttl_ms: u64,
 }
@@ -367,6 +367,7 @@ fn validate_scope(scope: &[String]) -> Result<(), ProposalStoreError> {
 mod proposal_tests {
     use super::*;
     use crate::generations::digest_parts;
+    use crate::patch::JsonMergePatch;
 
     fn input() -> ProposalInput {
         ProposalInput {
@@ -374,7 +375,7 @@ mod proposal_tests {
             base_hash: digest_parts(&["config-v1"]),
             owner: "cli:local".to_string(),
             scope: vec!["routing".to_string(), "dns".to_string()],
-            patch: serde_json::json!({"routing": {"default_node": "proxy"}}),
+            patch: JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "proxy"}})),
             ttl_ms: 60_000,
         }
     }
@@ -631,7 +632,7 @@ mod proposal_tests {
         );
 
         let mut bad = input();
-        bad.patch = serde_json::json!("not-an-object");
+        bad.patch = JsonMergePatch::new(serde_json::json!("not-an-object"));
         assert_eq!(
             store
                 .create(new_proposal_id(), bad, 0)
@@ -642,7 +643,7 @@ mod proposal_tests {
         );
 
         let mut bad = input();
-        bad.patch = serde_json::json!(null);
+        bad.patch = JsonMergePatch::new(serde_json::json!(null));
         assert_eq!(
             store
                 .create(new_proposal_id(), bad, 0)

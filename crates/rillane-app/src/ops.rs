@@ -6,6 +6,7 @@
 //! enum and pass the shape contract tests (tests/app_contract.rs matches
 //! exhaustively with no wildcard arm — a missing arm fails compilation).
 
+use rillane_config::JsonMergePatch;
 use rillane_core::redact::sanitize_untrusted;
 use rillane_routing::ExplainInput;
 use serde::Serialize;
@@ -192,7 +193,8 @@ pub enum AppOperation {
     /// config, secret values redacted; creates no proposal and activates no
     /// config. RIL-080)
     ConfigPreview {
-        patch: serde_json::Value,
+        /// RFC 7396 merge patch (the request body carries it verbatim)
+        patch: JsonMergePatch,
         scope: Option<Vec<String>>,
     },
     /// Config change proposal (POST /config/proposals — server proposal ID +
@@ -201,7 +203,8 @@ pub enum AppOperation {
     /// and apply are not part of this operation — activation requires the
     /// operator separately. RIL-080)
     ConfigPropose {
-        patch: serde_json::Value,
+        /// RFC 7396 merge patch (the request body carries it verbatim)
+        patch: JsonMergePatch,
         scope: Vec<String>,
         ttl_ms: u64,
     },
@@ -364,7 +367,7 @@ impl AppOperation {
                 body: None,
             }),
             AppOperation::ConfigPreview { patch, scope } => {
-                let mut body = serde_json::json!({ "patch": patch });
+                let mut body = serde_json::json!({ "patch": patch.as_value() });
                 if let Some(scope) = scope {
                     body["scope"] = serde_json::json!(scope);
                 }
@@ -389,7 +392,7 @@ impl AppOperation {
                 body: Some(serde_json::json!({
                     "owner": MCP_PROPOSAL_OWNER,
                     "scope": scope,
-                    "patch": patch,
+                    "patch": patch.as_value(),
                     "ttl_ms": ttl_ms,
                 })),
             }),

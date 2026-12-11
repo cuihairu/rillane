@@ -535,6 +535,7 @@ fn validate_label(field: &str) -> Result<(), &'static str> {
 mod apply_tests {
     use super::*;
     use crate::approval::ProposalApproval;
+    use crate::patch::JsonMergePatch;
     use crate::proposal::{
         new_proposal_id, ProposalInput, CODE_PROPOSAL_FOREIGN, CODE_PROPOSAL_UNKNOWN,
     };
@@ -551,7 +552,7 @@ mod apply_tests {
             base_hash: HASH_1.to_string(),
             owner: OWNER.to_string(),
             scope: vec!["routing".to_string()],
-            patch: serde_json::json!({"routing": {"default_node": "proxy"}}),
+            patch: JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "proxy"}})),
             ttl_ms: 60_000,
         }
     }

@@ -9,6 +9,7 @@ pub mod contract;
 pub mod generations;
 pub mod git_preset;
 pub mod mode;
+pub mod patch;
 pub mod preview;
 pub mod proposal;
 pub mod protocol_catalog;
@@ -46,9 +47,10 @@ pub use git_preset::{
     GIT_SSH_ALT_HOSTS_SET, GIT_SSH_ALT_RULE, GIT_SSH_HOSTS_SET, GIT_SSH_RULE,
 };
 pub use mode::{mode_override_preview, mode_receipt, ModeOverridePreview, ModeReceipt};
+pub use patch::{merge_patch, ConfigDocument, DiffValue, JsonMergePatch};
 pub use preview::{
-    merge_patch, preview_config_patch, AffectedCategory, ConfigPreview, DiffEntry, DiffOp,
-    PreviewDiagnostic, SideEffectHint, CODE_PREVIEW_CONFIG_INVALID, CODE_PREVIEW_PATCH_INVALID,
+    preview_config_patch, AffectedCategory, ConfigPreview, DiffEntry, DiffOp, PreviewDiagnostic,
+    SideEffectHint, CODE_PREVIEW_CONFIG_INVALID, CODE_PREVIEW_PATCH_INVALID,
 };
 pub use proposal::{
     new_proposal_id, ConfigProposal, ProposalInput, ProposalRead, ProposalStore,

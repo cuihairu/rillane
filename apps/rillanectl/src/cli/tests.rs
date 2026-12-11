@@ -749,11 +749,9 @@ fn trace_inspect_without_plan_events_declares_absence() {
 /// the inspection surface invents no second data-fetch path)
 #[test]
 fn trace_inspect_maps_to_single_flow_trace_operation() {
-    let (op, _) = rillane_app::dispatch::build_operation(
-        "flow_trace",
-        Some(&serde_json::json!({ "id": "f-1" })),
-    )
-    .expect("op");
+    let arguments = rillane_app::api_types::JsonRpcParams::new(serde_json::json!({ "id": "f-1" }));
+    let (op, _) =
+        rillane_app::dispatch::build_operation("flow_trace", Some(&arguments)).expect("op");
     assert!(matches!(op, AppOperation::FlowTrace { .. }));
 }
 

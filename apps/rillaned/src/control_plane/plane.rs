@@ -7,6 +7,7 @@ use http_body_util::Full;
 use hyper::{header::AUTHORIZATION, service::service_fn, Method, Request, Response, StatusCode};
 use serde::Deserialize;
 
+use rillane_config::JsonMergePatch;
 use rillane_core::ProbeService;
 use rillane_mesh::MeshRegistry;
 use rillane_runtime::{Runtime, RuntimeEvent};
@@ -146,7 +147,8 @@ impl ControlPlane {
         struct Body {
             owner: String,
             scope: Vec<String>,
-            patch: serde_json::Value,
+            /// RFC 7396 merge patch (shape gate: `ProposalStore::create` rejects non-objects)
+            patch: JsonMergePatch,
             ttl_ms: u64,
         }
         let service = match self.config_tx_or_503() {
@@ -283,7 +285,9 @@ impl ControlPlane {
     ) -> Response<RespBody> {
         #[derive(Deserialize)]
         struct Body {
-            patch: serde_json::Value,
+            /// RFC 7396 merge patch (any JSON value is legal here -- preview reports the shape
+            /// error instead of rejecting the request)
+            patch: JsonMergePatch,
             scope: Option<Vec<String>>,
         }
         let service = match self.config_tx_or_503() {

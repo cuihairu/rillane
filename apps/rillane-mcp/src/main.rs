@@ -32,7 +32,10 @@ use clap::Parser;
 use rillane_app::authz::{self, GrantedScopes, RateLimiter};
 use rillane_app::client::BlockingApp;
 use rillane_app::dispatch;
-use rillane_app::mcp::{self, IncomingMessage, JsonRpcError, RequestId, ServerMethod};
+use rillane_app::mcp::{
+    self, IncomingMessage, JsonRpcEnvelope, JsonRpcError, JsonRpcParams, JsonRpcResult, RequestId,
+    ServerMethod,
+};
 use rillane_app::ops::AppOperation;
 use rillane_app::reply::AppError;
 use serde_json::Value;
@@ -161,7 +164,7 @@ impl ServerState {
 /// notifications / client replies / cancelled requests produce no output).
 /// Malformed messages answer -32700/-32600 (id unknown, so answered with
 /// null — per JSON-RPC 2.0).
-fn handle_line(state: &mut ServerState, line: &str) -> Option<Value> {
+fn handle_line(state: &mut ServerState, line: &str) -> Option<JsonRpcEnvelope> {
     match mcp::parse_line(line) {
         Err(err) => Some(mcp::error_response(None, &err)),
         Ok(None) => None,
@@ -210,15 +213,15 @@ fn dispatch_request(
     state: &mut ServerState,
     id: &RequestId,
     method: &str,
-    params: Option<&Value>,
-) -> Result<Value, JsonRpcError> {
+    params: Option<&JsonRpcParams>,
+) -> Result<JsonRpcResult, JsonRpcError> {
     let classified =
         mcp::classify_request(method).ok_or_else(|| JsonRpcError::method_not_found(method))?;
     match classified {
         ServerMethod::Discover => Ok(mcp::discover_result()),
         ServerMethod::ToolsList => {
             mcp::check_request_version(params)?;
-            Ok(rillane_app::tools::tools_list_result())
+            Ok(JsonRpcResult::new(rillane_app::tools::tools_list_result()))
         }
         ServerMethod::ToolsCall => {
             mcp::check_request_version(params)?;
@@ -252,7 +255,8 @@ fn dispatch_request(
                     return Err(authz::rate_limited_error(state.rate.window()));
                 }
             }
-            let (op, _tool) = dispatch::build_operation(name, args.get("arguments"))?;
+            let arguments = args.get("arguments").cloned().map(JsonRpcParams::new);
+            let (op, _tool) = dispatch::build_operation(name, arguments.as_ref())?;
             // Explicit cancellation surface (RIL-071): a successful cancel
             // unregisters the job — EOF will not re-issue the release
             let explicitly_cancelled = match &op {
@@ -298,7 +302,7 @@ fn dispatch_request(
 /// Execution failure: log to stderr (stable code only, no context body —
 /// the body may carry sensitive surfaces such as targets/addresses), and
 /// answer in-band with isError:true.
-fn log_and_result(tool: &str, err: &AppError) -> Value {
+fn log_and_result(tool: &str, err: &AppError) -> JsonRpcResult {
     eprintln!("rillane-mcp: tool {} failed with code {}", tool, err.code);
     rillane_app::tools::result_from_error(err)
 }

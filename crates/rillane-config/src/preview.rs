@@ -25,9 +25,10 @@
 use std::collections::BTreeSet;
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::contract::CapabilitySet;
+use crate::patch::{merge_patch as apply_merge_patch, ConfigDocument, DiffValue, JsonMergePatch};
 use crate::RillaneConfig;
 
 /// Stable reason code: patch invalid (post-merge deserialization failed -- shape/type/version gate).
@@ -83,9 +84,9 @@ pub struct DiffEntry {
     /// Normalized path (e.g. `routing.default_node`, `egress.0.password`)
     pub path: String,
     /// Value before the change (redacted; null for Added)
-    pub before: Value,
+    pub before: DiffValue,
     /// Value after the change (redacted; null for Removed)
-    pub after: Value,
+    pub after: DiffValue,
 }
 
 /// Validation diagnostic: stable reason code + human-readable message (the message does not echo
@@ -145,43 +146,26 @@ pub struct ConfigPreview {
     pub scope_violations: Vec<String>,
 }
 
-/// RFC 7396 JSON Merge Patch: objects merge recursively, null deletes keys, non-object patches
-/// replace wholesale. Proposal patches (`ConfigProposal.patch`) are applied with these semantics.
-pub fn merge_patch(target: &Value, patch: &Value) -> Value {
-    match patch {
-        Value::Object(fields) => {
-            let mut out = match target {
-                Value::Object(map) => map.clone(),
-                _ => Map::new(),
-            };
-            for (key, value) in fields {
-                if value.is_null() {
-                    out.remove(key);
-                } else {
-                    let base = out.get(key).cloned().unwrap_or(Value::Null);
-                    out.insert(key.clone(), merge_patch(&base, value));
-                }
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 /// Preview entry point (pure function): applies the patch to the current config and produces
 /// the four reports. No live state is changed -- `current` is only borrowed; application happens
 /// on a serialized copy.
 pub fn preview_config_patch(
     current: &RillaneConfig,
-    patch: &Value,
+    patch: &JsonMergePatch,
     capabilities: &CapabilitySet,
     scope: Option<&[String]>,
 ) -> ConfigPreview {
-    let current_value =
-        serde_json::to_value(current).expect("serializing a valid config must not fail");
-    let merged = merge_patch(&current_value, patch);
+    let current_document = ConfigDocument::new(
+        serde_json::to_value(current).expect("serializing a valid config must not fail"),
+    );
+    let merged = apply_merge_patch(&current_document, patch);
     let mut diff = Vec::new();
-    diff_values(&current_value, &merged, "", &mut diff);
+    diff_values(
+        current_document.as_value(),
+        merged.as_value(),
+        "",
+        &mut diff,
+    );
 
     let mut preview = ConfigPreview {
         applicable: true,
@@ -193,7 +177,7 @@ pub fn preview_config_patch(
     };
     project_reports_into(&mut preview, scope);
 
-    match serde_json::from_value::<RillaneConfig>(merged) {
+    match serde_json::from_value::<RillaneConfig>(merged.into_inner()) {
         Ok(patched) => {
             for issue in validate_whole(&patched) {
                 preview.diagnostics.push(PreviewDiagnostic {
@@ -418,11 +402,11 @@ fn push_entry(
     after: Option<&Value>,
 ) {
     let redacted = is_secret_path(path);
-    let render = |v: Option<&Value>| -> Value {
+    let render = |v: Option<&Value>| -> DiffValue {
         match v {
-            Some(_) if redacted => Value::from(REDACTED_PLACEHOLDER),
-            Some(v) => v.clone(),
-            None => Value::Null,
+            Some(_) if redacted => DiffValue::new(Value::from(REDACTED_PLACEHOLDER)),
+            Some(v) => DiffValue::new(v.clone()),
+            None => DiffValue::new(Value::Null),
         }
     };
     out.push(DiffEntry {
@@ -474,28 +458,35 @@ mod preview_tests {
 
     #[test]
     fn merge_patch_semantics() {
-        let base = serde_json::json!({"a": {"b": 1, "c": 2}, "d": 3});
+        let base = ConfigDocument::new(serde_json::json!({"a": {"b": 1, "c": 2}, "d": 3}));
         // null deletes keys, nested merge keeps sibling keys, non-object replaces wholesale
-        let patched = merge_patch(
+        let patched = apply_merge_patch(
             &base,
-            &serde_json::json!({"a": {"b": null, "b2": 9}, "d": null, "e": [1]}),
+            &JsonMergePatch::new(
+                serde_json::json!({"a": {"b": null, "b2": 9}, "d": null, "e": [1]}),
+            ),
         );
         assert_eq!(
-            patched,
-            serde_json::json!({"a": {"c": 2, "b2": 9}, "e": [1]}),
+            patched.as_value(),
+            &serde_json::json!({"a": {"c": 2, "b2": 9}, "e": [1]}),
             "RFC 7396 semantics: null deletes, merge keeps siblings, additions land in place"
         );
         // Non-object patch = wholesale replacement
         assert_eq!(
-            merge_patch(&base, &serde_json::json!([])),
-            serde_json::json!([])
+            apply_merge_patch(&base, &JsonMergePatch::new(serde_json::json!([]))).as_value(),
+            &serde_json::json!([])
         );
     }
 
     #[test]
     fn empty_patch_is_noop_preview() {
         let cfg = base_config();
-        let preview = preview_config_patch(&cfg, &serde_json::json!({}), &full_caps(), None);
+        let preview = preview_config_patch(
+            &cfg,
+            &JsonMergePatch::new(serde_json::json!({})),
+            &full_caps(),
+            None,
+        );
         assert!(preview.applicable, "empty patch = baseline config is valid");
         assert!(preview.diff.is_empty(), "empty patch has no diff");
         assert!(preview.diagnostics.is_empty());
@@ -507,11 +498,11 @@ mod preview_tests {
     #[test]
     fn diff_normalizes_changed_added_removed() {
         let cfg = base_config();
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "routing": {"default_node": "proxy"},
             "profile": null,
             "telemetry": {"enable_metrics": true}
-        });
+        }));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
 
         let changed = preview
@@ -520,8 +511,8 @@ mod preview_tests {
             .find(|e| e.path == "routing.default_node")
             .expect("changed entry should be in the diff");
         assert_eq!(changed.op, DiffOp::Changed);
-        assert_eq!(changed.before, serde_json::json!("direct"));
-        assert_eq!(changed.after, serde_json::json!("proxy"));
+        assert_eq!(changed.before.as_value(), &serde_json::json!("direct"));
+        assert_eq!(changed.after.as_value(), &serde_json::json!("proxy"));
 
         let removed = preview
             .diff
@@ -549,12 +540,12 @@ mod preview_tests {
             Some("yaml"),
         )
         .expect("baseline with credentials should parse");
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "egress": [
                 {"name": "p", "type": "socks5", "server": "127.0.0.1",
                  "port": 1080, "username": "u2", "password": "n3ws3cret"}
             ]
-        });
+        }));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         let rendered = serde_json::to_string(&preview).expect("report serializes");
         assert!(
@@ -566,16 +557,22 @@ mod preview_tests {
             .iter()
             .find(|e| e.path == "egress.0.password")
             .expect("password path entry should be in the diff");
-        assert_eq!(entry.before, serde_json::json!(REDACTED_PLACEHOLDER));
-        assert_eq!(entry.after, serde_json::json!(REDACTED_PLACEHOLDER));
+        assert_eq!(
+            entry.before.as_value(),
+            &serde_json::json!(REDACTED_PLACEHOLDER)
+        );
+        assert_eq!(
+            entry.after.as_value(),
+            &serde_json::json!(REDACTED_PLACEHOLDER)
+        );
         // Positive control: non-secret sibling fields stay visible (proves redaction did not mute the whole diff)
         let user = preview
             .diff
             .iter()
             .find(|e| e.path == "egress.0.username")
             .expect("username change entry should be in the diff");
-        assert_eq!(user.before, serde_json::json!("u1"));
-        assert_eq!(user.after, serde_json::json!("u2"));
+        assert_eq!(user.before.as_value(), &serde_json::json!("u1"));
+        assert_eq!(user.after.as_value(), &serde_json::json!("u2"));
     }
 
     #[test]
@@ -583,7 +580,7 @@ mod preview_tests {
         let cfg = base_config();
         let preview = preview_config_patch(
             &cfg,
-            &serde_json::json!({"control": {"api_bind": 12345}}),
+            &JsonMergePatch::new(serde_json::json!({"control": {"api_bind": 12345}})),
             &full_caps(),
             None,
         );
@@ -610,9 +607,9 @@ mod preview_tests {
     #[test]
     fn reference_validation_reports_dangling_selection() {
         let cfg = base_config();
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "routing": {"selections": {"auto": "node-a"}}
-        });
+        }));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         assert!(
             !preview.applicable,
@@ -649,7 +646,7 @@ mod preview_tests {
         };
         let preview = preview_config_patch(
             &cfg,
-            &serde_json::json!({"udp": {"enabled": true}}),
+            &JsonMergePatch::new(serde_json::json!({"udp": {"enabled": true}})),
             &caps,
             None,
         );
@@ -671,10 +668,10 @@ mod preview_tests {
     fn preview_does_not_mutate_current_config() {
         let cfg = base_config();
         let before = serde_json::to_string(&cfg).expect("serializes");
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "routing": {"default_node": "proxy"},
             "network": {"mode": "tun", "routing": {"include": ["10.0.0.0/8"]}}
-        });
+        }));
         let _first =
             preview_config_patch(&cfg, &patch, &full_caps(), Some(&["routing".to_string()]));
         let _second = preview_config_patch(&cfg, &patch, &full_caps(), None);
@@ -695,11 +692,11 @@ mod preview_tests {
             Some("yaml"),
         )
         .expect("baseline with a DNS block should parse");
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "routing": {"default_node": "proxy"},
             "udp": {"session_idle_secs": 120},
             "network": {"dns": {"rules": [{"pattern": ".com", "group": "trusted"}]}}
-        });
+        }));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         let categories: Vec<&str> = preview.affected.iter().map(|a| a.category).collect();
         assert!(
@@ -730,9 +727,9 @@ mod preview_tests {
     #[test]
     fn whole_block_addition_collapses_to_block_entry() {
         let cfg = base_config();
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "network": {"mode": "tun", "routing": {"include": ["10.0.0.0/8"]}}
-        });
+        }));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         assert!(
             preview
@@ -766,11 +763,11 @@ mod preview_tests {
             Some("yaml"),
         )
         .expect("baseline with a network block should parse");
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "network": {"routing": {"include": ["10.0.0.0/8"]},
                         "tun": {"mtu": 1400}},
             "routing": {"default_node": "proxy"}
-        });
+        }));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         let kinds: Vec<&str> = preview.side_effects.iter().map(|s| s.kind).collect();
         assert!(
@@ -792,7 +789,7 @@ mod preview_tests {
         // Non-network changes produce no side-effect hints
         let plain = preview_config_patch(
             &cfg,
-            &serde_json::json!({"routing": {"default_node": "proxy"}}),
+            &JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "proxy"}})),
             &full_caps(),
             None,
         );
@@ -802,10 +799,10 @@ mod preview_tests {
     #[test]
     fn scope_violations_flag_out_of_scope_paths() {
         let cfg = base_config();
-        let patch = serde_json::json!({
+        let patch = JsonMergePatch::new(serde_json::json!({
             "routing": {"default_node": "proxy"},
             "control": {"api_bind": "127.0.0.1:9191"}
-        });
+        }));
         let preview =
             preview_config_patch(&cfg, &patch, &full_caps(), Some(&["routing".to_string()]));
         assert!(
@@ -837,7 +834,8 @@ mod preview_tests {
             Some("yaml"),
         )
         .expect("baseline with two egress entries should parse");
-        let patch = serde_json::json!({"egress": [{"name": "a", "type": "direct"}]});
+        let patch =
+            JsonMergePatch::new(serde_json::json!({"egress": [{"name": "a", "type": "direct"}]}));
         let preview = preview_config_patch(&cfg, &patch, &full_caps(), None);
         assert!(
             preview

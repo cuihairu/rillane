@@ -68,7 +68,8 @@ pub(crate) fn clash_ss_plugin_to_sip003(
         proxy
             .plugin_opts
             .as_ref()
-            .and_then(|v| v.as_mapping().cloned())
+            .and_then(ClashPluginOpts::mapping)
+            .cloned()
             .ok_or_else(|| anyhow!("plugin-opts of Shadowsocks node {}: {what}", proxy.name))
     };
 
@@ -137,7 +138,8 @@ pub(crate) fn clash_ss_shadow_tls_to_combo(proxy: &ClashProxy) -> Result<EgressC
     let m = proxy
         .plugin_opts
         .as_ref()
-        .and_then(|v| v.as_mapping().cloned())
+        .and_then(ClashPluginOpts::mapping)
+        .cloned()
         .ok_or_else(|| {
             anyhow!(
                 "shadow-tls plugin-opts of Shadowsocks node {} is missing or not a map",

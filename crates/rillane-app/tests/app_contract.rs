@@ -80,11 +80,15 @@ fn sample_ops() -> Vec<AppOperation> {
         AppOperation::ProbeCancel { id: 7 },
         AppOperation::ProbeResult { id: 7 },
         AppOperation::ConfigPreview {
-            patch: serde_json::json!({"telemetry": {"log_level": "debug"}}),
+            patch: rillane_config::JsonMergePatch::new(
+                serde_json::json!({"telemetry": {"log_level": "debug"}}),
+            ),
             scope: Some(vec!["telemetry".to_string()]),
         },
         AppOperation::ConfigPropose {
-            patch: serde_json::json!({"telemetry": {"log_level": "debug"}}),
+            patch: rillane_config::JsonMergePatch::new(
+                serde_json::json!({"telemetry": {"log_level": "debug"}}),
+            ),
             scope: vec!["telemetry".to_string()],
             ttl_ms: 60_000,
         },
@@ -163,7 +167,7 @@ fn every_request_path_is_on_the_allowlist() {
 #[test]
 fn config_operations_carry_fixed_owner_and_minimal_body() {
     let preview = AppOperation::ConfigPreview {
-        patch: serde_json::json!({"a": 1}),
+        patch: rillane_config::JsonMergePatch::new(serde_json::json!({"a": 1})),
         scope: None,
     }
     .request()
@@ -177,7 +181,7 @@ fn config_operations_carry_fixed_owner_and_minimal_body() {
     );
 
     let propose = AppOperation::ConfigPropose {
-        patch: serde_json::json!({"a": 1}),
+        patch: rillane_config::JsonMergePatch::new(serde_json::json!({"a": 1})),
         scope: vec!["a".to_string()],
         ttl_ms: 5,
     }

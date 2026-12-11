@@ -148,7 +148,7 @@ impl ControlPlane {
             rillane_core::query::FlowRecord::Found(trace) => serde_json::json!({
                 "schema_version": 1u32,
                 "found": true,
-                "trace": trace_json(&trace),
+                "trace": trace_json(&trace).into_inner(),
                 "absence": null,
             }),
             rillane_core::query::FlowRecord::Absent(absent) => serde_json::json!({
@@ -158,7 +158,7 @@ impl ControlPlane {
                 "absence": {
                     "code": absent.code,
                     "note": absent.note,
-                    "collector": collector_stats_json(&absent.collector),
+                    "collector": collector_stats_json(&absent.collector).into_inner(),
                 },
             }),
         };
@@ -253,7 +253,10 @@ impl ControlPlane {
         };
         match self.runtime.flow_query().events(&flow, from_seq, limit) {
             Ok(events) => {
-                let items: Vec<serde_json::Value> = events.iter().map(trace_event_json).collect();
+                let items: Vec<serde_json::Value> = events
+                    .iter()
+                    .map(|event| trace_event_json(event).into_inner())
+                    .collect();
                 let out = serde_json::json!({
                     "schema_version": 1u32,
                     "flow": flow.as_str(),

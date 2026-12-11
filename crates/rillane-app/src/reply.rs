@@ -7,6 +7,8 @@
 
 use serde_json::Value;
 
+use crate::api_types::CollectorStatsView;
+
 /// Explicit absence answer (projection of the absence object in a
 /// found:false envelope — no record ≠ not provisioned; the note is carried
 /// through verbatim)
@@ -14,7 +16,8 @@ use serde_json::Value;
 pub struct AbsenceAnswer {
     pub code: String,
     pub note: String,
-    pub collector: Option<Value>,
+    /// Collector counters (absent when the envelope carries none)
+    pub collector: Option<CollectorStatsView>,
 }
 
 /// Successful reply (2xx): JSON envelope (schema_version validated) or
@@ -56,7 +59,9 @@ impl AppReply {
                 .and_then(|n| n.as_str())
                 .unwrap_or("")
                 .to_string(),
-            collector: absence.get("collector").cloned(),
+            collector: absence
+                .get("collector")
+                .and_then(|c| serde_json::from_value::<CollectorStatsView>(c.clone()).ok()),
         })
     }
 }

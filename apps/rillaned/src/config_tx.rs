@@ -42,9 +42,10 @@ use serde::Serialize;
 use rillane_config::{
     digest_parts, merge_patch, new_proposal_id, preview_config_patch, rollback_apply, ApplyError,
     ApplyLedger, ApplyReceipt, ApplyReconcile, ApplyRequest, ApplyResult, ApplyStatus,
-    ApprovalAuthority, ApprovalError, CapabilitySet, ConfigPreview, ConfigProposal,
-    ExecutionOutcome, ProposalApproval, ProposalInput, ProposalStore, ProposalStoreError,
-    RillaneConfig, RollbackError, RollbackExecution, RollbackReport, RollbackRequest,
+    ApprovalAuthority, ApprovalError, CapabilitySet, ConfigDocument, ConfigPreview, ConfigProposal,
+    ExecutionOutcome, JsonMergePatch, ProposalApproval, ProposalInput, ProposalStore,
+    ProposalStoreError, RillaneConfig, RollbackError, RollbackExecution, RollbackReport,
+    RollbackRequest,
 };
 
 /// Marker scope of rollback proposals (always used when the daemon creates a rollback proposal;
@@ -527,7 +528,7 @@ impl ConfigTxService {
         &self,
         owner: &str,
         scope: &[String],
-        patch: &serde_json::Value,
+        patch: &JsonMergePatch,
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<CreatedProposalDto, TxError> {
@@ -677,7 +678,8 @@ impl ConfigTxService {
                 proposal: None,
             });
         }
-        let patch = serde_json::json!({ "routing": { "rules": &scratch.rules } });
+        let patch =
+            JsonMergePatch::new(serde_json::json!({ "routing": { "rules": &scratch.rules } }));
         let scope = vec!["routing".to_string()];
         let preview = preview_config_patch(&live.config, &patch, capabilities, Some(&scope));
         if !preview.applicable {
@@ -761,7 +763,7 @@ impl ConfigTxService {
                     base_hash: live.hash.clone(),
                     owner: owner.to_string(),
                     scope: vec![ROLLBACK_SCOPE_MARKER.to_string()],
-                    patch: serde_json::json!({}),
+                    patch: JsonMergePatch::new(serde_json::json!({})),
                     ttl_ms,
                 },
                 now_ms,
@@ -800,7 +802,7 @@ impl ConfigTxService {
     /// preview (read-only projection surface — no state lands, no credential burned): applies the
     /// patch to the live config and produces four reports: diff / diagnostics / affected
     /// categories / side-effect notices.
-    pub fn preview(&self, patch: &serde_json::Value, scope: Option<&[String]>) -> ConfigPreview {
+    pub fn preview(&self, patch: &JsonMergePatch, scope: Option<&[String]>) -> ConfigPreview {
         let inner = self
             .inner
             .lock()
@@ -851,13 +853,16 @@ impl ConfigTxService {
 
         let result = ledger
             .execute(proposals, approvals, pure_request, now_ms, |proposal| {
-                let current = serde_json::to_value(&live.config).map_err(|_| {
-                    "live config serialization failed (internal shape error)".to_string()
-                })?;
+                let current =
+                    ConfigDocument::new(serde_json::to_value(&live.config).map_err(|_| {
+                        "live config serialization failed (internal shape error)".to_string()
+                    })?);
                 let merged = merge_patch(&current, &proposal.patch);
-                let next: RillaneConfig = serde_json::from_value(merged).map_err(|_| {
-                    "merged result deserialization failed (shape mismatch — re-propose)".to_string()
-                })?;
+                let next: RillaneConfig =
+                    serde_json::from_value(merged.into_inner()).map_err(|_| {
+                        "merged result deserialization failed (shape mismatch — re-propose)"
+                            .to_string()
+                    })?;
                 self.capabilities
                     .validate_config(&next)
                     .map_err(|e| format!("capability-set validation failed: {e}"))?;
@@ -1027,7 +1032,7 @@ impl ConfigTxService {
     fn preview_checked(
         &self,
         current: &RillaneConfig,
-        patch: &serde_json::Value,
+        patch: &JsonMergePatch,
         scope: &[String],
     ) -> Result<ConfigPreview, TxError> {
         let preview = preview_config_patch(current, patch, &self.capabilities, Some(scope));

@@ -132,11 +132,15 @@ fn sample_ops() -> Vec<AppOperation> {
         AppOperation::ProbeCancel { id: 7 },
         AppOperation::ProbeResult { id: 7 },
         AppOperation::ConfigPreview {
-            patch: json!({"telemetry": {"log_level": "debug"}}),
+            patch: rillane_config::JsonMergePatch::new(
+                json!({"telemetry": {"log_level": "debug"}}),
+            ),
             scope: Some(vec!["telemetry".to_string()]),
         },
         AppOperation::ConfigPropose {
-            patch: json!({"telemetry": {"log_level": "debug"}}),
+            patch: rillane_config::JsonMergePatch::new(
+                json!({"telemetry": {"log_level": "debug"}}),
+            ),
             scope: vec!["telemetry".to_string()],
             ttl_ms: 60_000,
         },
@@ -225,6 +229,7 @@ fn tool_names_and_operation_names_are_the_same_closed_set() {
 #[test]
 fn tools_list_entries_expose_the_frozen_entry_shape() {
     let result = tools_list_result();
+    let result = result.as_value();
     assert_eq!(
         result["resultType"], "complete",
         "single page returns everything, no cursor"

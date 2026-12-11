@@ -445,7 +445,7 @@ pub fn export_redacted(analysis: &Analysis, trusted_codes: &[String]) -> (String
         for row in &source.rows {
             match row {
                 Row::Trace(t) => items.push(
-                    rillane_traffic::trace_json::redacted_trace_json(t, &trusted),
+                    rillane_traffic::trace_json::redacted_trace_json(t, &trusted).into_inner(),
                 ),
                 Row::PartialTrace(p) => skipped.push(format!(
                     "{} partial-trace flow={} — failed contract validation, not exportable without the defects being repaired",

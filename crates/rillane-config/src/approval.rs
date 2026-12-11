@@ -426,6 +426,7 @@ fn validate_grant_scope(scope: &[String]) -> Result<(), ApprovalError> {
 mod approval_tests {
     use super::*;
     use crate::generations::digest_parts;
+    use crate::patch::JsonMergePatch;
     use crate::proposal::ProposalInput;
 
     fn proposal() -> ConfigProposal {
@@ -434,7 +435,7 @@ mod approval_tests {
             base_hash: digest_parts(&["config-v1"]),
             owner: "cli:local".to_string(),
             scope: vec!["routing".to_string(), "dns".to_string()],
-            patch: serde_json::json!({"routing": {"default_node": "proxy"}}),
+            patch: JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "proxy"}})),
             ttl_ms: 60_000,
         };
         let mut store = crate::proposal::ProposalStore::new();
@@ -451,7 +452,7 @@ mod approval_tests {
         let p = proposal();
         let d1 = proposal_digest(&p);
         let mut p2 = p.clone();
-        p2.patch = serde_json::json!({"routing": {"default_node": "web"}});
+        p2.patch = JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "web"}}));
         assert_ne!(
             proposal_digest(&p2),
             d1,
@@ -493,7 +494,7 @@ mod approval_tests {
         let p = proposal();
         let approval = auth.approve(&p, None, 0, 60_000).expect("approve");
         let mut p2 = p.clone();
-        p2.patch = serde_json::json!({"routing": {"default_node": "evil"}});
+        p2.patch = JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "evil"}}));
         let err = auth
             .consume(&approval.approval_id, &p2, "cli:local", 1, &p2.scope)
             .expect_err("parameter change must be rejected");

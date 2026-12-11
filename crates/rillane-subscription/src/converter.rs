@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::clash::{
     ClashConfig, ClashConverter, ClashProxy, ClashProxyGroup, ClashProxyGroupType, ClashProxyType,
-    ClashRule,
+    ClashRealityOpts, ClashRule,
 };
 use crate::rillane_dsl::RillaneDslConverter;
 use crate::{Subscription, SubscriptionType};
