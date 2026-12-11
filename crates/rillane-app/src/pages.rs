@@ -457,8 +457,9 @@ pub fn takeover_state(audit: Option<&ControlPlaneBody>) -> TakeoverState {
                 .into(),
         };
     };
-    let live = v.get("live_generation").and_then(Value::as_str);
+    let live = v.as_value().get("live_generation").and_then(Value::as_str);
     let agrees = v
+        .as_value()
         .get("reconcile")
         .and_then(|r| r.get("agrees"))
         .and_then(Value::as_bool);
@@ -808,9 +809,17 @@ pub fn connections_view(body: Option<&ControlPlaneBody>) -> ConnectionsView {
         .map(|items| items.iter().filter_map(row_of).collect())
         .unwrap_or_default();
     ConnectionsView {
-        total_matching: u64_field(v, "total_matching"),
-        offset: v.get("offset").and_then(Value::as_u64).unwrap_or(0),
-        limit: v.get("limit").and_then(Value::as_u64).unwrap_or(0),
+        total_matching: u64_field(v.as_value(), "total_matching"),
+        offset: v
+            .as_value()
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        limit: v
+            .as_value()
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         rows,
     }
 }

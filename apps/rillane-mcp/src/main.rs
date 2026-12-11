@@ -221,7 +221,7 @@ fn dispatch_request(
         ServerMethod::Discover => Ok(mcp::discover_result()),
         ServerMethod::ToolsList => {
             mcp::check_request_version(params)?;
-            Ok(JsonRpcResult::new(rillane_app::tools::tools_list_result()))
+            Ok(rillane_app::tools::tools_list_result())
         }
         ServerMethod::ToolsCall => {
             mcp::check_request_version(params)?;

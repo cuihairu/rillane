@@ -279,17 +279,18 @@ pub fn call_result(reply: &AppReply) -> JsonRpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::codes;
+    use crate::mcp::{codes, JsonRpcParams};
     use serde_json::json;
 
     #[test]
     fn unknown_tool_and_unknown_fields_rejected_before_operation() {
         let err = build_operation("shell_exec", None).unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
-        assert_eq!(err.data.expect("data")["code"], "mcp.tool.unknown");
+        assert_eq!(err.data.expect("data").code, "mcp.tool.unknown");
 
-        let err = build_operation("flow_trace", Some(&json!({"id": "f-1", "raw": 1}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.unknown_field");
+        let args = JsonRpcParams::new(json!({"id": "f-1", "raw": 1}));
+        let err = build_operation("flow_trace", Some(&args)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.unknown_field");
     }
 
     #[test]
@@ -297,14 +298,9 @@ mod tests {
         let (op, _) = build_operation("runtime_stats", None).expect("op");
         assert!(matches!(op, AppOperation::RuntimeStats));
 
-        let (op, _) = build_operation(
-            "flow_list",
-            Some(
-                &json!({"state": "closed", "origin": "association", "generation": "gen-1",
-                          "offset": 40, "limit": 20}),
-            ),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(json!({"state": "closed", "origin": "association",
+                "generation": "gen-1", "offset": 40, "limit": 20}));
+        let (op, _) = build_operation("flow_list", Some(&args)).expect("op");
         match op {
             AppOperation::FlowList(filter) => {
                 assert_eq!(filter.state, Some(StateFilter::Closed));
@@ -317,7 +313,8 @@ mod tests {
 
         // default parameters filled in (offset 0 / limit 20 — the schema
         // allows defaults)
-        let (op, _) = build_operation("flow_list", Some(&json!({}))).expect("op");
+        let args = JsonRpcParams::new(json!({}));
+        let (op, _) = build_operation("flow_list", Some(&args)).expect("op");
         match op {
             AppOperation::FlowList(filter) => {
                 assert_eq!(filter.offset, 0);
@@ -326,7 +323,8 @@ mod tests {
             other => panic!("expected flow_list, got {other:?}"),
         }
 
-        let (op, _) = build_operation("flow_events", Some(&json!({"id": "f-1"}))).expect("op");
+        let args = JsonRpcParams::new(json!({"id": "f-1"}));
+        let (op, _) = build_operation("flow_events", Some(&args)).expect("op");
         match op {
             AppOperation::FlowEvents(params) => {
                 assert_eq!(params.from_seq, 0);
@@ -338,19 +336,16 @@ mod tests {
 
     #[test]
     fn explain_and_probe_arguments_map_faithfully() {
-        let (op, _) = build_operation(
-            "explain",
-            Some(&json!({
-                "host": "example.com",
-                "port": 443,
-                "proto": "quic",
-                "domain_source": "sniffed",
-                "generation_id": "gen-1",
-                "process_name": "game.exe",
-                "annotations": {"client.cidr": "10.0.0.1/32"},
-            })),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(json!({
+            "host": "example.com",
+            "port": 443,
+            "proto": "quic",
+            "domain_source": "sniffed",
+            "generation_id": "gen-1",
+            "process_name": "game.exe",
+            "annotations": {"client.cidr": "10.0.0.1/32"},
+        }));
+        let (op, _) = build_operation("explain", Some(&args)).expect("op");
         match op {
             AppOperation::Explain(input) => {
                 assert_eq!(input.host, "example.com");
@@ -374,11 +369,8 @@ mod tests {
 
         // generation default = unpinned (same rule as the CLI — does not
         // impersonate a concrete generation)
-        let (op, _) = build_operation(
-            "explain",
-            Some(&json!({"host": "h", "port": 1, "proto": "udp"})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(json!({"host": "h", "port": 1, "proto": "udp"}));
+        let (op, _) = build_operation("explain", Some(&args)).expect("op");
         match op {
             AppOperation::Explain(input) => {
                 assert_eq!(input.generation_id, "unpinned");
@@ -387,11 +379,10 @@ mod tests {
             other => panic!("expected explain, got {other:?}"),
         }
 
-        let (op, _) = build_operation(
-            "probe_submit",
-            Some(&json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 64})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(
+            json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 64}),
+        );
+        let (op, _) = build_operation("probe_submit", Some(&args)).expect("op");
         assert!(matches!(
             op,
             AppOperation::ProbeSubmit(crate::ops::ProbeJobSpec::UdpEcho {
@@ -400,7 +391,8 @@ mod tests {
             })
         ));
 
-        let (op, _) = build_operation("probe_cancel", Some(&json!({"id": 7}))).expect("op");
+        let args = JsonRpcParams::new(json!({"id": 7}));
+        let (op, _) = build_operation("probe_cancel", Some(&args)).expect("op");
         assert!(matches!(op, AppOperation::ProbeCancel { id: 7 }));
     }
 
@@ -416,9 +408,9 @@ mod tests {
             text: None,
         };
         let out = call_result(&reply);
-        assert_eq!(out["isError"], false);
+        assert_eq!(out.as_value()["isError"], false);
         assert_eq!(
-            out["structuredContent"]["absence"]["code"],
+            out.as_value()["structuredContent"]["absence"]["code"],
             "query.flow.unknown"
         );
 
@@ -430,12 +422,12 @@ mod tests {
             text: Some("<svg/>".to_string()),
         };
         let out = call_result(&reply);
-        assert_eq!(out["content"][0]["text"], "<svg/>");
+        assert_eq!(out.as_value()["content"][0]["text"], "<svg/>");
         assert!(out.get("structuredContent").is_none());
 
         // execution failure → isError:true (handled by result_from_error —
         // here we only pin that call_result does not treat errors as replies)
-        assert_eq!(call_result(&reply)["resultType"], "complete");
+        assert_eq!(call_result(&reply).as_value()["resultType"], "complete");
     }
 
     #[test]
@@ -452,9 +444,9 @@ mod tests {
             text: None,
         };
         let out = call_result(&reply);
-        assert_eq!(out["isError"], true);
+        assert_eq!(out.as_value()["isError"], true);
         assert_eq!(
-            out["structuredContent"]["error"]["code"],
+            out.as_value()["structuredContent"]["error"]["code"],
             "mcp.result.oversize"
         );
     }
@@ -466,11 +458,10 @@ mod tests {
     /// label — the model surface has no such field).
     #[test]
     fn config_tools_map_to_preview_and_propose_operations() {
-        let (op, tool) = build_operation(
-            "validate_config",
-            Some(&json!({"patch": {"telemetry": {"log_level": "debug"}}, "scope": ["telemetry"]})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(
+            json!({"patch": {"telemetry": {"log_level": "debug"}}, "scope": ["telemetry"]}),
+        );
+        let (op, tool) = build_operation("validate_config", Some(&args)).expect("op");
         assert_eq!(tool.name, "validate_config");
         match op {
             AppOperation::ConfigPreview { patch, scope } => {
@@ -480,11 +471,8 @@ mod tests {
             other => panic!("expected config preview, got {other:?}"),
         }
 
-        let (op, _) = build_operation(
-            "preview_config_change",
-            Some(&json!({"patch": {"routing": {}, "telemetry": {}}})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(json!({"patch": {"routing": {}, "telemetry": {}}}));
+        let (op, _) = build_operation("preview_config_change", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigPropose {
                 patch,
@@ -515,17 +503,14 @@ mod tests {
         // empty patch → empty scope (the proposal store will reject with the
         // proposal.scope.empty stable code — derivation invents no scope);
         // explicit scope overrides the derivation
-        let (op, _) =
-            build_operation("preview_config_change", Some(&json!({"patch": {}}))).expect("op");
+        let args = JsonRpcParams::new(json!({"patch": {}}));
+        let (op, _) = build_operation("preview_config_change", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigPropose { scope, .. } => assert!(scope.is_empty()),
             other => panic!("expected config propose, got {other:?}"),
         }
-        let (op, _) = build_operation(
-            "preview_config_change",
-            Some(&json!({"patch": {"routing": {}}, "scope": ["telemetry"]})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(json!({"patch": {"routing": {}}, "scope": ["telemetry"]}));
+        let (op, _) = build_operation("preview_config_change", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigPropose { scope, .. } => {
                 assert_eq!(scope, vec!["telemetry".to_string()])
@@ -543,11 +528,8 @@ mod tests {
     fn apply_rollback_audit_tools_map_and_derive_keys() {
         // apply: default key = mcp-{proposal_id}-{approval_id}; explicit key
         // overrides
-        let (op, _) = build_operation(
-            "apply_config_change",
-            Some(&json!({"proposal_id": "p1", "approval_id": "a1"})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(json!({"proposal_id": "p1", "approval_id": "a1"}));
+        let (op, _) = build_operation("apply_config_change", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigApply {
                 proposal_id,
@@ -572,11 +554,10 @@ mod tests {
             }
             other => panic!("expected config apply, got {other:?}"),
         }
-        let (op, _) = build_operation(
-            "apply_config_change",
-            Some(&json!({"proposal_id": "p1", "approval_id": "a1", "idempotency_key": "k-x"})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(
+            json!({"proposal_id": "p1", "approval_id": "a1", "idempotency_key": "k-x"}),
+        );
+        let (op, _) = build_operation("apply_config_change", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigApply {
                 idempotency_key, ..
@@ -585,8 +566,8 @@ mod tests {
         }
 
         // rollback prepare (no approval arguments)
-        let (op, _) =
-            build_operation("rollback_config", Some(&json!({"target_key": "k-1"}))).expect("op");
+        let args = JsonRpcParams::new(json!({"target_key": "k-1"}));
+        let (op, _) = build_operation("rollback_config", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigRollbackPrepare { target_key } => assert_eq!(target_key, "k-1"),
             other => panic!("expected rollback prepare, got {other:?}"),
@@ -594,11 +575,10 @@ mod tests {
         // rollback execute (both approvals present): rollback-specific key
         // prefix mcp-rb- (does not collide with the forward apply key
         // space); drain defaults to being omitted from the body
-        let (op, _) = build_operation(
-            "rollback_config",
-            Some(&json!({"target_key": "k-1", "proposal_id": "rb1", "approval_id": "a2"})),
-        )
-        .expect("op");
+        let args = JsonRpcParams::new(
+            json!({"target_key": "k-1", "proposal_id": "rb1", "approval_id": "a2"}),
+        );
+        let (op, _) = build_operation("rollback_config", Some(&args)).expect("op");
         match op {
             AppOperation::ConfigRollbackExecute {
                 target_key,
@@ -625,12 +605,9 @@ mod tests {
             json!({"target_key": "k-1", "proposal_id": "rb1"}),
             json!({"target_key": "k-1", "approval_id": "a2"}),
         ] {
-            let err = build_operation("rollback_config", Some(&half)).unwrap_err();
-            assert_eq!(
-                err.data.expect("data")["code"],
-                "mcp.input.invalid",
-                "{half}"
-            );
+            let args = JsonRpcParams::new(half.clone());
+            let err = build_operation("rollback_config", Some(&args)).unwrap_err();
+            assert_eq!(err.data.expect("data").code, "mcp.input.invalid", "{half}");
         }
 
         // audit: read-only single endpoint

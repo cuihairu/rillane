@@ -19,6 +19,7 @@
 //! - Denial precedes execution: out-of-scope / over-limit requests never
 //!   enter any tool execution (let alone reach the control plane).
 
+use crate::api_types::JsonRpcErrorData;
 use crate::mcp::JsonRpcError;
 use crate::tools::Scope;
 use serde_json::json;
@@ -40,7 +41,10 @@ pub fn scope_denied_error(scope: Scope) -> JsonRpcError {
     JsonRpcError {
         code: SCOPE_DENIED_CODE,
         message: "tool requires a scope not granted to this session".to_string(),
-        data: Some(json!({"code": "mcp.scope.denied", "required": scope_name(scope)})),
+        data: Some(JsonRpcErrorData::with_detail(
+            "mcp.scope.denied",
+            json!({"required": scope_name(scope)}),
+        )),
     }
 }
 
@@ -49,10 +53,10 @@ pub fn rate_limited_error(window: Duration) -> JsonRpcError {
     JsonRpcError {
         code: RATE_LIMITED_CODE,
         message: "tool call rate limit exceeded".to_string(),
-        data: Some(json!({
-            "code": "mcp.rate.limited",
-            "window_secs": window.as_secs(),
-        })),
+        data: Some(JsonRpcErrorData::with_detail(
+            "mcp.rate.limited",
+            json!({"window_secs": window.as_secs()}),
+        )),
     }
 }
 
@@ -191,10 +195,16 @@ mod tests {
         assert_eq!(err.code, SCOPE_DENIED_CODE);
         assert_eq!(err.code, -32001);
         let data = err.data.as_ref().expect("data");
-        assert_eq!(data["code"], "mcp.scope.denied");
-        assert_eq!(data["required"], "probe");
+        assert_eq!(data.code, "mcp.scope.denied");
         // the data shape is only code + required — no echo of request arguments
-        assert_eq!(data.as_object().map(|o| o.len()), Some(2));
+        let detail = data
+            .detail
+            .as_ref()
+            .expect("detail")
+            .as_object()
+            .expect("object");
+        assert_eq!(detail.len(), 1);
+        assert_eq!(detail["required"], "probe");
     }
 
     #[test]
@@ -231,7 +241,7 @@ mod tests {
         assert_eq!(err.code, RATE_LIMITED_CODE);
         assert_eq!(err.code, -32002);
         let data = err.data.expect("data");
-        assert_eq!(data["code"], "mcp.rate.limited");
-        assert_eq!(data["window_secs"], 60);
+        assert_eq!(data.code, "mcp.rate.limited");
+        assert_eq!(data.detail.expect("detail")["window_secs"], 60);
     }
 }

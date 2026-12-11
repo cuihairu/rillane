@@ -24,7 +24,7 @@
 //!   → `isError: true` + structuredContent carrying a stable-code error
 //!   envelope.
 
-use crate::api_types::{JsonRpcEnvelope, JsonRpcResult, JsonSchema};
+use crate::api_types::{JsonRpcEnvelope, JsonRpcParams, JsonRpcResult, JsonSchema};
 use crate::mcp::{JsonRpcError, MAX_ARGUMENTS_BYTES};
 use crate::reply::AppError;
 use serde_json::{json, Value};
@@ -787,8 +787,7 @@ pub fn cap_result(result: JsonRpcResult) -> JsonRpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::codes;
-    use crate::mcp::MAX_RESULT_BYTES;
+    use crate::mcp::{codes, JsonRpcParams, MAX_RESULT_BYTES};
     use crate::ops::AppOperation;
     use crate::reply::AppError;
     use serde_json::json;
@@ -876,106 +875,100 @@ mod tests {
     #[test]
     fn unknown_fields_are_rejected_before_dispatch() {
         let t = tool("flow_trace").expect("trace");
-        let err = validate_arguments(t, Some(&json!({"id": "f-1", "raw": true}))).unwrap_err();
+        let p = JsonRpcParams::new(json!({"id": "f-1", "raw": true}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
         assert_eq!(
-            err.data.as_ref().expect("data")["code"],
+            err.data.as_ref().expect("data").code,
             "mcp.input.unknown_field"
         );
 
         // zero-argument tools with unknown fields are likewise rejected
         let stats = tool("runtime_stats").expect("stats");
-        let err = validate_arguments(stats, Some(&json!({"verbose": 1}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.unknown_field");
+        let p = JsonRpcParams::new(json!({"verbose": 1}));
+        let err = validate_arguments(stats, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.unknown_field");
 
         // missing required
-        let err = validate_arguments(t, Some(&json!({}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
+        let p = JsonRpcParams::new(json!({}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.required");
     }
 
     #[test]
     fn type_enum_and_range_contracts_hold() {
         let t = tool("flow_list").expect("list");
-        let err = validate_arguments(t, Some(&json!({"limit": 0}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.range");
+        let p = JsonRpcParams::new(json!({"limit": 0}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.range");
 
-        let err = validate_arguments(t, Some(&json!({"state": "zombie"}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.enum");
+        let p = JsonRpcParams::new(json!({"state": "zombie"}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.enum");
 
         let explain = tool("explain").expect("explain");
-        let err = validate_arguments(
-            explain,
-            Some(&json!({"host": "example.com", "port": 443, "proto": "smtp"})),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.enum");
+        let p = JsonRpcParams::new(json!({"host": "example.com", "port": 443, "proto": "smtp"}));
+        let err = validate_arguments(explain, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.enum");
 
         // valid input passes
-        validate_arguments(
-            explain,
-            Some(&json!({
-                "host": "example.com",
-                "port": 443,
-                "proto": "quic",
-                "annotations": {"client.cidr": "10.0.0.1/32"},
-            })),
-        )
-        .expect("valid explain arguments");
+        let p = JsonRpcParams::new(json!({
+            "host": "example.com",
+            "port": 443,
+            "proto": "quic",
+            "annotations": {"client.cidr": "10.0.0.1/32"},
+        }));
+        validate_arguments(explain, Some(&p)).expect("valid explain arguments");
     }
 
     #[test]
     fn probe_submit_kinds_are_closed_per_branch() {
         let t = tool("probe_submit").expect("submit");
-        validate_arguments(t, Some(&json!({"kind": "dns", "host": "example.com"})))
-            .expect("dns ok");
-        validate_arguments(
-            t,
-            Some(&json!({"kind": "connect", "addr": "192.0.2.1:443"})),
-        )
-        .expect("connect ok");
-        validate_arguments(
-            t,
-            Some(&json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 64})),
-        )
-        .expect("udp_echo ok");
+        let p = JsonRpcParams::new(json!({"kind": "dns", "host": "example.com"}));
+        validate_arguments(t, Some(&p)).expect("dns ok");
+        let p = JsonRpcParams::new(json!({"kind": "connect", "addr": "192.0.2.1:443"}));
+        validate_arguments(t, Some(&p)).expect("connect ok");
+        let p = JsonRpcParams::new(
+            json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 64}),
+        );
+        validate_arguments(t, Some(&p)).expect("udp_echo ok");
 
         // the dns branch must not carry addr; an unknown kind matches exactly
         // zero branches
-        let err = validate_arguments(
-            t,
-            Some(&json!({"kind": "dns", "host": "example.com", "addr": "192.0.2.1:53"})),
-        )
-        .unwrap_err();
+        let p = JsonRpcParams::new(json!({"kind": "dns", "host": "example.com",
+                "addr": "192.0.2.1:53"}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
 
-        let err =
-            validate_arguments(t, Some(&json!({"kind": "handshake", "addr": "x"}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.one_of");
+        let p = JsonRpcParams::new(json!({"kind": "handshake", "addr": "x"}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.one_of");
 
         // udp_echo payload out of range
-        let err = validate_arguments(
-            t,
-            Some(&json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 9000})),
-        )
-        .unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.range");
+        let p = JsonRpcParams::new(
+            json!({"kind": "udp_echo", "addr": "192.0.2.1:53", "payload_len": 9000}),
+        );
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.range");
     }
 
     #[test]
     fn oversize_arguments_rejected_with_stable_code() {
         let t = tool("flow_list").expect("list");
         let big = "x".repeat(MAX_ARGUMENTS_BYTES + 1);
-        let err = validate_arguments(t, Some(&json!({"generation": big}))).unwrap_err();
+        let p = JsonRpcParams::new(json!({"generation": big}));
+        let err = validate_arguments(t, Some(&p)).unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.oversize");
+        assert_eq!(err.data.expect("data").code, "mcp.input.oversize");
     }
 
     #[test]
     fn list_result_carries_all_entries_without_scope() {
         let result = tools_list_result();
-        assert_eq!(result["resultType"], "complete");
-        assert_eq!(result["cacheScope"], "public");
-        let tools = result["tools"].as_array().expect("tools");
+        let v = result.as_value();
+        assert_eq!(v["resultType"], "complete");
+        assert_eq!(v["cacheScope"], "public");
+        let tools = v["tools"].as_array().expect("tools");
         assert_eq!(tools.len(), 16);
         for entry in tools {
             assert!(entry.get("inputSchema").is_some());
@@ -1020,13 +1013,14 @@ mod tests {
             "absence": {"code": "query.flow.unknown", "note": "n"},
         });
         let out = result_from_envelope(&JsonRpcEnvelope::new(absent));
-        assert_eq!(out["resultType"], "complete");
-        assert_eq!(out["isError"], false);
+        let v = out.as_value();
+        assert_eq!(v["resultType"], "complete");
+        assert_eq!(v["isError"], false);
         assert_eq!(
-            out["structuredContent"]["absence"]["code"],
+            v["structuredContent"]["absence"]["code"],
             "query.flow.unknown"
         );
-        assert_eq!(out["content"][0]["type"], "text");
+        assert_eq!(v["content"][0]["type"], "text");
 
         // execution failure → isError:true + stable-code envelope
         let err = AppError::from_response(
@@ -1034,15 +1028,17 @@ mod tests {
             r#"{"error":{"code":"probe.disabled","context":"off"}}"#,
         );
         let out = result_from_error(&err);
-        assert_eq!(out["resultType"], "complete");
-        assert_eq!(out["isError"], true);
-        assert_eq!(out["structuredContent"]["error"]["code"], "probe.disabled");
+        let v = out.as_value();
+        assert_eq!(v["resultType"], "complete");
+        assert_eq!(v["isError"], true);
+        assert_eq!(v["structuredContent"]["error"]["code"], "probe.disabled");
 
         // transport failure → isError:true + control.unreachable
         let out = result_from_error(&AppError::transport("refused".into()));
-        assert_eq!(out["isError"], true);
+        let v = out.as_value();
+        assert_eq!(v["isError"], true);
         assert_eq!(
-            out["structuredContent"]["error"]["code"],
+            v["structuredContent"]["error"]["code"],
             "control.unreachable"
         );
     }
@@ -1055,13 +1051,14 @@ mod tests {
         let big = "x".repeat(MAX_RESULT_BYTES + 1024);
         let envelope = json!({"schema_version": 1, "blob": big});
         let out = cap_result(result_from_envelope(&JsonRpcEnvelope::new(envelope)));
-        assert_eq!(out["resultType"], "complete");
-        assert_eq!(out["isError"], true);
+        let v = out.as_value();
+        assert_eq!(v["resultType"], "complete");
+        assert_eq!(v["isError"], true);
         assert_eq!(
-            out["structuredContent"]["error"]["code"],
+            v["structuredContent"]["error"]["code"],
             "mcp.result.oversize"
         );
-        let text = out["content"][0]["text"].as_str().expect("text");
+        let text = v["content"][0]["text"].as_str().expect("text");
         assert!(!text.contains(&big[..64]), "payload is not echoed");
         let serialized = serde_json::to_string(&out).expect("serialize");
         assert!(
@@ -1083,6 +1080,7 @@ mod tests {
     /// 24h; scope labels ≤16.
     #[test]
     fn config_tools_contracts_hold() {
+        let p = |v: Value| JsonRpcParams::new(v);
         let validate = tool("validate_config").expect("validate entry");
         assert_eq!(validate.scope, Scope::Read);
         assert!(
@@ -1099,36 +1097,42 @@ mod tests {
         assert!(!propose.annotations.destructive_hint, "activates no config");
 
         // patch missing / not an object → -32602
-        let err = validate_arguments(validate, Some(&json!({}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
-        let err = validate_arguments(validate, Some(&json!({"patch": [1]}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.type");
+        let err = validate_arguments(validate, Some(&p(json!({})))).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.required");
+        let err = validate_arguments(validate, Some(&p(json!({"patch": [1]})))).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.type");
 
         // the owner field is structurally absent (additionalProperties:false)
-        let err = validate_arguments(propose, Some(&json!({"patch": {}, "owner": "cli:local"})))
-            .unwrap_err();
+        let err = validate_arguments(
+            propose,
+            Some(&p(json!({"patch": {}, "owner": "cli:local"}))),
+        )
+        .unwrap_err();
         assert_eq!(
-            err.data.expect("data")["code"],
+            err.data.expect("data").code,
             "mcp.input.unknown_field",
             "the model cannot choose its own owner"
         );
 
         // ttl over cap / scope label over-length → rejected
-        let err = validate_arguments(propose, Some(&json!({"patch": {}, "ttl_ms": 86_400_001})))
-            .unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.range");
         let err = validate_arguments(
-            validate,
-            Some(&json!({"patch": {}, "scope": ["0123456789abcdefg"]})),
+            propose,
+            Some(&p(json!({"patch": {}, "ttl_ms": 86_400_001}))),
         )
         .unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.oversize");
+        assert_eq!(err.data.expect("data").code, "mcp.input.range");
+        let err = validate_arguments(
+            validate,
+            Some(&p(json!({"patch": {}, "scope": ["0123456789abcdefg"]}))),
+        )
+        .unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.oversize");
 
         // legal minimal shape passes
-        validate_arguments(validate, Some(&json!({"patch": {}}))).expect("validate ok");
+        validate_arguments(validate, Some(&p(json!({"patch": {}})))).expect("validate ok");
         validate_arguments(
             propose,
-            Some(&json!({"patch": {"telemetry": {}}, "ttl_ms": 60_000})),
+            Some(&p(json!({"patch": {"telemetry": {}}, "ttl_ms": 60_000}))),
         )
         .expect("propose ok");
 
@@ -1138,17 +1142,19 @@ mod tests {
         let apply = tool("apply_config_change").expect("apply entry");
         assert_eq!(apply.scope, Scope::Write);
         assert!(apply.annotations.idempotent_hint);
-        let err = validate_arguments(apply, Some(&json!({"proposal_id": "p"}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
+        let err = validate_arguments(apply, Some(&p(json!({"proposal_id": "p"})))).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.required");
         let err = validate_arguments(
             apply,
-            Some(&json!({"proposal_id": "p", "approval_id": "a", "owner": "cli"})),
+            Some(&p(
+                json!({"proposal_id": "p", "approval_id": "a", "owner": "cli"}),
+            )),
         )
         .unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.unknown_field");
+        assert_eq!(err.data.expect("data").code, "mcp.input.unknown_field");
         validate_arguments(
             apply,
-            Some(&json!({"proposal_id": "p", "approval_id": "a"})),
+            Some(&p(json!({"proposal_id": "p", "approval_id": "a"}))),
         )
         .expect("apply ok");
 
@@ -1158,21 +1164,23 @@ mod tests {
             !rollback.annotations.destructive_hint,
             "rollback is recovery, not destruction"
         );
-        let err = validate_arguments(rollback, Some(&json!({}))).unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.required");
+        let err = validate_arguments(rollback, Some(&p(json!({})))).unwrap_err();
+        assert_eq!(err.data.expect("data").code, "mcp.input.required");
         // half credentials are schema-legal (both optional) — dispatch
         // rejects them (mcp.input.invalid)
         validate_arguments(
             rollback,
-            Some(&json!({"target_key": "k", "proposal_id": "p"})),
+            Some(&p(json!({"target_key": "k", "proposal_id": "p"}))),
         )
         .expect("schema allows half credentials");
         let err = validate_arguments(
             rollback,
-            Some(&json!({"target_key": "k", "drain_deadline_ms": 3_600_001})),
+            Some(&p(
+                json!({"target_key": "k", "drain_deadline_ms": 3_600_001}),
+            )),
         )
         .unwrap_err();
-        assert_eq!(err.data.expect("data")["code"], "mcp.input.range");
+        assert_eq!(err.data.expect("data").code, "mcp.input.range");
 
         let audit = tool("config_audit").expect("audit entry");
         assert_eq!(audit.scope, Scope::Read);

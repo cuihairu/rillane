@@ -1066,8 +1066,8 @@ mod config_tx_tests {
         .expect("baseline config should parse")
     }
 
-    fn patch() -> serde_json::Value {
-        serde_json::json!({"routing": {"default_node": "proxy"}})
+    fn patch() -> JsonMergePatch {
+        JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "proxy"}}))
     }
 
     fn apply_req(key: &str, proposal_id: &str, approval_id: &str) -> TxApplyRequest {
@@ -1198,7 +1198,7 @@ mod config_tx_tests {
             .create_proposal(
                 OWNER,
                 &["routing".to_string()],
-                &serde_json::json!({"routing": {"default_node": "backup"}}),
+                &JsonMergePatch::new(serde_json::json!({"routing": {"default_node": "backup"}})),
                 60_000,
                 4,
             )
@@ -1337,7 +1337,7 @@ mod config_tx_tests {
         let service = ConfigTxService::new(boot_config(), CapabilitySet::full());
 
         // Bad patch: reported at proposal time, nothing lands
-        let bad = serde_json::json!({"routing": {"default_node": 42}});
+        let bad = JsonMergePatch::new(serde_json::json!({"routing": {"default_node": 42}}));
         let err = service
             .create_proposal(OWNER, &["routing".to_string()], &bad, 60_000, 0)
             .unwrap_err();
@@ -1405,7 +1405,10 @@ mod config_tx_tests {
         );
         assert!(preview.scope_violations.is_empty());
 
-        let bad = service.preview(&serde_json::json!({"routing": {"default_node": 42}}), None);
+        let bad = service.preview(
+            &JsonMergePatch::new(serde_json::json!({"routing": {"default_node": 42}})),
+            None,
+        );
         assert!(
             !bad.applicable,
             "an invalid patch is reported explicitly on the diagnostics face"

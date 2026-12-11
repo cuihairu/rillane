@@ -182,6 +182,11 @@ impl JsonRpcResult {
     pub fn into_value(self) -> Value {
         self.0
     }
+
+    /// Field lookup (the result object's members are method-defined)
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key)
+    }
 }
 
 /// A complete JSON-RPC message envelope (the object that goes on the wire:

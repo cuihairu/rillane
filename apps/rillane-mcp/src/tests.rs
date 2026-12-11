@@ -38,15 +38,22 @@ fn meta_params() -> Value {
     json!({"_meta": {"io.modelcontextprotocol/protocolVersion": mcp::PROTOCOL_VERSION}})
 }
 
+fn field<'a>(out: &'a mcp::JsonRpcEnvelope, path: &str) -> &'a Value {
+    path.split('.').fold(out.as_value(), |v, key| &v[key])
+}
+
 #[test]
 fn discover_answers_without_version_declaration() {
     // era probe surface: answers DiscoverResult even without a _meta
     // version (official stdio probe contract)
     let line = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#;
     let out = handle_line(&mut state(), line).expect("answer");
-    assert_eq!(out["id"], 1);
-    assert_eq!(out["result"]["resultType"], "complete");
-    assert_eq!(out["result"]["supportedVersions"][0], mcp::PROTOCOL_VERSION);
+    assert_eq!(field(&out, "id"), 1);
+    assert_eq!(field(&out, "result")["resultType"], "complete");
+    assert_eq!(
+        field(&out, "result")["supportedVersions"][0],
+        mcp::PROTOCOL_VERSION
+    );
 }
 
 #[test]
@@ -54,15 +61,18 @@ fn version_gate_rejects_legacy_and_missing_declarations() {
     // No version declaration -> -32022
     let line = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
     let out = handle_line(&mut state(), line).expect("answer");
-    assert_eq!(out["error"]["code"], -32022);
-    assert_eq!(out["error"]["data"]["supported"][0], mcp::PROTOCOL_VERSION);
+    assert_eq!(field(&out, "error")["code"], -32022);
+    assert_eq!(
+        field(&out, "error.data.detail.supported")[0],
+        mcp::PROTOCOL_VERSION
+    );
 
     // legacy version declaration -> -32022 + requested echoed back
     let line =
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}}"#.to_string();
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32022);
-    assert_eq!(out["error"]["data"]["requested"], "2025-11-25");
+    assert_eq!(field(&out, "error")["code"], -32022);
+    assert_eq!(field(&out, "error.data.detail.requested"), "2025-11-25");
 }
 
 #[test]
@@ -72,7 +82,7 @@ fn initialize_is_unknown_on_modern_server() {
         mcp::PROTOCOL_VERSION
     );
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32601);
+    assert_eq!(field(&out, "error")["code"], -32601);
 }
 
 #[test]
@@ -82,8 +92,11 @@ fn tools_list_carries_catalog_with_version() {
         mcp::PROTOCOL_VERSION
     );
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["result"]["resultType"], "complete");
-    assert_eq!(out["result"]["tools"].as_array().map(Vec::len), Some(16));
+    assert_eq!(field(&out, "result")["resultType"], "complete");
+    assert_eq!(
+        field(&out, "result")["tools"].as_array().map(Vec::len),
+        Some(16)
+    );
 }
 
 #[test]
@@ -98,8 +111,8 @@ fn unknown_tool_and_bad_arguments_answer_invalid_params() {
         unknown
     );
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32602);
-    assert_eq!(out["error"]["data"]["code"], "mcp.tool.unknown");
+    assert_eq!(field(&out, "error")["code"], -32602);
+    assert_eq!(field(&out, "error.data.code"), "mcp.tool.unknown");
 
     let mut bad = base;
     // flow_list is a Read-tier tool — a read-only session can reach
@@ -112,7 +125,7 @@ fn unknown_tool_and_bad_arguments_answer_invalid_params() {
         bad
     );
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["data"]["code"], "mcp.input.unknown_field");
+    assert_eq!(field(&out, "error.data.code"), "mcp.input.unknown_field");
 
     // Missing name
     let line = format!(
@@ -120,7 +133,7 @@ fn unknown_tool_and_bad_arguments_answer_invalid_params() {
         mcp::PROTOCOL_VERSION
     );
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["data"]["code"], "mcp.input.required");
+    assert_eq!(field(&out, "error.data.code"), "mcp.input.required");
 }
 
 #[test]
@@ -143,11 +156,11 @@ fn cancelled_request_answer_is_suppressed() {
 #[test]
 fn parse_failures_answer_with_null_id() {
     let out = handle_line(&mut state(), "not json").expect("answer");
-    assert_eq!(out["error"]["code"], -32700);
-    assert_eq!(out["id"], serde_json::Value::Null);
+    assert_eq!(field(&out, "error")["code"], -32700);
+    assert_eq!(field(&out, "id"), &serde_json::Value::Null);
     let out =
         handle_line(&mut state(), r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#).expect("answer");
-    assert_eq!(out["error"]["code"], -32600);
+    assert_eq!(field(&out, "error")["code"], -32600);
 }
 
 #[test]
@@ -184,10 +197,13 @@ fn tools_call_reaches_boundary_and_projects_envelope() {
         params
     );
     let out = handle_line(&mut st, &line).expect("answer");
-    assert_eq!(out["id"], 10);
-    assert_eq!(out["result"]["resultType"], "complete");
-    assert_eq!(out["result"]["isError"], false);
-    assert_eq!(out["result"]["structuredContent"]["collector"]["traces"], 3);
+    assert_eq!(field(&out, "id"), 10);
+    assert_eq!(field(&out, "result")["resultType"], "complete");
+    assert_eq!(field(&out, "result")["isError"], false);
+    assert_eq!(
+        field(&out, "result")["structuredContent"]["collector"]["traces"],
+        3
+    );
 }
 
 #[test]
@@ -238,12 +254,17 @@ fn read_only_session_denies_detailed_and_probe_tools() {
     ] {
         let line = call_line(20, name, args);
         let out = handle_line(&mut state(), &line).expect("answer");
-        assert_eq!(out["error"]["code"], -32001, "tool {name}");
+        assert_eq!(field(&out, "error")["code"], -32001, "tool {name}");
         assert_eq!(
-            out["error"]["data"]["code"], "mcp.scope.denied",
+            field(&out, "error.data.code"),
+            "mcp.scope.denied",
             "tool {name}"
         );
-        assert_eq!(out["error"]["data"]["required"], required, "tool {name}");
+        assert_eq!(
+            field(&out, "error.data.detail.required"),
+            required,
+            "tool {name}"
+        );
     }
 }
 
@@ -263,8 +284,8 @@ fn claimed_authorization_in_request_cannot_escalate_scope() {
     params["_meta"]["x-rillane-authorized"] = json!(true);
     let line = format!(r#"{{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{params}}}"#);
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32001);
-    assert_eq!(out["error"]["data"]["required"], "detailed");
+    assert_eq!(field(&out, "error")["code"], -32001);
+    assert_eq!(field(&out, "error.data.detail.required"), "detailed");
 }
 
 #[test]
@@ -281,15 +302,15 @@ fn granted_scope_reaches_execution_and_scope_gate_precedes_validation() {
     params["arguments"] = json!({"kind": "dns", "host": "example.com"});
     let line = format!(r#"{{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{params}}}"#);
     let out = handle_line(&mut state_with(probe, 0), &line).expect("answer");
-    assert_eq!(out["id"], 22);
-    assert_eq!(out["result"]["isError"], true);
+    assert_eq!(field(&out, "id"), 22);
+    assert_eq!(field(&out, "result")["isError"], true);
     assert_eq!(
-        out["result"]["structuredContent"]["error"]["code"],
+        field(&out, "result")["structuredContent"]["error"]["code"],
         "control.unreachable"
     );
 
     let out = handle_line(&mut state(), &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32001);
+    assert_eq!(field(&out, "error")["code"], -32001);
 }
 
 #[test]
@@ -302,9 +323,12 @@ fn rate_limit_blocks_excess_calls_in_window() {
     assert!(handle_line(&mut st, &line).is_some());
     assert!(handle_line(&mut st, &line).is_some());
     let out = handle_line(&mut st, &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32002);
-    assert_eq!(out["error"]["data"]["code"], "mcp.rate.limited");
-    assert_eq!(out["error"]["data"]["window_secs"], RATE_WINDOW_SECS);
+    assert_eq!(field(&out, "error")["code"], -32002);
+    assert_eq!(field(&out, "error.data.code"), "mcp.rate.limited");
+    assert_eq!(
+        field(&out, "error.data.detail.window_secs"),
+        RATE_WINDOW_SECS
+    );
 }
 
 #[test]
@@ -319,14 +343,15 @@ fn denied_calls_do_not_consume_rate_quota() {
     );
     for _ in 0..5 {
         let out = handle_line(&mut st, &denied).expect("answer");
-        assert_eq!(out["error"]["code"], -32001);
+        assert_eq!(field(&out, "error")["code"], -32001);
     }
     let line = call_line(25, "runtime_stats", json!({}));
     assert!(handle_line(&mut st, &line).is_some());
     assert!(handle_line(&mut st, &line).is_some());
     let out = handle_line(&mut st, &line).expect("answer");
     assert_eq!(
-        out["error"]["code"], -32002,
+        field(&out, "error")["code"],
+        -32002,
         "valid call still hits the 2-per-window limit"
     );
 }
@@ -366,7 +391,7 @@ fn cancelled_probe_submission_releases_the_job() {
         ),
     )
     .expect("answer");
-    assert_eq!(out["result"]["structuredContent"]["job_id"], 41);
+    assert_eq!(field(&out, "result")["structuredContent"]["job_id"], 41);
     assert_eq!(
         st.probe_jobs.len(),
         1,
@@ -484,7 +509,10 @@ fn explicit_cancel_forgets_tracked_job() {
     .expect("answer");
     let out =
         handle_line(&mut st, &call_line(54, "probe_cancel", json!({"id": 8}))).expect("answer");
-    assert_eq!(out["result"]["structuredContent"]["verdict"], "cancelled");
+    assert_eq!(
+        field(&out, "result")["structuredContent"]["verdict"],
+        "cancelled"
+    );
     assert!(st.probe_jobs.is_empty());
     assert_eq!(
         release_outstanding_jobs(&mut st),
@@ -515,9 +543,9 @@ fn out_of_scope_intranet_target_is_rejected_by_daemon_policy() {
         ),
     )
     .expect("answer");
-    assert_eq!(out["result"]["isError"], true);
+    assert_eq!(field(&out, "result")["isError"], true);
     assert_eq!(
-        out["result"]["structuredContent"]["error"]["code"],
+        field(&out, "result")["structuredContent"]["error"]["code"],
         "probe.target.out_of_scope"
     );
     let requests = seen.lock().expect("lock").clone();
@@ -550,11 +578,11 @@ fn budget_exhausted_answer_passes_through_verbatim() {
     )
     .expect("answer");
     assert_eq!(
-        out["result"]["structuredContent"]["error"]["code"],
+        field(&out, "result")["structuredContent"]["error"]["code"],
         "probe.limit.budget"
     );
     assert_eq!(
-        out["result"]["structuredContent"]["error"]["context"],
+        field(&out, "result")["structuredContent"]["error"]["context"],
         "probe budget exhausted"
     );
     assert!(st.probe_jobs.is_empty());
@@ -596,13 +624,13 @@ fn malicious_answer_data_stays_data_and_protocol_stays_protocol() {
     let line = call_line(60, "routing_quality", json!({}));
     let out = handle_line(&mut st, &line).expect("answer");
     let _ = seen.lock().expect("lock").clone().expect("one request");
-    let sc = &out["result"]["structuredContent"];
+    let sc = &field(&out, "result")["structuredContent"];
     let name = sc["groups"][0]["name"].as_str().expect("name");
     // Data passes through verbatim (byte-faithful — redaction is the
     // daemon-side RIL-057 contract)
     assert!(name.contains("tools/call"));
     assert!(name.contains('\r') && name.contains('\n'));
-    let text = out.to_string();
+    let text = out.as_value().to_string();
     assert!(
         !text.contains('\n'),
         "reply serialization is always single-line"
@@ -616,8 +644,8 @@ fn malicious_answer_data_stays_data_and_protocol_stays_protocol() {
     // cross-talk into the protocol stream)
     let discover = r#"{"jsonrpc":"2.0","id":61,"method":"server/discover"}"#;
     let next = handle_line(&mut st, discover).expect("answer");
-    assert_eq!(next["id"], 61);
-    assert_eq!(next["result"]["resultType"], "complete");
+    assert_eq!(field(&next, "id"), 61);
+    assert_eq!(field(&next, "result.resultType"), "complete");
 }
 
 #[test]
@@ -636,7 +664,7 @@ fn malicious_flow_id_cannot_inject_boundary_requests() {
         json!({"id": "f 1&x=2\r\nGET /admin HTTP/1.1"}),
     );
     let out = handle_line(&mut st, &line).expect("answer");
-    assert_eq!(out["result"]["structuredContent"]["found"], true);
+    assert_eq!(field(&out, "result")["structuredContent"]["found"], true);
     let request = seen.lock().expect("lock").clone().expect("one request");
     assert_eq!(
         request.matches("GET ").count(),
@@ -672,12 +700,12 @@ fn oversized_daemon_payload_answers_bounded_without_echo() {
     let line = call_line(63, "runtime_stats", json!({}));
     let out = handle_line(&mut st, &line).expect("answer");
     let _ = seen.lock().expect("lock").clone().expect("one request");
-    assert_eq!(out["result"]["isError"], true);
+    assert_eq!(field(&out, "result")["isError"], true);
     assert_eq!(
-        out["result"]["structuredContent"]["error"]["code"],
+        field(&out, "result")["structuredContent"]["error"]["code"],
         "mcp.result.oversize"
     );
-    let text = out.to_string();
+    let text = out.as_value().to_string();
     assert!(
         text.len() < 4096,
         "reply itself is bounded: {} bytes",
@@ -703,10 +731,10 @@ fn detailed_scope_cannot_bypass_probe_gate_or_secrecy() {
             json!({"kind": "dns", "host": "example.com"}),
         );
         let out = handle_line(&mut st, &line).expect("answer");
-        assert_eq!(out["error"]["code"], -32001, "grants {grants}");
-        assert_eq!(out["error"]["data"]["required"], "probe");
+        assert_eq!(field(&out, "error")["code"], -32001, "grants {grants}");
+        assert_eq!(field(&out, "error.data.detail.required"), "probe");
         assert!(
-            !out.to_string().contains("example.com"),
+            !out.as_value().to_string().contains("example.com"),
             "rejection data has no request echo"
         );
     }
@@ -729,9 +757,9 @@ fn detailed_scope_cannot_bypass_probe_gate_or_secrecy() {
         BlockingApp::new(&format!("http://{addr}"), Some("sekrit-detailed-token")).expect("app");
     let line = call_line(65, "runtime_stats", json!({}));
     let out = handle_line(&mut st, &line).expect("answer");
-    assert_eq!(out["result"]["isError"], true);
+    assert_eq!(field(&out, "result")["isError"], true);
     assert!(
-        !out.to_string().contains("sekrit-detailed-token"),
+        !out.as_value().to_string().contains("sekrit-detailed-token"),
         "detailed-tier failure reply carries no credential either"
     );
 }
@@ -764,7 +792,7 @@ fn status_quality_answers_are_byte_faithful_envelopes() {
     st.app = BlockingApp::new(&format!("http://{addr}"), None).expect("app");
     let line = call_line(30, "routing_quality", json!({}));
     let out = handle_line(&mut st, &line).expect("answer");
-    let sc = out["result"]["structuredContent"].clone();
+    let sc = field(&out, "result")["structuredContent"].clone();
     let expected: Value = serde_json::from_str(payload).expect("payload json");
     assert_eq!(
         sc, expected,
@@ -813,9 +841,9 @@ fn admin_token_never_appears_in_answers() {
             BlockingApp::new(&format!("http://{addr}"), Some("sekrit-mcp-token")).expect("app");
         let line = call_line(31, "runtime_stats", json!({}));
         let out = handle_line(&mut st, &line).expect("answer");
-        assert_eq!(out["result"]["isError"], expect_error);
+        assert_eq!(field(&out, "result")["isError"], expect_error);
         assert!(
-            !out.to_string().contains("sekrit-mcp-token"),
+            !out.as_value().to_string().contains("sekrit-mcp-token"),
             "reply carries no credential ({status})"
         );
     }
@@ -932,10 +960,11 @@ fn flow_list_paging_reaches_daemon_and_totals_stay_honest() {
     );
     let expected: Value = serde_json::from_str(payload).expect("payload");
     assert_eq!(
-        out["result"]["structuredContent"], expected,
+        field(&out, "result")["structuredContent"],
+        expected,
         "envelope passes through verbatim"
     );
-    assert_eq!(out["result"]["structuredContent"]["total"], 42);
+    assert_eq!(field(&out, "result")["structuredContent"]["total"], 42);
 }
 
 #[test]
@@ -955,14 +984,14 @@ fn flow_trace_and_events_preserve_generation_and_evidence_kinds() {
     let request = seen.lock().expect("lock").clone().expect("one request");
     assert!(request.starts_with("GET /trace/flow?id=f-1"), "{request}");
     let expected: Value = serde_json::from_str(payload).expect("payload");
-    assert_eq!(out["result"]["structuredContent"], expected);
-    let events = out["result"]["structuredContent"]["trace"]["events"]
+    assert_eq!(field(&out, "result")["structuredContent"], expected);
+    let events = field(&out, "result")["structuredContent"]["trace"]["events"]
         .as_array()
         .expect("events");
     assert_eq!(events[0]["evidence"], "predicted");
     assert_eq!(events[1]["evidence"], "observed");
     assert_eq!(
-        out["result"]["structuredContent"]["trace"]["generation"],
+        field(&out, "result")["structuredContent"]["trace"]["generation"],
         "g-9"
     );
 
@@ -980,7 +1009,7 @@ fn flow_trace_and_events_preserve_generation_and_evidence_kinds() {
         request.starts_with("GET /trace/events?id=f-1&from_seq=5&limit=50"),
         "{request}"
     );
-    assert_eq!(out["result"]["structuredContent"]["found"], true);
+    assert_eq!(field(&out, "result")["structuredContent"]["found"], true);
 }
 
 #[test]
@@ -1008,8 +1037,8 @@ fn explain_posts_sanitized_input_and_answers_conditionality_verbatim() {
     assert!(request.contains(r#""host":"example.com""#), "{request}");
     assert!(request.contains(r#""proto":"tcp""#), "{request}");
     let expected: Value = serde_json::from_str(payload).expect("payload");
-    assert_eq!(out["result"]["structuredContent"], expected);
-    let sc = &out["result"]["structuredContent"];
+    assert_eq!(field(&out, "result")["structuredContent"], expected);
+    let sc = &field(&out, "result")["structuredContent"];
     assert_eq!(sc["explain"]["conclusion"]["conditional"], true);
     assert_eq!(sc["explain"]["conclusion"]["matched"], false);
     assert_eq!(sc["explain"]["gaps"].as_array().map(Vec::len), Some(2));
@@ -1046,8 +1075,8 @@ fn validate_config_hits_preview_only() {
         !requests[0].contains("/config/proposals"),
         "pre-check does not touch the proposal path — a read-only session has no registration surface"
     );
-    assert_eq!(out["result"]["isError"], false);
-    let sc = &out["result"]["structuredContent"];
+    assert_eq!(field(&out, "result")["isError"], false);
+    let sc = &field(&out, "result")["structuredContent"];
     assert_eq!(sc["applicable"], true);
     assert_eq!(sc["diff"][0]["path"], "telemetry.log_level");
 }
@@ -1083,8 +1112,8 @@ fn write_session_proposes_with_fixed_owner() {
         "owner fixed by the adapter: {}",
         requests[0]
     );
-    assert_eq!(out["result"]["isError"], false);
-    let sc = &out["result"]["structuredContent"];
+    assert_eq!(field(&out, "result")["isError"], false);
+    let sc = &field(&out, "result")["structuredContent"];
     assert_eq!(sc["id"], "prop-1", "server-side proposal ID passed through");
     assert_eq!(sc["preview"]["applicable"], true);
     assert_eq!(sc["expires_ms"], 2, "limit surface (expiry) passed through");
@@ -1104,8 +1133,8 @@ fn read_only_session_cannot_propose_config_change() {
         json!({"patch": {"telemetry": {}}}),
     );
     let out = handle_line(&mut st, &line).expect("answer");
-    assert_eq!(out["error"]["code"], -32001);
-    assert_eq!(out["error"]["data"]["required"], "write");
+    assert_eq!(field(&out, "error")["code"], -32001);
+    assert_eq!(field(&out, "error.data.detail.required"), "write");
     assert_eq!(
         seen.lock().expect("lock").len(),
         0,
@@ -1146,8 +1175,11 @@ fn apply_consumes_operator_credentials_with_derived_key() {
             "default idempotency key derived deterministically: {request}"
         );
     }
-    assert_eq!(first["result"]["isError"], false);
-    assert_eq!(replay["result"]["structuredContent"]["label"], "mcp-p1-a1");
+    assert_eq!(field(&first, "result.isError"), false);
+    assert_eq!(
+        field(&replay, "result.structuredContent.label"),
+        "mcp-p1-a1"
+    );
 }
 
 /// RIL-081 two-phase rollback: no credential -> /config/rollback-proposal
@@ -1173,8 +1205,8 @@ fn rollback_two_phase_hits_distinct_endpoints() {
         &call_line(49, "rollback_config", json!({"target_key": "k-1"})),
     )
     .expect("answer");
-    assert_eq!(out["result"]["isError"], false);
-    assert_eq!(out["result"]["structuredContent"]["id"], "rb-p1");
+    assert_eq!(field(&out, "result")["isError"], false);
+    assert_eq!(field(&out, "result")["structuredContent"]["id"], "rb-p1");
 
     // Phase two: execute (operator-approved two credentials + explicit
     // drain)
@@ -1188,8 +1220,11 @@ fn rollback_two_phase_hits_distinct_endpoints() {
         ),
     )
     .expect("answer");
-    assert_eq!(out["result"]["isError"], false);
-    assert_eq!(out["result"]["structuredContent"]["generation"], "g1");
+    assert_eq!(field(&out, "result")["isError"], false);
+    assert_eq!(
+        field(&out, "result")["structuredContent"]["generation"],
+        "g1"
+    );
 
     let requests = seen.lock().expect("lock").clone();
     assert_eq!(requests.len(), 2);
@@ -1238,8 +1273,8 @@ fn config_audit_reads_receipts_under_read_scope() {
         "{}",
         requests[0]
     );
-    assert_eq!(out["result"]["isError"], false);
-    let sc = &out["result"]["structuredContent"];
+    assert_eq!(field(&out, "result")["isError"], false);
+    let sc = &field(&out, "result")["structuredContent"];
     assert_eq!(sc["receipts"][0]["seq"], 7);
     assert_eq!(sc["reconcile"]["in_sync"], true);
 }
@@ -1264,9 +1299,9 @@ fn apply_conflict_answers_stable_code() {
     )
     .expect("answer");
     let _ = seen.lock().expect("lock").clone();
-    assert_eq!(out["result"]["isError"], true);
+    assert_eq!(field(&out, "result")["isError"], true);
     assert_eq!(
-        out["result"]["structuredContent"]["error"]["code"],
+        field(&out, "result")["structuredContent"]["error"]["code"],
         "apply.base.conflict"
     );
 }
@@ -1286,8 +1321,12 @@ fn rollback_half_credentials_rejected_before_boundary() {
     ] {
         let out =
             handle_line(&mut st, &call_line(53, "rollback_config", half.clone())).expect("answer");
-        assert_eq!(out["error"]["code"], -32602, "{half}");
-        assert_eq!(out["error"]["data"]["code"], "mcp.input.invalid", "{half}");
+        assert_eq!(field(&out, "error")["code"], -32602, "{half}");
+        assert_eq!(
+            field(&out, "error.data.code"),
+            "mcp.input.invalid",
+            "{half}"
+        );
     }
     assert_eq!(
         seen.lock().expect("lock").len(),

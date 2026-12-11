@@ -162,7 +162,11 @@ mod tests {
         let a = absent.absence().expect("absence projected");
         assert_eq!(a.code, "collector.flow.evicted");
         assert_eq!(a.note, "n");
-        assert_eq!(a.collector, Some(json!({"x": 1})));
+        assert_eq!(
+            a.collector.map(|c| (c.traces_admitted, c.active_traces)),
+            Some((0, 0)),
+            "unknown counters default to zero (collector input `{{\"x\": 1}}`)"
+        );
 
         // found:true does not count as absence
         let found = AppReply {

@@ -7,7 +7,6 @@
 // surfaced as a partial record with the specific defects named, never
 // silently repaired.
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use rillane_traffic::trace::CODE_TRACE_SCHEMA_UNSUPPORTED;
@@ -58,8 +57,7 @@ const ABSENCE_FIELDS: [&str; 4] = ["schema_version", "found", "trace", "absence"
 /// classifying which one it is, is exactly this module's job. The type still
 /// earns its keep by naming the role -- an arbitrary `Value` from anywhere else
 /// in the analyzer cannot be passed here by accident.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TraceJsonRecord(pub Value);
 
 impl TraceJsonRecord {
