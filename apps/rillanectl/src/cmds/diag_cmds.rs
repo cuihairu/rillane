@@ -326,7 +326,7 @@ pub(crate) fn cmd_explain(
 }
 
 pub(crate) fn cmd_diagnose(
-    config: &str,
+    config_path: &str,
     endpoint: Option<String>,
     output: Option<String>,
     scope: String,
@@ -342,8 +342,7 @@ pub(crate) fn cmd_diagnose(
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("failed to create output directory: {}", out_dir.display()))?;
 
-    let config_path = config;
-    let config = RillaneConfig::load_from_path(config)?;
+    let config = RillaneConfig::load_from_path(config_path)?;
     let base = endpoint.unwrap_or_else(|| format!("http://{}", config.control.api_bind));
 
     let token = config.control.admin_token.clone();
