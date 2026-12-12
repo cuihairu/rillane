@@ -432,8 +432,10 @@ mod tests {
     /// route-manager-visible adapter name.
     #[test]
     fn new_resolves_adapter_name() {
-        let mut cfg = TunConfig::default();
-        cfg.name = Some("rillane-e2e".to_string());
+        let cfg = TunConfig {
+            name: Some("rillane-e2e".to_string()),
+            ..TunConfig::default()
+        };
         let p = WinTunProvider::new(cfg.clone());
         assert_eq!(p.name(), "rillane-e2e");
         assert!(!p.is_up());
@@ -452,21 +454,19 @@ mod tests {
     #[tokio::test]
     async fn pre_create_calls_fail_cleanly() {
         let mut p = WinTunProvider::new(TunConfig::default());
-        let err = p.read_packet().await.err().expect("read fails").to_string();
+        let err = p.read_packet().await.expect_err("read fails").to_string();
         assert!(err.contains("create_interface first"), "got: {err}");
         let err = p
             .write_packet(Bytes::from_static(b"\x45"))
             .await
-            .err()
-            .expect("write fails")
+            .expect_err("write fails")
             .to_string();
         assert!(err.contains("create_interface first"), "got: {err}");
 
         let err = p
             .configure_routing()
             .await
-            .err()
-            .expect("configure_routing delegates to the route manager");
+            .expect_err("configure_routing delegates to the route manager");
         assert!(err.to_string().contains("WinRouteManager"), "got: {err}");
 
         // configure_dns = MVP passthrough

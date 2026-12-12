@@ -545,12 +545,17 @@ fn flows_value(r: &CoreRuntime, offset: usize, limit: usize) -> serde_json::Valu
 /// IPC read-only handle: holds only the runtime `Arc` and the TUN fd observation counter, no mutable
 /// surface. `Clone` only bumps the reference count - the accept thread's lifetime decouples from the
 /// calling handle's.
+///
+/// Only `diagnostic_ipc` (Unix-domain sockets) consumes this, so it is
+/// Unix-gated like its consumer.
+#[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct IpcHandle {
     rillane: Arc<CoreRuntime>,
     tun_fd: Arc<AtomicI32>,
 }
 
+#[cfg(unix)]
 impl IpcHandle {
     /// Dispatch within the verb allowlist; returns a JSON shape verbatim-identical to the C query surface.
     fn dispatch(&self, verb: &str) -> Result<String, &'static str> {

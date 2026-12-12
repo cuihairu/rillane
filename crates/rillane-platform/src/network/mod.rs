@@ -495,6 +495,9 @@ fn create_dns_handler(config: &DnsConfig) -> Result<Box<dyn DnsHandler>> {
 mod tests {
     use super::*;
 
+    /// Config fixture for the Linux factory dispatch test; that test is
+    /// `#[cfg(target_os = "linux")]`, so elsewhere this would be dead code.
+    #[cfg(target_os = "linux")]
     fn routing_config() -> RoutingConfig {
         RoutingConfig {
             mode: RoutingMode::Global,
@@ -508,6 +511,7 @@ mod tests {
 
     /// T0: on Linux the tun/route factories dispatch to the linux.rs skeleton and return
     /// instances (device/route I/O belongs to T1/T2; factory construction itself succeeds)
+    #[cfg(target_os = "linux")]
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_tun_and_route_factories_dispatch() {

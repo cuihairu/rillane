@@ -529,7 +529,11 @@ impl RuntimeBuilder {
         // TUN UDP face outbound connector (cloned inside UDP block before service consumption)
         let mut tun_udp_connector: Option<Arc<dyn EgressUdpConnector>> = None;
         // Transparent UDP face connector (RIL-041; cloned inside the UDP
-        // block like tun_udp_connector -- shared egress connector family)
+        // block like tun_udp_connector -- shared egress connector family).
+        // The only reader is the Linux-gated transparent ingress below, so the
+        // binding itself is Linux-only (elsewhere it would be assigned and
+        // never read).
+        #[cfg(target_os = "linux")]
         let mut transparent_udp_connector: Option<Arc<dyn EgressUdpConnector>> = None;
         let transparent_udp_enabled = transparent_enabled
             && config_snapshot
@@ -650,6 +654,7 @@ impl RuntimeBuilder {
             if tun_enabled {
                 tun_udp_connector = Some(Arc::clone(&connector));
             }
+            #[cfg(target_os = "linux")]
             if transparent_udp_enabled {
                 transparent_udp_connector = Some(Arc::clone(&connector));
             }

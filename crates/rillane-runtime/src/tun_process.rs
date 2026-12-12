@@ -727,15 +727,12 @@ mod win_machinery_tests {
                 return None;
             }
             let _ = (dst, proto);
+            let _ = src;
             Some(ProcessInfo {
                 pid: 4242,
                 comm: "game.exe".into(),
                 path: Some("C:\\Games\\game.exe".into()),
                 started_at_unix_ms: Some(1_764_000_000_000),
-            })
-            .map(|p| {
-                let _ = src;
-                p
             })
         })
     }

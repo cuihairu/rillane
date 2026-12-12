@@ -962,7 +962,7 @@ impl DnsHandlerFactory {
         #[cfg(target_os = "windows")]
         {
             // TODO: platform-specific implementation pending
-            return Err(anyhow!("Windows DNS handler not yet implemented"));
+            Err(anyhow!("Windows DNS handler not yet implemented"))
         }
 
         #[cfg(target_os = "android")]

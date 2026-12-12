@@ -20,6 +20,10 @@
 //! within the same test (parallel runs collide with the bridge singleton —
 //! which is exactly the "one process, one bridge" semantic).
 
+// The bridge itself is `#[cfg(unix)]` (Unix-domain sockets); on other platforms
+// there is no surface to exercise, so this whole gate is Unix-only.
+#![cfg(unix)]
+
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

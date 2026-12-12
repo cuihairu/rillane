@@ -3,7 +3,9 @@
 //! `#[cfg(test)] mod tests;` keeps the module path identical.
 
 use super::*;
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 /// Minimal config for the FFI test surface (ports come from the rillane-ffi dedicated range to
@@ -147,6 +149,7 @@ fn stats_and_is_running_on_null_handle() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn tun_start_rejects_bad_fd_and_stop_is_idempotent() {
     let yaml = test_config();

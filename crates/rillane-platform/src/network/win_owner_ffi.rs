@@ -124,8 +124,8 @@ fn iphlpapi() -> &'static Result<IpHelperFns, String> {
         if lib.is_null() {
             return Err(format!("LoadLibraryW(iphlpapi.dll) err={}", GetLastError()));
         }
-        let tcp = GetProcAddress(lib, b"GetExtendedTcpTable\0".as_ptr());
-        let udp = GetProcAddress(lib, b"GetExtendedUdpTable\0".as_ptr());
+        let tcp = GetProcAddress(lib, c"GetExtendedTcpTable".as_ptr().cast());
+        let udp = GetProcAddress(lib, c"GetExtendedUdpTable".as_ptr().cast());
         if tcp.is_null() || udp.is_null() {
             return Err(format!(
                 "iphlpapi exports missing tcp={} udp={} err={}",

@@ -41,6 +41,9 @@ fn load_matrix() -> Value {
         .unwrap_or_else(|e| panic!("parallel scenario matrix JSON parse failed: {e}"))
 }
 
+/// Source-text reader used only by the `#[cfg(target_os = "linux")]` gates
+/// below; on other platforms it would be dead code.
+#[cfg(target_os = "linux")]
 fn read_text(rel: &str) -> String {
     std::fs::read_to_string(repo_root(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }

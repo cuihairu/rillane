@@ -17,6 +17,21 @@ fn ctx() -> OpenContext {
     OpenContext::new("s-underlay", generation()).expect("valid context")
 }
 
+/// Raw handle of an open socket, in the platform's native form: a file
+/// descriptor on Unix, a `SOCKET` on Windows. `RawSocketHandle` is `i64`
+/// either way, so only this extraction differs per platform.
+#[cfg(unix)]
+fn raw_handle(sock: &std::net::TcpStream) -> RawSocketHandle {
+    use std::os::unix::io::AsRawFd;
+    RawSocketHandle(i64::from(sock.as_raw_fd()))
+}
+
+#[cfg(windows)]
+fn raw_handle(sock: &std::net::TcpStream) -> RawSocketHandle {
+    use std::os::windows::io::AsRawSocket;
+    RawSocketHandle(sock.as_raw_socket() as i64)
+}
+
 // ---------------------------------------------------------------------------
 // test double: byte stream (with identity markers, verifying the wrap chain receives exactly the previous layer's product)
 // ---------------------------------------------------------------------------
@@ -390,7 +405,7 @@ async fn externally_opened_socket_receives_bypass_injection() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let sock = std::net::TcpStream::connect(addr).expect("connect");
-    let raw = RawSocketHandle(i64::from(std::os::unix::io::AsRawFd::as_raw_fd(&sock)));
+    let raw = raw_handle(&sock);
 
     let injector = RecordingBypass {
         seen: Mutex::new(Vec::new()),

@@ -1,8 +1,12 @@
 // SystemTime: at timestamps for route handlers (Linux-gated, platform-packaging.md)
 // and test temp dir names — SystemTime also supplies platform-independent trace history timestamps
+// The route handlers below are `#[cfg(target_os = "linux")]`, so on other
+// platforms these imports would be unused.
+#[cfg(target_os = "linux")]
 use std::time::SystemTime;
 
 use hyper::{Request, Response, StatusCode};
+#[cfg(target_os = "linux")]
 use serde::Deserialize;
 
 use super::*;

@@ -24,6 +24,10 @@
 //! traffic) belongs to the device batch; the RIL-043 main checkbox stays
 //! unchecked. Here socketpair only proves mountability.
 
+// The injection face is `#[cfg(unix)]` (fd semantics); on other platforms there
+// is no surface to exercise, so this whole gate is Unix-only.
+#![cfg(unix)]
+
 use std::ffi::CStr;
 use std::os::unix::io::IntoRawFd;
 use std::os::unix::net::UnixStream;

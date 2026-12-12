@@ -357,7 +357,7 @@ mod probe {
         // RUNNING is set before the body (standard SCM behavior: report
         // RUNNING quickly, then work) → the route check must poll, not
         // assert instantly (otherwise it races the body's route add)
-        let route_up = poll_until(15, || route_present());
+        let route_up = poll_until(15, route_present);
         let journaled = journal.pending().entries.len() == 1;
         let sp = svc.query_status_process()?;
         let svc_pid = sp.process_id;
@@ -423,7 +423,7 @@ mod probe {
             .append_route_step(&step.argv().join(" "))
             .map_err(|e| e.to_string())?;
         exec(&step.argv()).map_err(|e| e.to_string())?; // in place
-        let up1 = poll_until(15, || route_present());
+        let up1 = poll_until(15, route_present);
         // Simulate the network switch dropping the route (route delete)
         let _ = exec(&[
             "route".into(),
@@ -444,7 +444,7 @@ mod probe {
                 interface: Some(ADAPTER.to_string()),
             },
         );
-        let reasserted = poll_until(15, || route_present());
+        let reasserted = poll_until(15, route_present);
         let r = recover_windows(&journal, &exec).map_err(|e| e.to_string())?;
         let p5_ok = up1
             && gone_after_loss

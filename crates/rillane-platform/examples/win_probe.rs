@@ -427,8 +427,8 @@ mod probe {
         };
         let mut txn = WinRouteTransaction::new(win_step_executor());
         let prepared = txn.prepare(vec![
-            SystemChange::new("p4-good", &good),
-            SystemChange::new("p4-bad", &win_step_payload(&bad_step)),
+            SystemChange::new("p4-good", good.clone()),
+            SystemChange::new("p4-bad", win_step_payload(&bad_step)),
         ]);
         if let Err(e) = prepared {
             return Err(format!("P4 prepare: {e:#}"));

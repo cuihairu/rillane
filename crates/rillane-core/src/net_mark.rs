@@ -13,16 +13,20 @@
 //! once, behavior identical to the default — the escape feature never blows
 //! up startup).
 
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+#[cfg(all(test, target_os = "linux"))]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::net::TcpStream;
 
 static EGRESS_FWMARK: AtomicU32 = AtomicU32::new(0);
-#[cfg(test)]
+// In-flight accounting exists to observe the racing dialer, which only runs on
+// Linux (see `connect_one`); elsewhere these would be dead code.
+#[cfg(all(test, target_os = "linux"))]
 static ACTIVE_CONNECTS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 static CONNECT_GATES: std::sync::Mutex<
     Vec<(std::net::SocketAddr, std::sync::Arc<tokio::sync::Notify>)>,
 > = std::sync::Mutex::new(Vec::new());
@@ -294,7 +298,9 @@ async fn connect_one(addr: std::net::SocketAddr) -> std::io::Result<TcpStream> {
     connect_tcp_marked(addr, egress_fwmark()).await
 }
 
-#[cfg(test)]
+// Test-only gates for the racing dialer. They are consumed exclusively by the
+// Linux `connect_one`, so on other platforms they would be dead code.
+#[cfg(all(test, target_os = "linux"))]
 async fn gate_wait(addr: std::net::SocketAddr) {
     let notify = {
         let gates = CONNECT_GATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,7 +314,7 @@ async fn gate_wait(addr: std::net::SocketAddr) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn gate_set(addr: std::net::SocketAddr, notify: std::sync::Arc<tokio::sync::Notify>) {
     CONNECT_GATES
         .lock()
@@ -316,7 +322,7 @@ fn gate_set(addr: std::net::SocketAddr, notify: std::sync::Arc<tokio::sync::Noti
         .push((addr, notify));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn gate_clear() {
     CONNECT_GATES
         .lock()
@@ -324,10 +330,10 @@ fn gate_clear() {
         .clear();
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 struct ActiveConnectGuard;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl ActiveConnectGuard {
     fn new() -> Self {
         ACTIVE_CONNECTS.fetch_add(1, Ordering::SeqCst);
@@ -335,7 +341,7 @@ impl ActiveConnectGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for ActiveConnectGuard {
     fn drop(&mut self) {
         ACTIVE_CONNECTS.fetch_sub(1, Ordering::SeqCst);
@@ -593,6 +599,7 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
+    #[cfg(target_os = "linux")]
     #[allow(clippy::await_holding_lock)] // the test deliberately holds the lock across await to serialize mark global state
     /// P3 (2026-11-03): after a winner emerges, losing in-flight candidates
     /// should be aborted (no handshake/socket still held). Both candidates

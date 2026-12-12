@@ -610,7 +610,7 @@ impl RouteManagerFactory {
         #[cfg(target_os = "windows")]
         {
             // TODO: platform-specific implementation pending
-            return Err(anyhow!("Windows route manager not yet implemented"));
+            Err(anyhow!("Windows route manager not yet implemented"))
         }
 
         #[cfg(target_os = "android")]
