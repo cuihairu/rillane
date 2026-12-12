@@ -580,7 +580,12 @@ mod tests {
     }
 
     /// Grab a UDP port nobody is listening on (bind then drop) — sending to it
-    /// yields port unreachable
+    /// yields port unreachable.
+    ///
+    /// Linux-only: its sole caller is the `#[cfg(target_os = "linux")]`
+    /// exhaustion test below (that test pins the Linux ICMP wording), so
+    /// elsewhere this helper would be dead code.
+    #[cfg(target_os = "linux")]
     fn reserve_dead_udp_port() -> u16 {
         let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("placeholder bind");
         let p = s.local_addr().unwrap().port();
@@ -673,6 +678,11 @@ mod tests {
     /// RIL-154 dial fallback: a connect-failing address is skipped and logged,
     /// and the next address takes over; total failure → explicit error with
     /// the attempt list (address + per-attempt reason)
+    ///
+    /// Linux-only: the "dead" address is a broadcast address, which a Linux
+    /// UDP `connect` rejects with `EACCES` (no `SO_BROADCAST`) but Windows
+    /// accepts, so the fallback premise does not hold off Linux.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn dial_falls_back_past_failed_connect_and_lists_attempts() {
         let echo = spawn_udp_echo().await;
@@ -747,6 +757,12 @@ mod tests {
     /// explicit error carrying the full attempt list (address + reason +
     /// count), and sticky — later sends/recvs return the same error, with no
     /// silent black hole anywhere (bounded verification does not hang).
+    ///
+    /// Linux-only: the assertion pins the Linux ICMP unreachable wording
+    /// ("refused"); Windows reports the same condition as
+    /// `WSAECONNRESET` ("远程主机强迫关闭了一个现有的连接"), so the exact-text
+    /// check is genuinely platform-specific.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn rollover_exhaustion_is_explicit_with_attempt_list_and_sticky() {
         let p1 = reserve_dead_udp_port();

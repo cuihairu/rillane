@@ -292,6 +292,10 @@ mod tests {
             let _ = st
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                 .await;
+            // Half-close instead of dropping the stream: an abrupt close with
+            // unread request bytes makes the peer see RST, and on Windows the
+            // client loses the 404 it was about to read (WSAECONNRESET).
+            let _ = st.shutdown().await;
         });
 
         let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -317,6 +321,8 @@ mod tests {
                     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: not-the-right-value==\r\n\r\n",
                 )
                 .await;
+            // Same half-close reasoning as `handshake_rejects_non_101_status`.
+            let _ = st.shutdown().await;
         });
 
         let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

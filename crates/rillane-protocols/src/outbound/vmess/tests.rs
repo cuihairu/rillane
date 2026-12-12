@@ -490,18 +490,22 @@ async fn run_echo_test(network: &str) -> FlowReport {
     let is_ws = network == "ws";
     let is_httpupgrade = network == "httpupgrade";
     tokio::spawn(async move {
-        while let Ok((st, _)) = listener.accept().await {
+        while let Ok((mut st, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let res = if is_httpupgrade {
-                    serve_vmess_httpupgrade(st, cmd_key).await
+                    serve_vmess_httpupgrade(&mut st, cmd_key).await
                 } else if is_ws {
-                    serve_vmess_ws(st, cmd_key).await
+                    serve_vmess_ws(&mut st, cmd_key).await
                 } else {
-                    serve_vmess_tcp(st, cmd_key).await
+                    serve_vmess_tcp(&mut st, cmd_key).await
                 };
                 if let Err(e) = res {
                     eprintln!("test server error: {e:#}");
                 }
+                // Half-close rather than dropping the stream: the client may
+                // still have the final chunk in flight, and an abrupt close
+                // makes it see RST (WSAECONNRESET) instead of a clean EOF.
+                let _ = st.shutdown().await;
             });
         }
     });

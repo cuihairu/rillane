@@ -173,6 +173,10 @@ fn doc_rillanectl_subcommands(doc: &str) -> BTreeSet<String> {
     out
 }
 
+/// Platform executable suffix: Windows artifacts carry `.exe`, so every candidate
+/// below must be probed with it or `is_file()` never matches.
+const EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
+
 /// rillane-mcp executable path (target/debug private surface; this test lives in the
 /// rillanectl package, so it goes straight to the repo-root target because cross-package
 /// env macros are unavailable)
@@ -188,10 +192,16 @@ fn rillane_mcp_bin() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| repo_root().join("target"));
     for cand in [
-        base.join("debug").join("rillane-mcp"),
-        repo_root().join("target/contract-bins/debug/rillane-mcp"),
-        repo_root().join("target/llvm-cov-target/debug/rillane-mcp"),
-        repo_root().join("target/debug/rillane-mcp"),
+        base.join("debug").join(format!("rillane-mcp{EXE_SUFFIX}")),
+        repo_root()
+            .join("target/contract-bins/debug")
+            .join(format!("rillane-mcp{EXE_SUFFIX}")),
+        repo_root()
+            .join("target/llvm-cov-target/debug")
+            .join(format!("rillane-mcp{EXE_SUFFIX}")),
+        repo_root()
+            .join("target/debug")
+            .join(format!("rillane-mcp{EXE_SUFFIX}")),
     ] {
         if cand.is_file() {
             return cand;
@@ -202,18 +212,19 @@ fn rillane_mcp_bin() -> PathBuf {
     // tests (nor the top-level target/debug/<bin> link). When an explicit
     // `cargo build -p rillane-mcp` produced one, it sits in out/ under its crate
     // name (`rillane_mcp`, no hash suffix — the `-<hash>` siblings are libtest
-    // harnesses, never the real CLI).
+    // harnesses, never the real CLI). The hash-suffixed names are skipped
+    // explicitly: they are test harnesses whose `--help` lists libtest flags.
     if let Ok(entries) = std::fs::read_dir(base.join("debug/build/rillane-mcp")) {
         for entry in entries.flatten() {
             for name in ["rillane-mcp", "rillane_mcp"] {
-                let cand = entry.path().join("out").join(name);
+                let cand = entry.path().join("out").join(format!("{name}{EXE_SUFFIX}"));
                 if cand.is_file() {
                     return cand;
                 }
             }
         }
     }
-    base.join("debug").join("rillane-mcp")
+    base.join("debug").join(format!("rillane-mcp{EXE_SUFFIX}"))
 }
 
 /// Real rillanectl top-level command surface (same as `cli_help_contract.rs`)

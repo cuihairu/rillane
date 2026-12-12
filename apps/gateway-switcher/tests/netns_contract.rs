@@ -16,6 +16,11 @@
 //      through restore, including the canonical-row fallback branch
 //   D  IPv6 same-interface switch (canonical row pins the kernel's metric form)
 
+// The whole gate drives Linux kernel network namespaces through
+// `sudo unshare -n`; on non-Linux hosts there is no `unshare`, `ip` or
+// passwordless sudo to drive, so the gate is Linux-only.
+#![cfg(target_os = "linux")]
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
