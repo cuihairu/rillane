@@ -130,6 +130,11 @@ async fn spawn_tcp_echo() -> SocketAddr {
             tokio::spawn(async move {
                 let (mut r, mut w) = tokio::io::split(sock);
                 let _ = tokio::io::copy(&mut r, &mut w).await;
+                // Half-close after the echo instead of dropping the socket:
+                // the client may still have bytes in flight, and an abrupt
+                // close makes it see RST (WSAECONNRESET on Windows) rather
+                // than a clean EOF, which fails the forward's stats return.
+                let _ = w.shutdown().await;
             });
         }
     });
@@ -153,12 +158,25 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
-/// Placeholder 127.0.0.1:0 grab of a free port (the ingress holds the listener internally, the test side cannot query it)
+/// Reserve a free port for one ingress.
+///
+/// The ingress holds its listener internally and the test side cannot query it
+/// back, so the port must be chosen up front. "bind :0, read the port, drop" is
+/// racy inside this binary: the cases run in parallel and an ephemeral port freed
+/// a moment ago can be reused by a sibling case, whose ingress then silently
+/// fails to bind while the client lands on the other case's listener. Allocate
+/// monotonically from a process-wide counter and verify both faces are free.
 fn reserve_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("placeholder bind");
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    port
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(21000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::SeqCst);
+        let tcp_free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        let udp_free = std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
+        if tcp_free && udp_free {
+            return port;
+        }
+    }
 }
 
 struct Harness {

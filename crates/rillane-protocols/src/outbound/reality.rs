@@ -813,7 +813,11 @@ impl<C: RustlsConn> AsyncWrite for TlsAdapter<C> {
                 (0, true) => Poll::Pending,
                 (_, true) => Poll::Ready(Ok(pos)),
                 (_, false) if pos == buf.len() => Poll::Ready(Ok(pos)),
-                (_, false) if written == 0 => Poll::Ready(Ok(pos)),
+                // The writer accepted nothing and the socket is not blocked:
+                // its record buffer is full and the flush above drained it, so
+                // the next iteration has room. Returning `Ok(0)` here would be
+                // a lie -- `write_all` treats it as `WriteZero` and fails the
+                // whole write.
                 (_, false) => {
                     continue;
                 }

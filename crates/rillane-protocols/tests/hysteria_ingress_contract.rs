@@ -164,15 +164,29 @@ async fn spawn_udp_echo() -> SocketAddr {
     addr
 }
 
-/// Reserve a free port via a throwaway 127.0.0.1:0 bind (the ingress owns the quinn Endpoint
-/// internally; the test cannot query it back).
-/// Probe the UDP face (QUIC binds UDP) - probing TCP would collide with a QUIC endpoint still
-/// alive from a previous case (TCP free != UDP free; the client would land on the old ingress)
+/// Reserve a free port for one ingress.
+///
+/// The ingress owns the quinn endpoint internally and `run` neither reports the
+/// bound port nor surfaces a bind error (it is a spawned task), so the test must
+/// pick the port up front. That makes "bind :0, read the port, drop" racy inside
+/// this binary: the cases in this file run in parallel, and an ephemeral port
+/// freed a moment ago can be handed straight back to a sibling case, whose
+/// ingress then silently fails to bind while the client connects to the other
+/// case's endpoint (observed as a flow recorded by the wrong router).
+///
+/// Allocate monotonically from a process-wide counter instead and never hand the
+/// same port out twice, verifying that both the TCP and UDP faces are free.
 fn reserve_port() -> u16 {
-    let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("placeholder bind");
-    let port = s.local_addr().unwrap().port();
-    drop(s);
-    port
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(20000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::SeqCst);
+        let tcp_free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        let udp_free = std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
+        if tcp_free && udp_free {
+            return port;
+        }
+    }
 }
 
 /// rcgen self-signed TLS material (SAN=localhost; the client's skip_cert_verify does not check the chain)

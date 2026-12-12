@@ -218,6 +218,15 @@ impl VmessIngress {
                 }
             };
             let _ = vs_w.shutdown().await;
+            // Drain to the peer's FIN before the socket closes. Closing a Windows socket
+            // whose receive buffer still holds unread bytes makes the stack emit RST, and
+            // the client then loses the response it is still reading (WSAECONNRESET).
+            let mut scratch = [0u8; 4096];
+            while let Ok(n) = rr.read(&mut scratch).await {
+                if n == 0 {
+                    break;
+                }
+            }
             res
         };
 
@@ -240,6 +249,11 @@ impl VmessIngress {
                 }
             }
             let _ = write_chunk(&mut resp_crypt, &mut ww, &[]).await;
+            // Flush the terminal chunk before the socket goes away. Without this the last
+            // chunk can still be sitting in the writer's buffer when both split halves drop,
+            // and on Windows closing a socket with unsent data makes the peer see RST
+            // (WSAECONNRESET) instead of the clean EOF its `read_chunk` expects.
+            let _ = ww.flush().await;
             Ok::<(), anyhow::Error>(())
         };
 
