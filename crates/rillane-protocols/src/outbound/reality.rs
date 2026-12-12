@@ -789,11 +789,16 @@ impl<C: RustlsConn> AsyncWrite for TlsAdapter<C> {
         let mut pos = 0;
         loop {
             let mut would_block = false;
-            this.conn
+            // Honour the writer's return value: it may accept less than the
+            // whole slice (bounded record buffer), and re-writing the same
+            // bytes would duplicate them on the wire.
+            let written = this
+                .conn
                 .as_conn()
                 .writer()
                 .write(&buf[pos..])
                 .map_err(io::Error::other)?;
+            pos += written;
             while this.conn.as_conn().wants_write() {
                 match this.write_io(cx) {
                     Poll::Ready(Ok(0)) | Poll::Pending => {
@@ -808,8 +813,8 @@ impl<C: RustlsConn> AsyncWrite for TlsAdapter<C> {
                 (0, true) => Poll::Pending,
                 (_, true) => Poll::Ready(Ok(pos)),
                 (_, false) if pos == buf.len() => Poll::Ready(Ok(pos)),
+                (_, false) if written == 0 => Poll::Ready(Ok(pos)),
                 (_, false) => {
-                    pos = buf.len();
                     continue;
                 }
             };

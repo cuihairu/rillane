@@ -417,7 +417,22 @@ async fn resolver_recovers_when_singleflight_leader_is_cancelled() {
         let mut response_rx = Some(response_rx);
         let mut buf = vec![0u8; 512];
         let mut first = true;
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+        loop {
+            // A UDP server must not die on one transient socket error: when
+            // the cancelled leader's socket goes away, Windows reports the
+            // resulting ICMP unreachable as WSAECONNRESET on this server
+            // socket's next recv, and a `while let Ok(..)` loop would exit
+            // before the follower's retry could be answered (Linux silently
+            // drops the ICMP instead).
+            let (n, peer) = match sock.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::ConnectionReset {
+                        continue;
+                    }
+                    break;
+                }
+            };
             let Ok(q) = decode_query(&buf[..n]) else {
                 continue;
             };

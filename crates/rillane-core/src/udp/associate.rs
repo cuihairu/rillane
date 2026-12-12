@@ -250,6 +250,12 @@ impl UdpAssociateService {
         if !self.try_register_associate(&peer) {
             UdpIngressMetrics::inc(&self.metrics.associate_rejected);
             write_reply(control, 0x01, 0).await.ok(); // §2.6: general failure
+                                                      // Half-close after the rejection reply: dropping the stream with
+                                                      // unread request bytes pending makes the stack send RST, and on
+                                                      // Windows the client then loses the reply it was about to read
+                                                      // (WSAECONNRESET on its own write/read). Shutting down the write
+                                                      // half lets the peer drain the reply and see a clean EOF.
+            control.shutdown().await.ok();
             anyhow::bail!("concurrent ASSOCIATE rejected: {peer}");
         }
         UdpIngressMetrics::inc(&self.metrics.associates_total);
@@ -280,6 +286,8 @@ impl UdpAssociateService {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 write_reply(control, 0x01, 0).await.ok();
+                // Same half-close reasoning as the rejection path above.
+                control.shutdown().await.ok();
                 return Err(e).context("failed to bind UDP relay socket");
             }
         };
