@@ -35,6 +35,14 @@ use tokio::sync::mpsc;
 use crate::chain::{ChainBuilder, ChainManager};
 use crate::mesh_transport::MeshTlsConfig;
 use crate::mesh_transport::MeshUdpGate;
+#[cfg(target_os = "linux")]
+use crate::transparent_ingress::{TransparentIngress, TransparentIngressConfig};
+// RIL-041 UDP face lives in the linux-gated transparent_ingress block below; the
+// module itself is `#[cfg(target_os = "linux")]`, so an ungated import here
+// breaks the windows-gnu packaging face with E0432 (same shape as the earlier
+// tun_ingress regression, see lib.rs note).
+#[cfg(target_os = "linux")]
+use crate::transparent_udp::{TransparentUdpConfig, TransparentUdpParts};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::tun_ingress::{TunIngress, TunIngressConfig};
 use crate::udp_chain::{MeshUdpBridge, UdpChainRouter, UdpClientMetrics};
