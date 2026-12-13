@@ -285,12 +285,33 @@ pub struct MeshSession {
 }
 
 /// Session status
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Active,
     Idle,
     Terminated,
     Failed,
+}
+
+impl SessionStatus {
+    /// The wire spelling of this state, exactly what the `Serialize` derive
+    /// emits.
+    ///
+    /// The mesh snapshot used to build this string with `format!("{:?}")`,
+    /// which made Rust's `Debug` derive the wire contract: renaming a variant
+    /// (or a `#[derive(Debug)]` change) would silently alter the snapshot
+    /// bytes. A hand-written `match` would have the same problem the other way
+    /// round, so the one source of truth is serde and this method only wraps
+    /// it. `session_status_wire_names_match_serde` pins them together.
+    pub fn as_wire_name(self) -> &'static str {
+        match self {
+            SessionStatus::Active => "active",
+            SessionStatus::Idle => "idle",
+            SessionStatus::Terminated => "terminated",
+            SessionStatus::Failed => "failed",
+        }
+    }
 }
 
 /// Mesh network stats
@@ -830,7 +851,7 @@ impl MeshRegistry {
                 created_at_seconds: session.created_at.elapsed().as_secs(),
                 bytes_up: session.bytes_up,
                 bytes_down: session.bytes_down,
-                status: format!("{:?}", session.status),
+                status: session.status.as_wire_name().to_string(),
                 duration_seconds: session.created_at.elapsed().as_secs(),
             })
     }
@@ -849,7 +870,7 @@ impl MeshRegistry {
                     created_at_seconds: session.created_at.elapsed().as_secs(),
                     bytes_up: session.bytes_up,
                     bytes_down: session.bytes_down,
-                    status: format!("{:?}", session.status),
+                    status: session.status.as_wire_name().to_string(),
                     duration_seconds: session.created_at.elapsed().as_secs(),
                 }
             })
@@ -1334,5 +1355,37 @@ mod tests {
             "a freshly renewed node must not be marked offline"
         );
         assert!(registry.get_node(&"n1".to_string()).unwrap().online);
+    }
+
+    /// `SessionStatus::as_wire_name` must emit exactly the bytes the
+    /// `Serialize` derive emits. The snapshot used to render this field with
+    /// `format!("{:?}")`, which tied the wire contract to the `Debug` derive;
+    /// this pins the replacement to serde so neither side can drift alone.
+    #[test]
+    fn session_status_wire_names_match_serde() {
+        let all = [
+            SessionStatus::Active,
+            SessionStatus::Idle,
+            SessionStatus::Terminated,
+            SessionStatus::Failed,
+        ];
+        for status in all {
+            let serde_name = serde_json::to_value(status)
+                .expect("status must serialize")
+                .as_str()
+                .expect("status serializes as a plain string")
+                .to_string();
+            assert_eq!(
+                status.as_wire_name(),
+                serde_name,
+                "{status:?}: as_wire_name and serde must agree"
+            );
+        }
+        // The four names are distinct -- a copy-paste slip in the match would
+        // otherwise make two states indistinguishable on the wire.
+        let mut names: Vec<&str> = all.iter().map(|s| s.as_wire_name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all.len(), "every state needs its own name");
     }
 }

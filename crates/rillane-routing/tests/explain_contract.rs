@@ -52,10 +52,10 @@ fn frozen_node(name: &str, healthy: bool) -> FrozenMember {
     }
 }
 
-fn frozen_group(name: &str, strategy: &str, members: Vec<FrozenMember>) -> FrozenGroup {
+fn frozen_group(name: &str, strategy: Strategy, members: Vec<FrozenMember>) -> FrozenGroup {
     FrozenGroup {
         name: name.to_string(),
-        strategy: strategy.to_string(),
+        strategy,
         slo: None,
         members,
     }
@@ -147,7 +147,7 @@ fn scenario_target_unavailable_falls_back_to_rules() {
     let engine = RoutingEngine::new(config);
     let snap = snapshot_with(vec![frozen_group(
         "empty-group",
-        "fallback",
+        Strategy::Fallback,
         vec![frozen_node("X", false)],
     )]);
 
@@ -186,7 +186,7 @@ fn scenario_reject_is_explicit() {
     let engine = RoutingEngine::new(config);
     let snap = snapshot_with(vec![frozen_group(
         "empty-group",
-        "fallback",
+        Strategy::Fallback,
         vec![frozen_node("X", false)],
     )]);
 
@@ -286,7 +286,7 @@ fn geoip_marks_missing_evidence() {
 fn fixed_group_selection_and_stale_recovery() {
     let snap = snapshot_with(vec![frozen_group(
         "pick",
-        "fixed",
+        Strategy::Fixed,
         vec![frozen_node("A", true), frozen_node("B", false)],
     )]);
     let mut config = base_config();
@@ -334,7 +334,7 @@ fn fixed_group_selection_and_stale_recovery() {
 fn fallback_strategy_skips_unhealthy() {
     let snap = snapshot_with(vec![frozen_group(
         "g",
-        "fallback",
+        Strategy::Fallback,
         vec![frozen_node("A", false), frozen_node("B", true)],
     )]);
     let mut config = base_config();
@@ -351,7 +351,7 @@ fn fallback_strategy_skips_unhealthy() {
 fn latency_snapshot(p95_gate: Option<u32>) -> ExplainSnapshot {
     let mut g = frozen_group(
         "lat",
-        "latency",
+        Strategy::Latency,
         vec![
             frozen_node("A", true),
             frozen_node("B", true),
@@ -412,7 +412,7 @@ fn latency_group_gate_and_pick_with_frozen_quality() {
 fn latency_group_without_quality_data_is_conditional() {
     let snap = snapshot_with(vec![frozen_group(
         "lat",
-        "latency",
+        Strategy::Latency,
         vec![frozen_node("A", true), frozen_node("B", true)],
     )]);
     let mut config = base_config();
@@ -441,7 +441,7 @@ fn latency_group_without_quality_data_is_conditional() {
 /// NonDeterministic — never pretend a node was picked
 #[test]
 fn nondeterministic_strategies_report_pool_only() {
-    for strategy in ["random", "weighted", "round_robin"] {
+    for strategy in [Strategy::Random, Strategy::Weighted, Strategy::RoundRobin] {
         let snap = snapshot_with(vec![frozen_group(
             "g",
             strategy,
@@ -459,17 +459,20 @@ fn nondeterministic_strategies_report_pool_only() {
         let pred = out.predicted.as_ref().unwrap();
         assert_eq!(
             pred.node, None,
-            "{strategy}: do not pretend a node was picked"
+            "{strategy:?}: do not pretend a node was picked"
         );
         assert_eq!(
             pred.member_pool,
             vec!["A".to_string(), "B".to_string()],
-            "{strategy}: candidate pool = healthy set (declaration order)"
+            "{strategy:?}: candidate pool = healthy set (declaration order)"
         );
         assert!(pred.unavailable_reason.is_none());
         assert_eq!(out.certainty, EgressCertainty::NonDeterministic);
         assert!(
-            pred.note.as_deref().unwrap().contains(strategy),
+            pred.note
+                .as_deref()
+                .unwrap()
+                .contains(strategy.as_wire_name()),
             "reason names the strategy"
         );
     }
@@ -481,7 +484,7 @@ fn nondeterministic_strategies_report_pool_only() {
 fn consistent_hash_is_replayable() {
     let snap = snapshot_with(vec![frozen_group(
         "g",
-        "consistent_hash",
+        Strategy::ConsistentHash,
         vec![
             frozen_node("A", true),
             frozen_node("B", true),
@@ -531,7 +534,7 @@ fn deterministic_replay_roundtrip() {
     )];
     let snap = snapshot_with(vec![frozen_group(
         "pick",
-        "consistent_hash",
+        Strategy::ConsistentHash,
         vec![frozen_node("A", true), frozen_node("B", true)],
     )]);
     let inp = input("www.example.com");
@@ -563,12 +566,12 @@ fn deterministic_replay_roundtrip() {
 fn nested_group_chain_is_traced() {
     let inner = frozen_group(
         "inner",
-        "fallback",
+        Strategy::Fallback,
         vec![frozen_node("X", true), frozen_node("Y", true)],
     );
     let outer = FrozenGroup {
         name: "outer".to_string(),
-        strategy: "fallback".to_string(),
+        strategy: Strategy::Fallback,
         slo: None,
         members: vec![FrozenMember::Group {
             name: "inner".to_string(),
@@ -625,7 +628,7 @@ fn engine_freeze_freezes_group_state() {
 
     let snap = engine.freeze_explain_snapshot();
     let g = snap.groups.get("g").unwrap();
-    assert_eq!(g.strategy, "fallback", "strategy machine semantics");
+    assert_eq!(g.strategy, Strategy::Fallback, "strategy machine semantics");
     assert_eq!(
         g.members[0],
         FrozenMember::Node {

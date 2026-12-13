@@ -127,7 +127,6 @@ pub(crate) fn probe_job_json(s: &JobSnapshot) -> ProbeJobDto {
     }
 }
 
-
 /// Submission body (explicit type tag — closed enum isomorphic with the config registry, no free
 /// text; addr is `ip:port` text, parsed and validated during conversion)
 #[derive(Debug, Deserialize)]
