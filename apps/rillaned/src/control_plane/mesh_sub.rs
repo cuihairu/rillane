@@ -46,7 +46,7 @@ impl ControlPlane {
             return text(StatusCode::BAD_REQUEST, &format!("register failed: {e}"));
         }
 
-        json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+        json(StatusCode::OK, &OkAck::new())
     }
 
     pub(crate) async fn handle_update_link_state(
@@ -79,7 +79,7 @@ impl ControlPlane {
             );
         }
 
-        json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+        json(StatusCode::OK, &OkAck::new())
     }
 
     /// P2-1 §5: recent link change events (switch/termination recorded by cause, cap 100 newest
@@ -183,7 +183,7 @@ impl ControlPlane {
         }
 
         match mgr.terminate_chain(chain_id).await {
-            Ok(()) => json(StatusCode::OK, &serde_json::json!({ "ok": true })),
+            Ok(()) => json(StatusCode::OK, &OkAck::new()),
             Err(e) => text(StatusCode::BAD_REQUEST, &format!("terminate failed: {e}")),
         }
     }
@@ -245,7 +245,7 @@ impl ControlPlane {
             );
         }
 
-        json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+        json(StatusCode::OK, &OkAck::new())
     }
 
     pub(crate) async fn handle_subscription_remove(&self, path: &str) -> Response<RespBody> {
@@ -265,7 +265,7 @@ impl ControlPlane {
                 &format!("remove subscription failed: {e}"),
             );
         }
-        json(StatusCode::OK, &serde_json::json!({ "ok": true }))
+        json(StatusCode::OK, &OkAck::new())
     }
 
     pub(crate) async fn handle_subscription_refresh(&self, path: &str) -> Response<RespBody> {

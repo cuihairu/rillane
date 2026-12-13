@@ -100,6 +100,52 @@ fn flow_id_schema() -> JsonSchema {
     JsonSchema::new(json!({"type": "string", "maxLength": 256}))
 }
 
+/// No declared arguments. Several read tools take none; naming the shape once
+/// keeps the "closed object, no properties" contract in one place instead of
+/// repeating the literal at each site.
+fn no_args_schema() -> JsonSchema {
+    JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}}))
+}
+
+/// `flow_trace` / `flow_svg`: the flow id and nothing else.
+fn flow_id_only_schema() -> JsonSchema {
+    JsonSchema::new(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {"id": flow_id_schema()},
+    }))
+}
+
+/// `flow_events`: id plus an incremental cursor window.
+fn flow_events_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+            "id": flow_id_schema(),
+            "from_seq": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+        },
+    }))
+}
+
+/// `flow_list`: every filter optional (absent = no constraint on that axis).
+fn flow_list_input_schema() -> JsonSchema {
+    JsonSchema::new(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "state": {"type": "string", "enum": ["active", "closed"]},
+            "origin": {"type": "string", "enum": ["stream", "association"]},
+            "generation": {"type": "string", "maxLength": 128},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+    }))
+}
+
 fn explain_input_schema() -> JsonSchema {
     JsonSchema::new(json!({
         "type": "object",
@@ -259,7 +305,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Runtime overview (count snapshots of collectors/exit pools/trace switches etc., redacted read)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
+            input_schema: no_args_schema(),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -268,7 +314,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Per-group live quality (member data sources/p95/SLO gates/currently selected endpoint, redacted read)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
+            input_schema: no_args_schema(),
             output_schema: Some(envelope_output_schema()),
         },
         // ---- read: per-connection (detailed identity scope) ----
@@ -278,17 +324,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Paginated list of active/recent connections (honest match totals, recent first; summaries redacted)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "state": {"type": "string", "enum": ["active", "closed"]},
-                    "origin": {"type": "string", "enum": ["stream", "association"]},
-                    "generation": {"type": "string", "maxLength": 128},
-                    "offset": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-                },
-            })),
+            input_schema: flow_list_input_schema(),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -297,12 +333,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Full trace of one flow or explicit absence (found:false + stable code — absence is a normal reply, not an error)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {"id": flow_id_schema()},
-            })),
+            input_schema: flow_id_only_schema(),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -311,16 +342,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Incremental flow event reads (pages from from_seq onward; event sequence numbers are contiguous, evidence types preserved)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {
-                    "id": flow_id_schema(),
-                    "from_seq": {"type": "integer", "minimum": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
-                },
-            })),
+            input_schema: flow_events_input_schema(),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -329,12 +351,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Flow path diagram SVG (same query snapshot as the JSON reply; the body is image/svg+xml text)",
             scope: Scope::DetailedIdentity,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {"id": flow_id_schema()},
-            })),
+            input_schema: flow_id_only_schema(),
             output_schema: None,
         },
         // ---- read: pure explanation ----
@@ -354,7 +371,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Probe job list (quotas + job snapshots; pure read)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
+            input_schema: no_args_schema(),
             output_schema: Some(envelope_output_schema()),
         },
         ToolContract {
@@ -455,7 +472,7 @@ fn build_catalog() -> Vec<ToolContract> {
             description: "Config transaction receipt chain and reconcile summaries (seq descending; reconcile between the receipt surface and the active generation — read-only audit)",
             scope: Scope::Read,
             annotations: read_hints(),
-            input_schema: JsonSchema::new(json!({"type": "object", "additionalProperties": false, "properties": {}})),
+            input_schema: no_args_schema(),
             output_schema: Some(envelope_output_schema()),
         },
     ]

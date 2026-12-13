@@ -36,14 +36,7 @@ pub(crate) fn trace_error(
     code: &'static str,
     context: &str,
 ) -> Response<RespBody> {
-    let out = serde_json::json!({
-        "schema_version": 1u32,
-        "error": {
-            "code": code,
-            "context": context,
-        },
-    });
-    json(status, &out)
+    json(status, &StableErrorEnvelope::new(code, context))
 }
 
 // ---------------------------------------------------------------------------
@@ -54,20 +47,15 @@ pub(crate) fn trace_error(
 // (no inference about internal paths, traffic.md).
 // ---------------------------------------------------------------------------
 
-/// probe endpoint stable-code error (envelope shape same as trace_error)
+/// probe endpoint stable-code error (envelope shape same as trace_error — one
+/// implementation, two names kept because the call sites read better with the
+/// surface they belong to)
 pub(crate) fn probe_error(
     status: StatusCode,
     code: &'static str,
     context: &str,
 ) -> Response<RespBody> {
-    let out = serde_json::json!({
-        "schema_version": 1u32,
-        "error": {
-            "code": code,
-            "context": context,
-        },
-    });
-    json(status, &out)
+    trace_error(status, code, context)
 }
 
 /// probe endpoint invalid parameter (400 + stable code)

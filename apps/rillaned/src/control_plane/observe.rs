@@ -210,10 +210,10 @@ impl ControlPlane {
         let purged = self.runtime.trace_history_purge(now);
         json(
             StatusCode::OK,
-            &serde_json::json!({
-                "schema_version": 1u32,
-                "purged": purged,
-            }),
+            &TracePurgeDto {
+                schema_version: 1,
+                purged,
+            },
         )
     }
 
@@ -369,7 +369,10 @@ impl ControlPlane {
         match service.submit(target) {
             Ok(id) => json(
                 StatusCode::OK,
-                &serde_json::json!({"schema_version": 1u32, "job_id": id}),
+                &ProbeSubmitDto {
+                    schema_version: 1,
+                    job_id: id,
+                },
             ),
             Err(err) => {
                 // Out-of-scope/budget exhausted = request semantics problem (400 + stable code —
@@ -377,10 +380,7 @@ impl ControlPlane {
                 // service-surface stable code verbatim)
                 json(
                     StatusCode::BAD_REQUEST,
-                    &serde_json::json!({
-                        "schema_version": 1u32,
-                        "error": {"code": err.code, "context": err.detail},
-                    }),
+                    &StableErrorEnvelope::new(err.code, &err.detail),
                 )
             }
         }
@@ -407,7 +407,11 @@ impl ControlPlane {
         match service.cancel(id) {
             Ok(verdict) => json(
                 StatusCode::OK,
-                &serde_json::json!({"schema_version": 1u32, "id": id, "verdict": verdict}),
+                &ProbeCancelDto {
+                    schema_version: 1,
+                    id,
+                    verdict,
+                },
             ),
             Err(err) => probe_error(StatusCode::NOT_FOUND, err.code, &err.detail),
         }

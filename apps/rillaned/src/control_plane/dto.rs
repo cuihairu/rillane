@@ -521,4 +521,120 @@ impl From<rillane_core::ChainContext> for ChainContextDto {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared response envelopes.
+//
+// These were previously built inline with `serde_json::json!` at each call site
+// (the `{"ok": true}` ack appeared five times, the `{schema_version, error:
+// {code, context}}` envelope twice with byte-identical bodies). Naming them
+// makes the wire shape reviewable in one place and lets the compiler catch a
+// renamed or retyped field. Field order is irrelevant on the wire; the field
+// *sets* below are exactly what the inline literals produced.
+// ---------------------------------------------------------------------------
+
+/// `{"ok": true}` ack for mutating endpoints that have no payload to return.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct OkAck {
+    pub(crate) ok: bool,
+}
+
+impl OkAck {
+    pub(crate) fn new() -> Self {
+        Self { ok: true }
+    }
+}
+
+/// Stable-code error envelope shared by the trace and probe surfaces:
+/// `{"schema_version": 1, "error": {"code": ..., "context": ...}}`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct StableErrorEnvelope<'a> {
+    pub(crate) schema_version: u32,
+    pub(crate) error: StableErrorBody<'a>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct StableErrorBody<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) context: &'a str,
+}
+
+impl<'a> StableErrorEnvelope<'a> {
+    pub(crate) fn new(code: &'a str, context: &'a str) -> Self {
+        Self {
+            schema_version: 1,
+            error: StableErrorBody { code, context },
+        }
+    }
+}
+
+/// A single applied/planned/rolled-back route step: `{"argv": [...], "at": <unix secs>}`.
+/// The route handlers built this literal four times.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RouteStepDto {
+    pub(crate) argv: Vec<String>,
+    /// Unix seconds when the step was recorded
+    pub(crate) at: u64,
+}
+
+/// `POST /network/route/apply` success body.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RouteApplyDto {
+    pub(crate) planned: Vec<RouteStepDto>,
+    pub(crate) executed: Vec<RouteStepDto>,
+    pub(crate) rolled_back: Vec<RouteStepDto>,
+}
+
+/// `POST /network/route/apply` failure body (500): the error text plus whatever
+/// was rolled back before the failure.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RouteApplyFailureDto {
+    pub(crate) error: String,
+    pub(crate) rolled_back: Vec<RouteStepDto>,
+}
+
+/// `POST /network/route/clear` success body.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RouteClearDto {
+    pub(crate) undone: Vec<RouteStepDto>,
+}
+
+/// `GET /network/route/status` body.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RouteStatusDto {
+    pub(crate) mode: &'static str,
+    /// None when the device is not up yet — serializes as null, same as before
+    pub(crate) device: Option<String>,
+    pub(crate) mtu: Option<u16>,
+    pub(crate) up: bool,
+    pub(crate) applied: Vec<RouteStepDto>,
+}
+
+/// `DELETE /trace/history` body: how many closed traces the purge removed.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TracePurgeDto {
+    pub(crate) schema_version: u32,
+    pub(crate) purged: usize,
+}
+
+/// `POST /probe` accepted body: the id of the job just created.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeSubmitDto {
+    pub(crate) schema_version: u32,
+    pub(crate) job_id: u64,
+}
+
+/// `POST /probe/cancel` body: the job id plus the verdict the service returned
+/// (cancelled / probe.cancel.requested / the already-terminal state).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeCancelDto<'a> {
+    pub(crate) schema_version: u32,
+    pub(crate) id: u64,
+    pub(crate) verdict: &'a str,
+}
+
 // Err = error response body (early-return convention via handler ?), not boxed
