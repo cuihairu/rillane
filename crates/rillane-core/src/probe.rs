@@ -33,7 +33,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,22 +73,10 @@ pub const CODE_PROBE_CANCEL_REQUESTED: &str = "probe.cancel.requested";
 /// Stable code for a service-enforced timeout
 pub const CODE_PROBE_TIMEOUT: &str = "probe.timeout";
 
-/// Cooperative cancellation token: the service holds the set right, the
-/// executor only observes it.
-#[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    /// Set (the service calls this on cancel/timeout paths)
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    /// Is it set (the executor's cooperative checkpoint reads here)
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+/// Re-exported from [`crate::cancel`]: the service holds the set right, the
+/// executor only observes it. Same type the outbound open path hands out, so a
+/// probe driver can be given the token an open produced.
+pub use crate::cancel::CancelToken;
 
 /// Probe target scope: a closed set explicitly registered at assembly
 /// time. Every key is a typed/validated value — there is no entry point
@@ -592,6 +579,8 @@ impl ProbeService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     fn scope_with_addr(addr: SocketAddr) -> TargetScope {

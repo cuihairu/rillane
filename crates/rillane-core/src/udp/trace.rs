@@ -29,7 +29,7 @@ use crate::outbound::EvidenceKind;
 use crate::plan::{GenerationRef, RoutePlan};
 use crate::redact::sanitize_untrusted;
 use crate::session_trace::{SessionTracer, CODE_ASSOCIATION_CLOSED, CODE_ASSOCIATION_RECLAIMED};
-use crate::trace::{FlowId as TraceFlowId, FlowOrigin};
+use crate::trace::{FlowOrigin, TraceFlowId};
 use crate::{FlowId, RouteDecision, RoutePath};
 
 /// Monotonic/wall-clock anchors: one-time process-wide baseline (the elapsed

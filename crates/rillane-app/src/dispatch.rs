@@ -90,10 +90,14 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
             Ok(AppOperation::FlowList(filter))
         }
         "explain" => {
-            let proto = get_str("proto").ok_or_else(|| invalid("proto"))?;
-            if !matches!(proto.as_str(), "tcp" | "udp" | "quic") {
-                return Err(invalid("proto"));
-            }
+            // The closed set lives in the type: an unknown literal fails here
+            // instead of being carried as a String and rejected deeper in.
+            let proto = match get_str("proto").as_deref() {
+                Some("tcp") => rillane_routing::ProtoLiteral::Tcp,
+                Some("udp") => rillane_routing::ProtoLiteral::Udp,
+                Some("quic") => rillane_routing::ProtoLiteral::Quic,
+                _ => return Err(invalid("proto")),
+            };
             let domain_source = match args.get("domain_source").and_then(Value::as_str) {
                 None | Some("unknown") => rillane_routing::DomainSource::Unknown,
                 Some("user_provided") => rillane_routing::DomainSource::UserProvided,
@@ -349,7 +353,7 @@ mod tests {
         match op {
             AppOperation::Explain(input) => {
                 assert_eq!(input.host, "example.com");
-                assert_eq!(input.proto, "quic");
+                assert_eq!(input.proto.as_str(), "quic");
                 assert!(matches!(
                     input.domain_source,
                     rillane_routing::DomainSource::Sniffed

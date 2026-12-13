@@ -32,7 +32,7 @@
 use std::collections::VecDeque;
 
 use crate::trace::EvidenceKind;
-use crate::trace::{AttemptId, FlowId, FlowOrigin, FlowTrace, TraceError, TraceStage};
+use crate::trace::{AttemptId, FlowOrigin, FlowTrace, TraceError, TraceFlowId, TraceStage};
 
 /// Stable code: invalid collector config (zero capacity/limit/TTL/sample denominator)
 pub const CODE_COLLECTOR_CONFIG_INVALID: &str = "trace.collector.config_invalid";
@@ -58,7 +58,7 @@ pub const CODE_TRACE_GONE_PURGED: &str = "collector.flow.purged";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowTombstone {
     /// ID of the departed flow
-    pub flow: FlowId,
+    pub flow: TraceFlowId,
     /// Departure reason (stable code)
     pub reason: &'static str,
     /// Last known wall clock (ms; admission / last-event time)
@@ -216,7 +216,7 @@ impl FlowCollector {
     #[allow(clippy::too_many_arguments)] // first event is a schema column: admission must write it in one pass
     pub fn admit(
         &mut self,
-        flow: FlowId,
+        flow: TraceFlowId,
         origin: FlowOrigin,
         generation: impl Into<String>,
         first_stage: TraceStage,
@@ -277,7 +277,7 @@ impl FlowCollector {
 
     /// Append a business event: locate the active trace by flow id; the
     /// per-flow cap truncation is explicitly counted.
-    fn locate_mut(&mut self, flow: &FlowId) -> Option<&mut FlowTrace> {
+    fn locate_mut(&mut self, flow: &TraceFlowId) -> Option<&mut FlowTrace> {
         self.ring
             .iter_mut()
             .find(|t| !t.closed && t.flow.as_str() == flow.as_str())
@@ -288,7 +288,7 @@ impl FlowCollector {
     #[allow(clippy::too_many_arguments)] // each event is a schema column: write it in full
     pub fn record(
         &mut self,
-        flow: &FlowId,
+        flow: &TraceFlowId,
         stage: TraceStage,
         attempt: Option<AttemptId>,
         code: &'static str,
@@ -327,7 +327,7 @@ impl FlowCollector {
     /// still passes).
     pub fn finish(
         &mut self,
-        flow: &FlowId,
+        flow: &TraceFlowId,
         code: &'static str,
         evidence: EvidenceKind,
         monotonic_ms: u64,
@@ -378,7 +378,7 @@ impl FlowCollector {
     /// Tombstone lookup: the explicit record of a flow leaving the collector.
     /// `None` = never seen (not "departed" — the query service encodes the
     /// machine-readable absence reason).
-    pub fn tombstone(&self, flow: &FlowId) -> Option<&FlowTombstone> {
+    pub fn tombstone(&self, flow: &TraceFlowId) -> Option<&FlowTombstone> {
         self.tombstones
             .iter()
             .rev()
@@ -387,7 +387,13 @@ impl FlowCollector {
 
     /// Register a departure tombstone (bounded: on full, drop the oldest —
     /// the promise matches the ring buffer's bound)
-    fn entomb(&mut self, flow: FlowId, reason: &'static str, wall_ms: u64, events_seen: usize) {
+    fn entomb(
+        &mut self,
+        flow: TraceFlowId,
+        reason: &'static str,
+        wall_ms: u64,
+        events_seen: usize,
+    ) {
         while self.tombstones.len() >= self.config.capacity {
             self.tombstones.pop_front();
         }
@@ -467,8 +473,8 @@ mod tests {
         CollectorConfig::new(capacity, active, per_flow, ttl, sample, true).unwrap()
     }
 
-    fn flow(id: &str) -> FlowId {
-        FlowId::new(id).unwrap()
+    fn flow(id: &str) -> TraceFlowId {
+        TraceFlowId::new(id).unwrap()
     }
 
     /// Invalid config is rejected at assembly (all zero values rejected, stable code explicit)

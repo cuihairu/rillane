@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bytes::Bytes;
 use rillane_core::collector::{CollectorConfig, FlowCollector};
-use rillane_core::trace::{AttemptId, FlowId, FlowOrigin, TraceStage};
+use rillane_core::trace::{AttemptId, FlowOrigin, TraceFlowId, TraceStage};
 use rillane_core::{
     AttemptOutcome, CancelToken, ClientChannel, ControlLink, DatagramIo, DatagramOutbound,
     EndpointRef, EvidenceKind, FallbackCatalog, GenerationRef, InboundError, InboundResponder,
@@ -822,7 +822,7 @@ fn tracer_for(
 ) -> SessionTracer {
     SessionTracer::start(
         collector,
-        FlowId::new(flow).expect("valid flow id"),
+        TraceFlowId::new(flow).expect("valid flow id"),
         origin,
         "gen-1",
         1_000,

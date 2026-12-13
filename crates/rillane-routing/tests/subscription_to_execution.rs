@@ -22,7 +22,7 @@ use rillane_config::{
     CODE_GENERATION_DANGLING,
 };
 use rillane_core::{FlowContext, FlowId, FlowMetadata, FlowRouter, FlowTarget, TargetProto};
-use rillane_routing::{DomainSource, ExplainInput, RoutingEngine};
+use rillane_routing::{DomainSource, ExplainInput, ProtoLiteral, RoutingEngine};
 use rillane_subscription::{
     ClashConverter, ConversionOptions, ImportMode, Subscription, SubscriptionConverter,
     SubscriptionType,
@@ -332,7 +332,7 @@ fn explain_input(generation_id: &str, host: &str, port: u16) -> ExplainInput {
         ingress: None,
         host: host.to_string(),
         port,
-        proto: "tcp".to_string(),
+        proto: ProtoLiteral::Tcp,
         domain_source: DomainSource::UserProvided,
         process: None,
         annotations: BTreeMap::new(),

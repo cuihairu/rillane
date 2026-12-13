@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use rillane_config::RillaneConfig;
 use rillane_core::query::{FlowQueryFilter, FlowState};
-use rillane_core::trace::FlowId;
+use rillane_core::trace::TraceFlowId;
 use rillane_core::trace_json::{collector_stats_json, trace_json};
 use rillane_runtime::runtime_builder::RuntimeBuilder;
 
@@ -1180,7 +1180,7 @@ pub unsafe extern "C" fn rillane_ffi_flow_json(
         }
     };
     let h = unsafe { &*handle };
-    let flow = match FlowId::new(id) {
+    let flow = match TraceFlowId::new(id) {
         Ok(flow) => flow,
         Err(err) => {
             return json_to_raw(serde_json::json!({

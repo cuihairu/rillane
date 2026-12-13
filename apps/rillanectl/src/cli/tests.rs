@@ -904,7 +904,11 @@ fn explain_args_map_to_validated_input() {
         },
     )
     .expect("valid arguments");
-    assert_eq!(input.proto, "tcp", "proto normalized to lowercase");
+    assert_eq!(
+        input.proto,
+        rillane_routing::ProtoLiteral::Tcp,
+        "proto normalized to lowercase"
+    );
     assert_eq!(input.domain_source, rillane_routing::DomainSource::Sniffed);
     assert_eq!(
         input.generation_id, "unpinned",

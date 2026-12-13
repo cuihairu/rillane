@@ -1,7 +1,7 @@
 //! RIL-055 per-connection query service acceptance:
 //! - pagination/filtering of active/recent connections, flow details, and event reads;
 //! - explicit per-code absent responses for limit/expiry/unknown/sampling/subscription-drained/tracing-disabled;
-//! - real `FlowId` anchoring - ingress/egress aggregate keys are not flow IDs and never
+//! - real `TraceFlowId` anchoring - ingress/egress aggregate keys are not flow IDs and never
 //!   resolve to any flow;
 //! - collector counters stay queryable with no records; an absent reply never concludes 'the app sent no packets';
 //! - queries and subscriptions never steal events from each other (after a subscription drain, queries explicitly answer drained).
@@ -18,7 +18,7 @@ use rillane_core::query::{
     FlowQueryFilter, FlowQueryService, FlowRecord, FlowState, ABSENT_NOTE, CODE_QUERY_FLOW_UNKNOWN,
     CODE_QUERY_PAGE_INVALID, CODE_QUERY_TRACING_DISABLED,
 };
-use rillane_core::trace::{FlowId, FlowOrigin, TraceStage};
+use rillane_core::trace::{FlowOrigin, TraceFlowId, TraceStage};
 use rillane_core::{EvidenceKind, SessionTracer, CODE_STREAM_CLOSED, CODE_TRACE_TAKEOVER};
 
 fn collector(capacity: usize, active: usize, sample: u32) -> Arc<Mutex<FlowCollector>> {
@@ -29,7 +29,7 @@ fn collector(capacity: usize, active: usize, sample: u32) -> Arc<Mutex<FlowColle
 
 fn admit(store: &Arc<Mutex<FlowCollector>>, flow: &str, wall: u64, stage: TraceStage) {
     let _ = store.lock().unwrap().admit(
-        FlowId::new(flow).unwrap(),
+        TraceFlowId::new(flow).unwrap(),
         FlowOrigin::Stream,
         "gen-1",
         stage,
@@ -66,11 +66,11 @@ fn evicted_and_active_limit_are_explicit() {
     let service = FlowQueryService::new(store);
 
     assert_eq!(
-        absent_code(service.flow(&FlowId::new("f-1").unwrap())),
+        absent_code(service.flow(&TraceFlowId::new("f-1").unwrap())),
         CODE_TRACE_GONE_EVICTED,
         "evicted oldest trace explicitly answers evicted"
     );
-    match service.flow(&FlowId::new("f-3").unwrap()) {
+    match service.flow(&TraceFlowId::new("f-3").unwrap()) {
         FlowRecord::Found(trace) => assert_eq!(trace.flow.as_str(), "f-3"),
         other => panic!("surviving trace should hit, got {other:?}"),
     }
@@ -81,12 +81,12 @@ fn evicted_and_active_limit_are_explicit() {
     admit(&store, "f-reject", 2_000, TraceStage::Takeover);
     let service = FlowQueryService::new(store);
     assert_eq!(
-        absent_code(service.flow(&FlowId::new("f-reject").unwrap())),
+        absent_code(service.flow(&TraceFlowId::new("f-reject").unwrap())),
         CODE_TRACE_GONE_ACTIVE_LIMIT,
         "active-limit rejected flow explicitly answers active_limit"
     );
     assert_eq!(
-        absent_code(service.flow(&FlowId::new("f-never").unwrap())),
+        absent_code(service.flow(&TraceFlowId::new("f-never").unwrap())),
         CODE_QUERY_FLOW_UNKNOWN,
         "unseen flow is unknown, not disguised as another absent reason"
     );
@@ -106,13 +106,13 @@ fn expired_and_drained_are_explicit() {
     }
     let service = FlowQueryService::new(store.clone());
     assert_eq!(
-        absent_code(service.flow(&FlowId::new("f-old").unwrap())),
+        absent_code(service.flow(&TraceFlowId::new("f-old").unwrap())),
         CODE_TRACE_GONE_EXPIRED,
         "expired trace explicitly answers expired"
     );
 
     // close + subscription-side drain: query surface explicitly answers drained
-    let flow_id = FlowId::new("f-new").unwrap();
+    let flow_id = TraceFlowId::new("f-new").unwrap();
     {
         let mut guard = store.lock().unwrap();
         let _ = guard.finish(
@@ -147,8 +147,8 @@ fn aggregate_keys_never_resolve_as_flows() {
     let service = FlowQueryService::new(store);
 
     // /flows aggregate-view shaped key (endpoint pair concatenation) - the query surface has no entry that
-    // evaluated entry: wrapping in a FlowId still answers unknown
-    let aggregate = FlowId::new("8.8.8.8:443->9.9.9.9:443").unwrap();
+    // evaluated entry: wrapping in a TraceFlowId still answers unknown
+    let aggregate = TraceFlowId::new("8.8.8.8:443->9.9.9.9:443").unwrap();
     assert_eq!(
         absent_code(service.flow(&aggregate)),
         CODE_QUERY_FLOW_UNKNOWN,
@@ -173,7 +173,7 @@ fn tracer_integration_and_page_validation() {
     {
         let mut tracer = SessionTracer::start(
             Some(store.clone()),
-            FlowId::new("flow-q-1").unwrap(),
+            TraceFlowId::new("flow-q-1").unwrap(),
             FlowOrigin::Association,
             "gen-9",
             1_000,
@@ -185,7 +185,7 @@ fn tracer_integration_and_page_validation() {
     }
     let service = FlowQueryService::new(store);
 
-    match service.flow(&FlowId::new("flow-q-1").unwrap()) {
+    match service.flow(&TraceFlowId::new("flow-q-1").unwrap()) {
         FlowRecord::Found(trace) => {
             assert!(trace.closed, "closed trace is queryable");
             assert_eq!(
@@ -207,7 +207,7 @@ fn tracer_integration_and_page_validation() {
     assert_eq!(summary.generation, "gen-9");
 
     let err = service
-        .events(&FlowId::new("flow-q-1").unwrap(), 0, 0)
+        .events(&TraceFlowId::new("flow-q-1").unwrap(), 0, 0)
         .unwrap_err();
     assert_eq!(err.code(), CODE_QUERY_PAGE_INVALID);
 
@@ -216,7 +216,7 @@ fn tracer_integration_and_page_validation() {
         CollectorConfig::new(16, 8, 64, 3_600_000, 1, false).expect("valid config"),
     ))));
     assert_eq!(
-        absent_code(off.flow(&FlowId::new("flow-q-1").unwrap())),
+        absent_code(off.flow(&TraceFlowId::new("flow-q-1").unwrap())),
         CODE_QUERY_TRACING_DISABLED
     );
 }

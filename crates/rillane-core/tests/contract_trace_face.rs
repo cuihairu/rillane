@@ -12,7 +12,7 @@
 
 use rillane_core::collector::CollectorStats;
 use rillane_core::outbound::EvidenceKind;
-use rillane_core::trace::{FlowId, FlowOrigin, TraceEvent, TraceStage};
+use rillane_core::trace::{FlowOrigin, TraceEvent, TraceFlowId, TraceStage};
 use rillane_core::trace_json::{collector_stats_json, trace_event_json, trace_json};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -91,7 +91,7 @@ fn assert_exact_face(actual: &Value, face: &Value, face_id: &str) {
 
 fn sample_trace() -> rillane_core::trace::FlowTrace {
     let mut trace = rillane_core::trace::FlowTrace::new(
-        FlowId::new("flow-c8").unwrap(),
+        TraceFlowId::new("flow-c8").unwrap(),
         FlowOrigin::Stream,
         "gen-1",
     )

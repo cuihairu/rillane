@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use dashmap::DashMap;
 use rillane_config::{
     GroupDescriptor, GroupDescriptorMember, MatchCondition, RoutingConfig, RuleSetLibrary,
@@ -94,6 +94,55 @@ pub struct ProcessEvidence {
     pub path: Option<String>,
 }
 
+/// Transport protocol literal on the Explain wire surface: exactly the three
+/// spellings the `Proto` condition understands, and nothing else.
+///
+/// This used to be a bare `String` on both the input and the echoed target,
+/// which meant the type admitted `"TCP"`, `" tcp"`, `"sctp"`, or `""` and the
+/// only gate was a runtime `match` that returned an error string. The closed
+/// set now lives in the type: deserializing anything else fails, and the
+/// conversion to the engine's [`TargetProto`] cannot miss a case.
+///
+/// Serialization is the lowercase literal (`tcp`/`udp`/`quic`) so the REST and
+/// CLI surfaces are byte-identical to before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtoLiteral {
+    /// TCP
+    Tcp,
+    /// UDP
+    Udp,
+    /// QUIC (a distinct literal from `udp` — the `Proto` condition does not
+    /// fold them)
+    Quic,
+}
+
+impl ProtoLiteral {
+    /// Machine-readable literal (constant string, lowercase)
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProtoLiteral::Tcp => "tcp",
+            ProtoLiteral::Udp => "udp",
+            ProtoLiteral::Quic => "quic",
+        }
+    }
+
+    /// The engine's protocol classification
+    pub fn as_target_proto(self) -> TargetProto {
+        match self {
+            ProtoLiteral::Tcp => TargetProto::Tcp,
+            ProtoLiteral::Udp => TargetProto::Udp,
+            ProtoLiteral::Quic => TargetProto::Quic,
+        }
+    }
+}
+
+impl std::fmt::Display for ProtoLiteral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Explain input snapshot: serializable, comparable, replayable offline —
 /// together with [`ExplainSnapshot`] (group state) it forms the complete
 /// input to one simulation
@@ -110,9 +159,9 @@ pub struct ExplainInput {
     /// flow)
     pub host: String,
     pub port: u16,
-    /// Transport protocol literal classification: `tcp`/`udp`/`quic` (same
-    /// semantics as the `Proto` condition, no folding — `quic` != `udp`)
-    pub proto: String,
+    /// Transport protocol literal: same semantics as the `Proto` condition, no
+    /// folding — `quic` != `udp`
+    pub proto: ProtoLiteral,
     /// Domain source (explicit evidence)
     #[serde(default)]
     pub domain_source: DomainSource,
@@ -145,16 +194,7 @@ impl ExplainInput {
     /// surface following production injection precedent (process evidence
     /// -> annotations, then explicit annotations override key by key)
     fn to_flow_context(&self) -> Result<FlowContext> {
-        let proto = match self.proto.to_ascii_lowercase().as_str() {
-            "tcp" => TargetProto::Tcp,
-            "udp" => TargetProto::Udp,
-            "quic" => TargetProto::Quic,
-            other => {
-                return Err(anyhow!(
-                    "invalid explain.input.proto ({other}): must be tcp/udp/quic"
-                ))
-            }
-        };
+        let proto = self.proto.as_target_proto();
         let mut metadata = FlowMetadata::default();
         if let Some(process) = &self.process {
             if let Some(name) = &process.name {
@@ -403,8 +443,8 @@ pub struct RouteExplanation {
 pub struct ExplainedTarget {
     pub host: String,
     pub port: u16,
-    /// Protocol literal classification (lowercase: tcp/udp/quic)
-    pub proto: String,
+    /// Protocol literal (lowercase: tcp/udp/quic)
+    pub proto: ProtoLiteral,
 }
 
 /// Machine-readable scenario failure action
@@ -677,7 +717,7 @@ fn finish(
         target: ExplainedTarget {
             host: input.host.clone(),
             port: input.port,
-            proto: input.proto.to_ascii_lowercase(),
+            proto: input.proto,
         },
         domain_source: input.domain_source,
         evaluated,

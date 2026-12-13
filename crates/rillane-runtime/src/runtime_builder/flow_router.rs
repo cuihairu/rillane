@@ -78,7 +78,7 @@ impl FlowRouter for RuntimeFlowRouter {
             return Ok(base);
         }
 
-        // Use FlowId UUID as session id, so retries of the same flow can reuse the chain.
+        // Use TraceFlowId UUID as session id, so retries of the same flow can reuse the chain.
         let session_id = ctx.id.as_uuid();
         let target_node: NodeId = mesh_target.to_string();
         match self
@@ -216,7 +216,7 @@ impl TracedFlowOutput {
         flow: &Flow,
     ) -> Option<rillane_core::session_trace::SessionTracer> {
         use rillane_core::session_trace::SessionTracer;
-        use rillane_core::trace::FlowId as TraceFlowId;
+        use rillane_core::trace::TraceFlowId;
 
         let (mono, wall) = trace_clock_ms();
         let flow_id = TraceFlowId::new(flow.id.as_uuid().to_string()).ok()?;

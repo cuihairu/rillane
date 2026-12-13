@@ -12,7 +12,8 @@ use rillane_config::{
 };
 use rillane_routing::{
     explain_offline, DomainSource, EgressCertainty, EvaluatedStep, ExplainInput, ExplainSnapshot,
-    FrozenGroup, FrozenMember, FrozenQuality, FrozenSlo, ProcessEvidence, RoutingEngine,
+    FrozenGroup, FrozenMember, FrozenQuality, FrozenSlo, ProcessEvidence, ProtoLiteral,
+    RoutingEngine,
 };
 
 fn base_config() -> RoutingConfig {
@@ -28,7 +29,7 @@ fn input(host: &str) -> ExplainInput {
         ingress: None,
         host: host.to_string(),
         port: 443,
-        proto: "tcp".to_string(),
+        proto: ProtoLiteral::Tcp,
         domain_source: DomainSource::UserProvided,
         process: None,
         annotations: BTreeMap::new(),
@@ -120,7 +121,7 @@ fn rule_hit_reports_source_position() {
     assert_eq!(out.input_digest.len(), 64);
     assert_eq!(out.generation_id, "gen-1");
     assert_eq!(out.target.host, "example.com");
-    assert_eq!(out.target.proto, "tcp");
+    assert_eq!(out.target.proto, ProtoLiteral::Tcp);
 }
 
 /// Scenario target unavailable + fallback: fall back to the rule surface (explicit note, no silence)

@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use crate::{
     collector::CollectorStats,
     redact::{RedactionScope, Redactor},
-    trace::{schema_supported, FlowId, FlowOrigin, FlowTrace, TraceEvent, TraceStage},
+    trace::{schema_supported, FlowOrigin, FlowTrace, TraceEvent, TraceFlowId, TraceStage},
 };
 
 // Four distinct JSON roles live in this module, and they are *not* interchangeable: a trace
@@ -211,7 +211,7 @@ pub fn parse_trace_json(input: &str) -> Result<ReplayTrace, ReplayError> {
     };
     let data: WireTrace =
         serde_json::from_str(payload.get()).map_err(|_| ReplayError::InvalidJson)?;
-    let flow = FlowId::new(data.flow).map_err(|_| ReplayError::InvalidTrace)?;
+    let flow = TraceFlowId::new(data.flow).map_err(|_| ReplayError::InvalidTrace)?;
     if data.generation.trim().is_empty() {
         return Err(ReplayError::InvalidTrace);
     }
@@ -301,7 +301,7 @@ mod tests {
 
     fn sample_response() -> serde_json::Value {
         let mut trace = FlowTrace::new(
-            FlowId::new("original-flow").unwrap(),
+            TraceFlowId::new("original-flow").unwrap(),
             FlowOrigin::Stream,
             "gen-7",
         )
@@ -461,8 +461,12 @@ mod tests {
     /// Android/iOS clients is guaranteed consistent by construction.
     #[test]
     fn trace_json_freezes_ril_051_shape() {
-        let mut trace =
-            FlowTrace::new(FlowId::new("flow-a1").unwrap(), FlowOrigin::Stream, "gen-7").unwrap();
+        let mut trace = FlowTrace::new(
+            TraceFlowId::new("flow-a1").unwrap(),
+            FlowOrigin::Stream,
+            "gen-7",
+        )
+        .unwrap();
         trace
             .push(
                 TraceStage::Egress,

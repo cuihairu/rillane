@@ -7,6 +7,7 @@
 //! redline batch (2026-12-05); items moved verbatim, no behavior or API
 //! change (glob re-exports keep every external path identical).
 
+mod assembly;
 mod builder;
 mod egress_build;
 mod endpoints;

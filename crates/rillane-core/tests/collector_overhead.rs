@@ -9,7 +9,7 @@ use rillane_core::collector::CollectorConfig;
 use rillane_core::collector::FlowCollector;
 use rillane_core::outbound::EvidenceKind;
 use rillane_core::query::FlowQueryService;
-use rillane_core::trace::{FlowId, FlowOrigin, TraceStage};
+use rillane_core::trace::{FlowOrigin, TraceFlowId, TraceStage};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -58,7 +58,7 @@ fn overhead_modes_measured_and_within_conservative_bounds() {
     let t = Instant::now();
     for i in 0..FLOWS {
         let _ = off.admit(
-            FlowId::new(format!("off-{i}")).unwrap(),
+            TraceFlowId::new(format!("off-{i}")).unwrap(),
             FlowOrigin::Stream,
             "gen",
             TraceStage::Takeover,
@@ -77,7 +77,7 @@ fn overhead_modes_measured_and_within_conservative_bounds() {
     let t = Instant::now();
     for i in 0..FLOWS {
         let _ = sampled.admit(
-            FlowId::new(format!("samp-{i}")).unwrap(),
+            TraceFlowId::new(format!("samp-{i}")).unwrap(),
             FlowOrigin::Stream,
             "gen",
             TraceStage::Takeover,
@@ -97,7 +97,7 @@ fn overhead_modes_measured_and_within_conservative_bounds() {
     for i in 0..FLOWS {
         let t0 = Instant::now();
         let _ = full.admit(
-            FlowId::new(format!("full-{i}")).unwrap(),
+            TraceFlowId::new(format!("full-{i}")).unwrap(),
             FlowOrigin::Stream,
             "gen",
             TraceStage::Takeover,
@@ -128,7 +128,7 @@ fn overhead_modes_measured_and_within_conservative_bounds() {
             // Strided sampled hits (oldest hits in the ring — worst segment
             // for the linear scan)
             let idx = i * (FLOWS / LOOKUPS);
-            let id = FlowId::new(format!("full-{idx}")).unwrap();
+            let id = TraceFlowId::new(format!("full-{idx}")).unwrap();
             let t0 = Instant::now();
             let _ = svc.flow(&id);
             per_lookup_us.push(t0.elapsed().as_micros() as u64);

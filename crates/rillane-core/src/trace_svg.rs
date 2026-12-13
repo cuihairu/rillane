@@ -278,7 +278,7 @@ pub fn render_flow_svg(trace: &FlowTrace) -> String {
 mod tests {
     use super::*;
     use crate::outbound::EvidenceKind;
-    use crate::trace::{AttemptId, FlowId, FlowOrigin};
+    use crate::trace::{AttemptId, FlowOrigin, TraceFlowId};
 
     /// RIL-063: string-based and enum-based lane assignment share one mapping
     /// (SVG/text/JSON projections agree); an unknown stage name maps explicitly
@@ -316,7 +316,7 @@ mod tests {
     /// Hand-build a multi-stage trace (takeover→DNS→rule→plan→two dials→egress→close)
     fn sample_trace(flow_id: &str, detail_for: impl Fn(u64) -> String) -> FlowTrace {
         let mut t = FlowTrace::new(
-            FlowId::new(flow_id).unwrap(),
+            TraceFlowId::new(flow_id).unwrap(),
             FlowOrigin::Stream,
             "gen-svg-1",
         )
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn svg_escapes_malicious_text_and_control_chars() {
         let mut t = FlowTrace::new(
-            FlowId::new("f<x>&\"y\"").unwrap(),
+            TraceFlowId::new("f<x>&\"y\"").unwrap(),
             FlowOrigin::Stream,
             "gen<&1",
         )
@@ -456,7 +456,7 @@ mod tests {
     fn long_text_is_bounded_and_marked_truncated() {
         let long = "A".repeat(5000);
         let mut t =
-            FlowTrace::new(FlowId::new("f-long").unwrap(), FlowOrigin::Stream, "g").unwrap();
+            FlowTrace::new(TraceFlowId::new("f-long").unwrap(), FlowOrigin::Stream, "g").unwrap();
         t.push(
             TraceStage::Takeover,
             None,
@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn empty_trace_is_honest() {
         let t = FlowTrace::new(
-            FlowId::new("f-empty").unwrap(),
+            TraceFlowId::new("f-empty").unwrap(),
             FlowOrigin::Association,
             "g",
         )
@@ -557,7 +557,8 @@ mod tests {
     /// axis midpoint, and there is no gap group
     #[test]
     fn single_event_renders_without_span_division() {
-        let mut t = FlowTrace::new(FlowId::new("f-one").unwrap(), FlowOrigin::Stream, "g").unwrap();
+        let mut t =
+            FlowTrace::new(TraceFlowId::new("f-one").unwrap(), FlowOrigin::Stream, "g").unwrap();
         t.push(
             TraceStage::Takeover,
             None,

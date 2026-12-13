@@ -151,13 +151,22 @@ impl TraceStage {
     }
 }
 
-/// Stable flow ID: one per TCP session/UDP association (an ingress/egress
-/// aggregate key must not be used as a real flow ID — the RIL-055 query
-/// contract is anchored on this)
+/// Stable flow ID for trace records: one per TCP session/UDP association (an
+/// ingress/egress aggregate key must not be used as a real flow ID — the
+/// RIL-055 query contract is anchored on this).
+///
+/// Named `TraceFlowId` rather than `FlowId` on purpose. `rillane_core` already
+/// owns a `FlowId` — a `Copy`-able UUID assigned at flow admission — and this
+/// type is a different thing: a non-empty query key the trace face is indexed
+/// by. `rillane-core` re-exports this module as `rillane_core::trace`, so two
+/// distinct `FlowId`s used to be reachable under one crate root, and callers
+/// had to alias one of them by hand (see the former
+/// `use rillane_core::trace::FlowId as TraceFlowId` in the runtime's flow
+/// router). The two names now say which is which.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FlowId(String);
+pub struct TraceFlowId(String);
 
-impl FlowId {
+impl TraceFlowId {
     /// Construct (blank rejected — diagnostics must be able to locate a
     /// session)
     pub fn new(id: impl Into<String>) -> Result<Self, TraceError> {
@@ -165,7 +174,7 @@ impl FlowId {
         if id.trim().is_empty() {
             return Err(TraceError::flow_id_invalid());
         }
-        Ok(FlowId(id))
+        Ok(TraceFlowId(id))
     }
 
     /// Machine code
@@ -174,7 +183,7 @@ impl FlowId {
     }
 }
 
-impl fmt::Display for FlowId {
+impl fmt::Display for TraceFlowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -220,7 +229,7 @@ pub struct TraceEvent<Code = &'static str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowTrace<Code = &'static str> {
     /// Stable flow ID
-    pub flow: FlowId,
+    pub flow: TraceFlowId,
     /// Flow/association start/end semantics
     pub origin: FlowOrigin,
     /// Planned generation ID (RIL-006; events no longer repeat the generation)
@@ -235,7 +244,7 @@ impl FlowTrace {
     /// New trace (blank flow ID/generation rejected — diagnostics must be able
     /// to locate both the session and its generation)
     pub fn new(
-        flow: FlowId,
+        flow: TraceFlowId,
         origin: FlowOrigin,
         generation: impl Into<String>,
     ) -> Result<Self, TraceError> {
@@ -421,11 +430,11 @@ mod tests {
     /// Blank flow ID/generation rejected; valid construction allowed
     #[test]
     fn flow_id_and_generation_reject_blank() {
-        assert!(FlowId::new("").is_err());
-        assert!(FlowId::new("   ").is_err());
-        assert!(FlowTrace::new(FlowId::new("f-1").unwrap(), FlowOrigin::Stream, "").is_err());
+        assert!(TraceFlowId::new("").is_err());
+        assert!(TraceFlowId::new("   ").is_err());
+        assert!(FlowTrace::new(TraceFlowId::new("f-1").unwrap(), FlowOrigin::Stream, "").is_err());
         let trace = FlowTrace::new(
-            FlowId::new("f-1").unwrap(),
+            TraceFlowId::new("f-1").unwrap(),
             FlowOrigin::Association,
             "gen-1",
         )
@@ -441,8 +450,12 @@ mod tests {
     /// the sequence and freezes the trace; post-close append rejected
     #[test]
     fn push_assigns_contiguous_seq_and_close_freezes() {
-        let mut trace =
-            FlowTrace::new(FlowId::new("f-2").unwrap(), FlowOrigin::Stream, "gen-1").unwrap();
+        let mut trace = FlowTrace::new(
+            TraceFlowId::new("f-2").unwrap(),
+            FlowOrigin::Stream,
+            "gen-1",
+        )
+        .unwrap();
         assert_eq!(
             trace
                 .push(
@@ -520,8 +533,12 @@ mod tests {
     /// across boundaries)
     #[test]
     fn validate_catches_seq_gaps_and_bad_close() {
-        let mut trace =
-            FlowTrace::new(FlowId::new("f-3").unwrap(), FlowOrigin::Stream, "gen-1").unwrap();
+        let mut trace = FlowTrace::new(
+            TraceFlowId::new("f-3").unwrap(),
+            FlowOrigin::Stream,
+            "gen-1",
+        )
+        .unwrap();
         trace
             .push(
                 TraceStage::Takeover,
@@ -539,8 +556,12 @@ mod tests {
         let err = trace.validate().unwrap_err();
         assert_eq!(err.code(), CODE_TRACE_SEQ_BROKEN);
 
-        let mut honest =
-            FlowTrace::new(FlowId::new("f-4").unwrap(), FlowOrigin::Stream, "gen-1").unwrap();
+        let mut honest = FlowTrace::new(
+            TraceFlowId::new("f-4").unwrap(),
+            FlowOrigin::Stream,
+            "gen-1",
+        )
+        .unwrap();
         honest
             .push(
                 TraceStage::Rule,
@@ -604,8 +625,12 @@ mod tests {
     /// egress vs actual egress belong to Plan/Egress stages)
     #[test]
     fn fallback_shape_expressible_in_schema() {
-        let mut trace =
-            FlowTrace::new(FlowId::new("f-6").unwrap(), FlowOrigin::Stream, "gen-9").unwrap();
+        let mut trace = FlowTrace::new(
+            TraceFlowId::new("f-6").unwrap(),
+            FlowOrigin::Stream,
+            "gen-9",
+        )
+        .unwrap();
         trace
             .push(
                 TraceStage::Plan,

@@ -4,8 +4,8 @@
 //! reads.
 //!
 //! Contract points:
-//! - **Anchored on the real `FlowId`**: query inputs and list items are
-//!   anchored on [`FlowId`] — ingress/egress aggregate keys are not flow IDs,
+//! - **Anchored on the real `TraceFlowId`**: query inputs and list items are
+//!   anchored on [`TraceFlowId`] — ingress/egress aggregate keys are not flow IDs,
 //!   and this service has no entry point that takes an aggregate key (the
 //!   `/flows` aggregate view belongs to the RIL-056 compatibility surface,
 //!   semantically separate from this service);
@@ -30,7 +30,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::collector::{CollectorStats, FlowCollector};
-use crate::trace::{FlowId, FlowOrigin, FlowTrace, TraceError, TraceEvent};
+use crate::trace::{FlowOrigin, FlowTrace, TraceError, TraceEvent, TraceFlowId};
 
 /// Stable reason code: the queried flow never entered the collector (present in
 /// neither the ring buffer nor tombstones)
@@ -55,12 +55,12 @@ pub enum FlowState {
     Closed,
 }
 
-/// List item summary (anchored on the real FlowId — not an ingress/egress
+/// List item summary (anchored on the real TraceFlowId — not an ingress/egress
 /// aggregate key)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowSummary {
     /// Stable flow ID
-    pub flow: FlowId,
+    pub flow: TraceFlowId,
     /// Flow/association start-end semantics
     pub origin: FlowOrigin,
     /// Plan generation ID
@@ -168,7 +168,7 @@ impl FlowQueryService {
     /// Single-flow detail: hit = the full trace; absence = an explicit absent
     /// answer (stable code + counter snapshot — never concluding "the
     /// application sent no packets").
-    pub fn flow(&self, flow: &FlowId) -> FlowRecord {
+    pub fn flow(&self, flow: &TraceFlowId) -> FlowRecord {
         let collector = self.collector.lock().expect("collector poisoned");
         if !collector.config().enabled {
             return FlowRecord::Absent(FlowRecordAbsent {
@@ -202,7 +202,7 @@ impl FlowQueryService {
     /// increment). Absence/unknown ID reports explicitly.
     pub fn events(
         &self,
-        flow: &FlowId,
+        flow: &TraceFlowId,
         from_seq: u64,
         limit: usize,
     ) -> Result<Vec<TraceEvent>, TraceError> {
@@ -283,7 +283,7 @@ mod tests {
 
     fn admit(collector: &mut FlowCollector, flow: &str, wall: u64) {
         let _ = collector.admit(
-            FlowId::new(flow).unwrap(),
+            TraceFlowId::new(flow).unwrap(),
             FlowOrigin::Stream,
             "gen-1",
             TraceStage::Takeover,
@@ -329,7 +329,7 @@ mod tests {
         let mut store = collector(16, 8, 1, true);
         admit(&mut store, "f-a", 1_000);
         let _ = store.admit(
-            FlowId::new("f-b").unwrap(),
+            TraceFlowId::new("f-b").unwrap(),
             FlowOrigin::Association,
             "gen-2",
             TraceStage::Takeover,
@@ -366,7 +366,7 @@ mod tests {
         let mut store = collector(16, 8, 1, true);
         admit(&mut store, "f-a", 1_000);
         let _ = store.record(
-            &FlowId::new("f-a").unwrap(),
+            &TraceFlowId::new("f-a").unwrap(),
             TraceStage::Egress,
             None,
             "outbound.established",
@@ -376,7 +376,7 @@ mod tests {
             "node A endpoint 9.9.9.9:443",
         );
         let service = FlowQueryService::new(std::sync::Arc::new(std::sync::Mutex::new(store)));
-        let flow_id = FlowId::new("f-a").unwrap();
+        let flow_id = TraceFlowId::new("f-a").unwrap();
 
         match service.flow(&flow_id) {
             FlowRecord::Found(trace) => {
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(events[0].seq, 0);
 
         let err = service
-            .events(&FlowId::new("f-ghost").unwrap(), 0, 10)
+            .events(&TraceFlowId::new("f-ghost").unwrap(), 0, 10)
             .unwrap_err();
         assert_eq!(err.code(), CODE_QUERY_FLOW_UNKNOWN);
     }
@@ -414,7 +414,7 @@ mod tests {
         admit(&mut store, "f-dropped", 2_000);
         let service = FlowQueryService::new(std::sync::Arc::new(std::sync::Mutex::new(store)));
 
-        let unknown = service.flow(&FlowId::new("f-never").unwrap());
+        let unknown = service.flow(&TraceFlowId::new("f-never").unwrap());
         match unknown {
             FlowRecord::Absent(absent) => {
                 assert_eq!(absent.code, CODE_QUERY_FLOW_UNKNOWN);
@@ -423,7 +423,7 @@ mod tests {
             other => panic!("unknown flow should be explicitly absent, got {other:?}"),
         }
 
-        let sampled = service.flow(&FlowId::new("f-dropped").unwrap());
+        let sampled = service.flow(&TraceFlowId::new("f-dropped").unwrap());
         match sampled {
             FlowRecord::Absent(absent) => {
                 assert_eq!(absent.code, CODE_TRACE_GONE_SAMPLED_OUT);
@@ -439,7 +439,7 @@ mod tests {
         let disabled = FlowQueryService::new(std::sync::Arc::new(std::sync::Mutex::new(
             collector(16, 8, 1, false),
         )));
-        match disabled.flow(&FlowId::new("f-keep").unwrap()) {
+        match disabled.flow(&TraceFlowId::new("f-keep").unwrap()) {
             FlowRecord::Absent(absent) => {
                 assert_eq!(absent.code, CODE_QUERY_TRACING_DISABLED);
             }

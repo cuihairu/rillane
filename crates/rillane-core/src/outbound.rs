@@ -20,8 +20,6 @@
 //! [`DatagramOutbound`]); they do not share a TCP-style routing decision.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -165,25 +163,11 @@ impl std::error::Error for OpenError {}
 /// Cancel signal: triggered when the caller gives up. Egress implementations
 /// must check during open, not wait until business forwarding begins to
 /// respond to cancellation.
-#[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
-
-impl CancelToken {
-    /// Create an uncancelled token
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Request cancellation (idempotent)
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    /// Whether it is cancelled
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
+/// Re-exported from [`crate::cancel`]: one token type serves both the outbound
+/// open path and the probe job orchestration. The path
+/// `rillane_core::outbound::CancelToken` is kept because it is the one the
+/// session/ingress contracts import.
+pub use crate::cancel::CancelToken;
 
 /// Open context: identity + time + cancellation + dial-policy reference.
 ///

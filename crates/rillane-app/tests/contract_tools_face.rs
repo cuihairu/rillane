@@ -119,7 +119,7 @@ fn sample_ops() -> Vec<AppOperation> {
             ingress: Some("mixed-in".to_string()),
             host: "example.com".to_string(),
             port: 443,
-            proto: "tcp".to_string(),
+            proto: rillane_routing::ProtoLiteral::Tcp,
             domain_source: DomainSource::UserProvided,
             process: None,
             annotations,

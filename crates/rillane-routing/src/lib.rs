@@ -8,7 +8,7 @@ mod geo;
 pub use explain::{
     explain_offline, DomainSource, EgressCertainty, EvaluatedStep, ExplainInput, ExplainSnapshot,
     ExplainedTarget, FrozenGroup, FrozenMember, FrozenQuality, FrozenSlo, PredictedEgress,
-    ProcessEvidence, RouteExplanation, UnknownEvidence,
+    ProcessEvidence, ProtoLiteral, RouteExplanation, UnknownEvidence,
 };
 pub use geo::{geoip_country, host_to_ip, GeoDatabases, GeoSiteDb};
 mod engine;

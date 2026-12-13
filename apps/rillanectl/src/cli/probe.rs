@@ -85,10 +85,14 @@ pub(crate) fn build_explain_input(
     proto: &str,
     args: &ExplainCliArgs<'_>,
 ) -> Result<rillane_routing::ExplainInput> {
-    let proto_lower = proto.to_ascii_lowercase();
-    if !matches!(proto_lower.as_str(), "tcp" | "udp" | "quic") {
-        anyhow::bail!("proto accepts only tcp|udp|quic, got {proto}");
-    }
+    // The closed set lives in the type: an unknown literal is rejected here,
+    // and the value carried into the request cannot be out of range.
+    let proto = match proto.to_ascii_lowercase().as_str() {
+        "tcp" => rillane_routing::ProtoLiteral::Tcp,
+        "udp" => rillane_routing::ProtoLiteral::Udp,
+        "quic" => rillane_routing::ProtoLiteral::Quic,
+        _ => anyhow::bail!("proto accepts only tcp|udp|quic, got {proto}"),
+    };
     let source = match args.domain_source {
         "unknown" => rillane_routing::DomainSource::Unknown,
         "user_provided" => rillane_routing::DomainSource::UserProvided,
@@ -118,7 +122,7 @@ pub(crate) fn build_explain_input(
         ingress: args.ingress.map(String::from),
         host: host.to_string(),
         port,
-        proto: proto_lower,
+        proto,
         domain_source: source,
         process,
         annotations: map,

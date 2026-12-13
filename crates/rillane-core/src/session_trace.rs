@@ -44,7 +44,7 @@ use crate::outbound::EvidenceKind;
 use crate::plan::RoutePlan;
 use crate::redact::sanitize_untrusted;
 use crate::session::TransferDirection;
-use crate::trace::{AttemptId, FlowId, FlowOrigin, FlowTrace, TraceError, TraceStage};
+use crate::trace::{AttemptId, FlowOrigin, FlowTrace, TraceError, TraceFlowId, TraceStage};
 
 /// Stable reason code: takeover (first trace event — collector admission anchor)
 pub const CODE_TRACE_TAKEOVER: &str = "session.takeover";
@@ -85,7 +85,7 @@ const DETAIL_MAX: usize = 128;
 /// collector forwarding. Clock anchors are injected at `start`; kernel event
 /// timestamps = anchor + real elapsed.
 pub struct SessionTracer {
-    flow: FlowId,
+    flow: TraceFlowId,
     trace: FlowTrace,
     collector: Option<Arc<Mutex<FlowCollector>>>,
     epoch: Instant,
@@ -99,7 +99,7 @@ impl SessionTracer {
     /// `detail` must already be sanitized.
     pub fn start(
         collector: Option<Arc<Mutex<FlowCollector>>>,
-        flow: FlowId,
+        flow: TraceFlowId,
         origin: FlowOrigin,
         generation: impl Into<String>,
         now_mono_ms: u64,

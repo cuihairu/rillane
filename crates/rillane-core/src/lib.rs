@@ -13,6 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 pub mod budgets;
+// Single cooperative cancellation token shared by the outbound open path and
+// the probe job orchestration (was duplicated in `outbound` and `probe`).
+pub mod cancel;
 pub mod drain;
 pub mod executor;
 pub mod fake_ip;
@@ -170,6 +173,15 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     acc == 0
 }
 
+/// Runtime identity of one admitted flow: a random UUID minted when the flow
+/// enters the engine and carried by [`Flow`] through routing, attempts, and
+/// egress.
+///
+/// `Copy` and cheap to hash, so it can be stamped on every record without
+/// allocation. Not to be confused with
+/// [`crate::trace::TraceFlowId`], which is the *query key* the trace face is
+/// indexed by (a non-empty string, and not necessarily a UUID — a caller may
+/// look a trace up by whatever id it was recorded under).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FlowId(Uuid);
 

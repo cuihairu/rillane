@@ -139,7 +139,7 @@ impl ControlPlane {
         }) else {
             return trace_bad_param("id is required");
         };
-        let flow = match rillane_core::trace::FlowId::new(&id) {
+        let flow = match rillane_core::trace::TraceFlowId::new(&id) {
             Ok(flow) => flow,
             Err(err) => return trace_error(StatusCode::BAD_REQUEST, err.code(), &err.context),
         };
@@ -184,7 +184,7 @@ impl ControlPlane {
         }) else {
             return trace_bad_param("id is required");
         };
-        let flow = match rillane_core::trace::FlowId::new(&id) {
+        let flow = match rillane_core::trace::TraceFlowId::new(&id) {
             Ok(flow) => flow,
             Err(err) => return trace_error(StatusCode::BAD_REQUEST, err.code(), &err.context),
         };
@@ -247,7 +247,7 @@ impl ControlPlane {
         let Some(id) = id else {
             return trace_bad_param("id is required");
         };
-        let flow = match rillane_core::trace::FlowId::new(&id) {
+        let flow = match rillane_core::trace::TraceFlowId::new(&id) {
             Ok(flow) => flow,
             Err(err) => return trace_error(StatusCode::BAD_REQUEST, err.code(), &err.context),
         };
@@ -423,8 +423,19 @@ impl ControlPlane {
         &self,
         req: Request<impl RequestBody>,
     ) -> Response<RespBody> {
+        // `proto` is a closed enum on the wire, so an unknown literal now fails
+        // at deserialization rather than in the evaluator. Both paths must
+        // still answer the documented 400 + `explain.input.invalid` (RIL-065),
+        // otherwise a bad proto would leak out as a generic "invalid json".
         let input: rillane_routing::ExplainInput = match read_json(req).await {
             Ok(v) => v,
+            Err(r) if r.status() == StatusCode::BAD_REQUEST => {
+                return trace_error(
+                    StatusCode::BAD_REQUEST,
+                    "explain.input.invalid",
+                    "request body does not match the explain input schema (proto must be tcp/udp/quic)",
+                );
+            }
             Err(r) => return r,
         };
         let input = sanitize_explain_input(input);
