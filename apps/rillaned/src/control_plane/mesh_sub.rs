@@ -302,11 +302,11 @@ impl ControlPlane {
         if !changed {
             return json(
                 StatusCode::OK,
-                &serde_json::json!({
-                    "ok": true,
-                    "subscription": trimmed,
-                    "changed": false,
-                }),
+                &SubscriptionUnchangedDto {
+                    ok: true,
+                    subscription: trimmed,
+                    changed: false,
+                },
             );
         }
 
@@ -335,18 +335,18 @@ impl ControlPlane {
 
         json(
             StatusCode::OK,
-            &serde_json::json!({
-                "ok": true,
-                "subscription": trimmed,
-                "changed": true,
-                "converted": {
-                    "nodes": converted.config.egress.len(),
-                    "groups": converted.config.routing.groups.len(),
-                    "rules": converted.config.routing.rules.len(),
-                    "warnings": converted.warnings,
+            &SubscriptionRefreshedDto {
+                ok: true,
+                subscription: trimmed,
+                changed: true,
+                converted: SubscriptionConvertedDto {
+                    nodes: converted.config.egress.len(),
+                    groups: converted.config.routing.groups.len(),
+                    rules: converted.config.routing.rules.len(),
+                    warnings: converted.warnings,
                 },
-                "merged": merge_stats,
-            }),
+                merged: merge_stats,
+            },
         )
     }
 
@@ -357,7 +357,7 @@ impl ControlPlane {
         };
 
         let converter = SubscriptionConverter::new();
-        let mut out = Vec::new();
+        let mut out: Vec<SubscriptionRefreshItemDto> = Vec::new();
         let names: Vec<String> = mgr
             .list_subscriptions()
             .into_iter()
@@ -371,7 +371,15 @@ impl ControlPlane {
             let content = match mgr.refresh_subscription(&name).await {
                 Ok(v) => v,
                 Err(e) => {
-                    out.push(serde_json::json!({"name": name, "ok": false, "error": format!("refresh failed: {e}")}));
+                    out.push(SubscriptionRefreshItemDto {
+                        name: name.clone(),
+                        ok: false,
+                        changed: None,
+                        converted_nodes: None,
+                        merged: None,
+                        warnings: None,
+                        error: Some(format!("refresh failed: {e}")),
+                    });
                     continue;
                 }
             };
@@ -381,35 +389,66 @@ impl ControlPlane {
                 .and_then(|s| s.content_hash.clone());
             let changed = new_hash != old_hash;
             if !changed {
-                out.push(serde_json::json!({
-                    "name": name,
-                    "ok": true,
-                    "changed": false,
-                }));
+                out.push(SubscriptionRefreshItemDto {
+                    name: name.clone(),
+                    ok: true,
+                    changed: Some(false),
+                    converted_nodes: None,
+                    merged: None,
+                    warnings: None,
+                    error: None,
+                });
                 continue;
             }
 
             let Some(sub) = mgr.get_subscription(&name) else {
-                out.push(
-                    serde_json::json!({"name": name, "ok": false, "error": "subscription missing"}),
-                );
+                out.push(SubscriptionRefreshItemDto {
+                    name: name.clone(),
+                    ok: false,
+                    changed: None,
+                    converted_nodes: None,
+                    merged: None,
+                    warnings: None,
+                    error: Some("subscription missing".to_string()),
+                });
                 continue;
             };
 
             match converter.auto_convert(&sub, &content).await {
                 // RIL-016: source-scoped merge (subscription name = namespace), as above
-                Ok(converted) => match self.runtime.merge_source_delta(&name, &converted.config).await {
-                    Ok(merge_stats) => out.push(serde_json::json!({
-                        "name": name,
-                        "ok": true,
-                        "changed": true,
-                        "converted_nodes": converted.config.egress.len(),
-                        "merged": merge_stats,
-                        "warnings": converted.warnings,
-                    })),
-                    Err(e) => out.push(serde_json::json!({"name": name, "ok": false, "error": format!("apply failed: {e}")})),
+                Ok(converted) => match self
+                    .runtime
+                    .merge_source_delta(&name, &converted.config)
+                    .await
+                {
+                    Ok(merge_stats) => out.push(SubscriptionRefreshItemDto {
+                        name: name.clone(),
+                        ok: true,
+                        changed: Some(true),
+                        converted_nodes: Some(converted.config.egress.len()),
+                        merged: Some(merge_stats),
+                        warnings: Some(converted.warnings),
+                        error: None,
+                    }),
+                    Err(e) => out.push(SubscriptionRefreshItemDto {
+                        name: name.clone(),
+                        ok: false,
+                        changed: None,
+                        converted_nodes: None,
+                        merged: None,
+                        warnings: None,
+                        error: Some(format!("apply failed: {e}")),
+                    }),
                 },
-                Err(e) => out.push(serde_json::json!({"name": name, "ok": false, "error": format!("convert failed: {e}")})),
+                Err(e) => out.push(SubscriptionRefreshItemDto {
+                    name: name.clone(),
+                    ok: false,
+                    changed: None,
+                    converted_nodes: None,
+                    merged: None,
+                    warnings: None,
+                    error: Some(format!("convert failed: {e}")),
+                }),
             }
         }
 

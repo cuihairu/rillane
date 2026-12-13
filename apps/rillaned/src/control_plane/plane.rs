@@ -108,15 +108,9 @@ impl ControlPlane {
     /// TxError -> stable-code envelope (same shape as trace_error: code + message;
     /// messages are redacted — no raw patch values).
     pub(crate) fn tx_error_response(err: &TxError) -> Response<RespBody> {
-        let out = serde_json::json!({
-            "error": {
-                "code": err.code,
-                "message": err.message,
-            },
-        });
         json(
             StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST),
-            &out,
+            &TxErrorDto::new(&err.code, &err.message),
         )
     }
 

@@ -93,32 +93,32 @@ impl ControlPlane {
             Ok(page) => page,
             Err(err) => return trace_error(StatusCode::BAD_REQUEST, err.code(), &err.context),
         };
-        let items: Vec<serde_json::Value> = page
+        let items: Vec<FlowSummaryDto> = page
             .items
             .iter()
-            .map(|summary| {
-                serde_json::json!({
-                    "flow": summary.flow.as_str(),
-                    "origin": summary.origin.as_str(),
-                    "generation": summary.generation,
-                    "state": match summary.state {
-                        rillane_core::query::FlowState::Active => "active",
-                        rillane_core::query::FlowState::Closed => "closed",
-                    },
-                    "events": summary.events,
-                    "first_wall_ms": summary.first_wall_ms,
-                    "last_code": summary.last_code,
-                })
+            .map(|summary| FlowSummaryDto {
+                flow: summary.flow.as_str().to_string(),
+                origin: summary.origin.as_str().to_string(),
+                generation: summary.generation.clone(),
+                state: match summary.state {
+                    rillane_core::query::FlowState::Active => "active",
+                    rillane_core::query::FlowState::Closed => "closed",
+                },
+                events: summary.events,
+                first_wall_ms: summary.first_wall_ms,
+                last_code: summary.last_code,
             })
             .collect();
-        let out = serde_json::json!({
-            "schema_version": 1u32,
-            "total_matching": page.total_matching,
-            "offset": page.offset,
-            "limit": limit,
-            "items": items,
-        });
-        json(StatusCode::OK, &out)
+        json(
+            StatusCode::OK,
+            &FlowListDto {
+                schema_version: 1,
+                total_matching: page.total_matching,
+                offset: page.offset,
+                limit,
+                items,
+            },
+        )
     }
 
     /// Single-flow detail (RIL-060): hit = full trace; absence = 200 + found:false + stable
@@ -145,22 +145,22 @@ impl ControlPlane {
         };
         let record = self.runtime.flow_query().flow(&flow);
         let out = match record {
-            rillane_core::query::FlowRecord::Found(trace) => serde_json::json!({
-                "schema_version": 1u32,
-                "found": true,
-                "trace": trace_json(&trace).into_inner(),
-                "absence": null,
-            }),
-            rillane_core::query::FlowRecord::Absent(absent) => serde_json::json!({
-                "schema_version": 1u32,
-                "found": false,
-                "trace": null,
-                "absence": {
-                    "code": absent.code,
-                    "note": absent.note,
-                    "collector": collector_stats_json(&absent.collector).into_inner(),
-                },
-            }),
+            rillane_core::query::FlowRecord::Found(trace) => TraceFlowDto {
+                schema_version: 1,
+                found: true,
+                trace: Some(trace_json(&trace)),
+                absence: None,
+            },
+            rillane_core::query::FlowRecord::Absent(absent) => TraceFlowDto {
+                schema_version: 1,
+                found: false,
+                trace: None,
+                absence: Some(rillane_core::trace_json::TraceAbsence {
+                    code: absent.code.to_string(),
+                    note: absent.note.to_string(),
+                    collector: collector_stats_json(&absent.collector),
+                }),
+            },
         };
         json(StatusCode::OK, &out)
     }
@@ -253,17 +253,17 @@ impl ControlPlane {
         };
         match self.runtime.flow_query().events(&flow, from_seq, limit) {
             Ok(events) => {
-                let items: Vec<serde_json::Value> = events
-                    .iter()
-                    .map(|event| trace_event_json(event).into_inner())
-                    .collect();
-                let out = serde_json::json!({
-                    "schema_version": 1u32,
-                    "flow": flow.as_str(),
-                    "from_seq": from_seq,
-                    "events": items,
-                });
-                json(StatusCode::OK, &out)
+                let items: Vec<rillane_core::trace_json::TraceEventJson> =
+                    events.iter().map(trace_event_json).collect();
+                json(
+                    StatusCode::OK,
+                    &TraceEventsDto {
+                        schema_version: 1,
+                        flow: flow.as_str().to_string(),
+                        from_seq,
+                        events: items,
+                    },
+                )
             }
             Err(err) => match err.code() {
                 rillane_core::query::CODE_QUERY_PAGE_INVALID => {
@@ -286,18 +286,20 @@ impl ControlPlane {
             );
         };
         let limits = service.limits();
-        let jobs: Vec<serde_json::Value> = service.list().iter().map(probe_job_json).collect();
-        let out = serde_json::json!({
-            "schema_version": 1u32,
-            "limits": {
-                "max_active": limits.max_active,
-                "job_timeout_ms": limits.job_timeout_ms,
-                "udp_payload_max_bytes": limits.udp_payload_max_bytes,
-                "byte_budget": limits.byte_budget,
+        let jobs: Vec<ProbeJobDto> = service.list().iter().map(probe_job_json).collect();
+        json(
+            StatusCode::OK,
+            &ProbeListDto {
+                schema_version: 1,
+                limits: ProbeLimitsDto {
+                    max_active: limits.max_active,
+                    job_timeout_ms: limits.job_timeout_ms,
+                    udp_payload_max_bytes: limits.udp_payload_max_bytes,
+                    byte_budget: limits.byte_budget,
+                },
+                jobs,
             },
-            "jobs": jobs,
-        });
-        json(StatusCode::OK, &out)
+        )
     }
 
     /// Active probe job result (RIL-061): the completed state carries explicit measurements (RTT
@@ -319,27 +321,27 @@ impl ControlPlane {
             return probe_bad_param("id must be a number");
         };
         match service.result(id) {
-            Ok(snap) => {
-                let out = serde_json::json!({
-                    "schema_version": 1u32,
-                    "found": true,
-                    "job": probe_job_json(&snap),
-                    "absence": null,
-                });
-                json(StatusCode::OK, &out)
-            }
-            Err(err) => {
-                let out = serde_json::json!({
-                    "schema_version": 1u32,
-                    "found": false,
-                    "job": null,
-                    "absence": {
-                        "code": err.code,
-                        "note": err.detail,
-                    },
-                });
-                json(StatusCode::NOT_FOUND, &out)
-            }
+            Ok(snap) => json(
+                StatusCode::OK,
+                &ProbeResultDto {
+                    schema_version: 1,
+                    found: true,
+                    job: Some(probe_job_json(&snap)),
+                    absence: None,
+                },
+            ),
+            Err(err) => json(
+                StatusCode::NOT_FOUND,
+                &ProbeResultDto {
+                    schema_version: 1,
+                    found: false,
+                    job: None,
+                    absence: Some(ProbeAbsenceDto {
+                        code: err.code,
+                        note: &err.detail,
+                    }),
+                },
+            ),
         }
     }
 
@@ -446,10 +448,10 @@ impl ControlPlane {
         match self.runtime.explain_route(&input) {
             Ok(explanation) => json(
                 StatusCode::OK,
-                &serde_json::json!({
-                    "schema_version": 1u32,
-                    "explanation": explanation,
-                }),
+                &ExplainResponseDto {
+                    schema_version: 1,
+                    explanation: explanation.clone(),
+                },
             ),
             Err(err) => trace_error(
                 StatusCode::BAD_REQUEST,

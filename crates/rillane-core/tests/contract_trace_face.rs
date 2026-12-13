@@ -128,17 +128,17 @@ fn trace_faces_are_exactly_frozen() {
     let face = load_face();
     assert_eq!(face["schema_version"], serde_json::json!(1u32));
     assert_exact_face(
-        trace_json(&sample_trace()).as_value(),
+        &trace_json(&sample_trace()).as_value(),
         face_of(&face, "trace_envelope"),
         "trace_envelope",
     );
     assert_exact_face(
-        trace_event_json(&sample_event()).as_value(),
+        &trace_event_json(&sample_event()).as_value(),
         face_of(&face, "trace_event"),
         "trace_event",
     );
     assert_exact_face(
-        collector_stats_json(&CollectorStats::default()).as_value(),
+        &collector_stats_json(&CollectorStats::default()).as_value(),
         face_of(&face, "collector_stats"),
         "collector_stats",
     );
@@ -157,7 +157,7 @@ fn comparator_bites_on_face_lagging_reality() {
         .expect("keys")
         .remove("active_traces");
     assert_exact_face(
-        collector_stats_json(&CollectorStats::default()).as_value(),
+        &collector_stats_json(&CollectorStats::default()).as_value(),
         &face["faces"]["collector_stats"],
         "collector_stats",
     );

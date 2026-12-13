@@ -226,7 +226,28 @@ pub(crate) struct ClashProxyHistory {
 /// table (no inflated global numbers). Real per-connection traces live in the kernel query service
 /// (RIL-055), semantically separate from this aggregate view (`/flows` is also an aggregate
 /// surface).
-pub(crate) fn clash_connections_view(flows: Vec<FlowStatItem>) -> serde_json::Value {
+/// Clash-compatible `/connections` body. `total` keys are camelCase to match
+/// the Clash API the dashboard expects; `rillane` declares the aggregation
+/// semantics so a reader cannot mistake this for per-flow data.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ClashConnectionsDto {
+    #[serde(rename = "downloadTotal")]
+    pub(crate) download_total: u64,
+    #[serde(rename = "uploadTotal")]
+    pub(crate) upload_total: u64,
+    pub(crate) connections: Vec<ClashConnectionDto>,
+    pub(crate) rillane: ClashAggregateNotice,
+}
+
+/// The explicit "this is an aggregate, not a per-flow view" declaration.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ClashAggregateNotice {
+    pub(crate) view: &'static str,
+    pub(crate) id_semantics: &'static str,
+    pub(crate) note: &'static str,
+}
+
+pub(crate) fn clash_connections_view(flows: Vec<FlowStatItem>) -> ClashConnectionsDto {
     let upload_total: u64 = flows.iter().map(|f| f.upstream).sum();
     let download_total: u64 = flows.iter().map(|f| f.downstream).sum();
     let items: Vec<ClashConnectionDto> = flows
@@ -244,16 +265,16 @@ pub(crate) fn clash_connections_view(flows: Vec<FlowStatItem>) -> serde_json::Va
             download_total: f.downstream,
         })
         .collect();
-    serde_json::json!({
-        "downloadTotal": download_total,
-        "uploadTotal": upload_total,
-        "connections": items,
-        "rillane": {
-            "view": "aggregate",
-            "id_semantics": "ingress-egress pair key, not a per-flow id",
-            "note": "missing time/domain/rule/chains are null, not fabricated; per-flow traces live in the kernel query service",
-        }
-    })
+    ClashConnectionsDto {
+        download_total,
+        upload_total,
+        connections: items,
+        rillane: ClashAggregateNotice {
+            view: "aggregate",
+            id_semantics: "ingress-egress pair key, not a per-flow id",
+            note: "missing time/domain/rule/chains are null, not fabricated; per-flow traces live in the kernel query service",
+        },
+    }
 }
 
 /// Clash-compatible `/connections` entry (RIL-056): aggregation semantics are explicit — missing facts
@@ -635,6 +656,280 @@ pub(crate) struct ProbeCancelDto<'a> {
     pub(crate) schema_version: u32,
     pub(crate) id: u64,
     pub(crate) verdict: &'a str,
+}
+
+// ---------------------------------------------------------------------------
+// Subscription refresh surface.
+//
+// The single-subscription and refresh-all handlers share one result shape:
+// `{name?, ok, changed?, error?}` + the conversion/merge detail when the
+// refresh actually applied something. Encoding the shape as one struct with
+// `Option` fields avoids the `json!` literal drifting per branch.
+// ---------------------------------------------------------------------------
+
+/// `POST /subscriptions/{name}/refresh` body when the content hash is unchanged
+/// (nothing to apply).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubscriptionUnchangedDto<'a> {
+    pub(crate) ok: bool,
+    pub(crate) subscription: &'a str,
+    pub(crate) changed: bool,
+}
+
+/// What a subscription payload converted into — counts only, no payload echo.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubscriptionConvertedDto {
+    pub(crate) nodes: usize,
+    pub(crate) groups: usize,
+    pub(crate) rules: usize,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// `POST /subscriptions/{name}/refresh` body when the refresh applied changes.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubscriptionRefreshedDto<'a> {
+    pub(crate) ok: bool,
+    pub(crate) subscription: &'a str,
+    pub(crate) changed: bool,
+    pub(crate) converted: SubscriptionConvertedDto,
+    pub(crate) merged: rillane_runtime::SourceMergeStats,
+}
+
+/// One entry of `POST /subscriptions/refresh` (refresh-all). `ok:false` carries
+/// the failure text; the success arms fill in `changed` and the merge counts.
+/// `skip_serializing_if` keeps the success body free of an `error: null` and the
+/// failure body free of zeroed counters — the same field set the inline
+/// literals produced per branch.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SubscriptionRefreshItemDto {
+    pub(crate) name: String,
+    pub(crate) ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) converted_nodes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) merged: Option<rillane_runtime::SourceMergeStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warnings: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+}
+
+// `POST /subscriptions/refresh` answers a bare JSON array of
+// `SubscriptionRefreshItemDto` (no wrapper object) — the handler serializes
+// the Vec directly.
+
+// ---------------------------------------------------------------------------
+// Active-probe surface (RIL-061).
+//
+// `probe_outcome_json` was a `match` over `ProbeOutcome` returning `json!`
+// literals; the `measurement` tag is a real discriminator, so the wire shape is
+// an internally-tagged enum rather than a bag of optional fields. The loss
+// ratio is computed here (sent=0 → null) exactly as before — it is a derived
+// field, not a measurement the executor reported.
+// ---------------------------------------------------------------------------
+
+/// One measurement, tagged by `measurement`. Field presence differs per
+/// variant, which is the point: a `dns` reply has no `sent`/`replies`, and the
+/// type says so.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "measurement", rename_all = "snake_case")]
+pub(crate) enum ProbeOutcomeDto {
+    Dns {
+        resolved: Vec<std::net::IpAddr>,
+        rtt_ms: Option<u64>,
+    },
+    Connect {
+        rtt_ms: u64,
+    },
+    ProxyHandshake {
+        rtt_ms: u64,
+    },
+    UdpEcho {
+        sent: u32,
+        replies: u32,
+        payload_len: usize,
+        /// Derived from sent/replies, rounded to 4 decimals; null when nothing
+        /// was sent (no fabricated number).
+        loss_ratio: Option<f64>,
+        rtt_ms: Option<u64>,
+    },
+}
+
+impl ProbeOutcomeDto {
+    pub(crate) fn from_outcome(o: &rillane_core::probe::ProbeOutcome) -> Self {
+        use rillane_core::probe::ProbeOutcome as O;
+        match o {
+            O::Dns { resolved, rtt_ms } => Self::Dns {
+                resolved: resolved.clone(),
+                rtt_ms: *rtt_ms,
+            },
+            O::Connect { rtt_ms } => Self::Connect { rtt_ms: *rtt_ms },
+            O::ProxyHandshake { rtt_ms } => Self::ProxyHandshake { rtt_ms: *rtt_ms },
+            O::UdpEcho {
+                sent,
+                replies,
+                payload_len,
+                rtt_ms,
+            } => Self::UdpEcho {
+                sent: *sent,
+                replies: *replies,
+                payload_len: *payload_len,
+                loss_ratio: if *sent > 0 {
+                    let raw = (*sent - *replies) as f64 / *sent as f64;
+                    Some((raw * 10_000.0).round() / 10_000.0)
+                } else {
+                    None
+                },
+                rtt_ms: *rtt_ms,
+            },
+        }
+    }
+}
+
+/// Why a probe job failed (stable code + human detail).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeFailureDto {
+    pub(crate) code: &'static str,
+    pub(crate) detail: Option<String>,
+}
+
+/// A probe job snapshot. `outcome` and `failure` are mutually exclusive in
+/// practice but both are `Option` on the wire (a running job has neither).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeJobDto {
+    pub(crate) id: u64,
+    pub(crate) target: String,
+    pub(crate) state: String,
+    pub(crate) submitted_unix_ms: u64,
+    pub(crate) finished_unix_ms: Option<u64>,
+    pub(crate) outcome: Option<ProbeOutcomeDto>,
+    pub(crate) failure: Option<ProbeFailureDto>,
+}
+
+/// Probe quotas as reported by the service (mirrored verbatim).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeLimitsDto {
+    pub(crate) max_active: usize,
+    pub(crate) job_timeout_ms: u64,
+    pub(crate) udp_payload_max_bytes: usize,
+    pub(crate) byte_budget: u64,
+}
+
+/// `GET /probe` body: quotas plus the visible job snapshots.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeListDto {
+    pub(crate) schema_version: u32,
+    pub(crate) limits: ProbeLimitsDto,
+    pub(crate) jobs: Vec<ProbeJobDto>,
+}
+
+/// Why a probe job is absent (stable code + note).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeAbsenceDto<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) note: &'a str,
+}
+
+/// `GET /probe/result` body. `found` discriminates: a hit carries `job` and a
+/// null `absence`, a miss the reverse. Both fields stay present (null on the
+/// unused side) — that is the frozen shape, so this is a struct rather than an
+/// untagged enum.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProbeResultDto<'a> {
+    pub(crate) schema_version: u32,
+    pub(crate) found: bool,
+    pub(crate) job: Option<ProbeJobDto>,
+    pub(crate) absence: Option<ProbeAbsenceDto<'a>>,
+}
+
+// ---------------------------------------------------------------------------
+// Trace surface (RIL-055/060).
+//
+// The trace payload itself is already a typed struct in `rillane-traffic`
+// (`TracePayload` / `TraceEventJson` / `CollectorStatsJson`); these are the
+// envelopes the control plane wraps them in.
+// ---------------------------------------------------------------------------
+
+/// One row of `GET /trace/flows` (a summary, not a full trace).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FlowSummaryDto {
+    pub(crate) flow: String,
+    pub(crate) origin: String,
+    pub(crate) generation: String,
+    /// `active` | `closed`
+    pub(crate) state: &'static str,
+    pub(crate) events: usize,
+    pub(crate) first_wall_ms: u64,
+    pub(crate) last_code: Option<&'static str>,
+}
+
+/// `GET /trace/flows` body.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FlowListDto {
+    pub(crate) schema_version: u32,
+    pub(crate) total_matching: usize,
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) items: Vec<FlowSummaryDto>,
+}
+
+/// `GET /trace/flow` body: a hit carries the full trace, a miss an explicit
+/// absence. Both keys are always present (null on the unused side).
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TraceFlowDto {
+    pub(crate) schema_version: u32,
+    pub(crate) found: bool,
+    pub(crate) trace: Option<rillane_core::trace_json::TracePayload>,
+    pub(crate) absence: Option<rillane_core::trace_json::TraceAbsence>,
+}
+
+/// `GET /trace/events` body: the flow id, the cursor the page started from,
+/// and the events themselves.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TraceEventsDto {
+    pub(crate) schema_version: u32,
+    pub(crate) flow: String,
+    pub(crate) from_seq: u64,
+    pub(crate) events: Vec<rillane_core::trace_json::TraceEventJson>,
+}
+
+/// Clash-compatible `/traffic` body: cumulative up/down byte counters.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ClashTrafficDto {
+    pub(crate) up: u64,
+    pub(crate) down: u64,
+}
+
+/// Config-transaction failure body (`{error: {code, message}}`). Same envelope
+/// family as `StableErrorEnvelope` but without `schema_version` — the config
+/// surface predates that field and its shape is frozen, so it gets its own
+/// type rather than being forced into the other one.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TxErrorDto<'a> {
+    pub(crate) error: TxErrorBody<'a>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TxErrorBody<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) message: &'a str,
+}
+
+impl<'a> TxErrorDto<'a> {
+    pub(crate) fn new(code: &'a str, message: &'a str) -> Self {
+        Self {
+            error: TxErrorBody { code, message },
+        }
+    }
+}
+
+/// `POST /explain` success body: the evaluation result, verbatim.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ExplainResponseDto {
+    pub(crate) schema_version: u32,
+    pub(crate) explanation: rillane_routing::RouteExplanation,
 }
 
 // Err = error response body (early-return convention via handler ?), not boxed
