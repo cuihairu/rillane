@@ -38,11 +38,29 @@ pub struct FlowContextJson<'a> {
     pub first_chunk: Option<String>,
 }
 
+/// Plugin adjudication: allow the flow, or deny it.
+///
+/// The ABI spells this as `"action": "allow" | "deny"` (§1.3). It used to be a
+/// bare `String` compared against `"deny"`, which meant **any** other string —
+/// a typo (`"denny"`), a future verb from a newer plugin, an empty string —
+/// silently meant *allow*. A plugin's whole job is to adjudicate, so "I did not
+/// understand your decision" must not degrade into "let it through". Typing the
+/// field makes the unknown case a parse error at the ABI boundary, which the
+/// adapter surfaces the same way it surfaces malformed decision JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginAction {
+    /// Let the flow continue (annotations still apply).
+    Allow,
+    /// Reject the flow; the adapter bails with the decision's `note`.
+    Deny,
+}
+
 /// Plugin -> host decision (§1.3): deny -> adapter bails (existing E8 semantics);
 /// set/remove_annotations write `metadata.annotations` (same contract as §1.4).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PluginDecision {
-    pub action: String,
+    pub action: PluginAction,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
@@ -53,6 +71,6 @@ pub struct PluginDecision {
 
 impl PluginDecision {
     pub fn is_deny(&self) -> bool {
-        self.action == "deny"
+        self.action == PluginAction::Deny
     }
 }

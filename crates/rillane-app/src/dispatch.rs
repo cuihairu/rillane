@@ -37,12 +37,135 @@ pub fn build_operation(
     Ok((op, tool))
 }
 
+/// Schema-validated tool arguments, one struct per tool.
+///
+/// `validate_arguments` has already enforced the JSON Schema before these run,
+/// so the derives below are a *typed extraction*, not a second validator. They
+/// exist so that adding a field to a tool means adding it in one place: the
+/// compiler then points at every construction site that has to learn about it,
+/// instead of the field being silently dropped by a hand-rolled
+/// `args.get("x")` chain. `deny_unknown_fields` keeps the extraction as strict
+/// as the schema's `additionalProperties: false` in case the two ever drift.
+mod params {
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct IdOnly {
+        pub(super) id: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct FlowEventsArgs {
+        pub(super) id: String,
+        #[serde(default)]
+        pub(super) from_seq: u64,
+        #[serde(default = "default_events_limit")]
+        pub(super) limit: usize,
+    }
+
+    pub(super) fn default_events_limit() -> usize {
+        200
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct FlowListArgs {
+        pub(super) state: Option<String>,
+        pub(super) origin: Option<String>,
+        pub(super) generation: Option<String>,
+        #[serde(default)]
+        pub(super) offset: usize,
+        #[serde(default = "default_list_limit")]
+        pub(super) limit: usize,
+    }
+
+    pub(super) fn default_list_limit() -> usize {
+        20
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ExplainArgs {
+        pub(super) host: String,
+        pub(super) port: u16,
+        pub(super) proto: String,
+        pub(super) domain_source: Option<String>,
+        pub(super) generation_id: Option<String>,
+        pub(super) ingress: Option<String>,
+        pub(super) process_name: Option<String>,
+        pub(super) process_path: Option<String>,
+        #[serde(default)]
+        pub(super) annotations: std::collections::BTreeMap<String, String>,
+    }
+
+    /// `probe_submit` is a `oneOf` on `kind`; the flat struct carries every
+    /// branch's fields and the match on `kind` picks the ones that apply.
+    /// The schema already rejected a branch that is missing its own fields.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ProbeSubmitArgs {
+        pub(super) kind: String,
+        pub(super) host: Option<String>,
+        pub(super) addr: Option<String>,
+        pub(super) payload_len: Option<usize>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct IdNum {
+        pub(super) id: u64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ConfigPreviewArgs {
+        pub(super) patch: serde_json::Value,
+        #[serde(default)]
+        pub(super) scope: Option<Vec<String>>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ConfigProposeArgs {
+        pub(super) patch: serde_json::Value,
+        #[serde(default)]
+        pub(super) scope: Option<Vec<String>>,
+        #[serde(default = "default_propose_ttl")]
+        pub(super) ttl_ms: u64,
+    }
+
+    pub(super) fn default_propose_ttl() -> u64 {
+        crate::ops::MCP_PROPOSE_TTL_MS
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct ConfigApplyArgs {
+        pub(super) proposal_id: String,
+        pub(super) approval_id: String,
+        #[serde(default)]
+        pub(super) idempotency_key: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct RollbackArgs {
+        pub(super) target_key: String,
+        #[serde(default)]
+        pub(super) proposal_id: Option<String>,
+        #[serde(default)]
+        pub(super) approval_id: Option<String>,
+        #[serde(default)]
+        pub(super) drain_deadline_ms: Option<u64>,
+    }
+}
+
 /// Schema-validated arguments → operation (extraction failure is treated
 /// as an internal consistency issue and still answered -32602 — the
 /// constructor never panics)
 fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcError> {
-    let get_str = |key: &str| args.get(key).and_then(Value::as_str).map(String::from);
-    let get_u64 = |key: &str| args.get(key).and_then(Value::as_u64);
     let invalid = |field: &str| -> JsonRpcError {
         JsonRpcError::invalid_params(format!("field `{field}` failed to construct operation"))
             .with_code_data("mcp.input.invalid", json!({"field": field}))
@@ -51,164 +174,152 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
         "runtime_stats" => Ok(AppOperation::RuntimeStats),
         "routing_quality" => Ok(AppOperation::RoutingQuality),
         "probe_list" => Ok(AppOperation::ProbeList),
-        "flow_trace" => Ok(AppOperation::FlowTrace {
-            id: get_str("id").ok_or_else(|| invalid("id"))?,
-        }),
-        "flow_svg" => Ok(AppOperation::FlowSvg {
-            id: get_str("id").ok_or_else(|| invalid("id"))?,
-        }),
+        "flow_trace" => {
+            let p: params::IdOnly = extract(args, "flow_trace")?;
+            Ok(AppOperation::FlowTrace { id: p.id })
+        }
+        "flow_svg" => {
+            let p: params::IdOnly = extract(args, "flow_svg")?;
+            Ok(AppOperation::FlowSvg { id: p.id })
+        }
         "flow_events" => {
-            let params = FlowEventsParams::new(
-                get_str("id").ok_or_else(|| invalid("id"))?,
-                get_u64("from_seq").unwrap_or(0),
-                get_u64("limit").unwrap_or(200) as usize,
-            )
-            .map_err(|e| invalid_params_from_app_error(&e))?;
+            let p: params::FlowEventsArgs = extract(args, "flow_events")?;
+            let params = FlowEventsParams::new(p.id, p.from_seq, p.limit)
+                .map_err(|e| invalid_params_from_app_error(&e))?;
             Ok(AppOperation::FlowEvents(params))
         }
         "flow_list" => {
-            let state = match args.get("state").and_then(Value::as_str) {
+            let p: params::FlowListArgs = extract(args, "flow_list")?;
+            let state = match p.state.as_deref() {
                 None => None,
                 Some("active") => Some(StateFilter::Active),
                 Some("closed") => Some(StateFilter::Closed),
                 Some(_) => return Err(invalid("state")),
             };
-            let origin = match args.get("origin").and_then(Value::as_str) {
+            let origin = match p.origin.as_deref() {
                 None => None,
                 Some("stream") => Some(OriginFilter::Stream),
                 Some("association") => Some(OriginFilter::Association),
                 Some(_) => return Err(invalid("origin")),
             };
-            let filter = FlowListFilter::new(
-                state,
-                origin,
-                get_str("generation"),
-                get_u64("offset").unwrap_or(0) as usize,
-                get_u64("limit").unwrap_or(20) as usize,
-            )
-            .map_err(|e| invalid_params_from_app_error(&e))?;
+            let filter = FlowListFilter::new(state, origin, p.generation, p.offset, p.limit)
+                .map_err(|e| invalid_params_from_app_error(&e))?;
             Ok(AppOperation::FlowList(filter))
         }
         "explain" => {
+            let p: params::ExplainArgs = extract(args, "explain")?;
             // The closed set lives in the type: an unknown literal fails here
             // instead of being carried as a String and rejected deeper in.
-            let proto = match get_str("proto").as_deref() {
-                Some("tcp") => rillane_routing::ProtoLiteral::Tcp,
-                Some("udp") => rillane_routing::ProtoLiteral::Udp,
-                Some("quic") => rillane_routing::ProtoLiteral::Quic,
+            let proto = match p.proto.as_str() {
+                "tcp" => rillane_routing::ProtoLiteral::Tcp,
+                "udp" => rillane_routing::ProtoLiteral::Udp,
+                "quic" => rillane_routing::ProtoLiteral::Quic,
                 _ => return Err(invalid("proto")),
             };
-            let domain_source = match args.get("domain_source").and_then(Value::as_str) {
+            let domain_source = match p.domain_source.as_deref() {
                 None | Some("unknown") => rillane_routing::DomainSource::Unknown,
                 Some("user_provided") => rillane_routing::DomainSource::UserProvided,
                 Some("dns_observed") => rillane_routing::DomainSource::DnsObserved,
                 Some("sniffed") => rillane_routing::DomainSource::Sniffed,
                 Some(_) => return Err(invalid("domain_source")),
             };
-            let process_name = get_str("process_name");
-            let process_path = get_str("process_path");
-            let process = if process_name.is_none() && process_path.is_none() {
+            let process = if p.process_name.is_none() && p.process_path.is_none() {
                 None
             } else {
                 Some(rillane_routing::ProcessEvidence {
-                    name: process_name,
-                    path: process_path,
+                    name: p.process_name,
+                    path: p.process_path,
                 })
             };
-            let mut annotations = std::collections::BTreeMap::new();
-            if let Some(map) = args.get("annotations").and_then(Value::as_object) {
-                for (key, value) in map {
-                    let value = value
-                        .as_str()
-                        .ok_or_else(|| invalid("annotations"))?
-                        .to_string();
-                    annotations.insert(key.clone(), value);
-                }
-            }
             Ok(AppOperation::Explain(Box::new(
                 rillane_routing::ExplainInput {
-                    generation_id: get_str("generation_id")
-                        .unwrap_or_else(|| "unpinned".to_string()),
-                    ingress: get_str("ingress"),
-                    host: get_str("host").ok_or_else(|| invalid("host"))?,
-                    port: get_u64("port").ok_or_else(|| invalid("port"))? as u16,
+                    generation_id: p.generation_id.unwrap_or_else(|| "unpinned".to_string()),
+                    ingress: p.ingress,
+                    host: p.host,
+                    port: p.port,
                     proto,
                     domain_source,
                     process,
-                    annotations,
+                    annotations: p.annotations,
                 },
             )))
         }
         "probe_submit" => {
-            let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-            let spec = match kind {
+            let p: params::ProbeSubmitArgs = extract(args, "probe_submit")?;
+            let spec = match p.kind.as_str() {
                 "dns" => crate::ops::ProbeJobSpec::Dns {
-                    host: get_str("host").ok_or_else(|| invalid("host"))?,
+                    host: p.host.ok_or_else(|| invalid("host"))?,
                 },
                 "connect" => crate::ops::ProbeJobSpec::Connect {
-                    addr: get_str("addr").ok_or_else(|| invalid("addr"))?,
+                    addr: p.addr.ok_or_else(|| invalid("addr"))?,
                 },
                 "udp_echo" => crate::ops::ProbeJobSpec::UdpEcho {
-                    addr: get_str("addr").ok_or_else(|| invalid("addr"))?,
-                    payload_len: get_u64("payload_len").ok_or_else(|| invalid("payload_len"))?
-                        as usize,
+                    addr: p.addr.ok_or_else(|| invalid("addr"))?,
+                    payload_len: p.payload_len.ok_or_else(|| invalid("payload_len"))?,
                 },
                 _ => return Err(invalid("kind")),
             };
             Ok(AppOperation::ProbeSubmit(spec))
         }
-        "probe_cancel" => Ok(AppOperation::ProbeCancel {
-            id: get_u64("id").ok_or_else(|| invalid("id"))?,
-        }),
-        "probe_result" => Ok(AppOperation::ProbeResult {
-            id: get_u64("id").ok_or_else(|| invalid("id"))?,
-        }),
-        "validate_config" => Ok(AppOperation::ConfigPreview {
-            patch: JsonMergePatch::new(args.get("patch").ok_or_else(|| invalid("patch"))?.clone()),
-            scope: get_scope(args),
-        }),
+        "probe_cancel" => {
+            let p: params::IdNum = extract(args, "probe_cancel")?;
+            Ok(AppOperation::ProbeCancel { id: p.id })
+        }
+        "probe_result" => {
+            let p: params::IdNum = extract(args, "probe_result")?;
+            Ok(AppOperation::ProbeResult { id: p.id })
+        }
+        "validate_config" => {
+            let p: params::ConfigPreviewArgs = extract(args, "validate_config")?;
+            Ok(AppOperation::ConfigPreview {
+                patch: JsonMergePatch::new(p.patch),
+                scope: p.scope,
+            })
+        }
         "preview_config_change" => {
-            let patch =
-                JsonMergePatch::new(args.get("patch").ok_or_else(|| invalid("patch"))?.clone());
-            let scope = get_scope(args).unwrap_or_else(|| derive_scope_from_patch(&patch));
+            let p: params::ConfigProposeArgs = extract(args, "preview_config_change")?;
+            let patch = JsonMergePatch::new(p.patch);
+            let scope = p.scope.unwrap_or_else(|| derive_scope_from_patch(&patch));
             Ok(AppOperation::ConfigPropose {
                 patch,
                 scope,
-                ttl_ms: get_u64("ttl_ms").unwrap_or(crate::ops::MCP_PROPOSE_TTL_MS),
+                ttl_ms: p.ttl_ms,
             })
         }
         "apply_config_change" => {
-            let proposal_id = get_str("proposal_id").ok_or_else(|| invalid("proposal_id"))?;
-            let approval_id = get_str("approval_id").ok_or_else(|| invalid("approval_id"))?;
+            let p: params::ConfigApplyArgs = extract(args, "apply_config_change")?;
             // Idempotency key defaults to deterministic derivation: retrying
             // with the same arguments gets the same receipt (replay
             // semantics); repeating the same proposal with a different
             // explicit key hits the already-redeemed approval (server stable
             // code)
-            let idempotency_key = get_str("idempotency_key")
-                .unwrap_or_else(|| format!("mcp-{}-{}", proposal_id, approval_id));
+            let idempotency_key = p
+                .idempotency_key
+                .unwrap_or_else(|| format!("mcp-{}-{}", p.proposal_id, p.approval_id));
             Ok(AppOperation::ConfigApply {
-                proposal_id,
-                approval_id,
+                proposal_id: p.proposal_id,
+                approval_id: p.approval_id,
                 idempotency_key,
             })
         }
         "rollback_config" => {
-            let target_key = get_str("target_key").ok_or_else(|| invalid("target_key"))?;
-            match (get_str("proposal_id"), get_str("approval_id")) {
+            let p: params::RollbackArgs = extract(args, "rollback_config")?;
+            match (p.proposal_id, p.approval_id) {
                 (Some(proposal_id), Some(approval_id)) => Ok(AppOperation::ConfigRollbackExecute {
                     idempotency_key: format!("mcp-rb-{}-{}", proposal_id, approval_id),
-                    target_key,
+                    target_key: p.target_key,
                     proposal_id,
                     approval_id,
-                    drain_deadline_ms: get_u64("drain_deadline_ms"),
+                    drain_deadline_ms: p.drain_deadline_ms,
                 }),
                 // reject half credentials outright — half credentials are not
                 // an authorization surface (the two phases split as
                 // "both absent = prepare / both present = execute", with no
                 // intermediate state)
                 (Some(_), None) | (None, Some(_)) => Err(invalid("proposal_id/approval_id")),
-                (None, None) => Ok(AppOperation::ConfigRollbackPrepare { target_key }),
+                (None, None) => Ok(AppOperation::ConfigRollbackPrepare {
+                    target_key: p.target_key,
+                }),
             }
         }
         "config_audit" => Ok(AppOperation::ConfigAudit),
@@ -219,15 +330,16 @@ fn build_validated(name: &str, args: &Value) -> Result<AppOperation, JsonRpcErro
     }
 }
 
-/// scope label extraction (the schema already blocks non-strings/over-length
-/// — only the shape is taken here; defaults to None).
-fn get_scope(args: &Value) -> Option<Vec<String>> {
-    args.get("scope")?.as_array().map(|items| {
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect()
+/// Deserialize schema-validated arguments into the tool's parameter struct.
+/// A failure is an internal consistency bug (the schema gate ran first), so it
+/// is reported with the stable `mcp.input.invalid` code rather than panicking.
+fn extract<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    tool: &'static str,
+) -> Result<T, JsonRpcError> {
+    serde_json::from_value(args.clone()).map_err(|e| {
+        JsonRpcError::invalid_params(format!("field extraction failed for `{tool}`: {e}"))
+            .with_code_data("mcp.input.invalid", json!({"tool": tool}))
     })
 }
 
@@ -621,5 +733,151 @@ mod tests {
         let req = op.request().expect("req");
         assert_eq!(req.method, crate::ops::Method::Get);
         assert_eq!(req.path, "/config/receipts");
+    }
+
+    /// The parameter structs in `params` and the JSON Schema in `tools` are two
+    /// descriptions of the same wire contract. Nothing in the compiler ties
+    /// them together, so this pins them: for every tool that declares
+    /// properties, the schema's property set must equal the struct's field set
+    /// (modulo serde renames), and every schema-required field must be
+    /// non-optional in the struct.
+    ///
+    /// A tool that gains a field in one place and not the other fails here,
+    /// which is the whole point of the exercise — the drift is caught at test
+    /// time rather than by a caller whose argument silently vanished.
+    #[test]
+    fn param_structs_and_schemas_declare_the_same_fields() {
+        // tool name → (struct field names as they appear on the wire)
+        let expected: &[(&str, &[&str])] = &[
+            ("flow_trace", &["id"]),
+            ("flow_svg", &["id"]),
+            ("flow_events", &["id", "from_seq", "limit"]),
+            (
+                "flow_list",
+                &["state", "origin", "generation", "offset", "limit"],
+            ),
+            (
+                "explain",
+                &[
+                    "host",
+                    "port",
+                    "proto",
+                    "domain_source",
+                    "generation_id",
+                    "ingress",
+                    "process_name",
+                    "process_path",
+                    "annotations",
+                ],
+            ),
+            ("probe_submit", &["kind", "host", "addr", "payload_len"]),
+            ("probe_cancel", &["id"]),
+            ("probe_result", &["id"]),
+            ("validate_config", &["patch", "scope"]),
+            ("preview_config_change", &["patch", "scope", "ttl_ms"]),
+            (
+                "apply_config_change",
+                &["proposal_id", "approval_id", "idempotency_key"],
+            ),
+            (
+                "rollback_config",
+                &[
+                    "target_key",
+                    "proposal_id",
+                    "approval_id",
+                    "drain_deadline_ms",
+                ],
+            ),
+            // No-argument read tools: the schema is the closed empty object.
+            ("runtime_stats", &[]),
+            ("routing_quality", &[]),
+            ("probe_list", &[]),
+            ("config_audit", &[]),
+        ];
+
+        for (name, fields) in expected {
+            let tool = crate::tools::tool(name).unwrap_or_else(|| panic!("missing tool {name}"));
+            let schema = tool.input_schema.as_value();
+
+            // `probe_submit` is a `oneOf` on the `kind` tag: the flat parameter
+            // struct carries the union of every branch's fields, so the
+            // comparison is against that union rather than a single
+            // `properties` object.
+            let mut schema_fields: Vec<&str> = match schema.get("oneOf").and_then(|v| v.as_array())
+            {
+                Some(branches) => {
+                    let mut union = std::collections::BTreeSet::new();
+                    for branch in branches {
+                        let props = branch
+                            .get("properties")
+                            .and_then(|p| p.as_object())
+                            .unwrap_or_else(|| panic!("{name}: oneOf branch has no properties"));
+                        union.extend(props.keys().map(String::as_str));
+                    }
+                    union.into_iter().collect()
+                }
+                None => {
+                    let props = schema
+                        .get("properties")
+                        .and_then(|p| p.as_object())
+                        .unwrap_or_else(|| panic!("{name}: input schema has no properties object"));
+                    props.keys().map(String::as_str).collect()
+                }
+            };
+            schema_fields.sort_unstable();
+            let mut want: Vec<&str> = fields.to_vec();
+            want.sort_unstable();
+            assert_eq!(
+                schema_fields, want,
+                "{name}: schema properties and parameter struct fields disagree"
+            );
+
+            // Every required field must be present in that branch's property set.
+            let required_sets: Vec<&Vec<Value>> =
+                match schema.get("oneOf").and_then(|v| v.as_array()) {
+                    Some(branches) => branches
+                        .iter()
+                        .filter_map(|b| b.get("required").and_then(|r| r.as_array()))
+                        .collect(),
+                    None => schema
+                        .get("required")
+                        .and_then(|r| r.as_array())
+                        .into_iter()
+                        .collect(),
+                };
+            for required in required_sets {
+                for r in required {
+                    let r = r.as_str().expect("required entries are strings");
+                    assert!(
+                        want.contains(&r),
+                        "{name}: required field `{r}` is not declared in properties"
+                    );
+                }
+            }
+
+            // The structs deny unknown fields; so must the schema, or the
+            // schema gate would let through what extraction then rejects.
+            let closed = match schema.get("oneOf").and_then(|v| v.as_array()) {
+                Some(branches) => branches
+                    .iter()
+                    .all(|b| b.get("additionalProperties") == Some(&Value::Bool(false))),
+                None => schema.get("additionalProperties") == Some(&Value::Bool(false)),
+            };
+            assert!(
+                closed,
+                "{name}: schema must set additionalProperties:false to match deny_unknown_fields"
+            );
+        }
+
+        // Every tool in the catalog is covered above — a new tool cannot be
+        // added without deciding what its parameter struct looks like.
+        let covered: std::collections::BTreeSet<&str> = expected.iter().map(|(n, _)| *n).collect();
+        for tool in crate::tools::catalog() {
+            assert!(
+                covered.contains(tool.name),
+                "tool `{}` has no entry in this drift test",
+                tool.name
+            );
+        }
     }
 }

@@ -23,42 +23,65 @@ use crate::{
 // (envelope) had identical signatures and could be swapped without a compile error -- the wire
 // format would then break silently. Each type below names exactly one role.
 //
-// All four are `#[serde(transparent)]`, so the emitted bytes are unchanged.
+// They are now real structs rather than `Value` newtypes: naming the role stopped the four from
+// being swapped, but a misspelled field inside one was still invisible to the compiler. The
+// field sets below are the frozen wire shape; `#[serde(rename = ...)]` appears only where the
+// JSON key differs from the Rust name.
+//
+// The emitted bytes are unchanged — the structs serialize to the same objects the `json!`
+// literals built, in the same key set (key order is not part of the contract).
 
 /// The trace body: `{flow, origin, generation, closed, events}`.
 ///
 /// This is the **inner** object. It is what an envelope carries under `"trace"`; emitting it
 /// directly as a response would drop `schema_version`/`found`/`absence`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TracePayload(pub serde_json::Value);
+pub struct TracePayload {
+    pub flow: String,
+    /// Machine code (`stream`/`association`) — the diagnostic types do not
+    /// derive Serialize, so the wire form is the string, not the enum.
+    pub origin: String,
+    pub generation: String,
+    pub closed: bool,
+    pub events: Vec<TraceEventJson>,
+}
 
 impl TracePayload {
-    /// Borrow the underlying JSON value.
-    pub fn as_value(&self) -> &serde_json::Value {
-        &self.0
+    /// Borrow as JSON. The struct is the source of truth; this exists for call
+    /// sites that embed the payload in a larger `json!` body.
+    pub fn as_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("TracePayload is always serializable")
     }
 
-    /// Consume and return the underlying JSON value.
+    /// Convert into JSON.
     pub fn into_inner(self) -> serde_json::Value {
-        self.0
+        serde_json::to_value(self).expect("TracePayload is always serializable")
     }
 }
 
 /// One trace event in its frozen RIL-051 wire shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TraceEventJson(pub serde_json::Value);
+pub struct TraceEventJson {
+    pub seq: u64,
+    pub stage: String,
+    /// Attempt number; null when the event is not attempt-scoped.
+    pub attempt: Option<u32>,
+    pub code: String,
+    pub evidence: String,
+    pub monotonic_ms: u64,
+    pub wall_ms: u64,
+    pub detail: String,
+}
 
 impl TraceEventJson {
-    /// Borrow the underlying JSON value.
-    pub fn as_value(&self) -> &serde_json::Value {
-        &self.0
+    /// Borrow as JSON (see [`TracePayload::as_value`]).
+    pub fn as_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("TraceEventJson is always serializable")
     }
 
-    /// Consume and return the underlying JSON value.
+    /// Convert into JSON.
     pub fn into_inner(self) -> serde_json::Value {
-        self.0
+        serde_json::to_value(self).expect("TraceEventJson is always serializable")
     }
 }
 
@@ -66,56 +89,82 @@ impl TraceEventJson {
 ///
 /// This is the only shape [`parse_trace_json`] accepts and the only shape a client should
 /// receive. [`redacted_trace_json`] produces it; [`trace_json`] produces the payload it wraps.
+///
+/// `trace` and `absence` are the two mutually-exclusive payload arms: a hit carries `trace` and
+/// a null `absence`, a miss the reverse. Both keys are always present.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TraceEnvelope(pub serde_json::Value);
+pub struct TraceEnvelope {
+    pub schema_version: u32,
+    pub found: bool,
+    pub trace: Option<TracePayload>,
+    pub absence: Option<TraceAbsence>,
+}
 
 impl TraceEnvelope {
-    /// Borrow the underlying JSON value.
-    pub fn as_value(&self) -> &serde_json::Value {
-        &self.0
+    /// Borrow as JSON (see [`TracePayload::as_value`]).
+    pub fn as_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("TraceEnvelope is always serializable")
     }
 
-    /// Consume and return the underlying JSON value.
+    /// Convert into JSON.
     pub fn into_inner(self) -> serde_json::Value {
-        self.0
+        serde_json::to_value(self).expect("TraceEnvelope is always serializable")
     }
 
     /// Render as text (the form [`parse_trace_json`] consumes).
     pub fn to_json_text(&self) -> String {
-        self.0.to_string()
+        serde_json::to_string(self).expect("TraceEnvelope is always serializable")
     }
+}
+
+/// The `absence` arm of an envelope: a stable code, a human note, and the
+/// collector counters that explain why the flow is not there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceAbsence {
+    pub code: String,
+    pub note: String,
+    pub collector: CollectorStatsJson,
 }
 
 /// The collector counter block shown inside an `absence` member.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CollectorStatsJson(pub serde_json::Value);
+pub struct CollectorStatsJson {
+    pub traces_admitted: u64,
+    pub traces_sampled_out: u64,
+    pub flows_dropped_active_limit: u64,
+    pub events_dropped_per_flow: u64,
+    pub traces_dropped_overflow: u64,
+    pub events_dropped_overflow: u64,
+    pub traces_expired: u64,
+    pub closed_pending: u64,
+    pub active_traces: u64,
+}
 
 impl CollectorStatsJson {
-    /// Borrow the underlying JSON value.
-    pub fn as_value(&self) -> &serde_json::Value {
-        &self.0
+    /// Borrow as JSON (see [`TracePayload::as_value`]).
+    pub fn as_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).expect("CollectorStatsJson is always serializable")
     }
 
-    /// Consume and return the underlying JSON value.
+    /// Convert into JSON.
     pub fn into_inner(self) -> serde_json::Value {
-        self.0
+        serde_json::to_value(self).expect("CollectorStatsJson is always serializable")
     }
 }
 
 /// Serialize the trace payload (the inner object an envelope carries under `"trace"`).
 pub fn trace_json<Code: AsRef<str>>(trace: &FlowTrace<Code>) -> TracePayload {
-    TracePayload(serde_json::json!({
-        "flow": trace.flow.as_str(),
-        "origin": trace.origin.as_str(),
-        "generation": trace.generation,
-        "closed": trace.closed,
-        "events": trace.events
+    TracePayload {
+        flow: trace.flow.as_str().to_string(),
+        origin: trace.origin.as_str().to_string(),
+        generation: trace.generation.clone(),
+        closed: trace.closed,
+        events: trace
+            .events
             .iter()
-            .map(|event| trace_event_json(event).into_inner())
+            .map(trace_event_json)
             .collect::<Vec<_>>(),
-    }))
+    }
 }
 
 /// TraceEvent -> frozen JSON shape (the wire format of the RIL-051 schema)
@@ -124,16 +173,16 @@ pub fn trace_event_json<Code: AsRef<str>>(event: &TraceEvent<Code>) -> TraceEven
 }
 
 fn event_json<Code>(event: &TraceEvent<Code>, code: &str, detail: &str) -> TraceEventJson {
-    TraceEventJson(serde_json::json!({
-        "seq": event.seq,
-        "stage": event.stage.as_str(),
-        "attempt": event.attempt.map(|a| a.0),
-        "code": code,
-        "evidence": event.evidence.as_str(),
-        "monotonic_ms": event.monotonic_ms,
-        "wall_ms": event.wall_ms,
-        "detail": detail,
-    }))
+    TraceEventJson {
+        seq: event.seq,
+        stage: event.stage.as_str().to_string(),
+        attempt: event.attempt.map(|a| a.0),
+        code: code.to_string(),
+        evidence: event.evidence.as_str().to_string(),
+        monotonic_ms: event.monotonic_ms,
+        wall_ms: event.wall_ms,
+        detail: detail.to_string(),
+    }
 }
 
 /// An offline trace owns its reason codes, including codes from newer
@@ -261,37 +310,36 @@ pub fn redacted_trace_json<Code: AsRef<str>>(
             } else {
                 redactor.alias("detail", &event.detail)
             };
-            event_json(event, &code, &detail).into_inner()
+            event_json(event, &code, &detail)
         })
         .collect();
-    let payload = serde_json::json!({
-        "flow": flow,
-        "origin": trace.origin.as_str(),
-        "generation": generation,
-        "closed": trace.closed,
-        "events": events,
-    });
-    TraceEnvelope(serde_json::json!({
-        "schema_version": crate::trace::TRACE_SCHEMA_VERSION,
-        "found": true,
-        "trace": payload,
-        "absence": null,
-    }))
+    TraceEnvelope {
+        schema_version: crate::trace::TRACE_SCHEMA_VERSION,
+        found: true,
+        trace: Some(TracePayload {
+            flow,
+            origin: trace.origin.as_str().to_string(),
+            generation,
+            closed: trace.closed,
+            events,
+        }),
+        absence: None,
+    }
 }
 
 /// CollectorStats -> frozen JSON shape (the counters visible in an absent reply)
 pub fn collector_stats_json(stats: &CollectorStats) -> CollectorStatsJson {
-    CollectorStatsJson(serde_json::json!({
-        "traces_admitted": stats.traces_admitted,
-        "traces_sampled_out": stats.traces_sampled_out,
-        "flows_dropped_active_limit": stats.flows_dropped_active_limit,
-        "events_dropped_per_flow": stats.events_dropped_per_flow,
-        "traces_dropped_overflow": stats.traces_dropped_overflow,
-        "events_dropped_overflow": stats.events_dropped_overflow,
-        "traces_expired": stats.traces_expired,
-        "closed_pending": stats.closed_pending,
-        "active_traces": stats.active_traces,
-    }))
+    CollectorStatsJson {
+        traces_admitted: stats.traces_admitted,
+        traces_sampled_out: stats.traces_sampled_out,
+        flows_dropped_active_limit: stats.flows_dropped_active_limit,
+        events_dropped_per_flow: stats.events_dropped_per_flow,
+        traces_dropped_overflow: stats.traces_dropped_overflow,
+        events_dropped_overflow: stats.events_dropped_overflow,
+        traces_expired: stats.traces_expired,
+        closed_pending: stats.closed_pending,
+        active_traces: stats.active_traces,
+    }
 }
 
 #[cfg(test)]
@@ -360,7 +408,7 @@ mod tests {
         let mut extended = original.clone();
         extended["trace"]["events"][1]["future_field"] = true.into();
         let replay = parse_trace_json(&extended.to_string()).unwrap();
-        assert_eq!(trace_json(&replay).as_value(), &original["trace"]);
+        assert_eq!(trace_json(&replay).as_value(), original["trace"]);
         assert!(replay.closed);
         assert_eq!(replay.events[0].evidence, EvidenceKind::Predicted);
         assert_eq!(replay.events[1].code, "outbound.open.timeout");

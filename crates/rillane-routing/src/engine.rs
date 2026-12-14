@@ -158,7 +158,8 @@ pub struct ProbeOutcome {
 #[derive(Debug, Clone, Serialize)]
 pub struct GroupQuality {
     pub name: String,
-    /// Strategy name (serde snake_case, matching the config)
+    /// Strategy name, exactly the config's serde spelling
+    /// ([`rillane_config::Strategy::as_wire_name`])
     pub strategy: String,
     /// Deterministic latency pick under the current data (same semantics as
     /// select_latency_member); non-latency groups = `None`
@@ -166,18 +167,13 @@ pub struct GroupQuality {
     pub members: Vec<MemberQuality>,
 }
 
-/// Strategy display name (serde snake_case)
+/// Strategy display name (serde snake_case).
+///
+/// Delegates to [`Strategy::as_wire_name`] rather than re-deriving the mapping:
+/// the config face and the diagnostics face must be the same bytes, and a
+/// second `match` here is exactly how they would drift apart.
 pub(crate) fn strategy_name(s: &Strategy) -> &'static str {
-    match s {
-        Strategy::Fixed => "fixed",
-        Strategy::Latency => "latency",
-        Strategy::Fallback => "fallback",
-        Strategy::Random => "random",
-        Strategy::Bandwidth => "bandwidth",
-        Strategy::Weighted => "weighted",
-        Strategy::ConsistentHash => "consistent_hash",
-        Strategy::RoundRobin => "round_robin",
-    }
+    s.as_wire_name()
 }
 
 pub struct RoutingEngine {
@@ -458,7 +454,7 @@ impl RoutingEngine {
         } else {
             Some(GroupDescriptor::new(
                 group.name.clone(),
-                group.strategy.clone(),
+                group.strategy,
                 members,
                 group.slo.clone(),
             ))

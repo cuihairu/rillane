@@ -38,11 +38,13 @@ impl ControlPlane {
     /// Clash-compatible `/traffic`: read-only subset — runtime global traffic (up/down).
     pub(crate) async fn handle_clash_traffic(&self) -> Response<RespBody> {
         let s = self.runtime.get_stats();
-        let out = serde_json::json!({
-            "up": s.bytes_uploaded,
-            "down": s.bytes_downloaded,
-        });
-        json(StatusCode::OK, &out)
+        json(
+            StatusCode::OK,
+            &ClashTrafficDto {
+                up: s.bytes_uploaded,
+                down: s.bytes_downloaded,
+            },
+        )
     }
 
     pub(crate) async fn handle_runtime_stats(&self) -> Response<RespBody> {

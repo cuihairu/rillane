@@ -7,7 +7,7 @@ use http_body_util::BodyExt;
 use hyper::{header::CONTENT_TYPE, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use rillane_core::{JobSnapshot, ProbeOutcome};
+use rillane_core::JobSnapshot;
 
 use super::*;
 
@@ -36,14 +36,7 @@ pub(crate) fn trace_error(
     code: &'static str,
     context: &str,
 ) -> Response<RespBody> {
-    let out = serde_json::json!({
-        "schema_version": 1u32,
-        "error": {
-            "code": code,
-            "context": context,
-        },
-    });
-    json(status, &out)
+    json(status, &StableErrorEnvelope::new(code, context))
 }
 
 // ---------------------------------------------------------------------------
@@ -54,20 +47,15 @@ pub(crate) fn trace_error(
 // (no inference about internal paths, traffic.md).
 // ---------------------------------------------------------------------------
 
-/// probe endpoint stable-code error (envelope shape same as trace_error)
+/// probe endpoint stable-code error (envelope shape same as trace_error — one
+/// implementation, two names kept because the call sites read better with the
+/// surface they belong to)
 pub(crate) fn probe_error(
     status: StatusCode,
     code: &'static str,
     context: &str,
 ) -> Response<RespBody> {
-    let out = serde_json::json!({
-        "schema_version": 1u32,
-        "error": {
-            "code": code,
-            "context": context,
-        },
-    });
-    json(status, &out)
+    trace_error(status, code, context)
 }
 
 /// probe endpoint invalid parameter (400 + stable code)
@@ -124,60 +112,18 @@ pub(crate) fn sanitize_explain_input(
 
 /// Job snapshot → frozen JSON shape (schema_version=1: failure/measurement in separate fields,
 /// snapshot verbatim)
-pub(crate) fn probe_job_json(s: &JobSnapshot) -> serde_json::Value {
-    serde_json::json!({
-        "id": s.id,
-        "target": s.target,
-        "state": s.state,
-        "submitted_unix_ms": s.submitted_unix_ms,
-        "finished_unix_ms": s.finished_unix_ms,
-        "outcome": s.outcome.as_ref().map(probe_outcome_json),
-        "failure": s.fail_code.map(|code| serde_json::json!({
-            "code": code,
-            "detail": s.fail_detail,
-        })),
-    })
-}
-
-/// Measurement → frozen JSON shape: the `measurement` field explicitly flags the measurement
-/// type; the UDP echo loss ratio is computed from sent/replies (sent=0 → null, no fabricated
-/// numbers), a missing RTT is honestly null
-pub(crate) fn probe_outcome_json(o: &ProbeOutcome) -> serde_json::Value {
-    match o {
-        ProbeOutcome::Dns { resolved, rtt_ms } => serde_json::json!({
-            "measurement": "dns",
-            "resolved": resolved,
-            "rtt_ms": rtt_ms,
+pub(crate) fn probe_job_json(s: &JobSnapshot) -> ProbeJobDto {
+    ProbeJobDto {
+        id: s.id,
+        target: s.target.clone(),
+        state: s.state.to_string(),
+        submitted_unix_ms: s.submitted_unix_ms,
+        finished_unix_ms: s.finished_unix_ms,
+        outcome: s.outcome.as_ref().map(ProbeOutcomeDto::from_outcome),
+        failure: s.fail_code.map(|code| ProbeFailureDto {
+            code,
+            detail: s.fail_detail.clone(),
         }),
-        ProbeOutcome::Connect { rtt_ms } => serde_json::json!({
-            "measurement": "connect",
-            "rtt_ms": rtt_ms,
-        }),
-        ProbeOutcome::ProxyHandshake { rtt_ms } => serde_json::json!({
-            "measurement": "proxy_handshake",
-            "rtt_ms": rtt_ms,
-        }),
-        ProbeOutcome::UdpEcho {
-            sent,
-            replies,
-            payload_len,
-            rtt_ms,
-        } => {
-            let loss_ratio = if *sent > 0 {
-                let raw = (*sent - *replies) as f64 / *sent as f64;
-                Some((raw * 10_000.0).round() / 10_000.0)
-            } else {
-                None
-            };
-            serde_json::json!({
-                "measurement": "udp_echo",
-                "sent": sent,
-                "replies": replies,
-                "payload_len": payload_len,
-                "loss_ratio": loss_ratio,
-                "rtt_ms": rtt_ms,
-            })
-        }
     }
 }
 

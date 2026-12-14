@@ -22,7 +22,9 @@ fn clash_connections_view_maps_fields_honestly() {
             downstream: 0,
         },
     ];
-    let view = clash_connections_view(flows);
+    // Serialize first: the assertions below check the *wire* shape, which is
+    // what a dashboard actually sees.
+    let view = serde_json::to_value(clash_connections_view(flows)).expect("serialize");
 
     // totals are the sum of visible items in the table (no inflated global numbers)
     assert_eq!(view["uploadTotal"], serde_json::json!(110));

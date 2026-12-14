@@ -188,6 +188,45 @@ mod tests {
         assert_eq!(stats.calls, 1);
     }
 
+    /// An unrecognised `action` must be rejected at the ABI boundary, not
+    /// treated as allow.
+    ///
+    /// The field used to be a bare `String` compared against `"deny"`, so a
+    /// typo (`"denny"`), an empty string, or a verb from a newer plugin all fell
+    /// through to *allow*. A plugin exists to adjudicate, so "I did not
+    /// understand the decision" must never mean "let it through".
+    #[tokio::test]
+    async fn unknown_action_is_rejected_not_allowed() {
+        for bad in [
+            r#"{"action":"denny"}"#,
+            r#"{"action":""}"#,
+            r#"{"action":"ALLOW"}"#,
+            r#"{"action":"block"}"#,
+        ] {
+            let loaded = load_plugin_from_bytes(
+                plugin_wat("bad-action", false, Some(bad), None).as_bytes(),
+                PluginLoadOptions::default(),
+            );
+            // The decision is parsed per call, so either the load or the call
+            // must refuse it -- what must not happen is a silent allow.
+            let mw = match loaded {
+                Ok(mw) => mw,
+                Err(_) => continue,
+            };
+            let (flow, _test_side) = make_flow(b"payload").await;
+            let outcome = mw.handle(flow).await;
+            assert!(
+                outcome.is_err(),
+                "{bad}: an unknown action must not be treated as allow"
+            );
+            assert_eq!(
+                mw.stats().denied,
+                0,
+                "{bad}: a malformed decision is not a deny either"
+            );
+        }
+    }
+
     /// §4.1 core assertion: the trap is contained to that call and the Store is not poisoned
     /// (a second call on the same instance still succeeds).
     #[tokio::test]

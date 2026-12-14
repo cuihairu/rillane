@@ -102,3 +102,38 @@ rules: []
         matches!(&members[2], GroupMember::WeightedNode { name, weight } if name == "wn" && *weight == 9)
     );
 }
+
+/// `Strategy::as_wire_name` must emit exactly the bytes the `Serialize`
+/// derive emits. The routing diagnostics (`GroupQuality::strategy`, the frozen
+/// explain snapshot) report strategy names through `as_wire_name`, while the
+/// config face is written by serde; if those two ever diverge, a group named
+/// `latency` in YAML would be reported as something else at explain time.
+#[test]
+fn strategy_wire_names_match_serde() {
+    let all = [
+        Strategy::Fixed,
+        Strategy::Latency,
+        Strategy::Fallback,
+        Strategy::Random,
+        Strategy::Bandwidth,
+        Strategy::Weighted,
+        Strategy::ConsistentHash,
+        Strategy::RoundRobin,
+    ];
+    for strategy in all {
+        let serde_name = serde_yaml::to_value(strategy)
+            .expect("strategy must serialize")
+            .as_str()
+            .expect("strategy serializes as a plain string")
+            .to_string();
+        assert_eq!(
+            strategy.as_wire_name(),
+            serde_name,
+            "{strategy:?}: as_wire_name and serde must agree"
+        );
+        // ... and the name must round-trip back to the same variant, so the
+        // diagnostics face is a legal input to the config face.
+        let back: Strategy = serde_yaml::from_str(&serde_name).expect("wire name must deserialize");
+        assert_eq!(back, strategy, "{serde_name}: must round-trip");
+    }
+}

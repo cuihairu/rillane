@@ -366,7 +366,7 @@ impl GroupMember {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
     Fixed,
@@ -384,6 +384,32 @@ pub enum Strategy {
     ConsistentHash,
     /// Round robin
     RoundRobin,
+}
+
+impl Strategy {
+    /// The wire spelling of this variant (`snake_case`, exactly what the
+    /// `Serialize` derive above emits).
+    ///
+    /// This exists so that the *one* place that needs a strategy name at
+    /// runtime — `rillane-routing::strategy_name`, which fills
+    /// [`GroupQuality::strategy`] and the frozen explain snapshot — cannot
+    /// drift from the config's own serde representation. Before this, the
+    /// mapping was hand-written in a second `match`, so renaming a variant or
+    /// changing `rename_all` would silently split the config face from the
+    /// diagnostics face. `strategy_wire_names_match_serde` pins the two
+    /// together.
+    pub fn as_wire_name(&self) -> &'static str {
+        match self {
+            Strategy::Fixed => "fixed",
+            Strategy::Latency => "latency",
+            Strategy::Fallback => "fallback",
+            Strategy::Random => "random",
+            Strategy::Bandwidth => "bandwidth",
+            Strategy::Weighted => "weighted",
+            Strategy::ConsistentHash => "consistent_hash",
+            Strategy::RoundRobin => "round_robin",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -11,6 +11,15 @@ use serde::Deserialize;
 
 use super::*;
 
+/// Unix seconds for "now" — the route step record's `at` field.
+#[cfg(target_os = "linux")]
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl ControlPlane {
     /// network-route.md §3: POST /network/route/apply {dry_run?: bool}
     // The route surface belongs to the TUN data plane: Linux-gated (platform-packaging.md); on
@@ -46,62 +55,54 @@ impl ControlPlane {
 
         match rm_guard.apply_desired(dry_run).await {
             Ok(outcome) => {
-                let mut planned = Vec::new();
-                for step in &outcome.planned {
-                    planned.push(serde_json::json!({
-                        "argv": step.argv(),
-                        "at": SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    }));
-                }
-                let mut executed = Vec::new();
-                for step in &outcome.executed {
-                    executed.push(serde_json::json!({
-                        "argv": step.argv(),
-                        "at": SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    }));
-                }
-                let mut rolled_back = Vec::new();
-                for step in &outcome.rolled_back {
-                    rolled_back.push(serde_json::json!({
-                        "argv": step.undo_argv(),
-                        "at": SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    }));
-                }
+                let planned = outcome
+                    .planned
+                    .iter()
+                    .map(|step| RouteStepDto {
+                        argv: step.argv(),
+                        at: now_secs(),
+                    })
+                    .collect();
+                let executed = outcome
+                    .executed
+                    .iter()
+                    .map(|step| RouteStepDto {
+                        argv: step.argv(),
+                        at: now_secs(),
+                    })
+                    .collect();
+                let rolled_back = outcome
+                    .rolled_back
+                    .iter()
+                    .map(|step| RouteStepDto {
+                        argv: step.undo_argv(),
+                        at: now_secs(),
+                    })
+                    .collect();
                 json(
                     StatusCode::OK,
-                    &serde_json::json!({
-                        "planned": planned,
-                        "executed": executed,
-                        "rolled_back": rolled_back
-                    }),
+                    &RouteApplyDto {
+                        planned,
+                        executed,
+                        rolled_back,
+                    },
                 )
             }
             Err(apply_failure) => {
-                let mut rolled_back = Vec::new();
-                for step in &apply_failure.rolled_back {
-                    rolled_back.push(serde_json::json!({
-                        "argv": step.undo_argv(),
-                        "at": SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    }));
-                }
+                let rolled_back = apply_failure
+                    .rolled_back
+                    .iter()
+                    .map(|step| RouteStepDto {
+                        argv: step.undo_argv(),
+                        at: now_secs(),
+                    })
+                    .collect();
                 json(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &serde_json::json!({
-                        "error": apply_failure.error.to_string(),
-                        "rolled_back": rolled_back
-                    }),
+                    &RouteApplyFailureDto {
+                        error: apply_failure.error.to_string(),
+                        rolled_back,
+                    },
                 )
             }
         }
@@ -139,17 +140,14 @@ impl ControlPlane {
 
         match rm_guard.clear().await {
             Ok(undone) => {
-                let mut steps = Vec::new();
-                for step in undone {
-                    steps.push(serde_json::json!({
-                        "argv": step.undo_argv(),
-                        "at": SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    }));
-                }
-                json(StatusCode::OK, &serde_json::json!({ "undone": steps }))
+                let steps = undone
+                    .iter()
+                    .map(|step| RouteStepDto {
+                        argv: step.undo_argv(),
+                        at: now_secs(),
+                    })
+                    .collect();
+                json(StatusCode::OK, &RouteClearDto { undone: steps })
             }
             Err(e) => text(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -175,18 +173,18 @@ impl ControlPlane {
         let rm_guard = rm.lock().await;
         let status = rm_guard.status();
 
-        let mut applied = Vec::new();
-        for record in &status.applied {
-            let at_secs = record
-                .at
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            applied.push(serde_json::json!({
-                "argv": record.step.argv(),
-                "at": at_secs
-            }));
-        }
+        let applied: Vec<RouteStepDto> = status
+            .applied
+            .iter()
+            .map(|record| RouteStepDto {
+                argv: record.step.argv(),
+                at: record
+                    .at
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            })
+            .collect();
 
         let mode = match self.runtime.get_network_mode() {
             Some(rillane_runtime::NetworkMode::Tun) => "tun",
@@ -198,13 +196,13 @@ impl ControlPlane {
 
         json(
             StatusCode::OK,
-            &serde_json::json!({
-                "mode": mode,
-                "device": status.device,
-                "mtu": status.mtu,
-                "up": status.up,
-                "applied": applied
-            }),
+            &RouteStatusDto {
+                mode,
+                device: status.device,
+                mtu: status.mtu,
+                up: status.up,
+                applied,
+            },
         )
     }
 

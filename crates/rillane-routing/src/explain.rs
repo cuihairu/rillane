@@ -41,13 +41,13 @@ use anyhow::Result;
 use dashmap::DashMap;
 use rillane_config::{
     GroupDescriptor, GroupDescriptorMember, MatchCondition, RoutingConfig, RuleSetLibrary,
-    ScenarioFailureAction, SelectionMode,
+    ScenarioFailureAction, SelectionMode, Strategy,
 };
 use rillane_core::{FlowContext, FlowId, FlowMetadata, FlowTarget, TargetProto};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{host_to_ip, matches_condition, matches_rule, strategy_name, GeoDatabases};
+use super::{host_to_ip, matches_condition, matches_rule, GeoDatabases};
 
 /// Domain source (§3.1 explicit evidence): Explain input must declare how
 /// the target domain was obtained — simulation and diagnostics use this to
@@ -274,9 +274,14 @@ pub enum FrozenMember {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenGroup {
     pub name: String,
-    /// Machine-readable strategy name (`strategy_name`: fixed/latency/
-    /// fallback/random/bandwidth/weighted/consistent_hash/round_robin)
-    pub strategy: String,
+    /// Group strategy, typed rather than a bare string: the snapshot is a
+    /// replay input (`ExplainSnapshot` derives `Deserialize`), so a string
+    /// here would let an unknown strategy reach the resolver and be silently
+    /// absorbed by its defensive `_other` arm — the replay would then answer
+    /// "no offline semantics" instead of rejecting a snapshot that cannot
+    /// have come from this build. Typing it makes the closed set explicit and
+    /// keeps the wire spelling identical (`Strategy` is `snake_case`).
+    pub strategy: Strategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slo: Option<FrozenSlo>,
     pub members: Vec<FrozenMember>,
@@ -787,13 +792,13 @@ fn resolve_frozen_group(
         PoolOnly(&'static str),
     }
 
-    let pick = match group.strategy.as_str() {
+    let pick = match group.strategy {
         // RIL-011 select fidelity (mirrors `apply_fixed_selection`): a user
         // selection hitting the full member set (including unhealthy) is
         // honored; a stale selection is reported, not modified (the
         // production plane clears the engine copy — Explain is read-only,
         // recovery is left to real routing)
-        "fixed" => match snapshot.selections.get(&group.name) {
+        Strategy::Fixed => match snapshot.selections.get(&group.name) {
             Some(selected) => match group
                 .members
                 .iter()
@@ -813,11 +818,11 @@ fn resolve_frozen_group(
         },
         // RIL-012 ordered fallback (mirrors `Strategy::Fallback`): first
         // healthy member
-        "fallback" => FrozenPick::Member(healthy[0], None),
+        Strategy::Fallback => FrozenPick::Member(healthy[0], None),
         // Consistent hash (mirrors `select_consistent_hash_member`):
         // sha256(host) first 8 bytes big-endian modulo — pure function,
         // replayable
-        "consistent_hash" => {
+        Strategy::ConsistentHash => {
             let hash = Sha256::digest(host.as_bytes());
             let hash_num = u64::from_be_bytes([
                 hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
@@ -828,7 +833,7 @@ fn resolve_frozen_group(
         // legacy speed test -> no data falls back to first healthy (explicit
         // note + evidence gap); gate + scoring match production
         // `gate_and_pick`
-        "latency" => {
+        Strategy::Latency => {
             let mut candidates: Vec<(String, f64, f64, bool)> = Vec::new();
             for member in &healthy {
                 let name = frozen_member_name(member);
@@ -866,7 +871,7 @@ fn resolve_frozen_group(
         // Bandwidth strategy (mirrors `select_bandwidth_member`): with stats
         // take the highest (same max_by_key order — ties pick the later one);
         // without stats fall back to the first healthy member
-        "bandwidth" => {
+        Strategy::Bandwidth => {
             let with_bw: Vec<(&FrozenMember, u64)> = healthy
                 .iter()
                 .filter_map(|m| {
@@ -893,22 +898,17 @@ fn resolve_frozen_group(
         }
         // RNG/counter strategies: no deterministic answer in simulation —
         // candidate pool + explicit reason
-        "random" => FrozenPick::PoolOnly(
+        Strategy::Random => FrozenPick::PoolOnly(
             "random strategy is decided by RNG — offline simulation only yields the healthy candidate pool",
         ),
-        "weighted" => FrozenPick::PoolOnly(
+        Strategy::Weighted => FrozenPick::PoolOnly(
             "weighted strategy picks randomly by weight — offline simulation only yields the healthy candidate pool",
         ),
-        "round_robin" => {
+        Strategy::RoundRobin => {
             FrozenPick::PoolOnly(
                 "round_robin strategy depends on an advancing counter — offline simulation only yields the healthy candidate pool",
             )
         }
-        // Defensive surface for hand-built snapshots: an unknown strategy
-        // never pretends to be deterministic
-        _other => FrozenPick::PoolOnly(
-            "strategy has no offline simulation semantics — only the healthy candidate pool is given",
-        ),
     };
 
     match pick {
@@ -1093,7 +1093,7 @@ fn collect_condition_unknowns(
 fn frozen_group_from_descriptor(descriptor: &GroupDescriptor) -> FrozenGroup {
     FrozenGroup {
         name: descriptor.name.clone(),
-        strategy: strategy_name(&descriptor.strategy).to_string(),
+        strategy: descriptor.strategy,
         slo: descriptor.slo.as_ref().map(|s| FrozenSlo {
             p95_ms: s.p95_ms,
             loss_ratio: s.loss_ratio,
