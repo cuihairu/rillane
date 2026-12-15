@@ -47,6 +47,11 @@ use crate::transparent_udp::{TransparentUdpConfig, TransparentUdpParts};
 use crate::tun_ingress::{TunIngress, TunIngressConfig};
 use crate::udp_chain::{MeshUdpBridge, UdpChainRouter, UdpClientMetrics};
 
+#[cfg(target_os = "linux")]
+use crate::transparent_ingress::{TransparentIngress, TransparentIngressConfig};
+#[cfg(target_os = "linux")]
+use crate::transparent_udp::{TransparentUdpConfig, TransparentUdpParts};
+
 use super::{
     build_egress_outputs, build_ingress_endpoints, build_udp_connectors, egress_server_host,
     register_local_mesh_node, scan_udp_capability, udp_session_config, validate_mode_targets,

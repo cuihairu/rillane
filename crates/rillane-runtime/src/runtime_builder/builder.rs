@@ -21,6 +21,9 @@ use rillane_core::{EgressConnector, FlowOutput, IngressEndpoint};
 use rillane_mesh::SessionId;
 use rillane_platform::network::{NetworkConfig, NetworkMode};
 
+// RIL-041 transparent-face types are imported in `assembly.rs`, where the split
+// `build` stages construct them (moved out by the 2026-12-13 split; a stale
+// import here trips `-D unused-imports` under clippy).
 use rillane_subscription::SubscriptionManager;
 
 use crate::chain::ChainConfig;
